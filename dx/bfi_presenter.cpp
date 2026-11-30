@@ -167,7 +167,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.54"
+#define BFI_ADDON_VERSION "1.0.55"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3925,6 +3925,9 @@ static std::atomic<double> g_presHeldRate{0.0}; // presents a second in the last
 static std::atomic<int> g_darkState{0};   // QueueDarkRefresh: 0 not yet, 1 running, 2 off for this session (the queued present waited)
 static std::atomic<int> g_sleepShiftUs{0};    // ReflexAlign: move the next wake-up by this much (+ later), taken once
 static double g_coarseTargetS = 0.005;        // the coarse alignment's margin (presenter thread only)
+static double g_fgPickT = -1e9, g_fgPickHist[4] = { -1e9, -1e9, -1e9, -1e9 };   // 1.0.55: frame generation's frames moved off the pick
+static int    g_fgPickN = 0;
+static bool   g_fgPickGaveUp = false;
 static std::atomic<int> g_sleepPhaseUs{-1};   // where in the strobe cycle the sleep limit starts frames now (-1: not on the grid)
 static std::atomic<double> g_sleepPhaseT{0.0};
 static std::atomic<int> g_sleepGrid{1};       // SleepLimitGrid (copied from the settings)
@@ -7696,7 +7699,43 @@ static DWORD WINAPI PresenterThread(void *)
                         const bool holdsC = atSleepFgC ? (presCapC > 0.0 && stNow.gameFps > 0.95 * presCapC && stNow.gameFps < 1.05 * presCapC) : holds;
                         const bool quietC = atSleepFgC ? stNow.frameRepeats + stNow.frameSkips < 5 : stNow.frameRepeats == 0;
                         const double nC = atSleepFgC ? presCapC : capFps;
-                        if (!nudging && !g_alignHunted.load() && s.reflexAlignCoarse && ((atSleepNoFg && !s.reflexAlign) || atSleepFgC) &&
+                        // 1.0.55: frame generation, Lowest latency -- frames ready on the pick, wherever the limit began. The
+                        // frame start keeps its place, but frame generation spaces its two frames itself (14-20 ms apart),
+                        // so frames ready under 2 ms before the pick miss it now and then: one repeated, the next skipped
+                        // (Until Dawn, 2x at 60 fps: ready 0-6 ms before the pick, 34 repeats a minute; the nudge above
+                        // waits for 5 a second and never came). Moved 3 ms earlier, 2 ms more to spare from then on; at
+                        // most once per 5 s, and not again this session after 4 moves within a minute (hunting). Its own
+                        // check: not under ReflexAlign's give-up, which a game can carry from an earlier session.
+                        // The driver's limit with frame generation (the game's sleep not paced by the presenter): the same check,
+                        // with the nudge above (the limit 0.15 ms shorter for a second: ~9 ms earlier).
+                        const bool fgDriverLimit = !fgPace && limitUs > 0 && rsLast.limitUs > 0 && g_sleepLimitUs.load() == 0 && stNow.fgActive &&
+                                                   presCapC > 0.0 && stNow.gameFps > 0.95 * presCapC && stNow.gameFps < 1.05 * presCapC;
+                        bool fgPickMoved = false;
+                        if (!nudging && ((atSleepFgC && holdsC) || fgDriverLimit) && !hitchPaused && s.pacingMode == 1 && !g_fgPickGaveUp &&
+                            p10 >= 0.0 && p10 < 0.002 && alignN >= (int)(0.8 * nC) && stNow.frameRepeats >= 1 && t - g_fgPickT >= 5.0)
+                        {
+                            int recent = 0;
+                            for (int k = 0; k < 4; k++) if (t - g_fgPickHist[k] < 60.0) recent++;
+                            if (recent >= 4)
+                            {
+                                g_fgPickGaveUp = true;
+                                LOGI("BFI Presenter: Reflex frame limit with frame generation: frames kept landing on the pick after 4 moves "
+                                     "within a minute -- no more moves this session (the Half cap holds such a game's frames to the strobe)");
+                            }
+                            else
+                            {
+                                g_fgPickHist[g_fgPickN++ % 4] = t; g_fgPickT = t; fgPickMoved = true;
+                                if (fgDriverLimit) { phaseUntil = t + 2.0; phaseNextT = t + 5.0; }
+                                else { shiftUs.fetch_sub(3000); alignShiftTot -= 0.003; }
+                                coarseTarget = std::min(0.008, coarseTarget + 0.002);
+                                coarseT = -1e9; coarseSecs = 0;
+                                LOGI("BFI Presenter: Reflex frame limit with frame generation: frames ready %.1f ms before the pick, "
+                                     "%d repeated -- moved %s earlier, %.0f ms to spare from now on", p10 * 1000.0,
+                                     stNow.frameRepeats, fgDriverLimit ? "about 9 ms" : "3 ms", coarseTarget * 1000.0);
+                            }
+                        }
+                        if (fgPickMoved) {}
+                        else if (!nudging && !g_alignHunted.load() && s.reflexAlignCoarse && ((atSleepNoFg && !s.reflexAlign) || atSleepFgC) &&
                             holdsC && !hitchPaused && p10 >= 0.0 && alignN >= (int)(0.8 * nC))
                         {
                             if (t - coarseT < 10.0 && stNow.frameRepeats >= 2 && p10 < 0.002)
