@@ -393,7 +393,7 @@ Registers the presenter's thread with Windows' multimedia scheduler, the one aud
 ## Safety nets
 
 **Hitch guard** · `HitchGuard`, `HitchGuardLoadingMs` · default: on, 1000 ms\
-When the game freezes for a moment (loading screens, big stutters), a lit or dark frame would be held too long and you'd see a flash. The hitch guard notices and shows a steady, evenly bright picture until things settle, then resumes BFI after a second. Motion is less sharp during the pause, but nothing flashes.\
+When the game freezes for a moment (loading screens, big stutters), a lit or dark frame would be held too long and you'd see a flash. The hitch guard notices and shows a steady, evenly bright picture until things settle, then resumes BFI after a second. Motion is less sharp during the pause, but nothing flashes. It pauses for a loading screen, or for 3 missed refreshes within half a second (since v1.0.55 only refreshes the display really showed without a new picture from the presenter; one stall that skips several refreshes counts once, so a single stall costs one repeated picture and no pause).\
 *When to change it:* leave on. The loading time (1000 ms) is how long the game may stop sending new pictures before it counts as a loading screen.
 
 **Flash hints** · `FlashHints` · default: on\
