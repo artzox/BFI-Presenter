@@ -167,7 +167,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.55"
+#define BFI_ADDON_VERSION "1.0.56"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1047,6 +1047,8 @@ static std::atomic<HWND>      g_watchHwnd{nullptr};    // game window the watchd
 static std::atomic<DWORD>     g_uiTid{0};              // DX11: thread that owns the presenter's child window
 static IDXGISwapChain3       *g_sc = nullptr;    // managed real swap chain (not AddRef'd)
 static reshade::api::swapchain *g_rsSwapchain = nullptr;
+// 1.0.56: a colour space ReShade's runtime missed, set on it from its own overlay callback (0 = none)
+static std::atomic<int> g_rsCsFix{0};
 // The game swap chain's colour space (reshade::api::color_space), read on the game's threads and kept here for the
 // presenter thread: asking the swap chain from the presenter thread blocked on DXGI's lock while the game destroyed it
 // at exit, and the game then waited the 5 s for the presenter to stop (Obduction). -1 = not read yet.
@@ -12720,7 +12722,17 @@ static HRESULT STDMETHODCALLTYPE hk_SetCS1(IDXGISwapChain3 *sc, DXGI_COLOR_SPACE
                 return S_OK;
             }
             g_stageFmt = DXGI_FORMAT_UNKNOWN;
-            if (was) LOGI("BFI Presenter: SDR to HDR off -- the game outputs HDR itself now (colour space %d)", (int)cs);
+            if (was)
+            {
+                LOGI("BFI Presenter: SDR to HDR off -- the game outputs HDR itself now (colour space %d)", (int)cs);
+                // The real buffers were already in this colour space (SDR to HDR set it), so ReShade, which compares
+                // with the swap chain's colour space before passing the call on, saw no change and kept drawing its
+                // overlay as SDR into the HDR10 picture: dark grey to black, its blues saturated, its text at full PQ
+                // brightness (Directive 8020). Its runtime is told from its overlay callback.
+                const int rc = cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? (int)reshade::api::color_space::hdr10_st2084 :
+                               cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709    ? (int)reshade::api::color_space::extended_srgb_linear : 0;
+                if (rc) g_rsCsFix.store(rc);
+            }
         }
         else if (g_hdrUp.load())
         {
@@ -14883,6 +14895,12 @@ static void KofiButton()
 // The in-game OSD (common/bfi_osd.h), every frame through ReShade's overlay event.
 static void on_osd(reshade::api::effect_runtime *rt)
 {
+    if (const int fix = g_rsCsFix.exchange(0))
+    {
+        rt->set_color_space((reshade::api::color_space)fix);
+        LOGI("BFI Presenter: ReShade's overlay told the game's colour space (%s) -- it missed the change",
+             fix == (int)reshade::api::color_space::hdr10_st2084 ? "HDR10" : "scRGB");
+    }
     // One runtime only. ReShade draws its overlay for every swap chain it wraps, and with FSR frame generation (Callisto
     // Protocol through OptiScaler) that is two -- the game's, presented on the game's thread, and the real one, presented
     // on FSR's thread -- at the same time, while ImGui's context is shared: drawing on both crashed the game. The swap
