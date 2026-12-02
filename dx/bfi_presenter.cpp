@@ -6497,7 +6497,10 @@ static DWORD WINAPI PresenterThread(void *)
                     if (hgHave && hs.PresentCount > hgLastPC && hs.SyncRefreshCount > hgLastSync)
                     {
                         const int missed = (int)(hs.SyncRefreshCount - hgLastSync) - (int)(hs.PresentCount - hgLastPC);
-                        for (int k = 0; k < missed && k < 4; k++) hgMissTimes[hgMissIdx++ & 3] = t;
+                        // One stall that skipped several refreshes at once is one miss (g2): the GPU held the presenter's
+                        // work 27 ms, 4 refreshes in one go, every few seconds (South of Midnight) -- over by the time it was
+                        // seen, so pausing BFI after it only showed "BFI paused". Three stalls within half a second still pause.
+                        if (missed > 0) hgMissTimes[hgMissIdx++ & 3] = t;
                         if (missed > 0) hgSecMiss += missed;
                     }
                     if (!hgHave || hs.PresentCount != hgLastPC) { hgLastSync = hs.SyncRefreshCount; hgLastPC = hs.PresentCount; hgHave = true; }
