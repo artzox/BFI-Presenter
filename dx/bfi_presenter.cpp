@@ -2020,25 +2020,8 @@ float2 WarpShiftGame(float2 uv)
     }
     if ((flags & 262144) != 0 && uncovered && backNear <= 1.0)
     {
-        // 1.0.56 (o3): only where the frame before shows the background there. Behind something moving (the side it moves
-        // away from) the newer frame shows what came out from behind it; when the search missed it there, the frame before
-        // was taken -- and there the thing in front still stood: its edge drawn a second time, the outline beside a moving
-        // character (God of War, 40-45 fps: thin bands along Kratos's back, arm and axe). The point in the frame before is
-        // followed into the newer frame with the motion of what is in front: does it land on something as near, moving the
-        // same way? Then the frame before shows the thing in front there, and the newer frame is used (the background's motion).
-        const float2 sh = clamp(backOwn * (1.0 + warp), -0.08, 0.08);
-        bool frontThere = false;
-        if (frontNear > backNear * 1.03)
-        {
-            const float4 g2 = GameFlow(uv - sh + front);
-            frontThere = g2.z >= 0.5 && g2.w > backNear * 1.03 && length((g2.xy - front) * osz) < 3.0;
-        }
-        if (!frontThere)
-        {
-            gFromPrev = true;
-            return sh;
-        }
-        gFillSeen = 6;                                    // debug (FrameWarpInterpolateDebug): the frame before showed the front (green)
+        gFromPrev = true;
+        return clamp(backOwn * (1.0 + warp), -0.08, 0.08);
     }
     if (uncovered) { best = backNear <= 1.0 ? back : float2(0.0, 0.0); bestK = backK; }
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
@@ -2271,7 +2254,6 @@ float3 Fetch(float2 pos)
             {
                 if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
                 else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
-                else if (gFillSeen == 6) m = lerp(m, float3(0.0, 1.0, 0.0), 0.5);
                 else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
             }
             return m;
