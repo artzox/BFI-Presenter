@@ -1959,14 +1959,11 @@ float4 GameFlow(float2 uv)
 // motion (ep8). The picture is still moved by warp.
 static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 2 uncovered, nothing in front to fill past (cyan), 3 searched, no background found (yellow)
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
-static float gEdgeNear = -1.0;   // 1.0.56 (o4): taken from the newer frame at this nearness, with something farther close by
-static float2 gEdgeBg = float2(0.0, 0.0);   // and the shift that takes that farther thing from the frame before
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
     gFillSeen = 0;
     gFromPrev = false;
-    gEdgeNear = -1.0;
     gIpDbg = 0;
     uint w, h;
     src.GetDimensions(w, h);
@@ -2027,13 +2024,7 @@ float2 WarpShiftGame(float2 uv)
         return clamp(backOwn * (1.0 + warp), -0.08, 0.08);
     }
     if (uncovered) { best = backNear <= 1.0 ? back : float2(0.0, 0.0); bestK = backK; }
-    // Interpolation: found in the newer frame on something in front of what the search also passed (an edge nearby) --
-    // FetchWarped blends the edge pixel with the frame before's background there (o4).
-    else if ((flags & 262144) != 0 && backNear <= 1.0 && backNear * 1.03 < bestNear)
-    {
-        gEdgeNear = bestNear;
-        gEdgeBg = clamp(backOwn * (1.0 + warp), -0.08, 0.08);
-    }
+
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
     // eases off as the motion slows, so a camera coming to a stop isn't pushed past where it stops and snapped back (ep9).
     const float known = clamp(warpLag, 0.0, warp);
@@ -2244,21 +2235,29 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
-    // 1.0.56 (o4): interpolation, the edge of something in front. Its edge pixels in the newer frame are part background
+    // 1.0.56 (o4/o5): interpolation, the edge of something in front. Its edge pixels in the newer frame are part background
     // -- the background beside it there, which is not what is beside it here: a thin line along the edge, brighter or
-    // darker (the back of Kratos's head against the band taken from the frame before, God of War at 40-45 fps). Where
-    // the point taken lies within 1.5 pixels of something farther, it is blended half with the background the frame
-    // before shows here.
-    if (gEdgeNear > 0.0)
+    // darker (the back of Kratos's head against the band taken from the frame before, God of War at 40-45 fps). Where the
+    // point taken has something clearly farther within 2 pixels (nearness under 80% of its own: not the small steps
+    // inside foliage), it is blended half with that farther thing as the frame before shows it here (its own motion).
+    // o4 only looked where the search had passed something farther, which along a character's edge it rarely does.
+    if ((flags & 262144) != 0)
     {
-        const float2 e = 1.5 * inv;
-        const float lim = gEdgeNear / 1.03;
+        const float2 e = 2.0 * inv;
         const float2 pu = p * inv;
-        bool edge = GameFlow(pu + float2(e.x, 0.0)).w < lim || GameFlow(pu - float2(e.x, 0.0)).w < lim ||
-                    GameFlow(pu + float2(0.0, e.y)).w < lim || GameFlow(pu - float2(0.0, e.y)).w < lim;
-        if (edge)
+        const float own = GameFlow(pu).w;
+        float farW = own * 0.8;
+        float2 farM = float2(0.0, 0.0);
+        bool edge = false;
+        const float2 eo[4] = { float2(e.x, 0.0), float2(-e.x, 0.0), float2(0.0, e.y), float2(0.0, -e.y) };
+        [unroll] for (int k = 0; k < 4; k++)
         {
-            const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - gEdgeBg, 0).rgb;
+            const float4 gn = GameFlow(pu + eo[k]);
+            if (gn.z >= 0.5 && gn.w >= 0.0 && gn.w < farW) { farW = gn.w; farM = gn.xy; edge = true; }
+        }
+        if (edge && own > 0.0)
+        {
+            const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(farM * (1.0 + warp), -0.08, 0.08), 0).rgb;
             c = lerp(c, bg, 0.5);
             if ((flags & 1048576) != 0 && (flags & 524288) == 0) c = lerp(c, float3(0.0, 1.0, 0.0), 0.5);   // debug: green
         }
