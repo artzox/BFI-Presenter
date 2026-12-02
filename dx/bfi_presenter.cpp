@@ -2243,7 +2243,9 @@ bool FetchWarped(float2 pos, out float3 c)
     // o4 only looked where the search had passed something farther, which along a character's edge it rarely does.
     if ((flags & 262144) != 0)
     {
-        const float2 e = 2.0 * inv;
+        // o7: 4.5 pixels -- the game's motion and nearness are dilated by a depth texel (FrameWarpGameDilate=1, 2 pixels at
+        // 4K from 1080p), so within 2 pixels of an edge the thing in front's nearness is found on both sides
+        const float2 e = 4.5 * inv;
         const float2 pu = p * inv;
         const float4 og = GameFlow(pu);
         const float own = og.w;
