@@ -62,7 +62,7 @@
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
 
-#define BFI_VERSION "1.0.54"
+#define BFI_VERSION "1.0.55"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -2411,6 +2411,12 @@ static void PresenterThread(Swapchain *sc)
     bool limitLogged = false;
     double lateTimes[4] = {};
     int lateIdx = 0;
+    // 1.0.55: the hitch guard's missed refreshes -- a vblank the presenter didn't present for, or a present made after
+    // the vblank it was meant for (not the loop taking over 1.5 refreshes, which a slow submit does while still in time)
+    double hgMissTimes[4] = {};
+    int hgMissIdx = 0;
+    double hgLastVbT = 0.0;
+    bool hgPairSince = false;   // a queued refresh since that vblank: two refreshes covered, the next wait is two vblanks on
     double lastNewFrameT = 0.0, hitchUntil = 0.0;
     bool hitchPaused = false;
     bool secStalled = false;                 // the game stalled (loading) during this second
@@ -3724,8 +3730,30 @@ static void PresenterThread(Swapchain *sc)
         }
         if (s.hitchGuard && s.enabled)
         {
-            const double third = lateTimes[(lateIdx + 1) & 3];
-            const bool lateBurst = lateIdx >= 3 && t - third < 0.5;
+            // 1.0.55 (as DX's g2): a missed refresh is a vblank left without a present -- the loop woke more than 1.5
+            // refreshes after the last vblank it woke at (it waited for the GPU or was held up), or its present was made
+            // after the vblank it was meant for. One stall that skipped several refreshes counts once: three within half a
+            // second pause BFI. Before, any loop over 1.5 refreshes counted, also when a slow submit still made its vblank
+            // (South of Midnight on DX: 193 in 24 s, none missed, BFI paused the whole time). Queued refreshes keep their
+            // own check (above); without vblank pacing the loop's timing is used as before.
+            bool useVb = false;
+            if (s.pacing && vb.modeHz > 1.0)
+            {
+                useVb = true;
+                const double perV = 1.0 / vb.modeHz;
+                bool missNow = false;
+                if (vblank)
+                {
+                    if (hgLastVbT > 0.0 && tVb - hgLastVbT > (hgPairSince ? 2.5 : 1.5) * perV) missNow = true;
+                    if (tPres > tVb + perV) missNow = true;
+                    hgLastVbT = tVb; hgPairSince = false;
+                }
+                if (pairIter) hgPairSince = true;
+                else if (pairIter && pairVbT > 0.0 && t > pairVbT + 1.9 * perV) missNow = true;
+                if (missNow) hgMissTimes[hgMissIdx++ & 3] = t;
+            }
+            const double third = useVb ? hgMissTimes[(hgMissIdx + 1) & 3] : lateTimes[(lateIdx + 1) & 3];
+            const bool lateBurst = useVb ? (hgMissIdx >= 3 && t - third < 0.5) : (lateIdx >= 3 && t - third < 0.5);
             const bool stalled = lastNewFrameT > 0.0 && (t - lastNewFrameT) * 1000.0 > s.hitchGapMs;
             if (stalled) secStalled = true;
             if (lateBurst || stalled) hitchUntil = t + 1.0;
