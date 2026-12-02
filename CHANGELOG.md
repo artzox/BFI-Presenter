@@ -7,6 +7,14 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.55] — 2026-12-02
+
+**The hitch guard pauses BFI only for refreshes that were really missed, and no longer for a single stall.**
+
+- **[DX] [Vulkan] Hitch guard: only refreshes that were really missed count.** It counted a refresh as missed whenever one turn of the presenter's loop took over 1.5 refreshes. With the GPU busy, handing a refresh to it took 4–9 ms and the loop 12.6–17 ms while every refresh still made its vblank: in South of Midnight 193 such turns in 24 s with none missed, and BFI paused the whole time. DX now reads the swap chain's statistics (a refresh the display showed without a new present); Vulkan counts a vblank the presenter woke after more than 1.5 refreshes (2.5 after a QueueDarkRefresh pair) or a present made after the vblank it was meant for. The loop's timing stays the fallback where neither can be used.
+- **[DX] [Vulkan] Hitch guard: one stall counts once.** A stall that skipped several refreshes at once (in South of Midnight the GPU held the presenter's work for 27 ms, 4 refreshes, every few seconds) counted as several misses and paused BFI for 1.5 s after it was already over. It now counts once; three within half a second still pause BFI, and loading screens pause it as before. Tested in South of Midnight and Oblivion Remastered (DX) and Uncharted (Vulkan).
+- **[Docs]** Settings guide and example ini: what counts as a missed refresh.
+
 ## [1.0.54] — 2026-11-28
 
 **The Vulkan layer can apply CRT-Standalone after frame warp, so its mask and scanlines no longer break up into moiré on moved flashes; frame interpolation can push the game's motion forward as well as search for it (off by default).**
