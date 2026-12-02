@@ -40,11 +40,14 @@ vec4 GameFlow(vec2 uv)
     return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
+float gEdgeNear = -1.0;   // 1.0.56 (o4, as DX): taken from the newer frame at this nearness, with something farther close by
+vec2 gEdgeBg = vec2(0.0);  // and the shift that takes that farther thing from the frame before
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
 {
     gFromPrev = false;
     gUncov = false;
+    gEdgeNear = -1.0;
     gIpDbg = 0;
     vec2 osz = vec2(textureSize(src, 0));
     float L = pc.warp - pc.warpLag;
@@ -98,6 +101,11 @@ vec2 WarpShiftGame(vec2 uv)
         return clamp(backOwn * (1.0 + pc.warp), -0.08, 0.08);
     }
     if (bestNear < 0.0) { best = backNear <= 1.0 ? back : vec2(0.0); bestK = backK; }
+    else if ((pc.flags & 65536u) != 0u && backNear <= 1.0 && backNear * 1.03 < bestNear)
+    {
+        gEdgeNear = bestNear;
+        gEdgeBg = clamp(backOwn * (1.0 + pc.warp), -0.08, 0.08);
+    }
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
     // eases off as the motion slows (flags & 2048), so a camera coming to a stop isn't pushed past where it stops (as DX ep9).
     float known = clamp(pc.warpLag, 0.0, pc.warp);
@@ -233,6 +241,22 @@ bool FetchWarped(vec2 fc, out vec3 c)
     c += textureLod(srcLin, vec2(t0.x,  t3.y),  0.0).rgb * (w0.x  * w3.y);
     c += textureLod(srcLin, vec2(t12.x, t3.y),  0.0).rgb * (w12.x * w3.y);
     c += textureLod(srcLin, vec2(t3.x,  t3.y),  0.0).rgb * (w3.x  * w3.y);
+    // 1.0.56 (o4, as DX): the edge of something in front -- its edge pixels in the newer frame are part background (the
+    // background beside it there, not here: a thin line along the edge); within 1.5 pixels of something farther, blended
+    // half with the background the frame before shows here.
+    if (gEdgeNear > 0.0)
+    {
+        vec2 e = 1.5 * inv;
+        float lim = gEdgeNear / 1.03;
+        vec2 pu = p * inv;
+        bool edge = GameFlow(pu + vec2(e.x, 0.0)).w < lim || GameFlow(pu - vec2(e.x, 0.0)).w < lim ||
+                    GameFlow(pu + vec2(0.0, e.y)).w < lim || GameFlow(pu - vec2(0.0, e.y)).w < lim;
+        if (edge)
+        {
+            c = mix(c, textureLod(srcPrev, fc * inv - gEdgeBg, 0.0).rgb, 0.5);
+            if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);   // debug: green
+        }
+    }
     if ((pc.flags & 262144u) != 0u && gIpDbg == 3) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);   // searched: yellow
     // 1.0.56, without splat: not found in the newer frame and not taken from the frame before (the background's motion)
     else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gUncov) c = mix(c, vec3(0.0, 1.0, 1.0), 0.5);
