@@ -2247,7 +2247,15 @@ float3 Fetch(float2 pos)
         float3 m;
         if (FetchWarped(pos, m))
         {
-            if ((flags & 1048576) != 0 && (gIpDbg == 2 || gIpDbg == 3)) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5);
+            // FrameWarpInterpolateDebug: with FrameWarpInterpolateSplat, magenta from the frame before (pushed forward),
+            // yellow nothing valid; without it (1.0.56), magenta from the frame before, cyan not found in the newer frame
+            // and not taken from the frame before (the background's motion used), untinted found by the check.
+            if ((flags & 1048576) != 0)
+            {
+                if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
+                else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
+                else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
+            }
             return m;
         }
         gSrcPos = pos * srcPerOut;
@@ -5411,6 +5419,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warp = -(float)(floor((1.0 - (double)ipF) * 256.0 + 0.5) / 256.0);
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
+                if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
