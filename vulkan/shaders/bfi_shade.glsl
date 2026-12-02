@@ -242,15 +242,24 @@ bool FetchWarped(vec2 fc, out vec3 c)
     {
         vec2 e = 2.0 * inv;
         vec2 pu = p * inv;
-        float own = GameFlow(pu).w;
+        vec4 og = GameFlow(pu);
+        float own = og.w;
         float farW = own * 0.8;
         vec2 farM = vec2(0.0);
-        bool edge = false;
+        bool edge = false, nearBy = false;
         vec2 eo[4] = vec2[4](vec2(e.x, 0.0), vec2(-e.x, 0.0), vec2(0.0, e.y), vec2(0.0, -e.y));
         for (int k = 0; k < 4; k++)
         {
             vec4 gn = GameFlow(pu + eo[k]);
             if (gn.z >= 0.5 && gn.w >= 0.0 && gn.w < farW) { farW = gn.w; farM = gn.xy; edge = true; }
+            if (gn.z >= 0.5 && gn.w > own * 1.25 && dot(gn.xy - og.xy, -eo[k]) > 0.0) nearBy = true;   // moving towards it
+        }
+        // o6 (as DX): background right beside something in front carries its antialiased edge -- taken mostly from the
+        // frame before with its own motion
+        if (!edge && nearBy && og.z >= 0.5 && own >= 0.0)
+        {
+            c = mix(c, textureLod(srcPrev, fc * inv - clamp(og.xy * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.75);
+            if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(0.0, 0.4, 1.0), 0.5);   // debug: blue
         }
         if (edge && own > 0.0)
         {
