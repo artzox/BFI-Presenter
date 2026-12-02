@@ -167,7 +167,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.54"
+#define BFI_ADDON_VERSION "1.0.55"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4616,6 +4616,13 @@ static DWORD WINAPI PresenterThread(void *)
     // second without either.
     double lateTimes[4] = {};
     int    lateIdx = 0;
+    // 1.0.55: the hitch guard's missed refreshes, from the swap chain's statistics (a refresh that showed no new present)
+    double hgMissTimes[4] = {};
+    int    hgMissIdx = 0;
+    UINT   hgLastSync = 0, hgLastPC = 0;
+    bool   hgHave = false, hgStatsOk = true;
+    int    hgSecMiss = 0, hgSecLate = 0, hgOddSecs = 0;
+    double hgSecT = 0.0;
     double lastNewFrameT = 0.0, hitchUntil = 0.0;
     double peakHz = 0.0, displayHz = 0.0;
     int    vrrSlowSecs = 0;
@@ -6475,9 +6482,49 @@ static DWORD WINAPI PresenterThread(void *)
         }
         if (s.hitchGuard && s.enabled)
         {
-            // 3 missed refreshes within half a second, or a game stall.
-            const double third = lateTimes[(lateIdx + 1) & 3];
-            const bool lateBurst = lateIdx >= 3 && t - third < 0.5;
+            // 3 missed refreshes within half a second, or a game stall. 1.0.55: a missed refresh is one the display showed
+            // without a new present (the swap chain's statistics: its refreshes ran ahead of its presents). Before, it was
+            // the presenter's loop taking over 1.5 refreshes; with the GPU busy, submitting a refresh took 4-9 ms and the
+            // loop 12.6-17 ms while every refresh still made its vblank (South of Midnight: 193 such in 24 s, none missed,
+            // BFI paused the whole time). The loop's timing stays the fallback where the statistics can't be read.
+            bool useStats = false;
+            if (hgStatsOk)
+            {
+                DXGI_FRAME_STATISTICS hs = {};
+                if (SUCCEEDED(ScStats(&hs)) && hs.SyncRefreshCount != 0)
+                {
+                    useStats = true;
+                    if (hgHave && hs.PresentCount > hgLastPC && hs.SyncRefreshCount > hgLastSync)
+                    {
+                        const int missed = (int)(hs.SyncRefreshCount - hgLastSync) - (int)(hs.PresentCount - hgLastPC);
+                        for (int k = 0; k < missed && k < 4; k++) hgMissTimes[hgMissIdx++ & 3] = t;
+                        if (missed > 0) hgSecMiss += missed;
+                    }
+                    if (!hgHave || hs.PresentCount != hgLastPC) { hgLastSync = hs.SyncRefreshCount; hgLastPC = hs.PresentCount; hgHave = true; }
+                }
+                else if (!hgHave && presents > 120)
+                {
+                    hgStatsOk = false;
+                    LOGI("BFI Presenter: hitch guard: the swap chain's statistics can't be read -- missed refreshes judged by the presenter's own timing");
+                }
+            }
+            // Statistics that count refreshes without a present all the time while the presenter's own timing sees none
+            // (a swap chain that doesn't get a present every refresh): its timing is used instead, for the session.
+            if (t - lastT > 1.5 / (modeHz > 0.0 ? modeHz : 120.0)) hgSecLate++;
+            if (hgSecT <= 0.0) hgSecT = t;
+            if (t - hgSecT >= 1.0)
+            {
+                hgOddSecs = (useStats && hgSecMiss >= 20 && hgSecLate == 0) ? hgOddSecs + 1 : 0;
+                if (hgOddSecs >= 3 && hgStatsOk)
+                {
+                    hgStatsOk = false; useStats = false;
+                    LOGI("BFI Presenter: hitch guard: the swap chain's statistics show %d refreshes a second without a present while the "
+                         "presenter kept up -- missed refreshes judged by the presenter's own timing", hgSecMiss);
+                }
+                hgSecMiss = hgSecLate = 0; hgSecT = t;
+            }
+            const double third = useStats ? hgMissTimes[(hgMissIdx + 1) & 3] : lateTimes[(lateIdx + 1) & 3];
+            const bool lateBurst = useStats ? (hgMissIdx >= 3 && t - third < 0.5) : (lateIdx >= 3 && t - third < 0.5);
             const bool stalled   = lastNewFrameT > 0.0 && (t - lastNewFrameT) * 1000.0 > s.hitchGapMs;
             if (stalled) secStalled = true;
             if (lateBurst || stalled) hitchUntil = t + 1.0;
