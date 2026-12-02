@@ -39,12 +39,14 @@ vec4 GameFlow(vec2 uv)
     ivec2 s = textureSize(gameFlow, 0);
     return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
-bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
+bool gUncov = false;
+bool gFrontThere = false; // 1.0.56 (o3): the frame before showed the thing in front there (debug: green)      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
 {
     gFromPrev = false;
     gUncov = false;
+    gFrontThere = false;
     gIpDbg = 0;
     vec2 osz = vec2(textureSize(src, 0));
     float L = pc.warp - pc.warpLag;
@@ -72,8 +74,8 @@ vec2 WarpShiftGame(vec2 uv)
             if (t.z > 0.75) m[n++] = t.xy;
         }
     }
-    vec2 best = vec2(0.0), back = vec2(0.0), backOwn = vec2(0.0);
-    float bestNear = -1.0, backNear = 2.0, bestK = 1.0, backK = 1.0;
+    vec2 best = vec2(0.0), back = vec2(0.0), backOwn = vec2(0.0), front = vec2(0.0);
+    float bestNear = -1.0, backNear = 2.0, bestK = 1.0, backK = 1.0, frontNear = -1.0;
     int bestI = -1;
     for (int i = 0; i < n; i++)
     {
@@ -81,6 +83,7 @@ vec2 WarpShiftGame(vec2 uv)
         if (g.z < 0.5) continue;
         if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
+        if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     gUncov = bestNear < 0.0;
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
@@ -94,8 +97,22 @@ vec2 WarpShiftGame(vec2 uv)
     }
     if ((pc.flags & 65536u) != 0u && bestNear < 0.0 && backNear <= 1.0)
     {
-        gFromPrev = true;
-        return clamp(backOwn * (1.0 + pc.warp), -0.08, 0.08);
+        // 1.0.56 (o3, as DX): only where the frame before shows the background there -- the point followed into the newer
+        // frame with the motion of what is in front: landing on something as near, moving the same way, means the frame
+        // before still shows the thing in front (its edge drawn twice: the outline behind a moving character).
+        vec2 sh = clamp(backOwn * (1.0 + pc.warp), -0.08, 0.08);
+        bool frontThere = false;
+        if (frontNear > backNear * 1.03)
+        {
+            vec4 g2 = GameFlow(uv - sh + front);
+            frontThere = g2.z >= 0.5 && g2.w > backNear * 1.03 && length((g2.xy - front) * osz) < 3.0;
+        }
+        if (!frontThere)
+        {
+            gFromPrev = true;
+            return sh;
+        }
+        gFrontThere = true;
     }
     if (bestNear < 0.0) { best = backNear <= 1.0 ? back : vec2(0.0); bestK = backK; }
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
@@ -235,6 +252,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     c += textureLod(srcLin, vec2(t3.x,  t3.y),  0.0).rgb * (w3.x  * w3.y);
     if ((pc.flags & 262144u) != 0u && gIpDbg == 3) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);   // searched: yellow
     // 1.0.56, without splat: not found in the newer frame and not taken from the frame before (the background's motion)
+    else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gFrontThere) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);
     else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gUncov) c = mix(c, vec3(0.0, 1.0, 1.0), 0.5);
     return true;
 }
