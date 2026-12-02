@@ -2266,11 +2266,15 @@ bool FetchWarped(float2 pos, out float3 c)
             const float4 gn = GameFlow(pu + eo[k]);
             if (gn.z < 0.5 || gn.w < 0.0) continue;
             const float wl = flowTex.SampleLevel(linClamp, pu + eo[k], 0).w;
-            const float dF = saturate((own * 0.85 - wl) / max(own * 0.15, 1e-5));   // farther: 0 at 85% of own, 1 at 70%
+            // o10: only where it also moves differently (more than a pixel apart, fully at 3): a seam is where two things move
+            // apart; inside one thing (a car close by, its back and roof at clearly different depths but moving together)
+            // the blend took the frame before's copy of the same thing -- a second, shifted copy (DriveClub: "Audi" twice)
+            const float mv = saturate((length((gn.xy - og.xy) / inv) - 1.0) * 0.5);
+            const float dF = saturate((own * 0.85 - wl) / max(own * 0.15, 1e-5)) * mv;   // farther: 0 at 85% of own, 1 at 70%
             if (dF > farD) { farD = dF; farM = gn.xy; }
             // nearer, and moving towards this point (it is about to cover it): there the frame before still shows
             // background; on the side it moves away from, the frame before shows the thing itself
-            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, saturate((wl - own * 1.15) / max(own * 0.15, 1e-5)));
+            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, saturate((wl - own * 1.15) / max(own * 0.15, 1e-5)) * mv);
         }
         // o6: the other side of the seam -- background in the newer frame right beside something in front: its pixels there
         // carry the front's edge (antialiased), and moved with the background they put a thin copy of the front's outline

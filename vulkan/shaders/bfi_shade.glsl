@@ -257,9 +257,12 @@ bool FetchWarped(vec2 fc, out vec3 c)
             vec4 gn = GameFlow(pu + eo[k]);
             if (gn.z < 0.5 || gn.w < 0.0) continue;
             float wl = textureLod(gameFlow, pu + eo[k], 0.0).w;
-            float dF = clamp((own * 0.85 - wl) / max(own * 0.15, 1e-5), 0.0, 1.0);
+            // o10 (as DX): only where it also moves differently (over a pixel, fully at 3) -- inside one thing at several depths
+            // moving together the blend added the frame before's copy of it (DriveClub: the car doubled)
+            float mv = clamp((length((gn.xy - og.xy) / inv) - 1.0) * 0.5, 0.0, 1.0);
+            float dF = clamp((own * 0.85 - wl) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv;
             if (dF > farD) { farD = dF; farM = gn.xy; }
-            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, clamp((wl - own * 1.15) / max(own * 0.15, 1e-5), 0.0, 1.0));
+            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, clamp((wl - own * 1.15) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv);
         }
         bool dbg = (pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u;
         if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
