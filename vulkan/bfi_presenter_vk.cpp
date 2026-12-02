@@ -3140,6 +3140,7 @@ static void PresenterThread(Swapchain *sc)
             c.warpPrevN = 1.0f; c.warpSrc = sc->gSlotDepth[pick] ? 1u : 2u; c.warpLag = 0.0f;
             c.warpSnapX = 0.0f; c.warpSnapY = 0.0f;
             c.flags |= 65536u;
+            c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
             const uint64_t cut = sc->gCutId;
             if ((cut && pickId >= cut && pickId < cut + 3) || (s.warpPauseLb && gvk::Letterboxed()))
             { c.warp = 0.0f; c.warpSrc = 0; c.flags &= ~65536u; }

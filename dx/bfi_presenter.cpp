@@ -2243,9 +2243,13 @@ bool FetchWarped(float2 pos, out float3 c)
     // o4 only looked where the search had passed something farther, which along a character's edge it rarely does.
     if ((flags & 262144) != 0)
     {
-        // o7: 4.5 pixels -- the game's motion and nearness are dilated by a depth texel (FrameWarpGameDilate=1, 2 pixels at
-        // 4K from 1080p), so within 2 pixels of an edge the thing in front's nearness is found on both sides
-        const float2 e = 4.5 * inv;
+        // o7/o8: past the dilation -- the game's motion and nearness are dilated by FrameWarpGameDilate texels of the motion
+        // texture (flags bits 22-23), so within that of an edge the thing in front's nearness is found on both sides; looked
+        // for 1.5 texels further (o7 looked 4.5 pixels: one texel at 4K from 1080p, not 2-3)
+        uint fw, fh;
+        flowTex.GetDimensions(fw, fh);
+        const float reach = (float)((flags >> 22) & 3u) + 1.5;
+        const float2 e = max(reach / float2(fw, fh), 2.0 * inv);
         const float2 pu = p * inv;
         const float4 og = GameFlow(pu);
         const float own = og.w;
@@ -5464,6 +5468,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
+                c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
@@ -5899,6 +5904,7 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     c.flags |= 524288u;
                     if (s.warpInterpDebug) c.flags |= 1048576u;
+                    c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8
                     touched = true;
                     D3D12_GPU_DESCRIPTOR_HANDLE it = srvHeap->GetGPUDescriptorHandleForHeapStart();
                     it.ptr += (UINT64)(kIpSrv + 3) * srvStride;

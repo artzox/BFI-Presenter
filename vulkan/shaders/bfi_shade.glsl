@@ -240,7 +240,8 @@ bool FetchWarped(vec2 fc, out vec3 c)
     // shows it here (its own motion).
     if ((pc.flags & 65536u) != 0u)
     {
-        vec2 e = 4.5 * inv;   // o7: past the depth dilation (a depth texel, 2 pixels at 4K from 1080p)
+        // o8 (as DX): past the dilation (FrameWarpGameDilate texels of the motion texture, flags bits 22-23) and 1.5 more
+        vec2 e = max((float((pc.flags >> 22) & 3u) + 1.5) / vec2(textureSize(gameFlow, 0)), 2.0 * inv);
         vec2 pu = p * inv;
         vec4 og = GameFlow(pu);
         float own = og.w;
