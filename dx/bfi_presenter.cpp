@@ -2252,34 +2252,42 @@ bool FetchWarped(float2 pos, out float3 c)
         const float2 e = max(reach / float2(fw, fh), 2.0 * inv);
         const float2 pu = p * inv;
         const float4 og = GameFlow(pu);
-        const float own = og.w;
-        float farW = own * 0.8;
+        // o9: soft weights instead of a yes/no per pixel -- the nearness is read filtered between the motion texture's
+        // texels (1080p for a 4K picture: a yes/no per texel drew the blended edge in 2-pixel steps, jagged against the
+        // character in Oblivion), 8 directions instead of 4 (rounder), and each blended by how clearly it is farther or nearer.
+        const float own = flowTex.SampleLevel(linClamp, pu, 0).w;
+        float farD = 0.0, nearD = 0.0;
         float2 farM = float2(0.0, 0.0);
-        bool edge = false, nearBy = false;
-        const float2 eo[4] = { float2(e.x, 0.0), float2(-e.x, 0.0), float2(0.0, e.y), float2(0.0, -e.y) };
-        [unroll] for (int k = 0; k < 4; k++)
+        const float2 eo[8] = { float2(e.x, 0.0), float2(-e.x, 0.0), float2(0.0, e.y), float2(0.0, -e.y),
+                               float2(0.7071 * e.x, 0.7071 * e.y), float2(-0.7071 * e.x, 0.7071 * e.y),
+                               float2(0.7071 * e.x, -0.7071 * e.y), float2(-0.7071 * e.x, -0.7071 * e.y) };
+        [unroll] for (int k = 0; k < 8; k++)
         {
             const float4 gn = GameFlow(pu + eo[k]);
-            if (gn.z >= 0.5 && gn.w >= 0.0 && gn.w < farW) { farW = gn.w; farM = gn.xy; edge = true; }
-            // only where the thing in front moves towards this point (it is about to cover it): there the frame before still
-            // shows background; on the side it moves away from, the frame before shows the thing itself
-            if (gn.z >= 0.5 && gn.w > own * 1.25 && dot(gn.xy - og.xy, -eo[k]) > 0.0) nearBy = true;
+            if (gn.z < 0.5 || gn.w < 0.0) continue;
+            const float wl = flowTex.SampleLevel(linClamp, pu + eo[k], 0).w;
+            const float dF = saturate((own * 0.85 - wl) / max(own * 0.15, 1e-5));   // farther: 0 at 85% of own, 1 at 70%
+            if (dF > farD) { farD = dF; farM = gn.xy; }
+            // nearer, and moving towards this point (it is about to cover it): there the frame before still shows
+            // background; on the side it moves away from, the frame before shows the thing itself
+            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, saturate((wl - own * 1.15) / max(own * 0.15, 1e-5)));
         }
         // o6: the other side of the seam -- background in the newer frame right beside something in front: its pixels there
         // carry the front's edge (antialiased), and moved with the background they put a thin copy of the front's outline
         // where the band from the frame before begins (the reddish line left of Kratos's head). Taken mostly from the frame
         // before with its own motion, which shows background there.
-        if (!edge && nearBy && og.z >= 0.5 && own >= 0.0)
+        const bool dbg = (flags & 1048576) != 0 && (flags & 524288) == 0;
+        if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
         {
             const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(og.xy * (1.0 + warp), -0.08, 0.08), 0).rgb;
-            c = lerp(c, bg, 0.75);
-            if ((flags & 1048576) != 0 && (flags & 524288) == 0) c = lerp(c, float3(0.0, 0.4, 1.0), 0.5);   // debug: blue
+            c = lerp(c, bg, 0.75 * nearD);
+            if (dbg) c = lerp(c, float3(0.0, 0.4, 1.0), 0.5 * nearD);   // debug: blue
         }
-        if (edge && own > 0.0)
+        if (farD > 0.0 && own > 0.0)
         {
             const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(farM * (1.0 + warp), -0.08, 0.08), 0).rgb;
-            c = lerp(c, bg, 0.5);
-            if ((flags & 1048576) != 0 && (flags & 524288) == 0) c = lerp(c, float3(0.0, 1.0, 0.0), 0.5);   // debug: green
+            c = lerp(c, bg, 0.5 * farD);
+            if (dbg) c = lerp(c, float3(0.0, 1.0, 0.0), 0.5 * farD);   // debug: green
         }
     }
     return true;

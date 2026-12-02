@@ -244,28 +244,33 @@ bool FetchWarped(vec2 fc, out vec3 c)
         vec2 e = max((float((pc.flags >> 22) & 3u) + 1.5) / vec2(textureSize(gameFlow, 0)), 2.0 * inv);
         vec2 pu = p * inv;
         vec4 og = GameFlow(pu);
-        float own = og.w;
-        float farW = own * 0.8;
+        // o9 (as DX): soft weights -- the nearness read filtered between the motion texture's texels, 8 directions, each
+        // blended by how clearly it is farther or nearer (a yes/no per 1080p texel drew the edge in 2-pixel steps)
+        float own = textureLod(gameFlow, pu, 0.0).w;
+        float farD = 0.0, nearD = 0.0;
         vec2 farM = vec2(0.0);
-        bool edge = false, nearBy = false;
-        vec2 eo[4] = vec2[4](vec2(e.x, 0.0), vec2(-e.x, 0.0), vec2(0.0, e.y), vec2(0.0, -e.y));
-        for (int k = 0; k < 4; k++)
+        vec2 eo[8] = vec2[8](vec2(e.x, 0.0), vec2(-e.x, 0.0), vec2(0.0, e.y), vec2(0.0, -e.y),
+                             vec2(0.7071 * e.x, 0.7071 * e.y), vec2(-0.7071 * e.x, 0.7071 * e.y),
+                             vec2(0.7071 * e.x, -0.7071 * e.y), vec2(-0.7071 * e.x, -0.7071 * e.y));
+        for (int k = 0; k < 8; k++)
         {
             vec4 gn = GameFlow(pu + eo[k]);
-            if (gn.z >= 0.5 && gn.w >= 0.0 && gn.w < farW) { farW = gn.w; farM = gn.xy; edge = true; }
-            if (gn.z >= 0.5 && gn.w > own * 1.25 && dot(gn.xy - og.xy, -eo[k]) > 0.0) nearBy = true;   // moving towards it
+            if (gn.z < 0.5 || gn.w < 0.0) continue;
+            float wl = textureLod(gameFlow, pu + eo[k], 0.0).w;
+            float dF = clamp((own * 0.85 - wl) / max(own * 0.15, 1e-5), 0.0, 1.0);
+            if (dF > farD) { farD = dF; farM = gn.xy; }
+            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, clamp((wl - own * 1.15) / max(own * 0.15, 1e-5), 0.0, 1.0));
         }
-        // o6 (as DX): background right beside something in front carries its antialiased edge -- taken mostly from the
-        // frame before with its own motion
-        if (!edge && nearBy && og.z >= 0.5 && own >= 0.0)
+        bool dbg = (pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u;
+        if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
         {
-            c = mix(c, textureLod(srcPrev, fc * inv - clamp(og.xy * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.75);
-            if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(0.0, 0.4, 1.0), 0.5);   // debug: blue
+            c = mix(c, textureLod(srcPrev, fc * inv - clamp(og.xy * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.75 * nearD);
+            if (dbg) c = mix(c, vec3(0.0, 0.4, 1.0), 0.5 * nearD);   // debug: blue
         }
-        if (edge && own > 0.0)
+        if (farD > 0.0 && own > 0.0)
         {
-            c = mix(c, textureLod(srcPrev, fc * inv - clamp(farM * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.5);
-            if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);   // debug: green
+            c = mix(c, textureLod(srcPrev, fc * inv - clamp(farM * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.5 * farD);
+            if (dbg) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5 * farD);   // debug: green
         }
     }
     if ((pc.flags & 262144u) != 0u && gIpDbg == 3) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);   // searched: yellow
