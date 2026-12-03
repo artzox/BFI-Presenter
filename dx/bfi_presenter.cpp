@@ -201,7 +201,6 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
-    int   warpInterpFront = 0;     // FrameWarpInterpolateFront (1.0.56 test): the front edge of what moves from the frame before, moved forward
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, cyan nothing found
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
@@ -439,7 +438,6 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
-    s.warpInterpFront = IniInt("FrameWarpInterpolateFront", 0) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -699,7 +697,6 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
     IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
-    IniWriteInt("FrameWarpInterpolateFront", s.warpInterpFront);
     IniWriteInt("Osd", s.osd);
     IniWriteInt("OsdCorner", s.osdCorner);
     IniWriteInt("OsdGraph", s.osdGraph);
@@ -1962,22 +1959,12 @@ float4 GameFlow(float2 uv)
 // motion (ep8). The picture is still moved by warp.
 static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 2 uncovered, nothing in front to fill past (cyan), 3 searched, no background found (yellow)
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
-// Two-frame front (FrameWarpInterpolateFront, 1.0.56 test; flags & 2097152 with 262144, dilation in bits 22-25 as half
-// texels): the in-between picture is the newer frame moved back along its motion, so where something moves against the
-// background its front edge comes from the newer frame -- its edge pixels mixed with the background that was ahead of
-// it there, now set against another place (the outline on a walking character's face and chest), right beside the
-// strip the frame before fills. Its front is taken from the frame before instead, moved forward: the same point of it
-// (the newer frame's vector says where it was), its edge mixed with the background it is moving into -- the one the
-// strip beside it shows. Its back stays from the newer frame, which is clean there.
-static float gFrontW = 0.0;      // how much of this pixel is taken from the frame before (its front edge)
-static float2 gFrontM = float2(0.0, 0.0);   // and the motion it is taken back by (uv, one game frame)
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
     gFillSeen = 0;
     gFromPrev = false;
     gIpDbg = 0;
-    gFrontW = 0.0;
     uint w, h;
     src.GetDimensions(w, h);
     const float2 osz = float2(w, h);                      // the check below is to a pixel of the game frame
@@ -2076,28 +2063,6 @@ float2 WarpShiftGame(float2 uv)
                 { gFillSeen = 1; return clamp(uv - q, -0.08, 0.08); }   // the picture there is shown here
             }
         }
-    }
-    if ((flags & 2097152) != 0 && (flags & 262144) != 0 && !uncovered)
-    {
-        // is the point found at the front edge of something moving against what is beside it? Beside it (8 directions,
-        // half and all the way out past the dilation): something clearly farther, that this point moves towards
-        uint fw, fh;
-        flowTex.GetDimensions(fw, fh);
-        const float2 ft = 1.0 / float2(fw, fh);
-        const float reach = float((flags >> 22) & 15u) * 0.5 + 1.5;   // flow texels
-        const float2 q = uv - best * s;                       // where it is in the newer frame
-        const float2 dk[8] = { float2(1, 0), float2(-1, 0), float2(0, 1), float2(0, -1),
-                               float2(0.7071, 0.7071), float2(-0.7071, 0.7071), float2(0.7071, -0.7071), float2(-0.7071, -0.7071) };
-        float wt = 0.0;
-        [unroll] for (int t = 0; t < 2; t++)
-            [unroll] for (int j = 0; j < 8; j++)
-            {
-                const float4 g = GameFlow(q + dk[j] * (reach * (t == 0 ? 0.5 : 1.0)) * ft);
-                if (g.z < 0.5 || g.w < -0.5 || g.w > bestNear * 0.97) continue;   // not valid, the HUD, or not clearly farther
-                if (dot((best - g.xy) * osz, dk[j]) > 0.5) wt = max(wt, t == 0 ? 1.0 : 0.6);   // moving towards it
-            }
-        gFrontW = wt;
-        gFrontM = best;
     }
     return clamp(best * s, -0.08, 0.08);
 }
@@ -2277,20 +2242,11 @@ bool FetchWarped(float2 pos, out float3 c)
 float3 Fetch(float2 pos)
 {
     gSrcPos = pos * srcPerOut;
-    gFrontW = 0.0;
     if (warp != 0.0)
     {
         float3 m;
         if (FetchWarped(pos, m))
         {
-            if (gFrontW > 0.0 && !gFromPrev)
-            {
-                // two-frame front: the same point in the frame before (where the newer frame's vector says it was)
-                uint sw, sh;
-                src.GetDimensions(sw, sh);
-                m = lerp(m, srcPrev.SampleLevel(linClamp, gSrcPos / float2(sw, sh) - gFrontM, 0).rgb, gFrontW);
-                if ((flags & 1048576) != 0) m = lerp(m, float3(0.0, 1.0, 0.0), 0.4 * gFrontW);   // debug: green
-            }
             // FrameWarpInterpolateDebug: with FrameWarpInterpolateSplat, magenta from the frame before (pushed forward),
             // yellow nothing valid; without it (1.0.56), magenta from the frame before, cyan not found in the newer frame
             // and not taken from the frame before (the background's motion used), untinted found by the check.
@@ -5464,7 +5420,6 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
-                if (s.warpInterpFront) c.flags |= 2097152u | ((uint32_t)std::lround(s.warpDilate * 2.0f) << 22);   // two-frame front
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
@@ -15674,13 +15629,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                               ip == 1 ? "In use: one frame behind, only the missing frames drawn between two." :
                                               ip == 2 ? "In use: one frame behind, even pacing." :
                                               "Ready: frames as rendered until one is missing.");
-                    bool fr = s.warpInterpFront != 0;
-                    if (ImGui::Checkbox("Test: front edges from the frame before", &fr)) s.warpInterpFront = fr ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateFront). The in-between picture is the newer frame moved back, so\n"
-                                                                  "the front edge of something moving against the background (a walking character's face and\n"
-                                                                  "chest) comes with the background that was ahead of it in that frame. On: that edge is taken\n"
-                                                                  "from the frame before, moved forward -- there it is mixed with the background it moves into.\n"
-                                                                  "Its back stays from the newer frame. No added latency. Debug tint: green.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its
