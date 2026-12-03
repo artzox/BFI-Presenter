@@ -201,8 +201,7 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
-    int   warpInterpEdge = 0;      // FrameWarpInterpolateEdgeBlend (1.0.56, off by default): blend the edges of nearer things with what is behind them (flags 2097152 = off)
-    int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
+    int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, cyan nothing found
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
@@ -439,7 +438,6 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
-    s.warpInterpEdge = IniInt("FrameWarpInterpolateEdgeBlend", 0) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -699,7 +697,6 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
     IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
-    IniWriteInt("FrameWarpInterpolateEdgeBlend", s.warpInterpEdge);
     IniWriteInt("Osd", s.osd);
     IniWriteInt("OsdCorner", s.osdCorner);
     IniWriteInt("OsdGraph", s.osdGraph);
@@ -2027,7 +2024,6 @@ float2 WarpShiftGame(float2 uv)
         return clamp(backOwn * (1.0 + warp), -0.08, 0.08);
     }
     if (uncovered) { best = backNear <= 1.0 ? back : float2(0.0, 0.0); bestK = backK; }
-
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
     // eases off as the motion slows, so a camera coming to a stop isn't pushed past where it stops and snapped back (ep9).
     const float known = clamp(warpLag, 0.0, warp);
@@ -2238,65 +2234,6 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
-    // 1.0.56 (o4/o5): interpolation, the edge of something in front. Its edge pixels in the newer frame are part background
-    // -- the background beside it there, which is not what is beside it here: a thin line along the edge, brighter or
-    // darker (the back of Kratos's head against the band taken from the frame before, God of War at 40-45 fps). Where the
-    // point taken has something clearly farther within 2 pixels (nearness under 80% of its own: not the small steps
-    // inside foliage), it is blended half with that farther thing as the frame before shows it here (its own motion).
-    // o4 only looked where the search had passed something farther, which along a character's edge it rarely does.
-    if ((flags & 262144) != 0 && (flags & 2097152) == 0)   // FrameWarpInterpolateEdgeBlend=0 sets 2097152
-    {
-        // o7/o8: past the dilation -- the game's motion and nearness are dilated by FrameWarpGameDilate texels of the motion
-        // texture (flags bits 22-23), so within that of an edge the thing in front's nearness is found on both sides; looked
-        // for 1.5 texels further (o7 looked 4.5 pixels: one texel at 4K from 1080p, not 2-3)
-        uint fw, fh;
-        flowTex.GetDimensions(fw, fh);
-        const float reach = (float)((flags >> 22) & 3u) + 1.5;
-        const float2 e = max(reach / float2(fw, fh), 2.0 * inv);
-        const float2 pu = p * inv;
-        const float4 og = GameFlow(pu);
-        // o9: soft weights instead of a yes/no per pixel -- the nearness is read filtered between the motion texture's
-        // texels (1080p for a 4K picture: a yes/no per texel drew the blended edge in 2-pixel steps, jagged against the
-        // character in Oblivion), 8 directions instead of 4 (rounder), and each blended by how clearly it is farther or nearer.
-        const float own = flowTex.SampleLevel(linClamp, pu, 0).w;
-        float farD = 0.0, nearD = 0.0;
-        float2 farM = float2(0.0, 0.0);
-        const float2 eo[8] = { float2(e.x, 0.0), float2(-e.x, 0.0), float2(0.0, e.y), float2(0.0, -e.y),
-                               float2(0.7071 * e.x, 0.7071 * e.y), float2(-0.7071 * e.x, 0.7071 * e.y),
-                               float2(0.7071 * e.x, -0.7071 * e.y), float2(-0.7071 * e.x, -0.7071 * e.y) };
-        [unroll] for (int k = 0; k < 8; k++)
-        {
-            const float4 gn = GameFlow(pu + eo[k]);
-            if (gn.z < 0.5 || gn.w < 0.0) continue;
-            const float wl = flowTex.SampleLevel(linClamp, pu + eo[k], 0).w;
-            // o10: only where it also moves differently (more than a pixel apart, fully at 3): a seam is where two things move
-            // apart; inside one thing (a car close by, its back and roof at clearly different depths but moving together)
-            // the blend took the frame before's copy of the same thing -- a second, shifted copy (DriveClub: "Audi" twice)
-            const float mv = saturate((length((gn.xy - og.xy) / inv) - 1.0) * 0.5);
-            const float dF = saturate((own * 0.85 - wl) / max(own * 0.15, 1e-5)) * mv;   // farther: 0 at 85% of own, 1 at 70%
-            if (dF > farD) { farD = dF; farM = gn.xy; }
-            // nearer, and moving towards this point (it is about to cover it): there the frame before still shows
-            // background; on the side it moves away from, the frame before shows the thing itself
-            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, saturate((wl - own * 1.15) / max(own * 0.15, 1e-5)) * mv);
-        }
-        // o6: the other side of the seam -- background in the newer frame right beside something in front: its pixels there
-        // carry the front's edge (antialiased), and moved with the background they put a thin copy of the front's outline
-        // where the band from the frame before begins (the reddish line left of Kratos's head). Taken mostly from the frame
-        // before with its own motion, which shows background there.
-        const bool dbg = (flags & 1048576) != 0 && (flags & 524288) == 0;
-        if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
-        {
-            const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(og.xy * (1.0 + warp), -0.08, 0.08), 0).rgb;
-            c = lerp(c, bg, 0.75 * nearD);
-            if (dbg) c = lerp(c, float3(0.0, 0.4, 1.0), 0.5 * nearD);   // debug: blue
-        }
-        if (farD > 0.0 && own > 0.0)
-        {
-            const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(farM * (1.0 + warp), -0.08, 0.08), 0).rgb;
-            c = lerp(c, bg, 0.5 * farD);
-            if (dbg) c = lerp(c, float3(0.0, 1.0, 0.0), 0.5 * farD);   // debug: green
-        }
-    }
     return true;
 }
 
@@ -5483,8 +5420,6 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
-                if (!s.warpInterpEdge) c.flags |= 2097152u;      // FrameWarpInterpolateEdgeBlend=0
-                c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
@@ -5920,8 +5855,6 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     c.flags |= 524288u;
                     if (s.warpInterpDebug) c.flags |= 1048576u;
-                    c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8
-                    if (!s.warpInterpEdge) c.flags |= 2097152u;
                     touched = true;
                     D3D12_GPU_DESCRIPTOR_HANDLE it = srvHeap->GetGPUDescriptorHandleForHeapStart();
                     it.ptr += (UINT64)(kIpSrv + 3) * srvStride;
@@ -15696,13 +15629,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                               ip == 1 ? "In use: one frame behind, only the missing frames drawn between two." :
                                               ip == 2 ? "In use: one frame behind, even pacing." :
                                               "Ready: frames as rendered until one is missing.");
-                    bool eb = s.warpInterpEdge != 0;
-                    if (ImGui::Checkbox("Blend edges of moving things", &eb)) s.warpInterpEdge = eb ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where something nearer moves against what is behind it, the pixels along its edge are\n"
-                                                                  "blended with the background as the frame before shows it, so no hard outline is left\n"
-                                                                  "where the game's motion and depth meet. Outlines farther out get softer, but the pixels at\n"
-                                                                  "the edge itself can flicker. Off by default; Edge dilation is usually the better fix.\n"
-                                                                  "No added latency; a little GPU work at depth edges only.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its

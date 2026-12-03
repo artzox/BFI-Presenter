@@ -98,7 +98,6 @@ vec2 WarpShiftGame(vec2 uv)
         return clamp(backOwn * (1.0 + pc.warp), -0.08, 0.08);
     }
     if (bestNear < 0.0) { best = backNear <= 1.0 ? back : vec2(0.0); bestK = backK; }
-
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
     // eases off as the motion slows (flags & 2048), so a camera coming to a stop isn't pushed past where it stops (as DX ep9).
     float known = clamp(pc.warpLag, 0.0, pc.warp);
@@ -234,48 +233,6 @@ bool FetchWarped(vec2 fc, out vec3 c)
     c += textureLod(srcLin, vec2(t0.x,  t3.y),  0.0).rgb * (w0.x  * w3.y);
     c += textureLod(srcLin, vec2(t12.x, t3.y),  0.0).rgb * (w12.x * w3.y);
     c += textureLod(srcLin, vec2(t3.x,  t3.y),  0.0).rgb * (w3.x  * w3.y);
-    // 1.0.56 (o4/o5, as DX): the edge of something in front -- its edge pixels in the newer frame are part background
-    // (the background beside it there, not here: a thin line along the edge). Where the point taken has something clearly
-    // farther within 2 pixels (nearness under 80% of its own), blended half with that farther thing as the frame before
-    // shows it here (its own motion).
-    if ((pc.flags & 65536u) != 0u && (pc.flags & 1048576u) == 0u)   // FrameWarpInterpolateEdgeBlend=0 sets 1048576
-    {
-        // o8 (as DX): past the dilation (FrameWarpGameDilate texels of the motion texture, flags bits 22-23) and 1.5 more
-        vec2 e = max((float((pc.flags >> 22) & 3u) + 1.5) / vec2(textureSize(gameFlow, 0)), 2.0 * inv);
-        vec2 pu = p * inv;
-        vec4 og = GameFlow(pu);
-        // o9 (as DX): soft weights -- the nearness read filtered between the motion texture's texels, 8 directions, each
-        // blended by how clearly it is farther or nearer (a yes/no per 1080p texel drew the edge in 2-pixel steps)
-        float own = textureLod(gameFlow, pu, 0.0).w;
-        float farD = 0.0, nearD = 0.0;
-        vec2 farM = vec2(0.0);
-        vec2 eo[8] = vec2[8](vec2(e.x, 0.0), vec2(-e.x, 0.0), vec2(0.0, e.y), vec2(0.0, -e.y),
-                             vec2(0.7071 * e.x, 0.7071 * e.y), vec2(-0.7071 * e.x, 0.7071 * e.y),
-                             vec2(0.7071 * e.x, -0.7071 * e.y), vec2(-0.7071 * e.x, -0.7071 * e.y));
-        for (int k = 0; k < 8; k++)
-        {
-            vec4 gn = GameFlow(pu + eo[k]);
-            if (gn.z < 0.5 || gn.w < 0.0) continue;
-            float wl = textureLod(gameFlow, pu + eo[k], 0.0).w;
-            // o10 (as DX): only where it also moves differently (over a pixel, fully at 3) -- inside one thing at several depths
-            // moving together the blend added the frame before's copy of it (DriveClub: the car doubled)
-            float mv = clamp((length((gn.xy - og.xy) / inv) - 1.0) * 0.5, 0.0, 1.0);
-            float dF = clamp((own * 0.85 - wl) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv;
-            if (dF > farD) { farD = dF; farM = gn.xy; }
-            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, clamp((wl - own * 1.15) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv);
-        }
-        bool dbg = (pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u;
-        if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
-        {
-            c = mix(c, textureLod(srcPrev, fc * inv - clamp(og.xy * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.75 * nearD);
-            if (dbg) c = mix(c, vec3(0.0, 0.4, 1.0), 0.5 * nearD);   // debug: blue
-        }
-        if (farD > 0.0 && own > 0.0)
-        {
-            c = mix(c, textureLod(srcPrev, fc * inv - clamp(farM * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.5 * farD);
-            if (dbg) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5 * farD);   // debug: green
-        }
-    }
     if ((pc.flags & 262144u) != 0u && gIpDbg == 3) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);   // searched: yellow
     // 1.0.56, without splat: not found in the newer frame and not taken from the frame before (the background's motion)
     else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gUncov) c = mix(c, vec3(0.0, 1.0, 1.0), 0.5);
