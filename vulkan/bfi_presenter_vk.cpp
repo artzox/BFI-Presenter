@@ -938,6 +938,11 @@ struct Swapchain
     VkImageView    gFlowView[kStage] = {};
     uint32_t       gW = 0, gH = 0;
     bool           gFlowInit[kStage] = {};      // in GENERAL
+    // 1.0.56 o13: the same without dilation (FrameWarpInterpolateGuide with frame interpolation, made with the swap chain)
+    VkImage        gRaw[kStage] = {};
+    VkDeviceMemory gRawMem[kStage] = {};
+    VkImageView    gRawView[kStage] = {};
+    bool           gRawInit[kStage] = {};
     bool           gPend[kStage] = {};          // written for the frame being staged in the slot
     uint64_t       gSlotId[kStage] = {};        // the game frame its motion texture is for (0 = none)
     bool           gSlotDepth[kStage] = {};
@@ -1873,7 +1878,7 @@ static bool CreatePresenterRes(Swapchain *sc, PresenterRes &R)
         // CRT hand-off: its textures first (the final one is set 2 binding 6); its passes after the realtime queue's resources
         if (g_shared.crtHandoff && !R.crt.InitImages(d, sc->extent.width, sc->extent.height))
             LOGW("BFI Presenter: CRT hand-off: its textures could not be made -- off");
-        p = R.warp.Init(d, sc->stageView, sc->gFlowView, sc->preView, sc->extent.width, sc->extent.height, R.crt.FinalView());
+        p = R.warp.Init(d, sc->stageView, sc->gFlowView, sc->preView, sc->extent.width, sc->extent.height, R.crt.FinalView(), sc->gRawView);
         if (p && !R.warp.ok) LOGW("BFI Presenter: frame warp unavailable (its compute passes could not be created)");
         if (p && R.warp.ok && !R.warp.ipOk) LOGW("BFI Presenter: frame interpolation: the passes that push the motion forward could not be made -- the search is used");
     }
@@ -3150,6 +3155,7 @@ static void PresenterThread(Swapchain *sc)
             if (!s.warpInterpEdge) c.flags |= 1048576u;   // FrameWarpInterpolateEdgeBlend=0
             if (s.warpInterpGuide) c.flags |= 2097152u;   // o12
             if (s.warpInterpCover) c.flags |= 16777216u;  // o12 (interpolation sets no ease: bits 24+ are free here)
+            if (s.warpInterpGuide && sc->gRawView[pick]) c.flags |= 33554432u;   // o13: binding 8 holds the motion without dilation
             const uint64_t cut = sc->gCutId;
             if ((cut && pickId >= cut && pickId < cut + 3) || (s.warpPauseLb && gvk::Letterboxed()))
             { c.warp = 0.0f; c.warpSrc = 0; c.flags &= ~65536u; }
@@ -5456,7 +5462,7 @@ static VkImageView setMv[kRing][kStage] = {}, setDp[kRing][kStage] = {}, setOut[
 static bool gpuFailed = false;
 static std::atomic<int> state{0};                      // 0 none seen, 1 vectors and depth, 2 vectors only (the panel)
 struct GPush { float outTexel[2], mvScale[2], mvMap[4], dMap[4]; uint32_t flags; float mvInvalid, perRendered, prevOk; };
-static VkImageView setPv[kRing][kStage] = {};
+static VkImageView setPv[kRing][kStage] = {}, setRaw[kRing][kStage] = {};
 // Letterboxed cutscenes (as DX, ep3): DLSS's output smaller than the screen, wider than tall against it. Only a letterbox
 // that follows full-screen output in this session counts, and one that lasts over 10 minutes is play.
 static std::atomic<uint32_t> screenW{0}, screenH{0};
@@ -5661,16 +5667,16 @@ static bool EnsureGpu(DeviceData *d)
     smi.magFilter = smi.minFilter = VK_FILTER_NEAREST;
     smi.addressModeU = smi.addressModeV = smi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     bool ok = d->CreateSampler(dv, &smi, nullptr, &nearest) == VK_SUCCESS;
-    VkDescriptorSetLayoutBinding b[4] = {};
-    for (int i = 0; i < 4; i++)
+    VkDescriptorSetLayoutBinding b[5] = {};
+    for (int i = 0; i < 5; i++)
     {
         b[i].binding = (uint32_t)i;
-        b[i].descriptorType = i != 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        b[i].descriptorType = (i == 2 || i == 4) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dli.bindingCount = 4; dli.pBindings = b;
+    dli.bindingCount = 5; dli.pBindings = b;                 // binding 4 (o13): the motion without dilation
     ok = ok && d->CreateDescriptorSetLayout(dv, &dli, nullptr, &dsl) == VK_SUCCESS;
     VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GPush) };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -5681,7 +5687,7 @@ static bool EnsureGpu(DeviceData *d)
     ok = p != VK_NULL_HANDLE;
     if (ok)
     {
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRing * kStage } };
+        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * kRing * kStage } };
         VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dpi.maxSets = kRing * kStage; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
         ok = d->CreateDescriptorPool(dv, &dpi, nullptr, &pool) == VK_SUCCESS;
@@ -5748,31 +5754,39 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     // the set for this ring entry and slot: rewritten when its images were made anew (only this slot's command buffer
     // uses it, and its previous use is done: its fence was waited for before recording)
     const VkImageView dv = e.hasDepth ? e.dp.view : e.mv.view;
-    if (setMv[k][slot] != e.mv.view || setDp[k][slot] != dv || setOut[k][slot] != sc->gFlowView[slot] || setPv[k][slot] != pv)
+    const VkImageView rv = sc->gRawView[slot] ? sc->gRawView[slot] : sc->gFlowView[slot];   // o13 (not written without it)
+    if (setMv[k][slot] != e.mv.view || setDp[k][slot] != dv || setOut[k][slot] != sc->gFlowView[slot] || setPv[k][slot] != pv || setRaw[k][slot] != rv)
     {
-        VkDescriptorImageInfo ii[4] = { { nearest, e.mv.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        VkDescriptorImageInfo ii[5] = { { nearest, e.mv.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { nearest, dv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { VK_NULL_HANDLE, sc->gFlowView[slot], VK_IMAGE_LAYOUT_GENERAL },
-                                        { nearest, pv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
-        VkWriteDescriptorSet wr[4] = {};
-        for (int i = 0; i < 4; i++)
+                                        { nearest, pv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { VK_NULL_HANDLE, rv, VK_IMAGE_LAYOUT_GENERAL } };
+        VkWriteDescriptorSet wr[5] = {};
+        for (int i = 0; i < 5; i++)
         {
             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             wr[i].dstSet = sets[k][slot]; wr[i].dstBinding = (uint32_t)i; wr[i].descriptorCount = 1;
-            wr[i].descriptorType = i != 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wr[i].descriptorType = (i == 2 || i == 4) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             wr[i].pImageInfo = &ii[i];
         }
-        d->UpdateDescriptorSets(d->device, 4, wr, 0, nullptr);
-        setMv[k][slot] = e.mv.view; setDp[k][slot] = dv; setOut[k][slot] = sc->gFlowView[slot]; setPv[k][slot] = pv;
+        d->UpdateDescriptorSets(d->device, 5, wr, 0, nullptr);
+        setMv[k][slot] = e.mv.view; setDp[k][slot] = dv; setOut[k][slot] = sc->gFlowView[slot]; setPv[k][slot] = pv; setRaw[k][slot] = rv;
     }
     VkImageMemoryBarrier b = ImgBarrier(sc->gFlow[slot], sc->gFlowInit[slot] ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
                                         VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    if (sc->gRaw[slot])
+    {
+        VkImageMemoryBarrier rb = ImgBarrier(sc->gRaw[slot], sc->gRawInit[slot] ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                                             VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
+        d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &rb);
+    }
     GPush gp = {};
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
     gp.mvScale[0] = e.mvScale[0] * scale; gp.mvScale[1] = e.mvScale[1] * scale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
-    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)g_shared.warpDilate << 4);
+    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)g_shared.warpDilate << 4) | (sc->gRaw[slot] ? 64u : 0u);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
     gp.prevOk = prevOk ? 1.0f : 0.0f;
@@ -5783,6 +5797,12 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     b = ImgBarrier(sc->gFlow[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     sc->gFlowInit[slot] = true;
+    if (sc->gRaw[slot])
+    {
+        b = ImgBarrier(sc->gRaw[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+        d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        sc->gRawInit[slot] = true;
+    }
     sc->gPend[slot] = true;
     sc->gSlotDepth[slot] = e.hasDepth;
     sc->gSlotLag[slot] = lag;
@@ -6332,6 +6352,10 @@ static void DestroySCResources(Swapchain *sc)
         if (sc->gFlowMem[i]) d->FreeMemory(dev, sc->gFlowMem[i], nullptr);
         sc->gFlowView[i] = VK_NULL_HANDLE; sc->gFlow[i] = VK_NULL_HANDLE; sc->gFlowMem[i] = VK_NULL_HANDLE;
         sc->gFlowInit[i] = false; sc->gSlotId[i] = 0; sc->gPend[i] = false;
+        if (sc->gRawView[i]) d->DestroyImageView(dev, sc->gRawView[i], nullptr);
+        if (sc->gRaw[i]) d->DestroyImage(dev, sc->gRaw[i], nullptr);
+        if (sc->gRawMem[i]) d->FreeMemory(dev, sc->gRawMem[i], nullptr);
+        sc->gRawView[i] = VK_NULL_HANDLE; sc->gRaw[i] = VK_NULL_HANDLE; sc->gRawMem[i] = VK_NULL_HANDLE; sc->gRawInit[i] = false;
     }
     for (uint32_t i = 0; i < kMaxImg; i++)
     {
@@ -6473,6 +6497,35 @@ static bool BuildSC(Swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
                 if (sc->gFlowMem[i]) d->FreeMemory(dev, sc->gFlowMem[i], nullptr);
                 sc->gFlowView[i] = VK_NULL_HANDLE; sc->gFlow[i] = VK_NULL_HANDLE; sc->gFlowMem[i] = VK_NULL_HANDLE;
             }
+        }
+        // o13: the undilated copies, only where they will be read (made with the swap chain: switching the option on
+        // takes effect at the game's next resize or start)
+        if (gok && g_shared.warpInterpGuide && g_shared.warpInterp && g_shared.frameWarp)
+        {
+            bool rok = true;
+            for (uint32_t i = 0; rok && i < kStage; i++)
+            {
+                rok = CreateImageMem(d, gi, &sc->gRaw[i], &sc->gRawMem[i]);
+                VkImageViewCreateInfo vci = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                vci.image = sc->gRaw[i];
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+                vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                rok = rok && d->CreateImageView(dev, &vci, nullptr, &sc->gRawView[i]) == VK_SUCCESS;
+                sc->gRawInit[i] = false;
+            }
+            if (!rok)
+            {
+                LOGW("BFI Presenter: frame interpolation: no room for the game's motion without dilation -- the dilated motion is guided instead");
+                for (uint32_t i = 0; i < kStage; i++)
+                {
+                    if (sc->gRawView[i]) d->DestroyImageView(dev, sc->gRawView[i], nullptr);
+                    if (sc->gRaw[i]) d->DestroyImage(dev, sc->gRaw[i], nullptr);
+                    if (sc->gRawMem[i]) d->FreeMemory(dev, sc->gRawMem[i], nullptr);
+                    sc->gRawView[i] = VK_NULL_HANDLE; sc->gRaw[i] = VK_NULL_HANDLE; sc->gRawMem[i] = VK_NULL_HANDLE;
+                }
+            }
+            else LOGI("BFI Presenter: frame interpolation: the game's motion also kept without dilation (%ux%u, FrameWarpInterpolateGuide)", sc->gW, sc->gH);
         }
     }
 
@@ -8835,7 +8888,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateGuide). The game's motion is coarser than the picture, so the\n"
                                                                   "edge between two things moving differently falls up to a texel off the edge seen (an outline\n"
                                                                   "beside a character, in steps). On: each point takes the motion of the nearby texel whose part\n"
-                                                                  "of the picture looks most like it. Use with Edge dilation off (0). A little more GPU work.");
+                                                                  "of the picture looks most like it, read from the game's motion without dilation (kept as well:\n"
+                                                                  "about 115 MB more video memory at 4K); the search and the fill keep the dilated one, so Edge\n"
+                                                                  "dilation 2-3 still helps them. A little more GPU work.\nVulkan: takes effect at the game's next start or resize.");
                     bool cv = s.warpInterpCover != 0;
                     if (ImGui::Checkbox("Test: blend edges by coverage", &cv)) s.warpInterpCover = cv ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateCoverage), with the edge blend on. Its edge pixels are part the\n"

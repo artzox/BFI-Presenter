@@ -77,8 +77,8 @@ struct WarpVk
     // Set 2's layout: made before the BFI pipelines' layouts, which include it.
     bool CreateLayout(DeviceData *d)
     {
-        VkDescriptorSetLayoutBinding b[8] = {};
-        for (int i = 0; i < 8; i++)
+        VkDescriptorSetLayoutBinding b[9] = {};
+        for (int i = 0; i < 9; i++)
         {
             b[i].binding = (uint32_t)i;
             b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -86,7 +86,7 @@ struct WarpVk
             b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
         }
         VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        dli.bindingCount = 8;                          // binding 7: the CRT hand-off's picture (bfi_crt_vk.h, 1.0.54); binding 6: frame interpolation's motion at the moment shown; binding 3: the game's own motion for the frame (gvk); 4, 5: the frames
+        dli.bindingCount = 9;                          // binding 8: the game's motion without dilation (1.0.56 o13); binding 7: the CRT hand-off's picture (bfi_crt_vk.h, 1.0.54); binding 6: frame interpolation's motion at the moment shown; binding 3: the game's own motion for the frame (gvk); 4, 5: the frames
                                                        // from before ReShade's effects (FrameWarpStillBeforeEffects)
         dli.pBindings = b;
         return d->CreateDescriptorSetLayout(d->device, &dli, nullptr, &dslW) == VK_SUCCESS;
@@ -201,7 +201,7 @@ struct WarpVk
     // stageView: the staging ring's views (SHADER_READ_ONLY_OPTIMAL). Set 2 is required (false = the BFI pipelines
     // can't be used); the passes are optional (ok).
     bool Init(DeviceData *d, const VkImageView *stageView, const VkImageView *gameFlowView, const VkImageView *preView, uint32_t frameW, uint32_t frameH,
-              VkImageView crtFinal = VK_NULL_HANDLE)
+              VkImageView crtFinal = VK_NULL_HANDLE, const VkImageView *gameRawView = nullptr)
     {
         VkDevice dev = d->device;
         srcW = frameW; srcH = frameH;
@@ -218,7 +218,7 @@ struct WarpVk
                                              ipW, ipH, &ipImg[2], &ipMem[2], &ipView[2]);
         if (r)
         {
-            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * kStage * kStage };
+            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9 * kStage * kStage };
             VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
             dpi.maxSets = kStage * kStage;
             dpi.poolSizeCount = 1;
@@ -263,6 +263,12 @@ struct WarpVk
                     cw.dstSet = dsW[a][b]; cw.dstBinding = 7; cw.descriptorCount = 1;
                     cw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; cw.pImageInfo = &ci;
                     d->UpdateDescriptorSets(d->device, 1, &cw, 0, nullptr);
+                    // o13: the game's motion without dilation (read only with flags & 33554432; the dilated one as a stand-in)
+                    VkDescriptorImageInfo ri = { lin, gameRawView && gameRawView[a] ? gameRawView[a] : gi.imageView, VK_IMAGE_LAYOUT_GENERAL };
+                    VkWriteDescriptorSet rw = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                    rw.dstSet = dsW[a][b]; rw.dstBinding = 8; rw.descriptorCount = 1;
+                    rw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; rw.pImageInfo = &ri;
+                    d->UpdateDescriptorSets(d->device, 1, &rw, 0, nullptr);
                 }
         }
         ready = r;

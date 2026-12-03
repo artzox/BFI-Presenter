@@ -70,6 +70,8 @@ static float SlotLag(int s);
 static ID3D12Resource *FlowRes(int s);
 static UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
 static ID3D12Resource *FlowFor(int s, UINT gen);
+static void WriteRawSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
+static ID3D12Resource *RawFor(int s, UINT gen);
 static bool PauseNow(UINT64 id, bool letterbox, const char **why);
 static int  CutsTake();
 static UINT FlowGenNow();
@@ -90,6 +92,8 @@ static inline float SlotLag(int) { return 0.0f; }
 static inline ID3D12Resource *FlowRes(int) { return nullptr; }
 static inline UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) { return 0; }
 static inline ID3D12Resource *FlowFor(int, UINT) { return nullptr; }
+static inline void WriteRawSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) {}
+static inline ID3D12Resource *RawFor(int, UINT) { return nullptr; }
 static inline bool PauseNow(UINT64, bool, const char **) { return false; }
 static inline int  CutsTake() { return 0; }
 static inline UINT FlowGenNow() { return 0; }
@@ -1944,6 +1948,7 @@ Texture2D<float4> srcPrev : register(t4); // frame warp: the game frame shown be
 Texture2D<float4> preCur  : register(t5); // FrameWarpStillBeforeEffects (flags & 32768): this frame from before ReShade's effects
 Texture2D<float4> prePrev : register(t6); // and the frame shown before, likewise
 Texture2D<float4> flowTex : register(t3); // frame warp: xy = how far the picture moved since the frame before (uv), z = confidence
+Texture2D<float4> flowRaw : register(t14); // o13 (flags & 67108864): the game's motion without dilation, same size as flowTex
 Texture2D<float4> ipFlow  : register(t13); // frame interpolation (flags & 524288, 1.0.54 test): the newer frame's motion at the moment shown
                                            // (kIpShader): z = 1 the newer frame shows it, 0.25 the frame before, 0 not known (searched)
 SamplerState linClamp : register(s0);
@@ -1963,8 +1968,8 @@ float4 GameFlow(float2 uv)
 // texels' steps, up to a texel off the edge seen in the picture -- the outline beside a moving character and its stair
 // steps. Guided by the newer frame's colours: of the 3x3 texels around, the one whose part of the picture looks most
 // like the picture at this point (nearer ones preferred) gives the motion, so the motion's edge follows the picture's.
-// Works with the vectors as the game gives them (FrameWarpGameDilate 0): dilated texels carry the front's motion over
-// the background's colours.
+// o13: read from the game's motion as it gives it (t14, flags & 67108864): dilated texels carry the front's motion over
+// the background's colours, so the guide can't pick the background's there; the search and the fill keep the dilated one.
 float GuideDiff(float3 a, float3 b)
 {
     float3 d = a - b;
@@ -1974,11 +1979,12 @@ float GuideDiff(float3 a, float3 b)
 float4 GameFlowG(float2 uv)
 {
     if ((flags & 16777216) == 0) return GameFlow(uv);
+    const bool raw = (flags & 67108864) != 0;             // o13: the undilated texture (t14), else the dilated one guided
     uint w, h;
     flowTex.GetDimensions(w, h);
     const float2 fs = float2(w, h);
     const int2 q0 = clamp(int2(uv * fs), int2(0, 0), int2(w, h) - 1);
-    float4 r = flowTex.Load(int3(q0, 0));
+    float4 r = raw ? flowRaw.Load(int3(q0, 0)) : flowTex.Load(int3(q0, 0));
     if (r.w < -0.5) return r;                             // the HUD mask stays as it is
     const float3 c0 = src.SampleLevel(linClamp, uv, 0).rgb;
     float best = -1.0;
@@ -1986,7 +1992,7 @@ float4 GameFlowG(float2 uv)
         [unroll] for (int x = -1; x <= 1; x++)
         {
             const int2 q = clamp(q0 + int2(x, y), int2(0, 0), int2(w, h) - 1);
-            const float4 g = flowTex.Load(int3(q, 0));
+            const float4 g = raw ? flowRaw.Load(int3(q, 0)) : flowTex.Load(int3(q, 0));
             if (g.w < -0.5) continue;
             const float3 ct = src.SampleLevel(linClamp, (float2(q) + 0.5) / fs, 0).rgb;   // that texel's part of the picture
             const float sp = (x == 0 && y == 0) ? 1.0 : (x == 0 || y == 0) ? 0.6 : 0.4;
@@ -4296,6 +4302,7 @@ static DWORD WINAPI PresenterThread(void *)
     // a moved flash with its frame's grain (dx/bfi_crt.h GrainFor): (crtRt[from], grain's g) at kRingSrv + 4 g + 2 from
     const UINT kRingSrv = kBakeSrv + 2 * kStage;
     const UINT kIpSrv = kRingSrv + 8;                            // frame interpolation: u0-u2 (landing x, y, resolved), then the resolved as t13
+    const UINT kRawSrv = kIpSrv + 4;                             // o13: the game's motion without dilation per stage slot (t14)
     UINT   ringGenSeen = ~0u, ringRtGen = 0, ringRtSeen = ~0u;
     UINT   crtGrainReused = 0, crtGrainMade = 0;                // moved flashes: with their frame's grain, with their own
     double crtGrainLogT = 0.0;
@@ -4331,7 +4338,7 @@ static DWORD WINAPI PresenterThread(void *)
     hd.NumDescriptors = n;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4;   // + 4: frame interpolation's   // the stage frames, the APL Limiter's cells and its 1x1 average,
+    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + kStage;   // + 4: frame interpolation's, + kStage: the undilated motion's (o13)   // the stage frames, the APL Limiter's cells and its 1x1 average,
                                                                        // frame warp's textures, the game's own motion per stage slot
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
@@ -4403,7 +4410,9 @@ static DWORD WINAPI PresenterThread(void *)
         rangeCrtPost.BaseShaderRegister = 11; rangeCrtPost.NumDescriptors = 2;   // t11-t12: CRT hand-off's pass before, grain's texture
         D3D12_DESCRIPTOR_RANGE rangeIp = range;
         rangeIp.BaseShaderRegister = 13;                   // t13: frame interpolation's motion at the moment shown (1.0.54 test)
-        D3D12_ROOT_PARAMETER params[12] = {};
+        D3D12_DESCRIPTOR_RANGE rangeRaw = range;
+        rangeRaw.BaseShaderRegister = 14;                  // t14: the game's motion without dilation (1.0.56 o13, FrameWarpInterpolateGuide)
+        D3D12_ROOT_PARAMETER params[13] = {};
         params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.ShaderRegister = 0;
         params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
@@ -4433,6 +4442,8 @@ static DWORD WINAPI PresenterThread(void *)
         params[10].DescriptorTable.pDescriptorRanges  = &rangeCrtPost;
         params[11] = params[1];
         params[11].DescriptorTable.pDescriptorRanges  = &rangeIp;
+        params[12] = params[1];
+        params[12].DescriptorTable.pDescriptorRanges  = &rangeRaw;
         D3D12_STATIC_SAMPLER_DESC samp = {};
         samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -4440,7 +4451,7 @@ static DWORD WINAPI PresenterThread(void *)
         samp.ShaderRegister = 0;
         samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 12;
+        rsd.NumParameters = 13;
         rsd.pParameters   = params;
         rsd.NumStaticSamplers = 1;
         rsd.pStaticSamplers   = &samp;
@@ -5537,6 +5548,7 @@ static DWORD WINAPI PresenterThread(void *)
         // the cycle's refreshes compare equal and drawn buffers can still be reused.
         UINT64 warpOld = 0;
         ID3D12Resource *gFlow = nullptr;                // this refresh's motion texture from the game's motion
+        ID3D12Resource *gRaw = nullptr;                 // o13: and without dilation (interpolation with FrameWarpInterpolateGuide)
         if (StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT) c.flags |= 1024u;
         bool ipDrawn = false;
         if (ipCycle && warpPrev >= 0 && warpPrevId == ipA && g_stageId[warpPrev] == ipA && pickId == ipA + 1)
@@ -5552,6 +5564,9 @@ static DWORD WINAPI PresenterThread(void *)
                     D3D12_CPU_DESCRIPTOR_HANDLE gh = srvHeap->GetCPUDescriptorHandleForHeapStart();
                     gh.ptr += (SIZE_T)kGameFlowSrv * srvStride;
                     gameFlowGen = gmo::WriteFlowSrvs(gh, srvStride);
+                    D3D12_CPU_DESCRIPTOR_HANDLE rh2 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+                    rh2.ptr += (SIZE_T)kRawSrv * srvStride;
+                    gmo::WriteRawSrvs(rh2, srvStride);
                 }
                 gFlow = gmo::FlowFor(pick, gameFlowGen);
             }
@@ -5565,6 +5580,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (!s.warpInterpEdge) c.flags |= 2097152u;      // FrameWarpInterpolateEdgeBlend=0
                 if (s.warpInterpGuide) c.flags |= 16777216u;      // o12
                 if (s.warpInterpCover) c.flags |= 33554432u;
+                if (s.warpInterpGuide && (gRaw = gmo::RawFor(pick, gameFlowGen)) != nullptr) c.flags |= 67108864u;   // o13: t14 holds it
                 c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
@@ -5572,7 +5588,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.osd && Now() - Osd::drawnT.load() < 0.5)
                 { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
                 const char *pauseWhy = nullptr;
-                if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
+                if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; gRaw = nullptr; c.flags &= ~(262144u | 67108864u); }
             }
         }
         if (ipDrawn) {}
@@ -5590,6 +5606,9 @@ static DWORD WINAPI PresenterThread(void *)
                     D3D12_CPU_DESCRIPTOR_HANDLE gh = srvHeap->GetCPUDescriptorHandleForHeapStart();
                     gh.ptr += (SIZE_T)kGameFlowSrv * srvStride;
                     gameFlowGen = gmo::WriteFlowSrvs(gh, srvStride);
+                    D3D12_CPU_DESCRIPTOR_HANDLE rh2 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+                    rh2.ptr += (SIZE_T)kRawSrv * srvStride;
+                    gmo::WriteRawSrvs(rh2, srvStride);
                 }
                 gFlow = gmo::FlowFor(pick, gameFlowGen);   // one texture for the whole refresh (both barriers, the check)
             }
@@ -5765,8 +5784,9 @@ static DWORD WINAPI PresenterThread(void *)
             }
             if (c.warpSrc != 0)
             {
-                D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                list->ResourceBarrier(1, &b4);
+                D3D12_RESOURCE_BARRIER b4[2] = { Transition(gFlow, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                                                 Transition(gRaw, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) };
+                list->ResourceBarrier(gRaw ? 2 : 1, b4);
             }
         }
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -5778,6 +5798,7 @@ static DWORD WINAPI PresenterThread(void *)
         list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
         list->SetGraphicsRootDescriptorTable(1, srv);
         list->SetGraphicsRootDescriptorTable(11, srv);                     // t13: read only with flags & 524288 (set below)
+        list->SetGraphicsRootDescriptorTable(12, srv);                     // t14: read only with flags & 67108864 (set below)
         D3D12_GPU_DESCRIPTOR_HANDLE aplSrv = srv;                          // unused unless the limiter is on
         if (aplOk)
         {
@@ -6026,6 +6047,12 @@ static DWORD WINAPI PresenterThread(void *)
             D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
             gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
             list->SetGraphicsRootDescriptorTable(4, gs);                           // t3: the game's own motion for this frame
+            if (gRaw)
+            {
+                D3D12_GPU_DESCRIPTOR_HANDLE rs2 = srvHeap->GetGPUDescriptorHandleForHeapStart();
+                rs2.ptr += (UINT64)(kRawSrv + (UINT)pick) * srvStride;
+                list->SetGraphicsRootDescriptorTable(12, rs2);                     // t14: without dilation (o13)
+            }
         }
         else list->SetGraphicsRootDescriptorTable(4, warp.ok ? warp.FlowSrv() : srv);   // t3 (read only while a frame is shown moved)
         {
@@ -6379,8 +6406,9 @@ static DWORD WINAPI PresenterThread(void *)
             }
             if (c.warpSrc != 0)
             {
-                D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-                list->ResourceBarrier(1, &b4);
+                D3D12_RESOURCE_BARRIER b4[2] = { Transition(gFlow, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
+                                                 Transition(gRaw, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON) };
+                list->ResourceBarrier(gRaw ? 2 : 1, b4);
             }
         }
         if (FAILED(list->Close())) LOGE("BFI Presenter: presenter draw list failed to record (Close) -- see BFIPresenter_debug.txt with Diagnostics=2");
@@ -10091,6 +10119,9 @@ static ID3D12PipelineState *pso = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr;
 static UINT srvStride = 0, rtvStride = 0;
 static ID3D12Resource *flow[kStage] = {};
+// 1.0.56 o13: the game's motion as it gives it, without the dilation (FrameWarpInterpolateGuide with frame interpolation):
+// which thing a pixel belongs to is read here, guided by the picture; the search and the fill keep the dilated texture
+static ID3D12Resource *flowRaw[kStage] = {};
 // The motion textures are made anew when the game's vector size changes (Townfall: its cutscenes switch between 2258x1271
 // and a letterboxed 2258x961, twice within 2 s before the GPU hung in 1.0.44-ep1). The old ones were released at once,
 // while the presenter's queue could still be reading one and its command list had a barrier on one and the matching
@@ -10101,7 +10132,7 @@ struct RetiredRes { ID3D12Resource *r; double t; };
 static std::vector<RetiredRes> flowRetired;
 static UINT flowW = 0, flowH = 0;
 static std::atomic<UINT> flowGen{0};                     // bumped when the motion textures are made anew
-static bool slotPend[kStage] = {}, slotOk[kStage] = {}, slotDepth[kStage] = {};
+static bool slotPend[kStage] = {}, slotOk[kStage] = {}, slotDepth[kStage] = {}, slotRawOk[kStage] = {};
 static float slotLag[kStage] = {};                       // frame generation: shown frames this one is behind its vectors' frame
 static uint64_t fgSeqSeen = 0; static int fgIdx = 0;     // which shown frame since the last upscaler call (0 = the first)
 static std::atomic<UINT64> slotId[kStage];
@@ -10595,7 +10626,7 @@ static bool EnsureGpu()
         // the game's side waits for the slot's last copy list before reusing it)
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 7 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ok = SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 2 * kStage + 3;   // o13: + the undilated motion's hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
         srvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         rtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -10625,14 +10656,16 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
             if (tn - flowRetired[i].t > 3.0) { flowRetired[i].r->Release(); flowRetired[i] = flowRetired.back(); flowRetired.pop_back(); }
             else i++;
     }
-    if (flow[0] && flowW == w && flowH == h) return true;
+    const bool wantRaw = g_shared.warpInterpGuide && g_shared.warpInterp && g_shared.frameWarp;
+    if (flow[0] && flowW == w && flowH == h && (flowRaw[0] != nullptr) == wantRaw) return true;
     {
         std::lock_guard<std::mutex> l(flowLk);
         const double tn = Now();
         for (UINT i = 0; i < kStage; i++)
         {
             if (flow[i]) flowRetired.push_back({ flow[i], tn });
-            flow[i] = nullptr; slotPend[i] = slotOk[i] = false; slotId[i] = 0;
+            if (flowRaw[i]) flowRetired.push_back({ flowRaw[i], tn });
+            flow[i] = flowRaw[i] = nullptr; slotPend[i] = slotOk[i] = false; slotId[i] = 0;
         }
         ID3D12Resource **hr0[3] = { &hudRaw[0], &hudRaw[1], &hudMask };
         for (auto r : hr0) { if (*r) flowRetired.push_back({ *r, tn }); *r = nullptr; }
@@ -10659,10 +10692,25 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
         rh.ptr += (SIZE_T)i * rtvStride;
         g_device->CreateRenderTargetView(nf[i], nullptr, rh);
     }
+    ID3D12Resource *nr[kStage] = {};
+    for (UINT i = 0; wantRaw && i < kStage; i++)
+    {
+        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nr[i]))))
+        {
+            for (UINT j = 0; j < kStage; j++) SafeRelease(nr[j]);
+            LOGW("BFI Presenter: frame interpolation: no room for the game's motion without dilation -- the dilated motion is guided instead");
+            break;
+        }
+        nr[i]->SetName(L"BFI frame interpolation: the game's motion, not dilated");
+        D3D12_CPU_DESCRIPTOR_HANDLE rh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rh.ptr += (SIZE_T)(kStage + 3 + i) * rtvStride;
+        g_device->CreateRenderTargetView(nr[i], nullptr, rh);
+    }
     {
         std::lock_guard<std::mutex> l(flowLk);
-        for (UINT i = 0; i < kStage; i++) flow[i] = nf[i];
+        for (UINT i = 0; i < kStage; i++) { flow[i] = nf[i]; flowRaw[i] = nr[i]; }
     }
+    if (nr[0]) LOGI("BFI Presenter: frame interpolation: the game's motion also kept without dilation (%ux%u, FrameWarpInterpolateGuide)", w, h);
     // the HUD mask's textures (optional)
     rd.Format = DXGI_FORMAT_R8_UNORM;
     ID3D12Resource **hr[3] = { &hudRaw[0], &hudRaw[1], &hudMask };
@@ -10687,7 +10735,7 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
-    slotId[s] = 0; slotPend[s] = slotOk[s] = false;
+    slotId[s] = 0; slotPend[s] = slotOk[s] = slotRawOk[s] = false;
     if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
     int k;
@@ -10872,13 +10920,28 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     rh.ptr += (SIZE_T)s * rtvStride;
     list->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     list->DrawInstanced(3, 1, 0, 0);
+    if (flowRaw[s])
+    {
+        // o13: again without the dilation, into the undilated texture
+        GConsts gr = gc;
+        gr.flags &= ~(3u << 16);
+        D3D12_RESOURCE_BARRIER rb = Transition(flowRaw[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &rb);
+        list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &gr, 0);
+        D3D12_CPU_DESCRIPTOR_HANDLE rr = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rr.ptr += (SIZE_T)(kStage + 3 + s) * rtvStride;
+        list->OMSetRenderTargets(1, &rr, FALSE, nullptr);
+        list->DrawInstanced(3, 1, 0, 0);
+        rb = Transition(flowRaw[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+        list->ResourceBarrier(1, &rb);
+    }
     nb = 0;
     b[nb++] = Transition(flow[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     b[nb++] = Transition(e.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     if (e.hasDepth) b[nb++] = Transition(e.depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     if (prevOk) b[nb++] = Transition(ep.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(nb, b);
-    slotPend[s] = true; slotOk[s] = !e.reset; slotDepth[s] = e.hasDepth; slotCut[s] = e.reset; slotLag[s] = lag;
+    slotPend[s] = true; slotOk[s] = !e.reset; slotDepth[s] = e.hasDepth; slotCut[s] = e.reset; slotLag[s] = lag; slotRawOk[s] = flowRaw[s] != nullptr;
 }
 
 // After the frame in slot s is published as game frame id.
@@ -10940,6 +11003,26 @@ static ID3D12Resource *FlowFor(int s, UINT gen)
     return s >= 0 && s < (int)kStage && flowGen.load() == gen ? flow[s] : nullptr;
 }
 static UINT FlowGenNow() { return flowGen.load(); }
+// o13: the undilated textures' views (null views where there are none), written with WriteFlowSrvs
+static void WriteRawSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride)
+{
+    std::lock_guard<std::mutex> l(flowLk);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    for (UINT i = 0; i < kStage; i++)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = base; h.ptr += (SIZE_T)i * stride;
+        g_device->CreateShaderResourceView(flowRaw[i], &sv, h);
+    }
+}
+static ID3D12Resource *RawFor(int s, UINT gen)
+{
+    std::lock_guard<std::mutex> l(flowLk);
+    return s >= 0 && s < (int)kStage && flowGen.load() == gen && slotRawOk[s] ? flowRaw[s] : nullptr;
+}
 static ID3D12Resource *FlowRes(int s) { return s >= 0 && s < (int)kStage ? flow[s] : nullptr; }
 static int StateNow(char *w, size_t n) { std::lock_guard<std::mutex> l(lk); snprintf(w, n, "%s", why); return state.load(); }
 static int HudNow() { return hudState.load(); }
@@ -10978,7 +11061,7 @@ static void Release()
     std::lock_guard<std::mutex> l(lk);
     {
         std::lock_guard<std::mutex> l2(flowLk);
-        for (UINT i = 0; i < kStage; i++) { SafeRelease(flow[i]); slotPend[i] = slotOk[i] = false; slotId[i] = 0; }
+        for (UINT i = 0; i < kStage; i++) { SafeRelease(flow[i]); SafeRelease(flowRaw[i]); slotPend[i] = slotOk[i] = slotRawOk[i] = false; slotId[i] = 0; }
         for (auto &r : flowRetired) r.r->Release();
         flowRetired.clear();
     }
@@ -15790,7 +15873,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateGuide). The game's motion is coarser than the picture, so the\n"
                                                                   "edge between two things moving differently falls up to a texel off the edge seen (an outline\n"
                                                                   "beside a character, in steps). On: each point takes the motion of the nearby texel whose part\n"
-                                                                  "of the picture looks most like it. Use with Edge dilation off (0). A little more GPU work.");
+                                                                  "of the picture looks most like it, read from the game's motion without dilation (kept as well:\n"
+                                                                  "about 115 MB more video memory at 4K); the search and the fill keep the dilated one, so Edge\n"
+                                                                  "dilation 2-3 still helps them. A little more GPU work.");
                     bool cv = s.warpInterpCover != 0;
                     if (ImGui::Checkbox("Test: blend edges by coverage", &cv)) s.warpInterpCover = cv ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateCoverage), with the edge blend on. Its edge pixels are part the\n"

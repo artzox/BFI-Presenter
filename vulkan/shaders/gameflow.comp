@@ -9,13 +9,14 @@ layout(set = 0, binding = 0) uniform sampler2D gMv;
 layout(set = 0, binding = 1) uniform sampler2D gDepth;
 layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outImg;
 layout(set = 0, binding = 3) uniform sampler2D gMvPrev;   // the vectors of the rendered frame before (same size and format)
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D rawImg;   // o13 (flags & 64): the same without dilation
 layout(push_constant) uniform G
 {
     vec2  outTexel;   // 1 / size of the motion texture written
     vec2  mvScale;    // the vectors' scale to uv
     vec4  mvMap;      // screen uv -> motion-vector texel: xy scale, zw offset (texels)
     vec4  dMap;       // screen uv -> depth texel
-    uint  flags;      // 1 depth reversed (near = 1), 2 depth available, bits 4-5 how far the vectors are dilated (0-3 depth texels)
+    uint  flags;      // 1 depth reversed (near = 1), 2 depth available, bits 4-5 how far the vectors are dilated (0-3 depth texels), 64 also write rawImg
     float mvInvalid;  // the value written where a vector is not valid
     float perRendered;  // shown frames per rendered one (frame generation; 1 without): mvScale * this = a rendered frame's motion
     float prevOk;     // 1 = gMvPrev holds the vectors of the rendered frame before
@@ -29,14 +30,16 @@ void main()
     ivec2 msz = textureSize(gMv, 0);
     ivec2 mq = clamp(ivec2(uv * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1);
     vec2 m = texelFetch(gMv, mq, 0).xy;
-    if (m.x == g.mvInvalid || m.y == g.mvInvalid || any(isnan(m))) { imageStore(outImg, p, vec4(0.0)); return; }
-    float nearv = 0.0;
+    if (m.x == g.mvInvalid || m.y == g.mvInvalid || any(isnan(m))) { imageStore(outImg, p, vec4(0.0)); if ((g.flags & 64u) != 0u) imageStore(rawImg, p, vec4(0.0)); return; }
+    vec2 m0 = m;
+    float nearv = 0.0, nearv0 = 0.0;
     if ((g.flags & 2u) != 0u)
     {
         ivec2 dsz = textureSize(gDepth, 0);
         ivec2 dq = clamp(ivec2(uv * g.dMap.xy + g.dMap.zw), ivec2(0), dsz - 1);
         float d = texelFetch(gDepth, dq, 0).r;
         nearv = (g.flags & 1u) != 0u ? d : 1.0 - d;
+        nearv0 = nearv;
         // Dilation (FrameWarpGameDilate, 1.0.48, as DX): the vector of the nearest point within R depth texels around
         // this one (8 directions), so the edge of something in front moves with it instead of staying behind with the background.
         int R = int((g.flags >> 4) & 3u);   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 3)
@@ -71,4 +74,5 @@ void main()
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.
     imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k, clamp(nearv, 0.0, 1.0)));
+    if ((g.flags & 64u) != 0u) imageStore(rawImg, p, vec4(-m0 * g.mvScale, 1.0 + k, clamp(nearv0, 0.0, 1.0)));   // o13: as the game gives it
 }

@@ -21,6 +21,8 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // CRT hand-off (CrtStandaloneHandoff, 1.0.54 test; flags & 524288): CRT-Standalone's pattern and the passes after it,
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
+// 1.0.56 o13 (flags & 33554432 with 65536): the game's motion without dilation (gameflow.comp rawImg), same size as gameFlow
+layout(set = 2, binding = 8) uniform sampler2D gameFlowRaw;
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
 // 1.0.49 (as DX): and, while ReShade's window is open (flags & 32768), where it stands still in the finished frames too
@@ -54,7 +56,8 @@ vec4 GameFlowG(vec2 uv)
     ivec2 s = textureSize(gameFlow, 0);
     vec2 fs = vec2(s);
     ivec2 q0 = clamp(ivec2(uv * fs), ivec2(0), s - 1);
-    vec4 r = texelFetch(gameFlow, q0, 0);
+    bool raw = (pc.flags & 33554432u) != 0u;               // o13: the undilated texture, else the dilated one guided
+    vec4 r = raw ? texelFetch(gameFlowRaw, q0, 0) : texelFetch(gameFlow, q0, 0);
     if (r.w < -0.5) return r;                             // the HUD mask stays as it is
     vec3 c0 = textureLod(srcLin, uv, 0.0).rgb;
     float best = -1.0;
@@ -62,7 +65,7 @@ vec4 GameFlowG(vec2 uv)
         for (int x = -1; x <= 1; x++)
         {
             ivec2 q = clamp(q0 + ivec2(x, y), ivec2(0), s - 1);
-            vec4 g = texelFetch(gameFlow, q, 0);
+            vec4 g = raw ? texelFetch(gameFlowRaw, q, 0) : texelFetch(gameFlow, q, 0);
             if (g.w < -0.5) continue;
             vec3 ct = textureLod(srcLin, (vec2(q) + 0.5) / fs, 0.0).rgb;
             float sp = (x == 0 && y == 0) ? 1.0 : (x == 0 || y == 0) ? 0.6 : 0.4;
