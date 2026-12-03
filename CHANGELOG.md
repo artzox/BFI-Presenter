@@ -7,6 +7,15 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.56] — 2026-12-03
+
+**ReShade's window shows its own colours again in HDR10 games that turn SDR to HDR off; edge dilation goes in half steps up to 5.**
+
+- **[DX] Fixed: ReShade's window in HDR10 games that turn SDR to HDR off.** The presenter's SDR to HDR sets the HDR10 colour space on a game's 10-bit buffers. When the game then outputs HDR itself, ReShade compared the new colour space with the buffers' (already HDR10), saw no change and kept drawing its window as SDR into the HDR10 picture: dark grey to black, its blues saturated, its text at full brightness (Directive 8020). The presenter now tells ReShade the colour space it missed, and the log says so.
+- **[DX] [Vulkan] Edge dilation in half steps up to 5.** `FrameWarpGameDilate` and **Edge dilation** in the settings window go from 0 to 5 in steps of 0.5 (0–3 in whole steps before); a whole number reaches as far as before. In the tests 2–3 hid outlines best (God of War Ragnarök, Oblivion Remastered, The Witcher 3); the finer steps are for games in between.
+- **[DX] [Vulkan] Frame interpolation's debug tint without the pushed-forward motion.** `FrameWarpInterpolateDebug=1` tinted only with `FrameWarpInterpolateSplat=1`; it now also tints without it: magenta where a pixel is taken from the frame before, cyan where it isn't found in the newer frame and the background's motion is used.
+- **[Docs]** Settings guide and example ini: edge dilation's half steps, the debug tint.
+
 ## [1.0.55] — 2026-12-02
 
 **The hitch guard pauses BFI only for refreshes that were really missed, and no longer for a single stall.**
