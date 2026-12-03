@@ -238,7 +238,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     // (the background beside it there, not here: a thin line along the edge). Where the point taken has something clearly
     // farther within 2 pixels (nearness under 80% of its own), blended half with that farther thing as the frame before
     // shows it here (its own motion).
-    if ((pc.flags & 65536u) != 0u)
+    if ((pc.flags & 65536u) != 0u && (pc.flags & 1048576u) == 0u)   // FrameWarpInterpolateEdgeBlend=0 sets 1048576
     {
         // o8 (as DX): past the dilation (FrameWarpGameDilate texels of the motion texture, flags bits 22-23) and 1.5 more
         vec2 e = max((float((pc.flags >> 22) & 3u) + 1.5) / vec2(textureSize(gameFlow, 0)), 2.0 * inv);

@@ -201,6 +201,7 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
+    int   warpInterpEdge = 1;      // FrameWarpInterpolateEdgeBlend (1.0.56): blend the edges of nearer things with what is behind them (flags 2097152 = off)
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
@@ -438,6 +439,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
+    s.warpInterpEdge = IniInt("FrameWarpInterpolateEdgeBlend", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -697,6 +699,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
     IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
+    IniWriteInt("FrameWarpInterpolateEdgeBlend", s.warpInterpEdge);
     IniWriteInt("Osd", s.osd);
     IniWriteInt("OsdCorner", s.osdCorner);
     IniWriteInt("OsdGraph", s.osdGraph);
@@ -2241,7 +2244,7 @@ bool FetchWarped(float2 pos, out float3 c)
     // point taken has something clearly farther within 2 pixels (nearness under 80% of its own: not the small steps
     // inside foliage), it is blended half with that farther thing as the frame before shows it here (its own motion).
     // o4 only looked where the search had passed something farther, which along a character's edge it rarely does.
-    if ((flags & 262144) != 0)
+    if ((flags & 262144) != 0 && (flags & 2097152) == 0)   // FrameWarpInterpolateEdgeBlend=0 sets 2097152
     {
         // o7/o8: past the dilation -- the game's motion and nearness are dilated by FrameWarpGameDilate texels of the motion
         // texture (flags bits 22-23), so within that of an edge the thing in front's nearness is found on both sides; looked
@@ -5480,6 +5483,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
+                if (!s.warpInterpEdge) c.flags |= 2097152u;      // FrameWarpInterpolateEdgeBlend=0
                 c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
@@ -5917,6 +5921,7 @@ static DWORD WINAPI PresenterThread(void *)
                     c.flags |= 524288u;
                     if (s.warpInterpDebug) c.flags |= 1048576u;
                     c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8
+                    if (!s.warpInterpEdge) c.flags |= 2097152u;
                     touched = true;
                     D3D12_GPU_DESCRIPTOR_HANDLE it = srvHeap->GetGPUDescriptorHandleForHeapStart();
                     it.ptr += (UINT64)(kIpSrv + 3) * srvStride;
@@ -15691,6 +15696,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                               ip == 1 ? "In use: one frame behind, only the missing frames drawn between two." :
                                               ip == 2 ? "In use: one frame behind, even pacing." :
                                               "Ready: frames as rendered until one is missing.");
+                    bool eb = s.warpInterpEdge != 0;
+                    if (ImGui::Checkbox("Blend edges of moving things", &eb)) s.warpInterpEdge = eb ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where something nearer moves against what is behind it, the pixels along its edge are\n"
+                                                                  "blended with the background as the frame before shows it, so no hard outline is left\n"
+                                                                  "where the game's motion and depth meet. Off: the edge as found (sharper, outlines\n"
+                                                                  "can show at 40-45 fps). No added latency; a little GPU work at depth edges only.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its
