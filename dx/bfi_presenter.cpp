@@ -226,8 +226,6 @@ struct Settings
                               // before ReShade's effects, while an effect is on (dx/bfi_prefx.h)
     float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
                               // nearest point's vector within this many depth texels (0 off; half steps up to 5 since 1.0.56)
-    int   warpDilateSide = 0;  // FrameWarpGameDilateSide (1.0.56 test): 0 all around, 1 the side where the background shows (+1 texel
-                              // elsewhere), 2 only that side, 3 the opposite side (for comparison)
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
@@ -423,7 +421,6 @@ static void LoadSettings(Settings &s)
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
-    s.warpDilateSide = std::max(0, std::min(3, IniInt("FrameWarpGameDilateSide", 0)));
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.crtHandoff = IniInt("CrtStandaloneHandoff", 0) ? 1 : 0;
     s.crtTexState = IniInt("CrtTextureState", 0xC0);
@@ -690,7 +687,6 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
     IniWriteFloat("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
     IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
-    IniWriteInt("FrameWarpGameDilateSide", s.warpDilateSide);
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
@@ -10657,8 +10653,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
-               | ((uint32_t)g_shared.warpDilateSide << 20) | (g_status.ipCan ? (1u << 22) : 0u);   // o17
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
     {
@@ -15734,15 +15729,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "the game's depth texels, so the edges of what is in front move with it instead of staying\n"
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
-                                                          "(a halo). Half steps up to 5 (1.0.56 test). 1 by default, 0 = off.");
-            {
-                static const char *kSide[] = { "All around", "Where the background shows (+1 elsewhere)", "Only where the background shows", "Opposite side (compare)" };
-                ImGui::Combo("Dilation side", &s.warpDilateSide, kSide, 4);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpGameDilateSide). Where something in front moves against the background,\n"
-                                                              "the background shows on one side of it only: in front of it with frame interpolation, behind\n"
-                                                              "it with frame warp. The dilation's full reach only there; elsewhere one texel, or none, so\n"
-                                                              "the background on the other side doesn't move with it. \"Opposite side\" is for comparison.");
-            }
+                                                          "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             {
                 int em = s.warpEdge;
                 if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;

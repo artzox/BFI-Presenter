@@ -198,10 +198,7 @@ cbuffer G : register(b1)
     float4 gDepthMap;     // screen uv -> depth texel
     float  gMvInvalid;    // the value the game writes where a vector is not valid
     uint   gFlags;        // 1 depth reversed (near = 1), 2 depth available, 4 the HUD mask (t7) is valid, 8 the frame is linear (scRGB),
-                          // bits 16-19: how far the vectors are dilated, in half depth texels (0-10 = 0-5 texels; 1.0.56 o17);
-                          // bits 20-21: on which side (FrameWarpGameDilateSide: 0 all, 1 where the background shows + 1 texel
-                          // elsewhere, 2 only where it shows, 3 the opposite side, for comparison); bit 22: that side is the front
-                          // of what moves (frame interpolation), else its back (frame warp)
+                          // bits 16-19: how far the vectors are dilated, in half depth texels (0-10 = 0-5 texels; 1.0.56)
     float  gPerRendered;  // shown frames per rendered one (frame generation; 1 without): gMvScale * this = a rendered frame's motion
     float  gPrevOk;       // 1 = t11 holds the vectors of the rendered frame before
     float4 gHMap;         // screen uv -> the game's HUD-less picture's texel
@@ -242,14 +239,8 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // as DLSS and NVIDIA's Reflex 2 capture (cuda_capture_mv_dilate_kernel) do. The game's vectors are at its render
         // size, so along the edge of something in front the frame's pixels took the background's vector: the edge stayed
         // behind (doubled outlines, a smear on filled flashes). Now the edge moves with what it belongs to.
-        // 1.0.56 o17: in half texels up to 5 (rings spread evenly out to the reach), and optionally one-sided: where
-        // something in front moves against the background, the background shows on one side of it only -- in front of
-        // it in frame interpolation (the newer frame moved back), behind it in frame warp (moved forward). The full reach
-        // only there; elsewhere at most one texel (side 1) or none (side 2), so no halo of its motion over the background.
+        // 1.0.56: in half texels up to 5, the rings spread evenly out to the reach
         const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 5)
-        const uint side = (gFlags >> 20) & 3u;
-        const float Ro = side == 0 ? Rf : side == 1 ? min(Rf, 1.0) : side == 2 ? 0.0 : min(Rf, 1.0);
-        const float2 m0 = m;
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
@@ -267,16 +258,6 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
-                    if (side != 0 && dist > Ro + 1e-3)
-                    {
-                        // how the thing in front moves against this point, in motion-texture pixels (the vectors point back:
-                        // the motion is their opposite); towards this point = this point is in front of it
-                        const float2 rel = (m0 - mn) * gMvScale / gOutTexel;
-                        if (dot(rel, rel) < 0.25) continue;            // moving together: no background shows
-                        const bool towards = dot(rel, float2(dirs[k])) < 0.0;
-                        const bool front = (gFlags & (1u << 22)) != 0;
-                        if ((towards == front) == (side == 3)) continue;
-                    }
                     nearv = nn; m = mn;
                 }
         }
