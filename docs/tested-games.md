@@ -1,6 +1,6 @@
 # BFI Presenter — Tested Games
 
-Last updated November 2026. "Min. version" is the first BFI Presenter version each game was confirmed working with; "VK" marks the Vulkan layer.
+Last updated December 2026. "Min. version" is the first BFI Presenter version each game was confirmed working with; "VK" marks the Vulkan layer.
 
 ## Required setup (all games)
 
@@ -22,7 +22,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 
 ## Compatibility
 
-113 tested games and emulators run with BFI: the 63 in the table below (some only with a setting, without frame generation or without a conflicting mod; fifteen of them 32-bit; one with the engine's own stutter) and 50 more listed after it. Users have reported 7 more working ([Tested by users](#tested-by-users)).
+113 tested games and emulators run with BFI: the 64 in the table below (some only with a setting, without frame generation or without a conflicting mod; fifteen of them 32-bit; one with the engine's own stutter) and 49 more listed after it. Users have reported 7 more working ([Tested by users](#tested-by-users)).
 
 | Game | Status | Frame generation with the presenter | Min. version | Key requirement |
 | --- | --- | --- | --- | --- |
@@ -52,7 +52,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Obduction | Working | Not tested | v0.77 | Half refresh + just-in-time release; Lowest latency + Refresh is smoothest at 120 |
 | Hades II | Working | Not tested | v0.78 | GPU headroom for 120 fps (4K yes, 5K DSR no); without RenoDX, BFI starts only with Resize the game's swap chain to start BFI (`PresenterResize`, set by the Manager) |
 | Indiana Jones and the Great Circle | Working (Vulkan) | 2× with the automatic frame cap (Reflex limit); 3× stays at Refresh | VK 1.0.24 | Keep video memory below the budget: lower Texture Pool Size (otherwise swap-chain rebuilds, Reflex limit lost, flicker) |
-| DriveClub-PC | Working (Vulkan) | Not used | VK 1.0.27 | `FrameGenDllCheck=0` (it loads DLSS-G's DLL without using it); Refresh + automatic frame cap: the game holds 60 by itself, 298 of 299 flashes with the next frame, 6–12 ms frame age, about 25 ms from release to flash with the frame start timed |
+| DriveClub-PC | Working (Vulkan) | Not used | VK 1.0.27 | `FrameGenDllCheck=0` (it loads DLSS-G's DLL without using it); **Game frame cap Off** (`CapGameToRefresh=0`) with the game's own 60 fps limit: with the presenter's cap on it falls to 30 fps after a while (1.0.55, see the notes). Earlier (VK 1.0.27): Refresh + automatic frame cap: the game holds 60 by itself, 298 of 299 flashes with the next frame, 6–12 ms frame age, about 25 ms from release to flash with the frame start timed |
 | P.T.-PC | Working (Vulkan) | Not used | VK 1.0.27 | `FrameGenDllCheck=0` (the RenoDX DLSS add-on loads DLSS-G's DLL); Refresh + automatic frame cap: at 75–85 fps it steps down to 60, 60 of 60 flashes, about 19 ms from release to flash with the frame start timed (25 ms before) |
 | PCSX2 | Working (Vulkan) | — | VK 1.0.27 | Vulkan layer; NTSC games run at 59.94 fps: set the display to 119.88 Hz (at 120 Hz a flash repeats about every 17 s; PCSX2's VSync and Sync to Host Refresh don't change that). With [NirCmd](https://www.nirsoft.net/utils/nircmd.html) in a batch file: `nircmd setdisplay 3840 2160 32 119`, start PCSX2, then `nircmd setdisplay 3840 2160 32 120` |
 | shadPS4 | Working (Vulkan) | — | VK 0.7 | Vulkan layer; BFIPresenter.ini next to the emulator's .exe |
@@ -88,6 +88,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Monkey Island 2: Special Edition | Working (DX9) | — | — | The game caps its own frame rate: in `Monkey2.exe` (back it up first), replace the bytes `76 05 0F 57 C0 EB 06` with `89 C0 0F 57 C0 EB 06` |
 | Neva | Working (DX11) | — | — | Standard setup |
 | Star Wars: Episode I Racer (GOG) | Working (DX11, 32-bit) | — | — | GOG version (Direct3D 11); `BFIPresenter.addon32` with the 32-bit ReShade |
+| Mortal Shell | Working | Not tested | v1.0.56 | Keep the GPU below 99 % (DLSS Performance), or Queue one refresh ahead on (see the notes); works with DLSS 5 |
 | Half-Life 2 RTX | Working (Vulkan) | Not tested | — | Vulkan layer. RTX Remix renders in its own Vulkan process: `BFIPresenter.ini` goes next to `NvRemixBridge.exe` in `bin\.trex` (where `BFIPresenterVK.log` then appears), not next to `hl2.exe`; the Manager puts it there |
 
 ### More games tested
@@ -119,7 +120,6 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Little Nightmares (Enhanced Edition) | Standard setup |
 | Little Nightmares II (Enhanced Edition) | Standard setup |
 | Mafia: Definitive Edition | Standard setup |
-| Mortal Shell | Works with DLSS 5 |
 | Need for Speed (2015) | Standard setup |
 | Observer: System Redux | Holds 120 fps at 4K: Refresh rate cap + Lowest latency |
 | Planet of Lana II | Standard setup |
@@ -463,6 +463,15 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 - A Vulkan game: use the Vulkan layer (`BFIPresenter.ini` next to `pt.exe`) and nothing else in the folder. Manager 1.2.0 took it for a DirectX game (the SDL library next to it names every renderer) and installed ReShade as `dxgi.dll` and the DX add-on; with those, NVIDIA's Vulkan driver presented through a hidden DXGI swap chain that ReShade, the add-on and RTSS all hooked, and the game crashed in the driver half a second after BFI started.
 - ReShade runs through its own Vulkan layer: in the manager, **Turn on** in the game's ReShade row (it writes the `ReShade.ini` next to `pt.exe` that the layer needs; a folder with only `ReShadePreset.ini` and `reshade-shaders` doesn't load it). The BFI Presenter (Vulkan) tab is then in ReShade's overlay. Without ReShade, edit `BFIPresenter.ini`: the layer picks up the change while the game runs.
 - With ray tracing on: Half refresh + Lowest latency + Just-in-time release for smooth motion.
+
+### DriveClub-PC
+
+- **Game frame cap Off (1.0.55).** With the presenter's frame cap on, the game fell to 30 fps after a while and stayed there: with the automatic frame cap, with the Refresh rate cap on top of the game's own 60 fps limit, and with the game unlocked (it then slowed down and broke). With the cap off and the game's own 60 fps limit it runs with no dropped frames or slowdowns, frame warp on. Only this game has shown it so far.
+
+### Mortal Shell
+
+- **Keep the GPU below 99 %, or turn Queue one refresh ahead on (1.0.56).** About once every 10 s the game's GPU work held the GPU for about 26 ms in one piece; the presenter, already at realtime GPU priority, waited behind it and the display skipped 4 refreshes: a flash. With DLSS 5 (OptiScaler NR) and DLSS Performance at 4K the GPU stays under 99 % and it runs clean; Balanced takes it straight to 99 % and the flicker starts. Queue one refresh ahead hands each present over a refresh earlier, so most of a stall passes before anything shows late (about 8 ms more latency; Queue the dark refresh with the lit one isn't used then).
+- ReShade's DXGI wrapper hides the swap chain's statistics here, so the hitch guard goes by the presenter's own timing.
 
 ### DOOM Eternal
 
