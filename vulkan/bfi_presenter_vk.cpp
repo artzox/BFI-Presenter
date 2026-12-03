@@ -297,7 +297,8 @@ struct Settings
                               // is in the rendered frame: 1 generated frames before the rendered one, -1 after it, 0 off
     int   warpStillPre = 1;   // FrameWarpStillBeforeEffects (1.0.48, as DX): what stands still is found in the frame from before
                               // ReShade's effects (made with the swap chain: a change takes effect when the game recreates it)
-    int   warpDilate = 1;     // FrameWarpGameDilate (1.0.48, as DX): the game's vectors dilated by depth
+    float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48, as DX): the game's vectors dilated by depth (half steps up to 5, 1.0.56)
+    int   warpDilateSide = 0;  // FrameWarpGameDilateSide (1.0.56 test, as DX)
     int   warpEaseNoFg = 1;   // FrameWarpGameMotionEaseNoFG (as DX 1.0.45): the ease without frame generation too
     int   warpEase = 1;       // FrameWarpGameMotionEase (ini only, as DX): moves past the rendered frame ease off as the motion slows
     float warpEaseStr = 1.0f; // FrameWarpGameMotionEaseStrength (as DX 1.0.49): how hard, 0-3 (1 = as before)
@@ -436,7 +437,8 @@ static void LoadSettings(Settings &s)
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = KvInt(kv, "FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, KvFloat(kv, "FrameWarpGameMotionEaseStrength", 1.0f)));
-    s.warpDilate = std::max(0, std::min(3, KvInt(kv, "FrameWarpGameDilate", 1)));
+    s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
+    s.warpDilateSide = std::max(0, std::min(3, KvInt(kv, "FrameWarpGameDilateSide", 0)));
     s.warpStillPre = KvInt(kv, "FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.warpGuard = KvInt(kv, "FrameWarpGuard", 1) ? 1 : 0;
     s.warpPauseLb = KvInt(kv, "FrameWarpPauseCutscenes", 1) ? 1 : 0;
@@ -522,7 +524,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpGameDilate", s.warpDilate); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateSide", s.warpDilateSide); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -5762,7 +5764,8 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
     gp.mvScale[0] = e.mvScale[0] * scale; gp.mvScale[1] = e.mvScale[1] * scale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
-    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)g_shared.warpDilate << 4);
+    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 4)
+               | ((uint32_t)g_shared.warpDilateSide << 8) | (g_status.ipCan ? 1024u : 0u);   // o17
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
     gp.prevOk = prevOk ? 1.0f : 0.0f;
@@ -8881,12 +8884,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "it moved (it broke up on filled flashes). Only while an effect is on. Switched on, it\n"
                                                               "takes effect when the game next recreates its swap chain (a resolution or mode change).");
             }
-            ImGui::SliderInt("Edge dilation (depth texels)", &s.warpDilate, 0, 3, s.warpDilate > 0 ? "%d" : "off");
+            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, 5.0f, s.warpDilate > 0.0f ? "%.1f" : "off"))
+                s.warpDilate = std::round(s.warpDilate * 2.0f) * 0.5f;   // half steps
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: each point takes the motion of the nearest thing within this many of\n"
                                                           "the game's depth texels, so the edges of what is in front move with it instead of staying\n"
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
-                                                          "(a halo). 1 by default, 0 = off.");
+                                                          "(a halo). Half steps up to 5 (1.0.56 test). 1 by default, 0 = off.");
+            {
+                static const char *kSide[] = { "All around", "Where the background shows (+1 elsewhere)", "Only where the background shows", "Opposite side (compare)" };
+                ImGui::Combo("Dilation side", &s.warpDilateSide, kSide, 4);
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpGameDilateSide). Where something in front moves against the background,\n"
+                                                              "the background shows on one side of it only: in front of it with frame interpolation, behind\n"
+                                                              "it with frame warp. The dilation's full reach only there; elsewhere one texel, or none, so\n"
+                                                              "the background on the other side doesn't move with it. \"Opposite side\" is for comparison.");
+            }
             {
                 int em = s.warpEdge;
                 if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;

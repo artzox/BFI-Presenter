@@ -15,7 +15,8 @@ layout(push_constant) uniform G
     vec2  mvScale;    // the vectors' scale to uv
     vec4  mvMap;      // screen uv -> motion-vector texel: xy scale, zw offset (texels)
     vec4  dMap;       // screen uv -> depth texel
-    uint  flags;      // 1 depth reversed (near = 1), 2 depth available, bits 4-5 how far the vectors are dilated (0-3 depth texels)
+    uint  flags;      // 1 depth reversed (near = 1), 2 depth available, bits 4-7 how far the vectors are dilated in half depth
+                      // texels (0-10; 1.0.56 o17), bits 8-9 on which side (as DX), 1024 that side is the front (interpolation)
     float mvInvalid;  // the value written where a vector is not valid
     float perRendered;  // shown frames per rendered one (frame generation; 1 without): mvScale * this = a rendered frame's motion
     float prevOk;     // 1 = gMvPrev holds the vectors of the rendered frame before
@@ -39,18 +40,32 @@ void main()
         nearv = (g.flags & 1u) != 0u ? d : 1.0 - d;
         // Dilation (FrameWarpGameDilate, 1.0.48, as DX): the vector of the nearest point within R depth texels around
         // this one (8 directions), so the edge of something in front moves with it instead of staying behind with the background.
-        int R = int((g.flags >> 4) & 3u);   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 3)
+        // 1.0.56 o17 (as DX): half texels up to 5, and optionally one-sided (FrameWarpGameDilateSide)
+        float Rf = float((g.flags >> 4) & 15u) * 0.5;
+        uint side = (g.flags >> 8) & 3u;
+        float Ro = side == 0u ? Rf : side == 2u ? 0.0 : min(Rf, 1.0);
+        bool front = (g.flags & 1024u) != 0u;
+        vec2 m0 = m;
+        int n = int(ceil(Rf));
         const ivec2 dirs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
         vec2 dt = 1.0 / g.dMap.xy;
-        for (int r = 1; r <= R; r++)
+        for (int r = 1; r <= n; r++)
             for (int k = 0; k < 8; k++)
             {
-                vec2 nu = uv + vec2(dirs[k] * r) * dt;
+                float dist = Rf * float(r) / float(n);
+                vec2 nu = uv + vec2(dirs[k]) * dist * dt;
                 float dn = texelFetch(gDepth, clamp(ivec2(nu * g.dMap.xy + g.dMap.zw), ivec2(0), dsz - 1), 0).r;
                 float nn = (g.flags & 1u) != 0u ? dn : 1.0 - dn;
                 if (nn <= nearv) continue;
                 vec2 mn = texelFetch(gMv, clamp(ivec2(nu * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
                 if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
+                if (side != 0u && dist > Ro + 1e-3)
+                {
+                    vec2 rel = (m0 - mn) * g.mvScale / g.outTexel;   // how the thing in front moves against this point (px)
+                    if (dot(rel, rel) < 0.25) continue;
+                    bool towards = dot(rel, vec2(dirs[k])) < 0.0;
+                    if ((towards == front) == (side == 3u)) continue;
+                }
                 nearv = nn; m = mn;
             }
     }
