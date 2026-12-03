@@ -39,10 +39,12 @@ vec4 GameFlow(vec2 uv)
     ivec2 s = textureSize(gameFlow, 0);
     return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
+bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
 {
     gFromPrev = false;
+    gUncov = false;
     gIpDbg = 0;
     vec2 osz = vec2(textureSize(src, 0));
     float L = pc.warp - pc.warpLag;
@@ -80,6 +82,7 @@ vec2 WarpShiftGame(vec2 uv)
         if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
+    gUncov = bestNear < 0.0;
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
     // still shows it, moved on by f along the background's own motion (pushed forward: the farthest point landed nearby,
@@ -209,7 +212,8 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if (gFromPrev)   // interpolation: from the frame before
     {
         c = textureLod(srcPrev, p * inv, 0.0).rgb;
-        if ((pc.flags & 262144u) != 0u && (gIpDbg == 2 || gIpDbg == 3)) c = mix(c, gIpDbg == 2 ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0), 0.5);
+        if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) != 0u && (gIpDbg == 2 || gIpDbg == 3)) c = mix(c, gIpDbg == 2 ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0), 0.5);
+        else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(1.0, 0.0, 1.0), 0.5);   // 1.0.56: from the frame before
         return true;
     }
     vec2 tc = floor(p - 0.5) + 0.5;
@@ -230,6 +234,8 @@ bool FetchWarped(vec2 fc, out vec3 c)
     c += textureLod(srcLin, vec2(t12.x, t3.y),  0.0).rgb * (w12.x * w3.y);
     c += textureLod(srcLin, vec2(t3.x,  t3.y),  0.0).rgb * (w3.x  * w3.y);
     if ((pc.flags & 262144u) != 0u && gIpDbg == 3) c = mix(c, vec3(1.0, 1.0, 0.0), 0.5);   // searched: yellow
+    // 1.0.56, without splat: not found in the newer frame and not taken from the frame before (the background's motion)
+    else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gUncov) c = mix(c, vec3(0.0, 1.0, 1.0), 0.5);
     return true;
 }
 // The game's frame at output pixel fc (same size), moved ahead on a filled strobe cycle.

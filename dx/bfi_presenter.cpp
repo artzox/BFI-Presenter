@@ -167,7 +167,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.55"
+#define BFI_ADDON_VERSION "1.0.56"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -201,7 +201,7 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
-    int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
+    int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, cyan nothing found
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
@@ -224,8 +224,8 @@ struct Settings
     int   crtTexState = 0xC0; // CrtTextureState (ini only): the state ReShade's effect textures are in after its effects
     int   warpStillPre = 1;   // FrameWarpStillBeforeEffects (1.0.48): what stands still (a HUD) is found in the frame from
                               // before ReShade's effects, while an effect is on (dx/bfi_prefx.h)
-    int   warpDilate = 1;     // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
-                              // nearest point's vector within this many depth texels (0 off, 1-3)
+    float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
+                              // nearest point's vector within this many depth texels (0 off; half steps up to 5 since 1.0.56)
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
@@ -420,7 +420,7 @@ static void LoadSettings(Settings &s)
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
-    s.warpDilate = std::max(0, std::min(3, IniInt("FrameWarpGameDilate", 1)));
+    s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.crtHandoff = IniInt("CrtStandaloneHandoff", 0) ? 1 : 0;
     s.crtTexState = IniInt("CrtTextureState", 0xC0);
@@ -686,7 +686,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
     IniWriteInt("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
     IniWriteFloat("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
-    IniWriteInt("FrameWarpGameDilate", s.warpDilate);
+    IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
@@ -1047,6 +1047,8 @@ static std::atomic<HWND>      g_watchHwnd{nullptr};    // game window the watchd
 static std::atomic<DWORD>     g_uiTid{0};              // DX11: thread that owns the presenter's child window
 static IDXGISwapChain3       *g_sc = nullptr;    // managed real swap chain (not AddRef'd)
 static reshade::api::swapchain *g_rsSwapchain = nullptr;
+// 1.0.56: a colour space ReShade's runtime missed, set on it from its own overlay callback (0 = none)
+static std::atomic<int> g_rsCsFix{0};
 // The game swap chain's colour space (reshade::api::color_space), read on the game's threads and kept here for the
 // presenter thread: asking the swap chain from the presenter thread blocked on DXGI's lock while the game destroyed it
 // at exit, and the game then waited the 5 s for the presenter to stop (Obduction). -1 = not read yet.
@@ -2245,7 +2247,15 @@ float3 Fetch(float2 pos)
         float3 m;
         if (FetchWarped(pos, m))
         {
-            if ((flags & 1048576) != 0 && (gIpDbg == 2 || gIpDbg == 3)) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5);
+            // FrameWarpInterpolateDebug: with FrameWarpInterpolateSplat, magenta from the frame before (pushed forward),
+            // yellow nothing valid; without it (1.0.56), magenta from the frame before, cyan not found in the newer frame
+            // and not taken from the frame before (the background's motion used), untinted found by the check.
+            if ((flags & 1048576) != 0)
+            {
+                if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
+                else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
+                else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
+            }
             return m;
         }
         gSrcPos = pos * srcPerOut;
@@ -5409,6 +5419,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warp = -(float)(floor((1.0 - (double)ipF) * 256.0 + 0.5) / 256.0);
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
+                if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
@@ -10642,7 +10653,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)g_shared.warpDilate << 16);
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
     {
@@ -12720,7 +12731,17 @@ static HRESULT STDMETHODCALLTYPE hk_SetCS1(IDXGISwapChain3 *sc, DXGI_COLOR_SPACE
                 return S_OK;
             }
             g_stageFmt = DXGI_FORMAT_UNKNOWN;
-            if (was) LOGI("BFI Presenter: SDR to HDR off -- the game outputs HDR itself now (colour space %d)", (int)cs);
+            if (was)
+            {
+                LOGI("BFI Presenter: SDR to HDR off -- the game outputs HDR itself now (colour space %d)", (int)cs);
+                // The real buffers were already in this colour space (SDR to HDR set it), so ReShade, which compares
+                // with the swap chain's colour space before passing the call on, saw no change and kept drawing its
+                // overlay as SDR into the HDR10 picture: dark grey to black, its blues saturated, its text at full PQ
+                // brightness (Directive 8020). Its runtime is told from its overlay callback.
+                const int rc = cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? (int)reshade::api::color_space::hdr10_st2084 :
+                               cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709    ? (int)reshade::api::color_space::extended_srgb_linear : 0;
+                if (rc) g_rsCsFix.store(rc);
+            }
         }
         else if (g_hdrUp.load())
         {
@@ -14883,6 +14904,12 @@ static void KofiButton()
 // The in-game OSD (common/bfi_osd.h), every frame through ReShade's overlay event.
 static void on_osd(reshade::api::effect_runtime *rt)
 {
+    if (const int fix = g_rsCsFix.exchange(0))
+    {
+        rt->set_color_space((reshade::api::color_space)fix);
+        LOGI("BFI Presenter: ReShade's overlay told the game's colour space (%s) -- it missed the change",
+             fix == (int)reshade::api::color_space::hdr10_st2084 ? "HDR10" : "scRGB");
+    }
     // One runtime only. ReShade draws its overlay for every swap chain it wraps, and with FSR frame generation (Callisto
     // Protocol through OptiScaler) that is two -- the game's, presented on the game's thread, and the real one, presented
     // on FSR's thread -- at the same time, while ImGui's context is shared: drawing on both crashed the game. The swap
@@ -15696,12 +15723,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "it moved (it broke up on filled flashes). Only while an effect is on: one more copy of\n"
                                                               "each frame. DirectX 12 and 11.");
             }
-            ImGui::SliderInt("Edge dilation (depth texels)", &s.warpDilate, 0, 3, s.warpDilate > 0 ? "%d" : "off");
+            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, 5.0f, s.warpDilate > 0.0f ? "%.1f" : "off"))
+                s.warpDilate = std::round(s.warpDilate * 2.0f) * 0.5f;   // half steps
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: each point takes the motion of the nearest thing within this many of\n"
                                                           "the game's depth texels, so the edges of what is in front move with it instead of staying\n"
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
-                                                          "(a halo). 1 by default, 0 = off.");
+                                                          "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             {
                 int em = s.warpEdge;
                 if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;
