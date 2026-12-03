@@ -21,8 +21,6 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // CRT hand-off (CrtStandaloneHandoff, 1.0.54 test; flags & 524288): CRT-Standalone's pattern and the passes after it,
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
-// 1.0.56 o13 (flags & 33554432 with 65536): the game's motion without dilation (gameflow.comp rawImg), same size as gameFlow
-layout(set = 2, binding = 8) uniform sampler2D gameFlowRaw;
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
 // 1.0.49 (as DX): and, while ReShade's window is open (flags & 32768), where it stands still in the finished frames too
@@ -40,48 +38,6 @@ vec4 GameFlow(vec2 uv)
 {
     ivec2 s = textureSize(gameFlow, 0);
     return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
-}
-// 1.0.56 o12 (as DX; FrameWarpInterpolateGuide, flags & 2097152, interpolation only): the motion's edges follow the newer
-// frame's colours -- of the 3x3 texels around, the one whose part of the picture looks most like the picture here
-// (nearer ones preferred) gives the motion. With the game's vectors as given (FrameWarpGameDilate 0).
-float GuideDiff(vec3 a, vec3 b)
-{
-    vec3 d = a - b;
-    if ((pc.flags & 1024u) != 0u) d /= 0.1 + max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));
-    return dot(d, d);
-}
-vec4 GameFlowG(vec2 uv)
-{
-    if ((pc.flags & 65536u) == 0u || (pc.flags & 2097152u) == 0u) return GameFlow(uv);
-    ivec2 s = textureSize(gameFlow, 0);
-    vec2 fs = vec2(s);
-    ivec2 q0 = clamp(ivec2(uv * fs), ivec2(0), s - 1);
-    bool raw = (pc.flags & 33554432u) != 0u;               // o13: the undilated texture, else the dilated one guided
-    vec4 r = raw ? texelFetch(gameFlowRaw, q0, 0) : texelFetch(gameFlow, q0, 0);
-    if (r.w < -0.5) return r;                             // the HUD mask stays as it is
-    vec3 c0 = textureLod(srcLin, uv, 0.0).rgb;
-    float best = -1.0;
-    for (int y = -1; y <= 1; y++)
-        for (int x = -1; x <= 1; x++)
-        {
-            ivec2 q = clamp(q0 + ivec2(x, y), ivec2(0), s - 1);
-            vec4 g = raw ? texelFetch(gameFlowRaw, q, 0) : texelFetch(gameFlow, q, 0);
-            if (g.w < -0.5) continue;
-            vec3 ct = textureLod(srcLin, (vec2(q) + 0.5) / fs, 0.0).rgb;
-            float sp = (x == 0 && y == 0) ? 1.0 : (x == 0 || y == 0) ? 0.6 : 0.4;
-            float wt = sp * exp(-GuideDiff(ct, c0) / 0.0064);
-            if (wt > best) { best = wt; r = g; }
-        }
-    return r;
-}
-// o12 (as DX; FrameWarpInterpolateCoverage, flags & 16777216 with 65536): how much of a pixel is the thing a against b.
-float Cover(vec3 c, vec3 a, vec3 b, float fb)
-{
-    vec3 ab = a - b;
-    float dd = dot(ab, ab);
-    float k = (pc.flags & 1024u) != 0u ? 0.1 + max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b)) : 1.0;
-    float conf = clamp(sqrt(dd) / k / 0.08, 0.0, 1.0);
-    return mix(fb, clamp(dot(c - b, ab) / max(dd, 1e-8), 0.0, 1.0), conf);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
@@ -121,7 +77,7 @@ vec2 WarpShiftGame(vec2 uv)
     int bestI = -1;
     for (int i = 0; i < n; i++)
     {
-        vec4 g = GameFlowG(uv - m[i] * L);   // o12: guided by the picture
+        vec4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
         if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
@@ -293,7 +249,6 @@ bool FetchWarped(vec2 fc, out vec3 c)
         float own = textureLod(gameFlow, pu, 0.0).w;
         float farD = 0.0, nearD = 0.0;
         vec2 farM = vec2(0.0);
-        int farK = 0, nearK = 0;
         vec2 eo[8] = vec2[8](vec2(e.x, 0.0), vec2(-e.x, 0.0), vec2(0.0, e.y), vec2(0.0, -e.y),
                              vec2(0.7071 * e.x, 0.7071 * e.y), vec2(-0.7071 * e.x, 0.7071 * e.y),
                              vec2(0.7071 * e.x, -0.7071 * e.y), vec2(-0.7071 * e.x, -0.7071 * e.y));
@@ -306,42 +261,18 @@ bool FetchWarped(vec2 fc, out vec3 c)
             // moving together the blend added the frame before's copy of it (DriveClub: the car doubled)
             float mv = clamp((length((gn.xy - og.xy) / inv) - 1.0) * 0.5, 0.0, 1.0);
             float dF = clamp((own * 0.85 - wl) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv;
-            if (dF > farD) { farD = dF; farM = gn.xy; farK = k; }
-            if (dot(gn.xy - og.xy, -eo[k]) > 0.0)
-            {
-                float dN = clamp((wl - own * 1.15) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv;
-                if (dN > nearD) { nearD = dN; nearK = k; }
-            }
+            if (dF > farD) { farD = dF; farM = gn.xy; }
+            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, clamp((wl - own * 1.15) / max(own * 0.15, 1e-5), 0.0, 1.0) * mv);
         }
         bool dbg = (pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u;
         if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
         {
-            vec3 bg = textureLod(srcPrev, fc * inv - clamp(og.xy * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb;
-            if ((pc.flags & 16777216u) != 0u)
-            {
-                // o12 (as DX): only the part of the pixel that is the thing in front is replaced by the frame before's background
-                vec3 cf = textureLod(srcLin, pu + eo[nearK], 0.0).rgb;
-                vec3 cb = textureLod(srcLin, pu - eo[nearK], 0.0).rgb;
-                float a = Cover(c, cf, cb, 0.75);
-                vec3 r = clamp(c + a * (bg - cf), min(min(c, bg), cb), max(max(c, bg), cb));
-                c = mix(c, r, nearD);
-            }
-            else c = mix(c, bg, 0.75 * nearD);
+            c = mix(c, textureLod(srcPrev, fc * inv - clamp(og.xy * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.75 * nearD);
             if (dbg) c = mix(c, vec3(0.0, 0.4, 1.0), 0.5 * nearD);   // debug: blue
         }
         if (farD > 0.0 && own > 0.0)
         {
-            vec3 bg = textureLod(srcPrev, fc * inv - clamp(farM * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb;
-            if ((pc.flags & 16777216u) != 0u)
-            {
-                // o12 (as DX): only the background's part of the edge pixel is swapped for the background here
-                vec3 cb = textureLod(srcLin, pu + eo[farK], 0.0).rgb;
-                vec3 cf = textureLod(srcLin, pu - eo[farK], 0.0).rgb;
-                float a = Cover(c, cf, cb, 0.5);
-                vec3 r = clamp(c + (1.0 - a) * (bg - cb), min(min(c, bg), cf), max(max(c, bg), cf));
-                c = mix(c, r, farD);
-            }
-            else c = mix(c, bg, 0.5 * farD);
+            c = mix(c, textureLod(srcPrev, fc * inv - clamp(farM * (1.0 + pc.warp), -0.08, 0.08), 0.0).rgb, 0.5 * farD);
             if (dbg) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5 * farD);   // debug: green
         }
     }
