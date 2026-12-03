@@ -201,7 +201,7 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
-    int   warpInterpEdge = 1;      // FrameWarpInterpolateEdgeBlend (1.0.56): blend the edges of nearer things with what is behind them (flags 2097152 = off)
+    int   warpInterpEdge = 0;      // FrameWarpInterpolateEdgeBlend (1.0.56, off by default): blend the edges of nearer things with what is behind them (flags 2097152 = off)
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
@@ -439,7 +439,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
-    s.warpInterpEdge = IniInt("FrameWarpInterpolateEdgeBlend", 1) ? 1 : 0;
+    s.warpInterpEdge = IniInt("FrameWarpInterpolateEdgeBlend", 0) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -15700,8 +15700,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (ImGui::Checkbox("Blend edges of moving things", &eb)) s.warpInterpEdge = eb ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where something nearer moves against what is behind it, the pixels along its edge are\n"
                                                                   "blended with the background as the frame before shows it, so no hard outline is left\n"
-                                                                  "where the game's motion and depth meet. Off: the edge as found (sharper, outlines\n"
-                                                                  "can show at 40-45 fps). No added latency; a little GPU work at depth edges only.");
+                                                                  "where the game's motion and depth meet. Outlines farther out get softer, but the pixels at\n"
+                                                                  "the edge itself can flicker. Off by default; Edge dilation is usually the better fix.\n"
+                                                                  "No added latency; a little GPU work at depth edges only.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its

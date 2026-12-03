@@ -290,7 +290,7 @@ struct Settings
     int   crtHandoff = 0;     // CrtStandaloneHandoff (1.0.54 test, as DX 1.0.49): CRT-Standalone's mask, scanlines and glow drawn by
                               // the presenter after frame warp (bfi_crt_vk.h); read when the presenter starts
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
-    int   warpInterpEdge = 1;   // FrameWarpInterpolateEdgeBlend (1.0.56, as DX): blend the edges of nearer things with what is behind them (flags 1048576 = off)
+    int   warpInterpEdge = 0;   // FrameWarpInterpolateEdgeBlend (1.0.56, as DX, off by default): blend the edges of nearer things with what is behind them (flags 1048576 = off)
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   warpInterp = 0;     // FrameWarpInterpolate (as DX, 1.0.51): 0 off (move the last frame), 1 only the missing frames, 2 even pacing, 3 automatic
     int   warpEven = 0;       // FrameWarpEvenPacing (as DX): with the game's motion, every strobe cycle moved to where its motion is
@@ -433,7 +433,7 @@ static void LoadSettings(Settings &s)
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
-    s.warpInterpEdge = KvInt(kv, "FrameWarpInterpolateEdgeBlend", 1) ? 1 : 0;
+    s.warpInterpEdge = KvInt(kv, "FrameWarpInterpolateEdgeBlend", 0) ? 1 : 0;
     s.warpFgLag = Clamp(KvInt(kv, "FrameWarpGameMotionFGLag", 1), -1, 1);
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = KvInt(kv, "FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
@@ -8822,8 +8822,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (ImGui::Checkbox("Blend edges of moving things", &eb)) s.warpInterpEdge = eb ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where something nearer moves against what is behind it, the pixels along its edge are\n"
                                                                   "blended with the background as the frame before shows it, so no hard outline is left\n"
-                                                                  "where the game's motion and depth meet. Off: the edge as found (sharper, outlines\n"
-                                                                  "can show at 40-45 fps). No added latency; a little GPU work at depth edges only.");
+                                                                  "where the game's motion and depth meet. Outlines farther out get softer, but the pixels at\n"
+                                                                  "the edge itself can flicker. Off by default; Edge dilation is usually the better fix.\n"
+                                                                  "No added latency; a little GPU work at depth edges only.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run; greyed out while it fills the missing frames
