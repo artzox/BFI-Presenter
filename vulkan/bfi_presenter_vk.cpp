@@ -290,6 +290,8 @@ struct Settings
     int   crtHandoff = 0;     // CrtStandaloneHandoff (1.0.54 test, as DX 1.0.49): CRT-Standalone's mask, scanlines and glow drawn by
                               // the presenter after frame warp (bfi_crt_vk.h); read when the presenter starts
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
+    int   warpInterpGuide = 0;  // FrameWarpInterpolateGuide (1.0.56 o12 test, as DX): the motion's edges follow the newer frame's colours (flags 2097152)
+    int   warpInterpCover = 0;  // FrameWarpInterpolateCoverage (1.0.56 o12 test, as DX): edge blend by coverage (flags 16777216; bits 24+ are the ease, warp only)
     int   warpInterpEdge = 1;   // FrameWarpInterpolateEdgeBlend (1.0.56, as DX): blend the edges of nearer things with what is behind them (flags 1048576 = off)
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   warpInterp = 0;     // FrameWarpInterpolate (as DX, 1.0.51): 0 off (move the last frame), 1 only the missing frames, 2 even pacing, 3 automatic
@@ -434,6 +436,8 @@ static void LoadSettings(Settings &s)
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.warpInterpEdge = KvInt(kv, "FrameWarpInterpolateEdgeBlend", 1) ? 1 : 0;
+    s.warpInterpGuide = KvInt(kv, "FrameWarpInterpolateGuide", 0) ? 1 : 0;
+    s.warpInterpCover = KvInt(kv, "FrameWarpInterpolateCoverage", 0) ? 1 : 0;
     s.warpFgLag = Clamp(KvInt(kv, "FrameWarpGameMotionFGLag", 1), -1, 1);
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = KvInt(kv, "FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
@@ -524,7 +528,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("FrameWarpInterpolateEdgeBlend", s.warpInterpEdge); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpGameDilate", s.warpDilate); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("FrameWarpInterpolateEdgeBlend", s.warpInterpEdge); I("FrameWarpInterpolateGuide", s.warpInterpGuide); I("FrameWarpInterpolateCoverage", s.warpInterpCover); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpGameDilate", s.warpDilate); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -3144,6 +3148,8 @@ static void PresenterThread(Swapchain *sc)
             c.flags |= 65536u;
             c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
             if (!s.warpInterpEdge) c.flags |= 1048576u;   // FrameWarpInterpolateEdgeBlend=0
+            if (s.warpInterpGuide) c.flags |= 2097152u;   // o12
+            if (s.warpInterpCover) c.flags |= 16777216u;  // o12 (interpolation sets no ease: bits 24+ are free here)
             const uint64_t cut = sc->gCutId;
             if ((cut && pickId >= cut && pickId < cut + 3) || (s.warpPauseLb && gvk::Letterboxed()))
             { c.warp = 0.0f; c.warpSrc = 0; c.flags &= ~65536u; }
@@ -8824,6 +8830,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "blended with the background as the frame before shows it, so no hard outline is left\n"
                                                                   "where the game's motion and depth meet. Off: the edge as found (sharper, outlines\n"
                                                                   "can show at 40-45 fps). No added latency; a little GPU work at depth edges only.");
+                    bool gd = s.warpInterpGuide != 0;
+                    if (ImGui::Checkbox("Test: motion edges follow the picture", &gd)) s.warpInterpGuide = gd ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateGuide). The game's motion is coarser than the picture, so the\n"
+                                                                  "edge between two things moving differently falls up to a texel off the edge seen (an outline\n"
+                                                                  "beside a character, in steps). On: each point takes the motion of the nearby texel whose part\n"
+                                                                  "of the picture looks most like it. Use with Edge dilation off (0). A little more GPU work.");
+                    bool cv = s.warpInterpCover != 0;
+                    if (ImGui::Checkbox("Test: blend edges by coverage", &cv)) s.warpInterpCover = cv ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateCoverage), with the edge blend on. Its edge pixels are part the\n"
+                                                                  "thing, part what was beside it in the newer frame: only that part is swapped for the\n"
+                                                                  "background here, by how much of the pixel it is (from the colours), instead of half everywhere.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run; greyed out while it fills the missing frames

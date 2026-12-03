@@ -201,6 +201,8 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
+    int   warpInterpGuide = 0;     // FrameWarpInterpolateGuide (1.0.56 o12 test): the motion's edges follow the newer frame's colours
+    int   warpInterpCover = 0;     // FrameWarpInterpolateCoverage (1.0.56 o12 test): edge blend by how much of the pixel is each thing
     int   warpInterpEdge = 1;      // FrameWarpInterpolateEdgeBlend (1.0.56): blend the edges of nearer things with what is behind them (flags 2097152 = off)
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
@@ -440,6 +442,8 @@ static void LoadSettings(Settings &s)
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.warpInterpEdge = IniInt("FrameWarpInterpolateEdgeBlend", 1) ? 1 : 0;
+    s.warpInterpGuide = IniInt("FrameWarpInterpolateGuide", 0) ? 1 : 0;
+    s.warpInterpCover = IniInt("FrameWarpInterpolateCoverage", 0) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -700,6 +704,8 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
     IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
     IniWriteInt("FrameWarpInterpolateEdgeBlend", s.warpInterpEdge);
+    IniWriteInt("FrameWarpInterpolateGuide", s.warpInterpGuide);
+    IniWriteInt("FrameWarpInterpolateCoverage", s.warpInterpCover);
     IniWriteInt("Osd", s.osd);
     IniWriteInt("OsdCorner", s.osdCorner);
     IniWriteInt("OsdGraph", s.osdGraph);
@@ -1952,6 +1958,53 @@ float4 GameFlow(float2 uv)
     int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
     return flowTex.Load(int3(q, 0));
 }
+// 1.0.56 o12 (FrameWarpInterpolateGuide, flags & 16777216): the motion texture is coarser than the picture (half its size,
+// filled from the game's vectors at its render size), so the edge between two things that move differently falls on the
+// texels' steps, up to a texel off the edge seen in the picture -- the outline beside a moving character and its stair
+// steps. Guided by the newer frame's colours: of the 3x3 texels around, the one whose part of the picture looks most
+// like the picture at this point (nearer ones preferred) gives the motion, so the motion's edge follows the picture's.
+// Works with the vectors as the game gives them (FrameWarpGameDilate 0): dilated texels carry the front's motion over
+// the background's colours.
+float GuideDiff(float3 a, float3 b)
+{
+    float3 d = a - b;
+    if ((flags & 1024) != 0) d /= 0.1 + max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));
+    return dot(d, d);
+}
+float4 GameFlowG(float2 uv)
+{
+    if ((flags & 16777216) == 0) return GameFlow(uv);
+    uint w, h;
+    flowTex.GetDimensions(w, h);
+    const float2 fs = float2(w, h);
+    const int2 q0 = clamp(int2(uv * fs), int2(0, 0), int2(w, h) - 1);
+    float4 r = flowTex.Load(int3(q0, 0));
+    if (r.w < -0.5) return r;                             // the HUD mask stays as it is
+    const float3 c0 = src.SampleLevel(linClamp, uv, 0).rgb;
+    float best = -1.0;
+    [unroll] for (int y = -1; y <= 1; y++)
+        [unroll] for (int x = -1; x <= 1; x++)
+        {
+            const int2 q = clamp(q0 + int2(x, y), int2(0, 0), int2(w, h) - 1);
+            const float4 g = flowTex.Load(int3(q, 0));
+            if (g.w < -0.5) continue;
+            const float3 ct = src.SampleLevel(linClamp, (float2(q) + 0.5) / fs, 0).rgb;   // that texel's part of the picture
+            const float sp = (x == 0 && y == 0) ? 1.0 : (x == 0 || y == 0) ? 0.6 : 0.4;
+            const float wt = sp * exp(-GuideDiff(ct, c0) / 0.0064);   // 0.08 apart: e^-1
+            if (wt > best) { best = wt; r = g; }
+        }
+    return r;
+}
+// o12 (FrameWarpInterpolateCoverage, flags & 33554432): how much of a pixel is the thing a (against the thing b), from
+// its colour: its edge pixels are a mix of the two. Where they look too alike to tell, fb.
+float Cover(float3 c, float3 a, float3 b, float fb)
+{
+    const float3 ab = a - b;
+    const float dd = dot(ab, ab);
+    const float k = (flags & 1024) != 0 ? 0.1 + max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b)) : 1.0;
+    const float conf = saturate(sqrt(dd) / k / 0.08);     // fully trusted from 0.08 apart
+    return lerp(fb, saturate(dot(c - b, ab) / max(dd, 1e-8)), conf);
+}
 // With the game's own motion (one vector per pixel of the game's vectors, per game frame, with how near each point is): the place
 // the output pixel comes from is found in up to three steps along the motion, and each step checked -- does the
 // point found really move onto this pixel? Of the steps that do, the nearest point wins: what is in front covers
@@ -2004,7 +2057,7 @@ float2 WarpShiftGame(float2 uv)
     [unroll] for (int i = 0; i < 8; i++)
     {
         if (i >= n) break;
-        float4 g = GameFlow(uv - m[i] * L);
+        float4 g = GameFlowG(uv - m[i] * L);   // o12: guided by the picture
         if (g.z < 0.5) continue;
         if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
@@ -2261,6 +2314,7 @@ bool FetchWarped(float2 pos, out float3 c)
         const float own = flowTex.SampleLevel(linClamp, pu, 0).w;
         float farD = 0.0, nearD = 0.0;
         float2 farM = float2(0.0, 0.0);
+        int farK = 0, nearK = 0;
         const float2 eo[8] = { float2(e.x, 0.0), float2(-e.x, 0.0), float2(0.0, e.y), float2(0.0, -e.y),
                                float2(0.7071 * e.x, 0.7071 * e.y), float2(-0.7071 * e.x, 0.7071 * e.y),
                                float2(0.7071 * e.x, -0.7071 * e.y), float2(-0.7071 * e.x, -0.7071 * e.y) };
@@ -2274,10 +2328,14 @@ bool FetchWarped(float2 pos, out float3 c)
             // the blend took the frame before's copy of the same thing -- a second, shifted copy (DriveClub: "Audi" twice)
             const float mv = saturate((length((gn.xy - og.xy) / inv) - 1.0) * 0.5);
             const float dF = saturate((own * 0.85 - wl) / max(own * 0.15, 1e-5)) * mv;   // farther: 0 at 85% of own, 1 at 70%
-            if (dF > farD) { farD = dF; farM = gn.xy; }
+            if (dF > farD) { farD = dF; farM = gn.xy; farK = k; }
             // nearer, and moving towards this point (it is about to cover it): there the frame before still shows
             // background; on the side it moves away from, the frame before shows the thing itself
-            if (dot(gn.xy - og.xy, -eo[k]) > 0.0) nearD = max(nearD, saturate((wl - own * 1.15) / max(own * 0.15, 1e-5)) * mv);
+            if (dot(gn.xy - og.xy, -eo[k]) > 0.0)
+            {
+                const float dN = saturate((wl - own * 1.15) / max(own * 0.15, 1e-5)) * mv;
+                if (dN > nearD) { nearD = dN; nearK = k; }
+            }
         }
         // o6: the other side of the seam -- background in the newer frame right beside something in front: its pixels there
         // carry the front's edge (antialiased), and moved with the background they put a thin copy of the front's outline
@@ -2287,13 +2345,34 @@ bool FetchWarped(float2 pos, out float3 c)
         if (farD <= 0.0 && nearD > 0.0 && og.z >= 0.5 && own >= 0.0)
         {
             const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(og.xy * (1.0 + warp), -0.08, 0.08), 0).rgb;
-            c = lerp(c, bg, 0.75 * nearD);
+            if ((flags & 33554432) != 0)
+            {
+                // o12: only the part of the pixel that is the thing in front (its antialiased edge) is replaced by the
+                // background as the frame before shows it; a pixel that is all background stays as it is
+                const float3 cf = src.SampleLevel(linClamp, pu + eo[nearK], 0).rgb;   // the thing in front
+                const float3 cb = src.SampleLevel(linClamp, pu - eo[nearK], 0).rgb;   // the background, further from it
+                const float a = Cover(c, cf, cb, 0.75);
+                const float3 r = clamp(c + a * (bg - cf), min(min(c, bg), cb), max(max(c, bg), cb));
+                c = lerp(c, r, nearD);
+            }
+            else c = lerp(c, bg, 0.75 * nearD);
             if (dbg) c = lerp(c, float3(0.0, 0.4, 1.0), 0.5 * nearD);   // debug: blue
         }
         if (farD > 0.0 && own > 0.0)
         {
             const float3 bg = srcPrev.SampleLevel(linClamp, cp * inv - clamp(farM * (1.0 + warp), -0.08, 0.08), 0).rgb;
-            c = lerp(c, bg, 0.5 * farD);
+            if ((flags & 33554432) != 0)
+            {
+                // o12: the edge pixel is part the thing itself, part the background beside it in the newer frame: only the
+                // background's part is swapped for the background here (the frame before) -- by how much of the pixel it is,
+                // not half everywhere, so a clean edge stays clean and a mixed one takes the right background
+                const float3 cb = src.SampleLevel(linClamp, pu + eo[farK], 0).rgb;    // the background beside it, newer frame
+                const float3 cf = src.SampleLevel(linClamp, pu - eo[farK], 0).rgb;    // the thing itself, further in
+                const float a = Cover(c, cf, cb, 0.5);
+                const float3 r = clamp(c + (1.0 - a) * (bg - cb), min(min(c, bg), cf), max(max(c, bg), cf));
+                c = lerp(c, r, farD);
+            }
+            else c = lerp(c, bg, 0.5 * farD);
             if (dbg) c = lerp(c, float3(0.0, 1.0, 0.0), 0.5 * farD);   // debug: green
         }
     }
@@ -5484,6 +5563,8 @@ static DWORD WINAPI PresenterThread(void *)
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
                 if (!s.warpInterpEdge) c.flags |= 2097152u;      // FrameWarpInterpolateEdgeBlend=0
+                if (s.warpInterpGuide) c.flags |= 16777216u;      // o12
+                if (s.warpInterpCover) c.flags |= 33554432u;
                 c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8: the edge blend looks past the dilation
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
@@ -5922,6 +6003,8 @@ static DWORD WINAPI PresenterThread(void *)
                     if (s.warpInterpDebug) c.flags |= 1048576u;
                     c.flags |= (uint32_t)std::max(0, std::min(3, s.warpDilate)) << 22;   // o8
                     if (!s.warpInterpEdge) c.flags |= 2097152u;
+                    if (s.warpInterpGuide) c.flags |= 16777216u;      // o12
+                    if (s.warpInterpCover) c.flags |= 33554432u;
                     touched = true;
                     D3D12_GPU_DESCRIPTOR_HANDLE it = srvHeap->GetGPUDescriptorHandleForHeapStart();
                     it.ptr += (UINT64)(kIpSrv + 3) * srvStride;
@@ -15702,6 +15785,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "blended with the background as the frame before shows it, so no hard outline is left\n"
                                                                   "where the game's motion and depth meet. Off: the edge as found (sharper, outlines\n"
                                                                   "can show at 40-45 fps). No added latency; a little GPU work at depth edges only.");
+                    bool gd = s.warpInterpGuide != 0;
+                    if (ImGui::Checkbox("Test: motion edges follow the picture", &gd)) s.warpInterpGuide = gd ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateGuide). The game's motion is coarser than the picture, so the\n"
+                                                                  "edge between two things moving differently falls up to a texel off the edge seen (an outline\n"
+                                                                  "beside a character, in steps). On: each point takes the motion of the nearby texel whose part\n"
+                                                                  "of the picture looks most like it. Use with Edge dilation off (0). A little more GPU work.");
+                    bool cv = s.warpInterpCover != 0;
+                    if (ImGui::Checkbox("Test: blend edges by coverage", &cv)) s.warpInterpCover = cv ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.56 test (FrameWarpInterpolateCoverage), with the edge blend on. Its edge pixels are part the\n"
+                                                                  "thing, part what was beside it in the newer frame: only that part is swapped for the\n"
+                                                                  "background here, by how much of the pixel it is (from the colours), instead of half everywhere.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its
