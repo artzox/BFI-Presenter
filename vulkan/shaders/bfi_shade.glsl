@@ -40,12 +40,17 @@ vec4 GameFlow(vec2 uv)
     return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
+// Two-frame front (FrameWarpInterpolateFront, 1.0.56 test, as DX; flags & 1048576 with 65536, dilation in bits 22-25 as half
+// texels): the front edge of what moves against the background is taken from the frame before, moved forward.
+float gFrontW = 0.0;
+vec2 gFrontM = vec2(0.0);
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
 {
     gFromPrev = false;
     gUncov = false;
     gIpDbg = 0;
+    gFrontW = 0.0;
     vec2 osz = vec2(textureSize(src, 0));
     float L = pc.warp - pc.warpLag;
     // Candidates for where this pixel comes from: three steps of the search along the motion, and (s3, frame
@@ -104,6 +109,25 @@ vec2 WarpShiftGame(vec2 uv)
     // its strength (FrameWarpGameMotionEaseStrength, 1.0.49): flags bits 24-31, in 64ths (64 = 1, as before 1.0.49)
     float e = float(pc.flags >> 24) / 64.0;
     float k = ((pc.flags & 2048u) != 0u && e > 0.001) ? pow(max(bestK, 0.0), e) : 1.0;
+    if ((pc.flags & 65536u) != 0u && (pc.flags & 1048576u) != 0u && bestNear >= 0.0)
+    {
+        // as DX: the point found at the front edge of something moving towards what is clearly farther beside it
+        vec2 ft = 1.0 / vec2(textureSize(gameFlow, 0));
+        float reach = float((pc.flags >> 22) & 15u) * 0.5 + 1.5;
+        vec2 q = uv - best * (known + (pc.warp - known) * k);
+        const vec2 dk[8] = vec2[8](vec2(1, 0), vec2(-1, 0), vec2(0, 1), vec2(0, -1),
+                                   vec2(0.7071, 0.7071), vec2(-0.7071, 0.7071), vec2(0.7071, -0.7071), vec2(-0.7071, -0.7071));
+        float wt = 0.0;
+        for (int t = 0; t < 2; t++)
+            for (int j = 0; j < 8; j++)
+            {
+                vec4 g = GameFlow(q + dk[j] * (reach * (t == 0 ? 0.5 : 1.0)) * ft);
+                if (g.z < 0.5 || g.w < -0.5 || g.w > bestNear * 0.97) continue;
+                if (dot((best - g.xy) * osz, dk[j]) > 0.5) wt = max(wt, t == 0 ? 1.0 : 0.6);
+            }
+        gFrontW = wt;
+        gFrontM = best;
+    }
     return clamp(best * (known + (pc.warp - known) * k), -0.08, 0.08);
 }
 
@@ -242,10 +266,20 @@ bool FetchWarped(vec2 fc, out vec3 c)
 vec3 Fetch(vec2 fc)
 {
     if ((pc.flags & 524288u) != 0u) return texelFetch(crtFinal, ivec2(fc), 0).rgb;   // the CRT hand-off's picture
+    gFrontW = 0.0;
     if (pc.warp != 0.0)
     {
         vec3 m;
-        if (FetchWarped(fc, m)) return m;
+        if (FetchWarped(fc, m))
+        {
+            if (gFrontW > 0.0 && !gFromPrev)
+            {
+                // two-frame front (as DX): the same point in the frame before
+                m = mix(m, textureLod(srcPrev, gSrcPos / vec2(textureSize(src, 0)) - gFrontM, 0.0).rgb, gFrontW);
+                if ((pc.flags & 262144u) != 0u) m = mix(m, vec3(0.0, 1.0, 0.0), 0.4 * gFrontW);   // debug: green
+            }
+            return m;
+        }
     }
     gSrcPos = fc;
     return texelFetch(src, ivec2(fc), 0).rgb;
