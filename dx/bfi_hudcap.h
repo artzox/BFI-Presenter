@@ -27,6 +27,8 @@ static thread_local TL tl;
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
 static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
 static std::atomic<uint32_t> presents{0};
+static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
+static std::atomic<uint32_t> secFinals{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
@@ -61,7 +63,25 @@ static void Draw(command_list *cl, bool fullScreen)
     if (presents.load() - lastFullAt.load() > 1) return;
     if (frameCaps.load() >= 4) return;                            // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; }
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; }
+}
+// t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
+// again right before that switch (ReShade calls this before the barrier is recorded), still a render target
+static void on_barrier(command_list *cl, uint32_t count, const resource *res, const resource_usage *from, const resource_usage *to)
+{
+    if (!On() || !res || !from || !to) return;
+    ID3D12Resource *c = capRes.load();
+    if (!c) return;
+    for (uint32_t i = 0; i < count; i++)
+        if ((ID3D12Resource *)(uintptr_t)res[i].handle == c && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
+            (to[i] & resource_usage::render_target) != resource_usage::render_target)
+        {
+            ID3D12Resource *expect = c;
+            if (!capRes.compare_exchange_strong(expect, nullptr)) return;
+            ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+            if (gmo::CaptureHudFinal(n, c)) secFinals++;
+            return;
+        }
 }
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t) { Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false; }
 static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Draw(cl, false); return false; }
@@ -87,9 +107,10 @@ static void AtPresent()
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD", t - logT, secFrames.load(), secCaps.load());
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it", t - logT, secFrames.load(),
+                 secCaps.load(), secFinals.load());
         }
-        secFrames = 0; secCaps = 0; logT = t;
+        secFrames = 0; secCaps = 0; secFinals = 0; logT = t;
     }
 }
 
@@ -108,6 +129,7 @@ static void Register(bool on)
         reshade::register_event<reshade::addon_event::draw>(on_draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+        reshade::register_event<reshade::addon_event::barrier>(on_barrier);
     }
     else
     {
@@ -115,6 +137,7 @@ static void Register(bool on)
         reshade::unregister_event<reshade::addon_event::draw>(on_draw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+        reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
     }
 #endif
 }

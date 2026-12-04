@@ -66,6 +66,7 @@ namespace gmo                                    // frame warp from the game's o
 {
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);   // HUD capture (1.0.60 test)
+static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -93,6 +94,7 @@ namespace gmo                                    // 32-bit games: no Streamline,
 {
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
+static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -10214,6 +10216,12 @@ static double hudTagT = -10.0;                           // when the game itself
 static bool hudFromCap = false;                          // hudCopy is the HUD capture's (1.0.60)
 static std::atomic<bool> hudCapFresh{false};             // and one was made since the last Present (t4: a frame without one
                                                          // compared the frame before's with this one -- the mask grew in motion)
+// t7: the same target again once the HUD is drawn into it (copied as the game switches it from render target to what its
+// last pass reads it as). The game's last pass into the back buffer can change the picture (God of War Ragnarok: the mask
+// over the capture covered 0-3% in dark scenes, up to 100% in bright ones), so the HUD is found between these two -- both
+// before that pass -- and only its transparency is taken; its colour comes from the frame shown. COMMON between uses.
+static ID3D12Resource *hudFinal = nullptr;
+static std::atomic<bool> hudFinalFresh{false};
 static char hudWhy[160] = "";
 // The HUD layer (1.0.59 test, FrameWarpHudLayer): the game's HUD colour and transparency (Streamline buffer type 23) or its
 // transparency alone (69), copied as the HUD-less picture is; from them (or from the HUD-less picture alone, where it is
@@ -10528,6 +10536,37 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     hudLive = false;
     hudFromOut = false; hudRealT = hudCopyT;
     hudFromCap = true; hudCapFresh = true;
+    return true;
+}
+static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
+{
+    if (!cl || !src || !g_device || !g_shared.warpGameHud || FgUnused()) return false;
+    std::lock_guard<std::mutex> l(lk);
+    const D3D12_RESOURCE_DESC hd = src->GetDesc();
+    if (hudFinal)
+    {
+        const D3D12_RESOURCE_DESC fd = hudFinal->GetDesc();
+        if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != CopyFormat(hd.Format)) { retired.push_back({ hudFinal, Now() }); hudFinal = nullptr; }
+    }
+    if (!hudFinal)
+    {
+        D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = hd.Width; rd.Height = hd.Height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = CopyFormat(hd.Format); rd.SampleDesc.Count = 1;
+        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&hudFinal))))
+        { hudFinal = nullptr; return false; }
+        hudFinal->SetName(L"BFI frame warp: the frame with its HUD, before the last pass (captured)");
+    }
+    D3D12_RESOURCE_BARRIER b[2] = { Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                    Transition(hudFinal, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
+    cl->ResourceBarrier(2, b);
+    cl->CopyResource(hudFinal, src);
+    b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    b[1] = Transition(hudFinal, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    cl->ResourceBarrier(2, b);
+    hudFinalFresh = true;
     return true;
 }
 
@@ -11085,6 +11124,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
     slotLayerGen[s] = 0;
     const bool capFresh = hudCapFresh.exchange(false);   // the HUD capture's copy is this frame's
+    const bool finFresh = hudFinalFresh.exchange(false); // and its copy with the HUD (t7)
     if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
     float scale = 1.0f, lag = 0.0f;
@@ -11136,6 +11176,15 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // 1.0.48) -- a CRT shader's mask, grain and glow differ from the HUD-less picture everywhere -- else the finished frame.
     ID3D12Resource *hFrame = pfx::Peek12();
     if (!hFrame) hFrame = g_stage[s];
+    // t7: the HUD capture with both copies of this frame -- the HUD is found between them (both before the game's last
+    // pass), and the layer takes only its transparency from them (kind 3; its colour from the frame shown)
+    bool capPair = false;
+    {
+        std::lock_guard<std::mutex> l(lk);
+        capPair = hudFromCap && capFresh && finFresh && hudFinal && hl && !hudFromOut &&
+                  ColorView(hudFinal->GetDesc().Format) == ColorView(StageFormat()) && ColorView(hlFmt) == ColorView(StageFormat());
+        if (capPair) hFrame = hudFinal;
+    }
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
     D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
     sh.ptr += (SIZE_T)(8 * s) * srvStride;
@@ -11270,11 +11319,25 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
     // buffers are a rendered frame's, and with frame generation the generated frames are shown before it.
     int kind = -1;
+    if (capPair && g_shared.hudLayer && hudState.load() >= 0 && !ul)
+    {
+        ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
+        const D3D12_RESOURCE_DESC sd = ul->GetDesc();
+        ulMap[0] = (float)sd.Width; ulMap[1] = (float)sd.Height; ulMap[2] = ulMap[3] = 0.0f;
+        D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart();   // t12 (written above with no buffer)
+        h.ptr += (SIZE_T)(8 * s + 7) * srvStride;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.Texture2D.MipLevels = 1; sv.Format = StageFormat();
+        g_device->CreateShaderResourceView(ul, &sv, h);
+        kind = 3;
+    }
     // the HUD-less picture only where it is really in the frame's encoding: the same format (t6 -- 007 First Light's linear
     // 16-bit float picture against its HDR10 frame fell through the mask's modes to "the same encoding", and the layer made
     // from it was wrong everywhere)
     const bool realHl = g_shared.hudLayer && hl && !(hudFromOut && !hlLive) && gc.hudMode == 0 && ColorView(hlFmt) == ColorView(StageFormat());
-    if (ul && ulType == 23) kind = 1;
+    if (kind == 3) {}
+    else if (ul && ulType == 23) kind = 1;
     else if (ul && ulType == 69 && realHl) kind = 2;
     else if (realHl && hudState.load() >= 0) kind = 0;
     if (kind >= 0 && g_status.fgActive && fgIdx < fgK - 1) kind = -1;
@@ -11317,6 +11380,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (layerKindSeen.exchange(kind) != kind)
             LOGI("BFI Presenter: frame warp: the HUD is laid back on top of the moved scene (HUD layer, test) -- from %s (%ux%u, format %d; the frame's %d)",
                  kind == 1 ? "the game's HUD colour and transparency" : kind == 2 ? "the game's HUD transparency and HUD-less picture"
+                           : kind == 3 ? "the frame captured before and after its HUD (transparency from them, colour from the frame)"
                            : "the game's HUD-less picture (transparency estimated)",
                  kind == 0 ? (unsigned)hlMap[0] : (unsigned)ulMap[0], kind == 0 ? (unsigned)hlMap[1] : (unsigned)ulMap[1],
                  kind == 0 ? (int)hlFmt : (int)ulFmt, (int)StageFormat());

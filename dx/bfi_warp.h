@@ -392,6 +392,23 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     const float2 uv = pos.xy / float2(fw, fh);
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
     const int kind = (int)(gLayerKind + 0.5);
+    if (kind == 3)
+    {
+        // 1.0.60 HUD capture: hFinal is the game's target with its HUD, hLess the same before it -- both before the game's last
+        // pass, so they differ only by the HUD. Its transparency is estimated from that difference; its colour is the frame
+        // shown (hUi) times it -- solid HUD shown as rendered, see-through HUD faded toward the moved scene.
+        const float3 h = hLess.Load(int3(q, 0)).rgb;
+        const float3 e = abs(f - h);
+        float d = max(max(e.r, e.g), e.b);
+        if ((gFlags & 8) != 0) d /= 0.2 + max(max(max(abs(f.r), abs(f.g)), abs(f.b)), max(max(abs(h.r), abs(h.g)), abs(h.b)));
+        const float t0 = gHudThr * 0.25, t1 = gHudThr * 3.0;
+        if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+        const float a = saturate((d - t0) / (t1 - t0));
+        uint uw, uh;
+        hUi.GetDimensions(uw, uh);
+        const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+        return float4(max(shown * a, 0.0), a);
+    }
     if (kind == 1 || kind == 2)
     {
         uint uw, uh;
