@@ -34,6 +34,11 @@ static std::atomic<uint32_t> secFinals{0};
 static std::atomic<ID3D12Resource *> uiCand{nullptr};
 static std::atomic<bool> uiDrawn{false};
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
+// t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
+// 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
+// first seconds, and the GPU hung in that copy
+static std::atomic<bool> uiPattern{false};
+static std::atomic<uint32_t> drawnFrames{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
@@ -75,8 +80,9 @@ static void Draw(command_list *cl, bool fullScreen)
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
         if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
+    if (uiCand.load() == tl.rt) { uiDrawn = true; return; }
+    if (uiPattern.load() || drawnFrames.load() < 300) return;
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
-    if (uiCand.load() == tl.rt) uiDrawn = true;
     ID3D12Resource *expect = tl.rt;
     if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
     // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
@@ -99,6 +105,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
             {
                 ID3D12Resource *expect = u;
                 if (!uiCand.compare_exchange_strong(expect, nullptr)) break;
+                if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 // t13: cleared and nothing drawn into it -- no HUD on the screen this frame (Oblivion hides it out of combat):
                 // nothing to copy, and no stand-in mask either
                 if (!uiDrawn.exchange(false)) { gmo::UiEmpty(); secUiEmpty++; break; }
@@ -143,6 +150,7 @@ static void AtPresent()
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
     presents++;
+    if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();
     if (logT == 0.0) logT = t;
