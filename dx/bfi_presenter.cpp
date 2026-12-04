@@ -10546,7 +10546,17 @@ static void CopyUi(const Tag &t, void *cmd)
 {
     if (FgUnused() || !g_device) return;
     if (uiType == 69 && t.bufType == 23 && Now() - uiCopyT < 1.0) return;
-    if (!cmd)
+    static int logged = 0;
+    if (logged < 3)
+    {
+        logged++;
+        LOGI("BFI Presenter: frame warp: the game's HUD buffer (type %u): life-cycle %u (%s), %s command list, state 0x%x", t.bufType, t.lifecycle,
+             t.lifecycle == 0 ? "valid only when tagged" : t.lifecycle == 1 ? "valid until the Present" : "valid until evaluated",
+             cmd ? "with a" : "without a", t.res ? t.res->state : 0u);
+    }
+    // t4: valid until the Present -- read there, when the game has drawn its HUD into it. A copy made when it is tagged (early
+    // in the frame, with the depth and vectors) can hold the frame before's HUD, or none yet.
+    if (!cmd || t.lifecycle == 1)
     {
         if (t.lifecycle == 1) { uiLiveTag = t; uiLiveRes = *t.res; uiLiveTag.res = &uiLiveRes; uiLive = true; uiLiveT = Now(); uiType = t.bufType; }
         return;
