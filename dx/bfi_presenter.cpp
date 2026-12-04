@@ -15970,7 +15970,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             ImGui::Combo("Queue one refresh ahead (needs 3 presenter buffers, Wait for vblank on)", &s.queueAhead, kQa, 3);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps exactly one extra present queued, so an occasional late slot is covered\nwithout a flash. +1 refresh (8 ms) of latency. Unlike Wait for vblank off, the\nqueue never grows, so the driver doesn't throttle the game.\n"
                                                           "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
-                                                          "one once the GPU is below 90 % (it stays on while the GPU is busier). Not with VRR, a frame\n"
+                                                          "one once the GPU is below 90 %% (it stays on while the GPU is busier). Not with VRR, a frame\n"
                                                           "limiter or VSync overridden (it can't fix those). Each switch is logged. Off by default.");
             if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
         }

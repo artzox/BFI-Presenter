@@ -2073,6 +2073,8 @@ static double g_lastRebuildT = -1.0e9;      // presentation recovery: when the g
 static double g_lastAutoRebuildT = -1.0e9;  // ... automatically
 static double g_rebuildGap = 20.0;          // automatic rebuilds at least this far apart (doubles while they don't help)
 static int    g_rebuildMisses = 0;          // automatic rebuilds in a row after which presentation slowed again within a minute
+static std::atomic<int> g_crtReady{0};       // 1.0.57: the CRT hand-off's passes exist for this swap chain (they're made with it)
+static bool   g_crtRebuildAsked = false;    // the swap chain was rebuilt once for a CRT hand-off turned on while the game ran
 
 // The game's video memory use and budget, in MB (common/bfi_vram.h: the kernel, D3DKMT).
 static bool VramMB(double &use, double &budget)
@@ -3944,6 +3946,15 @@ static void PresenterThread(Swapchain *sc)
                          g_rebuildGap);
             }
             lastSlow = slowCount; slowCount = 0; slowLate = 0;
+        }
+        // 1.0.57: the CRT hand-off turned on while the game runs: its textures and passes are made with the swap chain, so
+        // until then CRT-Standalone leaves its pattern to the presenter and nobody draws it -- the swap chain is rebuilt once
+        g_crtReady.store(R.crt.ok ? 1 : 0, std::memory_order_relaxed);
+        if (!s.crtHandoff) g_crtRebuildAsked = false;
+        else if (!R.crt.ok && R.rt && !g_crtRebuildAsked && crtvk::state.load() == 2 && !rebuildReq && t - g_lastRebuildT > 2.0)
+        {
+            g_crtRebuildAsked = true; rebuildReq = true;
+            LOGI("BFI Presenter: CRT hand-off turned on while the game runs -- rebuilding the swap chain to make its passes");
         }
         if (rebuildReq)
         {
@@ -8946,14 +8957,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
                                                           "settings stay in its own window. Not with its PIPELINE 1/2 or ENABLE_SCANLINE_SS=1, nor\n"
-                                                          "10-bit or HDR games, nor without the realtime compute queue (64-bit only) yet. Takes effect when the presenter next starts (the game's next swap\n"
-                                                          "chain). Costs GPU time (the CRT picture for every flash with a new picture) and about 230 MB\n"
+                                                          "10-bit or HDR games, nor without the realtime compute queue (64-bit only) yet. Turned on while the game runs, the swap\n"
+                                                          "chain is rebuilt once for it (a short pause). Costs GPU time (the CRT picture for every flash with a new picture) and about 230 MB\n"
                                                           "of video memory at 4K: only turn it on in a game where the moire is visible.");
             if (s.crtHandoff)
             {
                 const int cs = crtvk::state.load();
                 ImGui::SameLine();
-                ImGui::TextDisabled(cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" :
+                ImGui::TextDisabled(cs == 2 && !g_crtReady.load() ? "(the swap chain is rebuilt for it: Ctrl+Shift+O if the pattern doesn't show)" : cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" :
                                     cs == -2 ? "(off: see BFIPresenterVK.log)" : "(waiting)");
             }
         }
@@ -9194,7 +9205,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "covered instead of the display holding a lit or dark refresh (a flash). +1 refresh\n"
                                                           "(~8 ms) of latency. For GPU-heavy games that flash.\n"
                                                           "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
-                                                          "one once the GPU is below 90 % (it stays on while the GPU is busier). Not while a frame\n"
+                                                          "one once the GPU is below 90 %% (it stays on while the GPU is busier). Not while a frame\n"
                                                           "limiter or VRR holds the presenter. Each switch is logged. Off by default.");
             if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
         }
