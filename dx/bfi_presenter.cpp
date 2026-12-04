@@ -11700,13 +11700,24 @@ static std::atomic<long> g_rfxStatusCalls{0}, g_rfxMarkerCalls{0};
 static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
 {
     const int r = o_NvGetSleepStatus(dev, st);
+    if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
     if (g_rfxStatusCalls.fetch_add(1) < 3)
         LOGI("BFI Presenter: Reflex probe: the game asks for its sleep status (device %p): result %d, low latency %d", (void *)dev, r, st && r == 0 ? st->lowLatency : -1);
     return r;
 }
+static void RfxTakeDev(IUnknown *dev)
+{
+    // the device the game's Reflex calls use (its D3D11 device as ReShade hands it out): NvAPI keeps the game's latency
+    // reports by that pointer, so they are read with it (t9: the presenter's own pointer to the same device gave none)
+    if (!dev) return;
+    AcquireSRWLockExclusive(&g_rfxLock);
+    if (!g_rfxGameSeen && g_rfxDev != dev) g_rfxDev = dev;
+    ReleaseSRWLockExclusive(&g_rfxLock);
+}
 static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
 {
     const int r = o_NvMarker(dev, p);
+    if (g_rfxMarkerCalls.load() == 0) RfxTakeDev(dev);
     if (g_rfxMarkerCalls.fetch_add(1) == 0)
         LOGI("BFI Presenter: Reflex probe: the game sends latency markers (device %p): result %d", (void *)dev, r);
     return r;
