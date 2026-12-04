@@ -11063,15 +11063,22 @@ static void Feed11(ID3D11DeviceContext *ctx, ID3D11Texture2D *mv, ID3D11Texture2
         SetState(-1, "the game's motion vectors (DX11) are in a format not supported (%d) -- the picture's own motion is used", (int)md.Format);
         return;
     }
-    // the same device the presenter's DX11 side copies the frames with (ReShade's), compared as objects
+    // t6: the game's own buffers on the device the presenter copies its frames with -- compared by the textures' device
+    // (the context the game passes is ReShade's wrapper of the immediate context, whose device is ReShade's wrapper too;
+    // textures aren't wrapped, so theirs is the device itself, as g_dev11). The copies are made on the immediate context
+    // itself (g_ctx11: the same one, unwrapped); a deferred context is left alone.
     {
-        ID3D11Device *cd = nullptr; ctx->GetDevice(&cd);
+        ID3D11Device *md11 = nullptr; mv->GetDevice(&md11);
         IUnknown *a = nullptr, *b = nullptr;
-        if (cd) cd->QueryInterface(IID_PPV_ARGS(&a));
+        if (md11) md11->QueryInterface(IID_PPV_ARGS(&a));
         g_dev11->QueryInterface(IID_PPV_ARGS(&b));
         const bool same = a && a == b;
-        SafeRelease(a); SafeRelease(b); SafeRelease(cd);
-        if (!same) { SetState(-1, "the game's DLSS call (DX11) is on another device than its frames -- the picture's own motion is used"); return; }
+        SafeRelease(a); SafeRelease(b); SafeRelease(md11);
+        if (!same) { SetState(-1, "the game's DLSS buffers (DX11) are on another device than its frames -- the picture's own motion is used"); return; }
+        if (ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        { SetState(-1, "the game calls DLSS (DX11) on a deferred context -- the picture's own motion is used"); return; }
+        if (!g_ctx11) return;
+        ctx = g_ctx11;
     }
     if (ring11Dev != (ID3D11Device *)g_dev11)
     {
