@@ -25,6 +25,8 @@ static std::mutex lk;
 struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; };
 static thread_local TL tl;
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
+static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
+static std::atomic<uint32_t> presents{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
@@ -47,9 +49,12 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 static void Draw(command_list *cl, bool fullScreen)
 {
     if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
-    if (fullScreen) { lastFull = tl.rt; return; }
+    if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
     ID3D12Resource *expect = tl.rt;
     if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
+    // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
+    // copy could land long after the pass that marked it (God of War Ragnarok hung once with it)
+    if (presents.load() - lastFullAt.load() > 1) return;
     if (frameCaps.load() >= 4) return;                            // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
     if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; }
@@ -69,6 +74,7 @@ static void AtPresent()
     // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
+    presents++;
     frameCaps = 0;
     const double t = Now();
     if (logT == 0.0) logT = t;
