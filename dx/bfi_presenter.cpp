@@ -2299,6 +2299,14 @@ bool FetchWarped(float2 pos, out float3 c)
         if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
         return true;
     }
+    // 1.0.60 t22: where HUD is taken out there, the frame is read the way the layer is (bilinear) -- Catmull-Rom's sharpening
+    // across a HUD edge left a ring the bilinear layer didn't remove (see-through HUD and its edges shimmered)
+    if (layer && lThere.a > 0.0)
+    {
+        c = src.SampleLevel(linClamp, p * inv, 0).rgb;
+        c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        return true;
+    }
     float2 tc = floor(p - 0.5) + 0.5;
     float2 f = p - tc;
     float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
@@ -11047,7 +11055,12 @@ static bool EnsureLayer()
 {
     if (layerFailed || !rtvHeap || !rs || !g_stage[0] || !g_shBlob[kShWarpHudLayer]) return false;
     const D3D12_RESOURCE_DESC sd = g_stage[0]->GetDesc();
-    const DXGI_FORMAT fmt = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    // 1.0.60 t22: 8-bit only for an 8-bit frame -- the scene under see-through HUD is the frame minus the layer, divided by
+    // (1 - a): an 8-bit layer over a 10-bit HDR10 frame (Directive 8020) put steps of 1/255, up to 30x larger, on HUD edges
+    const DXGI_FORMAT sf = StageFormat();
+    const bool l8 = sf == DXGI_FORMAT_R8G8B8A8_UNORM || sf == DXGI_FORMAT_B8G8R8A8_UNORM || sf == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                    sf == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || sf == DXGI_FORMAT_R8G8B8A8_TYPELESS || sf == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    const DXGI_FORMAT fmt = l8 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (layerTex[0] && layerW == (UINT)sd.Width && layerH == sd.Height && layerFmt == fmt && psoLayer && psoLayerFmt == fmt) return true;
     {
         std::lock_guard<std::mutex> l(flowLk);
