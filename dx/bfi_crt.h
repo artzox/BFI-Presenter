@@ -380,6 +380,7 @@ static void CopyAtPresent(ID3D12GraphicsCommandList *list, UINT s)
                 SafeRelease(cur[kBase]); curHas[kBase] = false;
                 for (UINT k = 0; k < kStage; k++) SafeRelease(slotTex[kBase][k]);
                 slotGen++;
+                LOGI("BFI Presenter: CRT hand-off: the copies made for ReShade's window freed (closed for 5 s)");
             }
         }
     }
