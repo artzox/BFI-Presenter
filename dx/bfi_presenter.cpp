@@ -239,6 +239,9 @@ struct Settings
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
+    int   fgHudOnly = 0;      // FrameGenHudOnly (1.0.59 test, ini only): with DLSS frame generation on in the game's menu, Streamline is
+                              // told it is off -- no frames are generated, but the game still hands over its HUD buffers (most games
+                              // tag them only with frame generation on) for the HUD layer
     int   hudLayer = 1;       // FrameWarpHudLayer (1.0.59 test, ini only): where the game hands Streamline its HUD (colour and
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
@@ -439,6 +442,7 @@ static void LoadSettings(Settings &s)
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
+    s.fgHudOnly = IniInt("FrameGenHudOnly", 0) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
@@ -9972,6 +9976,51 @@ static const char *FeatureName(uint32_t f)
     }
 }
 
+// FrameGenHudOnly (1.0.59 test): DLSS frame generation's options call (slDLSSGSetOptions, from slGetFeatureFunction) is
+// hooked in the DLSS-G plugin itself, so the game's own pointer to it goes through the hook whenever it fetched it. While
+// the setting is on, the mode the game asks for (on, auto, dynamic) is passed on as off for the call and put back after:
+// Streamline generates no frames, and the game, which still has frame generation on, keeps tagging its HUD-less picture
+// and HUD colour and transparency. sl::DLSSGOptions: BaseStructure (32 bytes), then the mode (uint32).
+typedef int (*PFN_GetFeatureFunction)(uint32_t feature, const char *name, void *&fn);
+typedef int (*PFN_DlssgSetOptions)(const void *viewport, const void *options);
+static PFN_DlssgSetOptions o_DlssgSet = nullptr;
+static const uint8_t kDlssgOptsGuid[16] = { 0xcb,0xf1,0xc5,0xfa, 0xfd,0x2d, 0x36,0x4f, 0xa1,0xe6,0x3a,0x9e,0x86,0x52,0x56,0xc5 };
+static std::atomic<int> g_fgAsked{-1};                 // the mode the game last asked for (-1 not seen)
+static int hk_DlssgSet(const void *vp, const void *opts)
+{
+    if (opts && Plaus(opts) && memcmp(((const Base *)opts)->type, kDlssgOptsGuid, 16) == 0)
+    {
+        uint32_t *mode = (uint32_t *)((uint8_t *)opts + sizeof(Base));
+        const uint32_t m = *mode;
+        if (g_fgAsked.exchange((int)m) != (int)m)
+            LOGI("BFI Presenter: DLSS frame generation: the game sets mode %u (%s)%s", m, m == 0 ? "off" : m == 1 ? "on" : m == 2 ? "auto" : "dynamic",
+                 m != 0 && g_shared.fgHudOnly ? " -- passed on as off (FrameGenHudOnly: no frames generated, the game's HUD buffers kept)" : "");
+        if (m != 0 && g_shared.fgHudOnly)
+        {
+            *mode = 0;
+            const int r = o_DlssgSet(vp, opts);
+            *mode = m;
+            return r;
+        }
+    }
+    return o_DlssgSet(vp, opts);
+}
+static int g_dlssgTries = 0;
+static void HookDlssg(HMODULE sl)
+{
+    if (o_DlssgSet || g_dlssgTries < 0 || ++g_dlssgTries > 600) return;
+    PFN_GetFeatureFunction gf = (PFN_GetFeatureFunction)(void *)GetProcAddress(sl, "slGetFeatureFunction");
+    if (!gf) { g_dlssgTries = -1; return; }
+    void *fn = nullptr;
+    if (gf(1000, "slDLSSGSetOptions", fn) != 0 || !fn) return;   // not loaded yet (or no DLSS-G): tried again next second
+    char why[96] = "";
+    void *orig = InlineHook64(fn, (void *)&hk_DlssgSet, why, sizeof(why));
+    if (orig) o_DlssgSet = (PFN_DlssgSetOptions)orig;
+    g_dlssgTries = -1;
+    LOGI("BFI Presenter: DLSS frame generation's options call %s%s%s", orig ? "hooked" : "not hooked -- ", orig ? "" : why,
+         orig && g_shared.fgHudOnly ? " (FrameGenHudOnly on: frame generation asked for by the game is passed on as off)" : "");
+}
+
 // Once a second from the presenter: hooks Streamline when it is loaded, and reports every 10 s.
 static void Tick(double t)
 {
@@ -10025,6 +10074,7 @@ static void Tick(double t)
         return;
     }
     if (!g_hooked) return;
+    if (g_shared.fgHudOnly && !o_DlssgSet && g_dlssgTries >= 0) HookDlssg(GetModuleHandleA("sl.interposer.dll"));
     g_deepDue = true;                                  // one sampled (fully checked) call a second
     if (g_reports >= 60 || t - g_winT < 10.0) return;
     // Take the window's numbers under the lock, then log without it (the game's render thread waits on the lock).
