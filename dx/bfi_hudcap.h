@@ -66,7 +66,8 @@ static bool on_indirect(command_list *cl, indirect_command type, resource, uint6
 static void AtPresent()
 {
     if (!enabled) return;
-    lastFull = nullptr;
+    // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
+    // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
     frameCaps = 0;
     const double t = Now();

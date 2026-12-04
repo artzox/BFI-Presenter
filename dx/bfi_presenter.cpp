@@ -10211,6 +10211,9 @@ static bool hudModesSet = false;
 static bool hudFromOut = false;                          // hudCopy holds DLSS's output, not a HUD-less picture
 static double hudRealT = -10.0;                          // when the game last tagged a real HUD-less picture
 static double hudTagT = -10.0;                           // when the game itself tagged one (not the HUD capture's; 1.0.60)
+static bool hudFromCap = false;                          // hudCopy is the HUD capture's (1.0.60)
+static std::atomic<bool> hudCapFresh{false};             // and one was made since the last Present (t4: a frame without one
+                                                         // compared the frame before's with this one -- the mask grew in motion)
 static char hudWhy[160] = "";
 // The HUD layer (1.0.59 test, FrameWarpHudLayer): the game's HUD colour and transparency (Streamline buffer type 23) or its
 // transparency alone (69), copied as the HUD-less picture is; from them (or from the HUD-less picture alone, where it is
@@ -10493,7 +10496,7 @@ static void CopyHud(const Tag &t, void *cmd)
         Map(t, hudW, hudH, hudMap);
         hudCopyT = Now();
         hudLive = false;
-        hudFromOut = false; hudRealT = hudCopyT; hudTagT = hudCopyT;
+        hudFromOut = false; hudRealT = hudCopyT; hudTagT = hudCopyT; hudFromCap = false;
     }
     cl->Release();
     src->Release();
@@ -10524,6 +10527,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     hudCopyT = Now();
     hudLive = false;
     hudFromOut = false; hudRealT = hudCopyT;
+    hudFromCap = true; hudCapFresh = true;
     return true;
 }
 
@@ -11080,6 +11084,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     if (s >= kStage) return;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
     slotLayerGen[s] = 0;
+    const bool capFresh = hudCapFresh.exchange(false);   // the HUD capture's copy is this frame's
     if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
     float scale = 1.0f, lag = 0.0f;
@@ -11095,7 +11100,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         std::lock_guard<std::mutex> l(lk);
         if (g_shared.warpGameHud && hudState.load() >= 0 && psoHud && hudMask)
         {
-            if (hudCopy && Now() - hudCopyT < 0.25) { hl = hudCopy; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
+            if (hudCopy && Now() - hudCopyT < 0.25 && (!hudFromCap || capFresh)) { hl = hudCopy; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
             else if (hudLive && Now() - hudLiveT < 0.25)
             {
                 D3D12_RESOURCE_DESC d = {};
@@ -11124,7 +11129,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                 if (ulState == UINT_MAX || ColorView(ulFmt) == DXGI_FORMAT_UNKNOWN) { ul->Release(); ul = nullptr; }
             }
         }
-        if (!hl && hudCopy && !hudFromOut && Now() - hudCopyT < 0.25)
+        if (!hl && hudCopy && !hudFromOut && Now() - hudCopyT < 0.25 && (!hudFromCap || capFresh))
         { hl = hudCopy; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
     }
     // The frame the HUD-less picture is compared with: from before ReShade's effects where it is kept (FrameWarpStillBeforeEffects,
@@ -11236,7 +11241,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                  hlLive ? "read at the Present" : "copied when tagged", HudModeName(gc.hudMode));
         }
     }
-    else hudMaskOk = false;
+    else if (!(hudFromCap && Now() - hudCopyT < 0.25)) hudMaskOk = false;   // a frame without the HUD capture's copy: the mask before
     if (hudMaskOk) gc.flags |= 4u;
 
     // 2. The motion texture
@@ -11421,7 +11426,9 @@ static int HudModeNow()
 {
     if (hudState.load() <= 0 || !hudModesSet) return -1;
     if (hudFromOut) return -1;                           // DLSS's output: always by structure, nothing to keep
-    return hudModes[std::min(hudModeI.load(), hudModeN - 1)];
+    const int m = hudModes[std::min(hudModeI.load(), hudModeN - 1)];
+    if (hudFromCap && m != 0) return -1;                 // the HUD capture's copy is in the frame's encoding: kept only as it is
+    return m;
 }
 static void HudBad(double pct)
 {
