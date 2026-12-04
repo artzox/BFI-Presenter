@@ -33,7 +33,7 @@ static std::atomic<uint32_t> secFinals{0};
 // render target: copied right before that switch
 static std::atomic<ID3D12Resource *> uiCand{nullptr};
 static std::atomic<bool> uiDrawn{false};
-static std::atomic<uint32_t> secUi{0};
+static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
@@ -92,14 +92,16 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
 {
     if (!On() || !res || !from || !to) return;
     ID3D12Resource *u = uiCand.load();
-    if (u && uiDrawn.load())
+    if (u)
         for (uint32_t i = 0; i < count; i++)
             if ((ID3D12Resource *)(uintptr_t)res[i].handle == u && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
                 (to[i] & resource_usage::render_target) != resource_usage::render_target)
             {
                 ID3D12Resource *expect = u;
                 if (!uiCand.compare_exchange_strong(expect, nullptr)) break;
-                uiDrawn = false;
+                // t13: cleared and nothing drawn into it -- no HUD on the screen this frame (Oblivion hides it out of combat):
+                // nothing to copy, and no stand-in mask either
+                if (!uiDrawn.exchange(false)) { gmo::UiEmpty(); secUiEmpty++; break; }
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u)) secUi++;
                 break;
             }
@@ -149,10 +151,10 @@ static void AtPresent()
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer",
-                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load());
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty)",
+                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load());
         }
-        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; logT = t;
+        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; logT = t;
     }
 }
 

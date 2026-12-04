@@ -69,6 +69,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src); 
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);       // t11: the game's own HUD layer (Unreal Engine)
+static void UiEmpty();                                                              // t13: and that it is empty this frame
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -99,6 +100,7 @@ static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *)
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
 static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
+static inline void UiEmpty() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -10640,6 +10642,7 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     hudFinalFresh = true;
     return true;
 }
+static void UiEmpty() { std::lock_guard<std::mutex> l(lk); hudRealT = Now(); }
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
 {
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
