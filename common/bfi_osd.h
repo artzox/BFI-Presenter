@@ -30,6 +30,7 @@ struct OsdData
     double vramUse = 0.0, vramBudget = 0.0;   // MB: the game's video memory use and the budget Windows gives it (0: unknown)
     double ownMB = -1.0;       // MB of it that BFI Presenter holds (-1: not counted, e.g. the Vulkan layer)
     double crtMB = 0.0;        // of that, the CRT hand-off's
+    double gpuLoad = -1.0;     // percent, from Windows' GPU counters (1.0.57; -1: unknown, NVML is asked instead)
     double now = 0.0;          // Now() seconds, for the totals' time
 };
 
@@ -211,7 +212,7 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
     }
     if (loads)
     {
-        const int c = CpuLoad(), g = GpuLoad();
+        const int c = CpuLoad(), g = d.gpuLoad >= 0.0 ? (int)(d.gpuLoad + 0.5) : GpuLoad();
         if (g >= 0) ImGui::Text("CPU %3d%%   GPU %3d%%", c, g);
         else ImGui::Text("CPU %3d%%", c);
     }
