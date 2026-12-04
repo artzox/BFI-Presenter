@@ -31,8 +31,10 @@ static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before
 static std::atomic<uint32_t> secFinals{0};
 // t11: Unreal Engine's HUD texture -- a frame-sized target cleared, drawn into (not a full-screen pass), then switched from
 // render target: copied right before that switch
-static std::atomic<ID3D12Resource *> uiCand{nullptr};
-static std::atomic<bool> uiDrawn{false};
+// t18: up to two a frame (Directive 8020 draws its HUD into one and one more element into a second; both are blended)
+static std::atomic<ID3D12Resource *> uiCand[2] = { {nullptr}, {nullptr} };
+static std::atomic<bool> uiDrawn[2] = { {false}, {false} };
+static std::atomic<int> uiCandN{0};                            // candidates this frame
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
 static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
 static std::atomic<int> uiLogLeft{24};                         // t17: the first candidates and copies, logged
@@ -82,7 +84,7 @@ static void Draw(command_list *cl, bool fullScreen)
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
         if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
-    if (uiCand.load() == tl.rt) { uiDrawn = true; uiDraws++; return; }
+    for (int i = 0; i < 2; i++) if (uiCand[i].load() == tl.rt) { uiDrawn[i] = true; uiDraws++; return; }
     if (uiPattern.load() || drawnFrames.load() < 300) return;
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
     ID3D12Resource *expect = tl.rt;
@@ -99,27 +101,30 @@ static void Draw(command_list *cl, bool fullScreen)
 static void on_barrier(command_list *cl, uint32_t count, const resource *res, const resource_usage *from, const resource_usage *to)
 {
     if (!On() || !res || !from || !to) return;
-    ID3D12Resource *u = uiCand.load();
+    for (int k = 0; k < 2; k++)
+    {
+    ID3D12Resource *u = uiCand[k].load();
     if (u)
         for (uint32_t i = 0; i < count; i++)
             if ((ID3D12Resource *)(uintptr_t)res[i].handle == u && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
                 (to[i] & resource_usage::render_target) != resource_usage::render_target)
             {
                 ID3D12Resource *expect = u;
-                if (!uiCand.compare_exchange_strong(expect, nullptr)) break;
+                if (!uiCand[k].compare_exchange_strong(expect, nullptr)) break;
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 // t13: cleared and nothing drawn into it -- no HUD on the screen this frame (Oblivion hides it out of combat):
                 // nothing to copy, and no stand-in mask either
                 if (uiLogLeft.load() > 0 && g_running.load())
                 {
                     uiLogLeft--;
-                    LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %p switched from render target after %u draws -- %s", presents.load(), (void *)u,
-                         uiDraws.load(), uiDrawn.load() ? "copied" : "empty");
+                    LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) switched from render target after %u draws -- %s", presents.load(), k,
+                         (void *)u, uiDraws.load(), uiDrawn[k].load() ? "copied" : "empty");
                 }
-                if (!uiDrawn.exchange(false)) { gmo::UiEmpty(); secUiEmpty++; break; }
-                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u)) secUi++;
+                if (!uiDrawn[k].exchange(false)) { if (k == 0) { gmo::UiEmpty(); secUiEmpty++; } break; }
+                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) secUi++;
                 break;
             }
+    }
     ID3D12Resource *c = capRes.load();
     if (!c) return;
     for (uint32_t i = 0; i < count; i++)
@@ -152,10 +157,14 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
             if (uiLogLeft.load() > 0 && g_running.load())
             {
                 uiLogLeft--;
-                LOGI("BFI Presenter: HUD capture: frame %u: HUD texture candidate %p cleared (the one before: %p, %u draws into it)", presents.load(),
-                     (void *)r, (void *)uiCand.load(), uiDraws.load());
+                LOGI("BFI Presenter: HUD capture: frame %u: HUD texture candidate %p cleared (%d this frame so far)", presents.load(),
+                     (void *)r, uiCandN.load());
             }
-            uiCand = r; uiDrawn = false; uiDraws = 0;
+            // the same texture cleared again: its place; else the next of two this frame
+            int k = -1;
+            for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) k = i;
+            if (k < 0) { k = uiCandN.load(); if (k > 1) return false; uiCandN = k + 1; }
+            uiCand[k] = r; uiDrawn[k] = false; uiDraws = 0;
         }
     }
     return false;
@@ -176,6 +185,7 @@ static void AtPresent()
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
     presents++;
+    uiCandN = 0;
     if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();

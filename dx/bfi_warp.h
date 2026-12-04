@@ -392,14 +392,15 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     const float2 uv = pos.xy / float2(fw, fh);
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
     const int kind = (int)(gLayerKind + 0.5);
-    if (kind == 4)
+    if (kind == 4 || kind == 5)
     {
         // 1.0.60 t11: the game's own HUD layer (Unreal Engine: a texture the frame's size the HUD is drawn into and blended over
         // the scene with) -- its alpha is the HUD's transparency; solid sooner, as for kind 3; its colour from the frame shown
         uint lw, lh, uw, uh;
         hLess.GetDimensions(lw, lh);
         hUi.GetDimensions(uw, uh);
-        const float ua = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).a;
+        float ua = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).a;
+        if (kind == 5) ua = max(ua, hFinal.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).a);   // t18: a second HUD texture
         if (ua <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         const float a = saturate((ua - 0.02) / 0.3);
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;

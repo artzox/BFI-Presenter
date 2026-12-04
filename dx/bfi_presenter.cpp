@@ -68,7 +68,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);       // t11: the game's own HUD layer (Unreal Engine)
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
@@ -99,7 +99,7 @@ static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
-static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
+static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int) { return false; }
 static inline void UiEmpty() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
@@ -10236,10 +10236,12 @@ static std::atomic<bool> hudFinalFresh{false};
 // t11: Unreal Engine (Oblivion Remastered) draws its HUD into a texture of its own, the frame's size, cleared each frame,
 // and blends it over the scene with one pass -- that texture's alpha is the HUD's transparency. Copied as the game switches
 // it from render target to what the blend reads it as. COMMON between uses.
-static ID3D12Resource *uiCap = nullptr;
-static DXGI_FORMAT uiCapFmt = DXGI_FORMAT_UNKNOWN;
+// t18: up to two of them a frame (Directive 8020 draws its HUD into one, 17 draws, and one more element into a second; both
+// are blended over the scene) -- the HUD's transparency is the larger of the two alphas
+static ID3D12Resource *uiCap[2] = {};
+static DXGI_FORMAT uiCapFmt[2] = {};
 static std::atomic<bool> uiCapFresh{false};
-static double uiCapT = -10.0;
+static double uiCapT[2] = { -10.0, -10.0 };
 // t8: markers the GPU writes right before and after each copy the HUD capture puts into the game's lists (a readback
 // buffer, read after a GPU hang): which copy it was in when it stopped, if any.
 static ID3D12Resource *capMk = nullptr; static volatile uint32_t *capMkMap = nullptr; static uint32_t capSeq = 0;
@@ -10652,53 +10654,54 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     return true;
 }
 static void UiEmpty() { std::lock_guard<std::mutex> l(lk); hudRealT = Now(); }
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot)
 {
+    if (slot < 0 || slot > 1) return false;
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
     std::lock_guard<std::mutex> l(lk);
     // (t15: also while the game tags a HUD-less picture -- Directive 8020 with frame generation tags one that matches its frame
     // only by structure, and a HUD colour and transparency with no texture; its own HUD texture's alpha is better than both.
     // A real HUD colour and transparency from the game still comes first, see AtPresent)
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
-    if (uiCap)
+    if (uiCap[slot])
     {
-        const D3D12_RESOURCE_DESC fd = uiCap->GetDesc();
+        const D3D12_RESOURCE_DESC fd = uiCap[slot]->GetDesc();
         if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != hd.Format)
         {
             static double madeT = -10.0;                  // t16: made anew at most once a second
             if (Now() - madeT < 1.0) return false;
             madeT = Now();
-            retired.push_back({ uiCap, Now() }); uiCap = nullptr;
+            retired.push_back({ uiCap[slot], Now() }); uiCap[slot] = nullptr;
         }
     }
-    if (!uiCap)
+    if (!uiCap[slot])
     {
         D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         rd.Width = hd.Width; rd.Height = hd.Height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = hd.Format; rd.SampleDesc.Count = 1;
-        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&uiCap))))
-        { uiCap = nullptr; return false; }
-        uiCap->SetName(L"BFI frame warp: the game's HUD layer (captured)");
-        uiCapFmt = hd.Format;
+        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&uiCap[slot]))))
+        { uiCap[slot] = nullptr; return false; }
+        uiCap[slot]->SetName(L"BFI frame warp: the game's HUD layer (captured)");
+        uiCapFmt[slot] = hd.Format;
     }
     EnsureMarkers();
     const uint32_t seq = ++capSeq;
     Mark(cl, 4, seq);
     D3D12_RESOURCE_BARRIER b[2] = { Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                    Transition(uiCap, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
+                                    Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
     cl->ResourceBarrier(2, b);
     D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
     dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    dst.pResource = uiCap; sl.pResource = src;
+    dst.pResource = uiCap[slot]; sl.pResource = src;
     cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
     b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    b[1] = Transition(uiCap, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    b[1] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     cl->ResourceBarrier(2, b);
     Mark(cl, 5, seq);
-    uiCapFresh = true; uiCapT = Now();
-    hudRealT = uiCapT;                                    // t12: DLSS's output isn't used as a stand-in meanwhile (its mask by
+    uiCapFresh = true; uiCapT[slot] = Now();
+    hudRealT = uiCapT[slot];                                    // t12: DLSS's output isn't used as a stand-in meanwhile (its mask by
                                                           // structure covered up to 82% in Oblivion and switched itself off)
     return true;
 }
@@ -11019,7 +11022,7 @@ static bool EnsureGpu()
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         // one block of 6 views per staging slot, written at that slot's Present (its previous use is finished then:
         // the game's side waits for the slot's last copy list before reusing it)
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 8 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 16 * kStage;   // + the HUD layer pass's own (t18) hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ok = SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the HUD layers (1.0.59)
         ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
@@ -11458,44 +11461,43 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
         const D3D12_RESOURCE_DESC sd = ul->GetDesc();
         ulMap[0] = (float)sd.Width; ulMap[1] = (float)sd.Height; ulMap[2] = ulMap[3] = 0.0f;
-        D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart();   // t12 (written above with no buffer)
-        h.ptr += (SIZE_T)(8 * s + 7) * srvStride;
-        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sv.Texture2D.MipLevels = 1; sv.Format = StageFormat();
-        g_device->CreateShaderResourceView(ul, &sv, h);
         kind = 3;
     }
     // t12: a frame without its own copy (Oblivion: 133-322 of 470-510 frames a few times) uses the one before, up to 0.1 s old
     // -- the HUD barely changes between frames; without it the frame had no HUD protection at all
-    bool uiUse = uiFresh;
-    if (!uiUse) { std::lock_guard<std::mutex> l(lk); uiUse = uiCap && Now() - uiCapT < 0.1; }
-    if (kind < 0 && uiUse && uiCap && g_shared.hudLayer && !ul)
+    (void)uiFresh;
+    ID3D12Resource *uiA = nullptr, *uiB = nullptr; DXGI_FORMAT uiAF = DXGI_FORMAT_UNKNOWN, uiBF = DXGI_FORMAT_UNKNOWN;
+    {
+        std::lock_guard<std::mutex> l(lk);
+        for (int i = 0; i < 2; i++)
+            if (uiCap[i] && Now() - uiCapT[i] < 0.1)
+            {
+                if (!uiA) { uiA = uiCap[i]; uiAF = uiCapFmt[i]; } else { uiB = uiCap[i]; uiBF = uiCapFmt[i]; }
+            }
+        if (uiA) uiA->AddRef();
+        if (uiB) uiB->AddRef();
+    }
+    ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = StageFormat();
+    if (kind < 0 && uiA && g_shared.hudLayer && !ul)
     {
         // t11: the game's own HUD layer (its alpha the HUD's transparency, t9) and the frame shown (t12) -- kind 4
         ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
         const D3D12_RESOURCE_DESC sd = ul->GetDesc();
         ulMap[0] = (float)sd.Width; ulMap[1] = (float)sd.Height; ulMap[2] = ulMap[3] = 0.0f;
         if (hl) hl->Release();
-        { std::lock_guard<std::mutex> l(lk); hl = uiCap; hl->AddRef(); hlFmt = uiCapFmt; }
+        hl = uiA; hl->AddRef(); hlFmt = uiAF;
         hlState = D3D12_RESOURCE_STATE_COMMON;
         hlMap[0] = (float)sd.Width; hlMap[1] = (float)sd.Height; hlMap[2] = hlMap[3] = 0.0f;
-        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
-        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sv.Texture2D.MipLevels = 1;
-        D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap->GetCPUDescriptorHandleForHeapStart();
-        h.ptr += (SIZE_T)(8 * s + 7) * srvStride; sv.Format = StageFormat();
-        g_device->CreateShaderResourceView(ul, &sv, h);     // t12 the frame shown
-        h = srvHeap->GetCPUDescriptorHandleForHeapStart();
-        h.ptr += (SIZE_T)(8 * s + 4) * srvStride; sv.Format = ColorView(uiCapFmt);
-        g_device->CreateShaderResourceView(hl, &sv, h);     // t9 the HUD layer
         kind = 4;
+        if (uiB) { hFrameL = uiB; hFrameLF = uiBF; kind = 5; }   // the second HUD texture in t8
     }
+    if (uiA) uiA->Release();
+    if (uiB) uiB->Release();
     // the HUD-less picture only where it is really in the frame's encoding: the same format (t6 -- 007 First Light's linear
     // 16-bit float picture against its HDR10 frame fell through the mask's modes to "the same encoding", and the layer made
     // from it was wrong everywhere)
     const bool realHl = g_shared.hudLayer && hl && !(hudFromOut && !hlLive) && gc.hudMode == 0 && ColorView(hlFmt) == ColorView(StageFormat());
-    if (kind == 3 || kind == 4) {}
+    if (kind >= 3) {}
     else if (ul && ulType == 23) kind = 1;
     else if (ul && ulType == 69 && realHl) kind = 2;
     else if (realHl && hudState.load() >= 0) kind = 0;
@@ -11506,8 +11508,29 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         GConsts lc = gc;
         lc.layerKind = (float)kind;
         memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
+        // t18: the layer pass's own views (a block after the slots'): the mask's and the motion's passes recorded above read
+        // theirs when the list runs, so rewriting those here changed their inputs too
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE lb0 = srvHeap->GetCPUDescriptorHandleForHeapStart();
+            lb0.ptr += (SIZE_T)(8 * kStage + 8 * s) * srvStride;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            auto at = [&](int k) { D3D12_CPU_DESCRIPTOR_HANDLE h = lb0; h.ptr += (SIZE_T)k * srvStride; return h; };
+            sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            for (int k : { 0, 1, 2, 5, 6 }) g_device->CreateShaderResourceView(nullptr, &sv, at(k));
+            sv.Format = ColorView(hFrameLF) != DXGI_FORMAT_UNKNOWN ? ColorView(hFrameLF) : StageFormat();
+            g_device->CreateShaderResourceView(hFrameL, &sv, at(3));
+            sv.Format = hl && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN ? ColorView(hlFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
+            g_device->CreateShaderResourceView(hl, &sv, at(4));
+            sv.Format = ul && ColorView(ulFmt) != DXGI_FORMAT_UNKNOWN ? ColorView(ulFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
+            g_device->CreateShaderResourceView(ul, &sv, at(7));
+            D3D12_GPU_DESCRIPTOR_HANDLE lg = srvHeap->GetGPUDescriptorHandleForHeapStart();
+            lg.ptr += (UINT64)(8 * kStage + 8 * s) * srvStride;
+            list->SetGraphicsRootDescriptorTable(1, lg);
+        }
         D3D12_RESOURCE_BARRIER lb[4]; UINT nl = 0;
-        lb[nl++] = Transition(hFrame, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const bool hlTr = kind != 1 && !(hlState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const bool ulTr = kind != 0 && !(ulState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -11525,7 +11548,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         list->RSSetScissorRects(1, &ls);
         list->DrawInstanced(3, 1, 0, 0);
         nl = 0;
-        lb[nl++] = Transition(hFrame, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         if (hlTr) lb[nl++] = Transition(hl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)hlState);
         if (ulTr) lb[nl++] = Transition(ul, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)ulState);
@@ -11541,6 +11564,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                  kind == 1 ? "the game's HUD colour and transparency" : kind == 2 ? "the game's HUD transparency and HUD-less picture"
                            : kind == 3 ? "the frame captured before and after its HUD (transparency from them, colour from the frame)"
                            : kind == 4 ? "the game's own HUD layer, captured (its transparency; colour from the frame)"
+                           : kind == 5 ? "the game's own two HUD layers, captured (their transparency; colour from the frame)"
                            : "the game's HUD-less picture (transparency estimated)",
                  kind == 0 ? (unsigned)hlMap[0] : (unsigned)ulMap[0], kind == 0 ? (unsigned)hlMap[1] : (unsigned)ulMap[1],
                  kind == 0 ? (int)hlFmt : (int)ulFmt, (int)StageFormat());
