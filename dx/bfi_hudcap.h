@@ -116,7 +116,6 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
             {
                 ID3D12Resource *expect = u;
                 if (!uiCand[k].compare_exchange_strong(expect, nullptr)) break;
-                if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 // t13: cleared and nothing drawn into it -- no HUD on the screen this frame (Oblivion hides it out of combat):
                 // nothing to copy, and no stand-in mask either
                 if (uiLogLeft.load() > 0 && g_running.load())
@@ -125,7 +124,11 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                     LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) switched from render target after %u draws -- %s", presents.load(), k,
                          (void *)u, uiDraws.load(), uiDrawn[k].load() ? "copied" : "empty");
                 }
-                if (!uiDrawn[k].exchange(false)) { if (k == 0) { gmo::UiEmpty(); secUiEmpty++; } break; }
+                if (!uiDrawn[k].exchange(false)) { if (k == 0 && uiPattern.load()) { gmo::UiEmpty(); secUiEmpty++; } break; }
+                // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
+                // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
+                // capture its HUD needs off for the session (its HUD broken again since t14)
+                if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) secUi++;
                 break;
             }
