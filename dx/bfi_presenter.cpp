@@ -67,6 +67,7 @@ namespace gmo                                    // frame warp from the game's o
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
+static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -95,6 +96,7 @@ namespace gmo                                    // 32-bit games: no Streamline,
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
+static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -1795,6 +1797,11 @@ static void DumpDeviceRemoved(ID3D12Device *device, const char *where)
     FILE *f = fopen(g_dredPath, "w");
     const HRESULT reason = device->GetDeviceRemovedReason();
     DredOut(f, "BFI Presenter: DEVICE REMOVED (detected in %s), reason 0x%08lX", where, (unsigned long)reason);
+    {
+        char mk[200];
+        gmo::CaptureMarkers(mk, sizeof(mk));
+        if (mk[0]) DredOut(f, "%s", mk);
+    }
 
     IBfiDred *dred = nullptr;
     if (FAILED(device->QueryInterface(IID_BfiDred, (void **)&dred)) || !dred)
@@ -10222,6 +10229,43 @@ static std::atomic<bool> hudCapFresh{false};             // and one was made sin
 // before that pass -- and only its transparency is taken; its colour comes from the frame shown. COMMON between uses.
 static ID3D12Resource *hudFinal = nullptr;
 static std::atomic<bool> hudFinalFresh{false};
+// t8: markers the GPU writes right before and after each copy the HUD capture puts into the game's lists (a readback
+// buffer, read after a GPU hang): which copy it was in when it stopped, if any.
+static ID3D12Resource *capMk = nullptr; static volatile uint32_t *capMkMap = nullptr; static uint32_t capSeq = 0;
+static void Mark(ID3D12GraphicsCommandList *cl, int slot, uint32_t v)
+{
+    if (!capMk) return;
+    ID3D12GraphicsCommandList2 *c2 = nullptr;
+    if (FAILED(cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&c2)) || !c2) return;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = { capMk->GetGPUVirtualAddress() + (UINT64)slot * 4, v };
+    D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    c2->WriteBufferImmediate(1, &p, &m);
+    c2->Release();
+}
+static void EnsureMarkers()
+{
+    if (capMk || !g_device) return;
+    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; rd.Width = 256; rd.Height = 1; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1; rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&capMk))))
+    { capMk = nullptr; return; }
+    void *m = nullptr;
+    D3D12_RANGE r = { 0, 256 };
+    if (FAILED(capMk->Map(0, &r, &m)) || !m) { SafeRelease(capMk); return; }
+    capMkMap = (volatile uint32_t *)m;
+    for (int i = 0; i < 8; i++) capMkMap[i] = 0;
+}
+static void CaptureMarkers(char *out, size_t n)
+{
+    if (!n) return;
+    out[0] = 0;
+    if (!capMkMap) return;
+    const uint32_t a0 = capMkMap[0], a1 = capMkMap[1], b0 = capMkMap[2], b1 = capMkMap[3];
+    snprintf(out, n, "  HUD capture markers: copy before the HUD %u started / %u finished, copy after it %u started / %u finished (last recorded %u)%s",
+             a0, a1, b0, b1, capSeq, (a0 != a1 || b0 != b1) ? " -- the GPU stopped INSIDE a HUD capture copy" : " -- not inside a HUD capture copy");
+}
 static char hudWhy[160] = "";
 // The HUD layer (1.0.59 test, FrameWarpHudLayer): the game's HUD colour and transparency (Streamline buffer type 23) or its
 // transparency alone (69), copied as the HUD-less picture is; from them (or from the HUD-less picture alone, where it is
@@ -10528,9 +10572,13 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     if (!hudCopy) return false;
     D3D12_RESOURCE_BARRIER b0 = Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_RESOURCE_BARRIER b1 = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    EnsureMarkers();
+    const uint32_t seq = ++capSeq;
+    Mark(cl, 0, seq);
     cl->ResourceBarrier(1, &b0);
     cl->CopyResource(hudCopy, src);
     cl->ResourceBarrier(1, &b1);
+    Mark(cl, 1, seq);
     hudMap[0] = (float)hudW; hudMap[1] = (float)hudH; hudMap[2] = hudMap[3] = 0.0f;
     hudCopyT = Now();
     hudLive = false;
@@ -10561,11 +10609,15 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     }
     D3D12_RESOURCE_BARRIER b[2] = { Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                     Transition(hudFinal, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
+    EnsureMarkers();
+    const uint32_t seq = ++capSeq;
+    Mark(cl, 2, seq);
     cl->ResourceBarrier(2, b);
     cl->CopyResource(hudFinal, src);
     b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     b[1] = Transition(hudFinal, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     cl->ResourceBarrier(2, b);
+    Mark(cl, 3, seq);
     hudFinalFresh = true;
     return true;
 }
@@ -11497,6 +11549,16 @@ static int HudModeNow()
 static void HudBad(double pct)
 {
     if (hudState.load() < 0) return;
+    if (hudFromCap && Now() - hudCopyT < 1.0)
+    {
+        // t8: the HUD capture's copies are this frame's own, in its encoding -- a large difference is something the game drew
+        // over most of the screen with its HUD (a fade, a tint), not a mismatch: no other way of comparing is tried
+        static int logged = 0;
+        if (logged++ < 5)
+            LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask covers %.0f%% of the frame -- with the HUD capture that is "
+                 "what the game drew over it with its HUD (kept as it is)", pct);
+        return;
+    }
     if (hudFromOut)
     {
         hudState = -1;
