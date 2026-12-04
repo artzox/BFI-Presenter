@@ -198,7 +198,8 @@ cbuffer G : register(b1)
     float4 gDepthMap;     // screen uv -> depth texel
     float  gMvInvalid;    // the value the game writes where a vector is not valid
     uint   gFlags;        // 1 depth reversed (near = 1), 2 depth available, 4 the HUD mask (t7) is valid, 8 the frame is linear (scRGB),
-                          // bits 16-19: how far the vectors are dilated, in half depth texels (0-10 = 0-5 texels; 1.0.56)
+                          // bits 16-19: how far the vectors are dilated, in half depth texels (0-10 = 0-5 texels; 1.0.56),
+                          // 1048576 automatic dilation (1.0.58: bits 16-19 the most, gDilAhead how far frames are moved)
     float  gPerRendered;  // shown frames per rendered one (frame generation; 1 without): gMvScale * this = a rendered frame's motion
     float  gPrevOk;       // 1 = t11 holds the vectors of the rendered frame before
     float4 gHMap;         // screen uv -> the game's HUD-less picture's texel
@@ -206,7 +207,8 @@ cbuffer G : register(b1)
     uint   gHudMode;      // how the frame and the HUD-less picture are compared: 0 as they are (the same encoding);
                           // 1 the frame is HDR10 (PQ, BT.2020) and the picture linear scRGB (BT.709); 2 the frame is
                           // sRGB-encoded and the picture linear
-    float2 gPad2;
+    float  gDilAhead;     // automatic dilation (1.0.58): the most a frame was moved lately, in rendered frames' motion
+    float  gPad2;
 };
 Texture2D<float2> gMv    : register(t5);
 Texture2D<float>  gDepth : register(t6);
@@ -241,10 +243,15 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // behind (doubled outlines, a smear on filled flashes). Now the edge moves with what it belongs to.
         // 1.0.56: in half texels up to 5, the rings spread evenly out to the reach
         const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 5)
+        // 1.0.58, automatic (FrameWarpGameDilateAuto): how far the edge of something in front ends up from where its
+        // vector is is its motion against what is behind it, times how far the frame is moved -- a nearer point's
+        // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
+        const bool dAuto = (gFlags & 1048576u) != 0;
+        const float2 m0 = m;
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
-            const int n = int(ceil(Rf));
+            const int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
             static const int2 dirs[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
             [loop] for (int r = 1; r <= n; r++)
                 [unroll] for (int k = 0; k < 8; k++)
@@ -258,6 +265,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
+                    if (dAuto && dist > 1.0 + length((mn - m0) * gMvScale * gDepthMap.xy) * gPerRendered * gDilAhead) continue;
                     nearv = nn; m = mn;
                 }
         }

@@ -7,6 +7,15 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.58] — 2026-12-04
+
+**Frame warp uses the game's own motion in DX11 games with DLSS, the CRT hand-off works in HDR games, and edge dilation can set its own reach (test).**
+
+- **[DX] Frame warp with the game's own motion in DX11 games.** A DX11 game that calls DLSS directly (e.g. God of War) hands DLSS its motion vectors and depth on its D3D11 context; they are copied there at the call, and the motion texture is drawn on the game's context at its Present, before the frame is handed to the presenter. Before, DX11 games always used the motion measured from the picture. Same settings and pass as DX12 (edge dilation, the ease, frame generation); the HUD isn't kept still on this path.
+- **[DX] [Vulkan] CRT hand-off in HDR games.** With CRT-Standalone's `PIPELINE=2` (HDR10) or `PIPELINE=1` (scRGB), the presenter undoes the shader's Soop After step on the frame, draws the pattern, sharpen, soften, grain and noise floor in the shader's SDR sandwich, and does Soop After again before gamut expansion and the corners, as the shader does. Vulkan: 16-bit float textures for those games. A `PIPELINE` that doesn't match the game's frames is named in the log and the settings window instead of the pattern going missing.
+- **[DX] [Vulkan] Automatic edge dilation (test).** `FrameWarpGameDilateAuto`, off by default: the reach set for edge dilation becomes the most, and around each edge it is 1 depth texel plus how far the thing in front moves against what is behind it, times how far frames are being moved (frame warp's ahead, or interpolation's step back). The settings window shows how far frames were moved lately.
+- **[Docs]** Settings guide and example ini: DX11 games with the game's own motion, the CRT hand-off in HDR games, automatic edge dilation.
+
 ## [1.0.57] — 2026-12-04
 
 **The overlay names the graphics card when it holds the strobe up, and Queue one refresh ahead can turn itself on only while that keeps happening.**

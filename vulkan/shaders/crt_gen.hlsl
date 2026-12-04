@@ -1,6 +1,6 @@
 // Written by vulkan/tools/crtgen.py from dx/bfi_crt_gen.h -- do not edit by hand.
-#define CRT_SLOTS 85
-[[vk::binding(8, 0)]] cbuffer CrtParams { float4 gCrtP[85]; };
+#define CRT_SLOTS 86
+[[vk::binding(8, 0)]] cbuffer CrtParams { float4 gCrtP[86]; };
 #define CRT_TIMER (gCrtP[0].x)
 #define FRAMECOUNT ((uint)gCrtP[1].x)
 #define crt_b_scanline_attack (gCrtP[2].x)
@@ -75,18 +75,19 @@
 #define crt_slot_mask_strength (gCrtP[71].x)
 #define crt_soften_strength (gCrtP[72].x)
 #define crt_soop_hdr10_peak_nits (gCrtP[73].x)
-#define crt_spot_size (gCrtP[74].x)
-#define crt_timer (gCrtP[75].x)
-#define crt_triad_width (gCrtP[76].x)
-#define crt_vignette_hdr_strength (gCrtP[77].x)
-#define crt_vignette_hdr_threshold (gCrtP[78].x)
-#define crt_vignette_power (gCrtP[79].x)
-#define crt_vignette_shape ((int)gCrtP[80].x)
-#define crt_vignette_strength (gCrtP[81].x)
-#define crt_vignette_v_power (gCrtP[82].x)
-#define BUFFER_WIDTH (gCrtP[83].x)
-#define BUFFER_HEIGHT (gCrtP[83].y)
-#define CRT_OVERLAY_CHECK (gCrtP[83].z > 0.5)
+#define crt_soop_shadow_gamma (gCrtP[74].x)
+#define crt_spot_size (gCrtP[75].x)
+#define crt_timer (gCrtP[76].x)
+#define crt_triad_width (gCrtP[77].x)
+#define crt_vignette_hdr_strength (gCrtP[78].x)
+#define crt_vignette_hdr_threshold (gCrtP[79].x)
+#define crt_vignette_power (gCrtP[80].x)
+#define crt_vignette_shape ((int)gCrtP[81].x)
+#define crt_vignette_strength (gCrtP[82].x)
+#define crt_vignette_v_power (gCrtP[83].x)
+#define BUFFER_WIDTH (gCrtP[84].x)
+#define BUFFER_HEIGHT (gCrtP[84].y)
+#define CRT_OVERLAY_CHECK (gCrtP[84].z > 0.5)
 static const float4x4 kCubicBezier = float4x4(
      1.0f,  0.0f,  0.0f,  0.0f,
     -3.0f,  3.0f,  0.0f,  0.0f,
@@ -875,6 +876,102 @@ float3 CrtPattern(float3 c, float2 fc, float2 texcoord)
 
     return c;
 }
+#if PIPELINE >= 1
+
+// PQ constants for HDR10
+#define PQ_m1 0.1593017578125
+#define PQ_m2 78.84375
+#define PQ_c1 0.8359375
+#define PQ_c2 18.8515625
+#define PQ_c3 18.6875
+
+float3 soop_srgb_to_linear(float3 x)
+{
+    return x < 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4);
+}
+float3 soop_linear_to_srgb(float3 x)
+{
+    return x < 0.0031308 ? 12.92 * x : 1.055 * pow(max(x, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+// scRGB Reinhard forward (Before pass)
+float3 soop_reinhard(float3 x, float peak_nits, float shadow_gamma)
+{
+    float W = peak_nits / 80.0; // scRGB peak
+    x = pow(max(x, 0.0), 1.0 / shadow_gamma);
+    return (x * (1.0 + x / (W * W))) / (1.0 + x);
+}
+
+// scRGB Inverse Reinhard (After pass)
+float3 soop_inv_reinhard(float3 x, float shadow_gamma)
+{
+    x = clamp(x, 0.0, 1.0);
+    float maxCh = max(max(x.r, x.g), x.b);
+    if (maxCh >= 1.0) x *= (0.9999 / maxCh);
+    x = x / (1.0 - x);
+    return pow(max(x, 0.0), shadow_gamma);
+}
+
+#if PIPELINE == 2
+// HDR10 PQ decode to linear
+float3 soop_pq_to_linear(float3 x, float content_peak_nits)
+{
+    float3 xpow = pow(max(x, 0.0), 1.0 / PQ_m2);
+    float3 num  = max(xpow - PQ_c1, 0.0);
+    float3 den  = max(PQ_c2 - PQ_c3 * xpow, 1e-10);
+    float  S    = 20375.99 * pow(content_peak_nits, -0.995);
+    return pow(num / den, 1.0 / PQ_m1) * S;
+}
+
+// Linear to HDR10 PQ encode
+float3 soop_linear_to_pq(float3 x, float content_peak_nits)
+{
+    float  S       = 0.003789 * content_peak_nits;
+    float3 x_sc    = x * S;
+    float3 Y       = clamp(x_sc / 80.0, 0.0, 1.0);
+    float3 Ym1     = pow(Y, PQ_m1);
+    float3 num     = PQ_c1 + PQ_c2 * Ym1;
+    float3 den     = 1.0 + PQ_c3 * Ym1;
+    return pow(num / den, PQ_m2);
+}
+
+// HDR10 simple Reinhard (no white point -- HDR10 path is already in linear after decode)
+float3 soop_reinhard_simple(float3 x)
+{
+    return x / (1.0 + x);
+}
+float3 soop_inv_reinhard_simple(float3 x)
+{
+    x = clamp(x, 0.0, 1.0);
+    return x / (1.0 - x);
+}
+#endif // PIPELINE == 2
+
+#endif // PIPELINE >= 1
+#if PIPELINE >= 1
+// The inverse of crt_soop_after_PS: the frame as ReShade shows it, back into the shader's sandwich
+float3 CrtSoopIn(float3 c)
+{
+#if PIPELINE == 1
+    float3 t = pow(max(c, 0.0), 1.0 / crt_soop_shadow_gamma);
+    return t / (1.0 + t);
+#else
+    return soop_linear_to_srgb(soop_reinhard_simple(soop_pq_to_linear(c, crt_soop_hdr10_peak_nits)));
+#endif
+}
+// crt_soop_after_PS
+float3 CrtSoopOut(float3 c)
+{
+#if PIPELINE == 1
+    return soop_inv_reinhard(c, crt_soop_shadow_gamma);
+#else
+    return soop_linear_to_pq(soop_inv_reinhard_simple(soop_srgb_to_linear(c)), crt_soop_hdr10_peak_nits);
+#endif
+}
+#else
+float3 CrtSoopIn(float3 c) { return c; }
+float3 CrtSoopOut(float3 c) { return c; }
+#endif
 #if CRT_POST
 float grain_poisson_sigma(float luma, float intensity)
 {
@@ -1241,29 +1338,6 @@ float3 crt_gamut_expand(float3 linear_in)
                  crt_gamut_expand_skin);
 
     return crt_apply_chroma_ceiling(linear_in, result, crt_gamut_expand_ceiling);
-}
-#define PQ_m2 78.84375
-#define PQ_c1 0.8359375
-#define PQ_c2 18.8515625
-#define PQ_c3 18.6875
-#define PQ_m1 0.1593017578125
-float3 soop_pq_to_linear(float3 x, float content_peak_nits)
-{
-    float3 xpow = pow(max(x, 0.0), 1.0 / PQ_m2);
-    float3 num  = max(xpow - PQ_c1, 0.0);
-    float3 den  = max(PQ_c2 - PQ_c3 * xpow, 1e-10);
-    float  S    = 20375.99 * pow(content_peak_nits, -0.995);
-    return pow(num / den, 1.0 / PQ_m1) * S;
-}
-float3 soop_linear_to_pq(float3 x, float content_peak_nits)
-{
-    float  S       = 0.003789 * content_peak_nits;
-    float3 x_sc    = x * S;
-    float3 Y       = clamp(x_sc / 80.0, 0.0, 1.0);
-    float3 Ym1     = pow(Y, PQ_m1);
-    float3 num     = PQ_c1 + PQ_c2 * Ym1;
-    float3 den     = 1.0 + PQ_c3 * Ym1;
-    return pow(num / den, PQ_m2);
 }
 float crt_corner_mask(float2 texcoord)
 {

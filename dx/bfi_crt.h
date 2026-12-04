@@ -219,6 +219,16 @@ static bool CopyCur(ID3D12GraphicsCommandList *nl, int k, ID3D12Resource *r, D3D
     return true;
 }
 
+// 1.0.58: the PIPELINE CRT-Standalone draws this game's frames with -- 2 HDR10, 1 scRGB, 0 SDR -- by the colour space the
+// game set (or a float frame: scRGB)
+static std::atomic<int> pipeNow{0};                      // the shader's PIPELINE, as last read
+static int PipeForFrames()
+{
+    const int cs = g_cs12.load();
+    if (cs == (int)DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) return 2;
+    if (cs == (int)DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 || StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT) return 1;
+    return 0;
+}
 // reshade_finish_effects (the game's thread): the shader's state for this frame.
 static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, resource_view)
 {
@@ -231,13 +241,21 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
     for (int i = 0; i < kDefN; i++) vals[i] = DefValue(rt, kDefs[i]);
     static int lastState = -9;
     int st = (!on || vals[0] != 1) ? 1 : 2;
-    if (st == 2 && (vals[1] != 0 || vals[11] != 0)) st = -1;     // PIPELINE 1/2 or ENABLE_SCANLINE_SS: not yet
+    // 1.0.58: PIPELINE 1/2 for HDR games -- the shader's PIPELINE must be the one for this game's frames
+    const int wantPipe = PipeForFrames();
+    if (st == 2 && vals[11] != 0) st = -1;                       // ENABLE_SCANLINE_SS: not yet
+    else if (st == 2 && vals[1] != wantPipe) st = -3;
+    pipeNow = vals[1];
     if (st != lastState)
     {
         lastState = st;
-        if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp");
+        if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp%s",
+                          wantPipe == 2 ? " (HDR10, PIPELINE 2)" : wantPipe == 1 ? " (scRGB, PIPELINE 1)" : "");
         else if (st == 1) LOGI("BFI Presenter: CRT hand-off on, but CRT-Standalone %s", on ? "doesn't hand off (BFI_PRESENTER_HANDOFF=1 in its preprocessor definitions)" : "isn't on");
-        else LOGW("BFI Presenter: CRT hand-off: not with CRT-Standalone's PIPELINE 1/2 or ENABLE_SCANLINE_SS=1 yet -- the shader's own pass is needed");
+        else if (st == -3) LOGW("BFI Presenter: CRT hand-off: CRT-Standalone's PIPELINE is %d, but this game's frames are %s (PIPELINE %d) -- "
+                                "the pattern isn't drawn by the presenter; set PIPELINE to %d", vals[1],
+                                wantPipe == 2 ? "HDR10" : wantPipe == 1 ? "scRGB" : "SDR", wantPipe, wantPipe);
+        else LOGW("BFI Presenter: CRT hand-off: not with CRT-Standalone's ENABLE_SCANLINE_SS=1 yet -- the shader's own pass is needed");
     }
     state = st;
     if (st != 2) { curOk = false; return; }
@@ -440,7 +458,9 @@ static const char kCrtGlue[] =
     "Texture2D<float4> crtGlow : register(t8);\n"
     "Texture2D<float4> crtGlowWide : register(t9);\n"
     "Texture2D<float4> crtBase : register(t10);\n"
-    "float4 CrtBB(float2 uv) { return src.SampleLevel(linClamp, uv, 0); }\n"
+    // PIPELINE 1/2 (1.0.58): the HDR frame (after the shader's SoopAfter) taken back into its sandwich wherever the pattern reads it
+    "float3 CrtSoopIn(float3 c);\n"
+    "float4 CrtBB(float2 uv) { const float4 v = src.SampleLevel(linClamp, uv, 0); return float4(CrtSoopIn(v.rgb), v.a); }\n"
     "float4 CrtHalo(float2 uv) { return crtHalo.SampleLevel(linClamp, uv, 0); }\n"
     "float4 CrtGlow(float2 uv) { return crtGlow.SampleLevel(linClamp, uv, 0); }\n"
     "float4 CrtGlowWide(float2 uv) { return crtGlowWide.SampleLevel(linClamp, uv, 0); }\n"
@@ -462,7 +482,7 @@ static const char kCrtApply[] =
     "    return any(abs(src.Load(int3(q, 0)).rgb - crtBase.Load(int3(q, 0)).rgb) > 0.0005);\n"
     "}\n"
     "// the mask and scanlines at the screen's pixel; the picture, halation and glow from where it came from (moved)\n"
-    "float3 CrtApply(float3 c, float2 cp) { return CrtOverlay(cp) ? c : CrtPattern(c, cp, gSrcPos * CrtPixelSize); }\n"
+    "float3 CrtApply(float3 c, float2 cp) { return CrtOverlay(cp) ? c : CrtPattern(CrtSoopIn(c), cp, gSrcPos * CrtPixelSize); }\n"
     "#if CRT_POST\n"
     "// with passes after the pattern: the pattern drawn first, at the game frame's pixels, then those passes\n"
     "float4 PSCrtPattern(float4 pos : SV_Position) : SV_Target\n"
@@ -485,6 +505,7 @@ static const char kCrtApply[] =
     "#if ENABLE_NOISE_FLOOR\n"
     "    crtFused = o; crt_noise_floor_PS(pos, uv, o);\n"
     "#endif\n"
+    "    o.rgb = CrtSoopOut(o.rgb);\n"   // PIPELINE 1/2 (1.0.58): SoopAfter, where the shader does it (before gamut and the corners)
     "#if ENABLE_GAMUT_EXPAND\n"
     "    crtFused = o; crt_gamut_expand_PS(pos, uv, o);\n"
     "#endif\n"
@@ -746,7 +767,8 @@ static bool PostOn(int k, const float *cp)
     if (!strcmp(e, "PSCrtGamut"))      return ParamOf(cp, "crt_gamut_expand_strength") >= 0.001f;
     if (!strcmp(e, "PSCrtCorner"))     return ParamOf(cp, "crt_corner_size") >= 0.001f || ParamOf(cp, "crt_corner_border") >= 0.001f;
     if (!strcmp(e, "PSCrtTail"))       // the folded passes: drawn when any of them changes the picture
-        return ParamOf(cp, "crt_grain_intensity") > 0.001f || ParamOf(cp, "crt_noise_floor") > 0.001f ||
+        return pipeNow.load() >= 1 ||  // (1.0.58: always for PIPELINE 1/2 -- it turns the picture back into HDR)
+               ParamOf(cp, "crt_grain_intensity") > 0.001f || ParamOf(cp, "crt_noise_floor") > 0.001f ||
                ParamOf(cp, "crt_gamut_expand_strength") >= 0.001f ||
                ParamOf(cp, "crt_corner_size") >= 0.001f || ParamOf(cp, "crt_corner_border") >= 0.001f;
     return true;
