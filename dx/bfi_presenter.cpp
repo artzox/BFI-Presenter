@@ -11269,7 +11269,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
     // buffers are a rendered frame's, and with frame generation the generated frames are shown before it.
     int kind = -1;
-    const bool realHl = hl && !(hudFromOut && !hlLive) && gc.hudMode == 0;
+    const bool realHl = g_shared.hudLayer && hl && !(hudFromOut && !hlLive) && gc.hudMode == 0;
     if (ul && ulType == 23) kind = 1;
     else if (ul && ulType == 69 && realHl) kind = 2;
     else if (realHl && hudState.load() >= 0) kind = 0;
