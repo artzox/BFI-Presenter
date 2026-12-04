@@ -2268,6 +2268,9 @@ bool FetchWarped(float2 pos, out float3 c)
         lThere = hudLayer.SampleLevel(linClamp, p * inv, 0);
         if (lThere.a > kLayerSolid) return false;         // the scene there is hidden under solid HUD: as rendered
         if (lThere.a <= 0.0 && Still(int2(p), size)) return false;
+        // t23: HUD added on with no alpha (glow) counts as HUD there and here as well
+        if (lThere.a <= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
+        if (lHere.a <= 0.0 && any(lHere.rgb > 0.0)) lHere.a = 1e-4;
     }
     else
     {

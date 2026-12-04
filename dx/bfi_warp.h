@@ -403,10 +403,13 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         hPrev.GetDimensions(pw, ph);
         float ua = hFinal.Load(int3(q, 0)).a;
         ua = saturate(max(ua, hPrev.Load(int3(clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1), 0))));
-        if (ua <= 0.004) return float4(0.0, 0.0, 0.0, 0.0);
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
         const float3 h = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
-        return float4(max(shown - (1.0 - ua) * h, 0.0), ua);
+        const float3 hud = max(shown - (1.0 - ua) * h, 0.0);
+        // t23: HUD drawn added on with no alpha of its own (Directive 8020's glowing frame lines around its prompts) -- the
+        // frame brighter than the scene under it: kept as HUD laid over the moved scene (a = 0), not moved with it
+        if (ua <= 0.004 && max(max(hud.r, hud.g), hud.b) < 0.004) return float4(0.0, 0.0, 0.0, 0.0);
+        return float4(hud, ua);
     }
     if (kind == 4 || kind == 5)
     {
