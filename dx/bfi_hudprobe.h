@@ -155,7 +155,7 @@ static void on_execute(command_queue *, command_list *cl)
 static void TgtName(int t, char *b, size_t n)
 {
     if (t >= 100) snprintf(b, n, "BB%d", t - 100);
-    else if (t >= 0 && t < (int)table.size()) snprintf(b, n, "%ux%u/%d", table[t].w, table[t].h, table[t].fmt);
+    else if (t >= 0 && t < (int)table.size()) snprintf(b, n, "#%d:%ux%u/%d", t, table[t].w, table[t].h, table[t].fmt);   // t17: #n the same texture
     else snprintf(b, n, t == -3 ? "?view" : t == -2 ? "buffer" : "none");
 }
 // Is target t the back buffer or the size of it?

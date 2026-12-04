@@ -34,6 +34,8 @@ static std::atomic<uint32_t> secFinals{0};
 static std::atomic<ID3D12Resource *> uiCand{nullptr};
 static std::atomic<bool> uiDrawn{false};
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
+static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
+static std::atomic<int> uiLogLeft{24};                         // t17: the first candidates and copies, logged
 // t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
 // 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
 // first seconds, and the GPU hung in that copy
@@ -80,7 +82,7 @@ static void Draw(command_list *cl, bool fullScreen)
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
         if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
-    if (uiCand.load() == tl.rt) { uiDrawn = true; return; }
+    if (uiCand.load() == tl.rt) { uiDrawn = true; uiDraws++; return; }
     if (uiPattern.load() || drawnFrames.load() < 300) return;
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
     ID3D12Resource *expect = tl.rt;
@@ -108,6 +110,12 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 // t13: cleared and nothing drawn into it -- no HUD on the screen this frame (Oblivion hides it out of combat):
                 // nothing to copy, and no stand-in mask either
+                if (uiLogLeft.load() > 0 && g_running.load())
+                {
+                    uiLogLeft--;
+                    LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %p switched from render target after %u draws -- %s", presents.load(), (void *)u,
+                         uiDraws.load(), uiDrawn.load() ? "copied" : "empty");
+                }
                 if (!uiDrawn.exchange(false)) { gmo::UiEmpty(); secUiEmpty++; break; }
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u)) secUi++;
                 break;
@@ -139,7 +147,16 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
         const DXGI_FORMAT f = r->GetDesc().Format;
         const bool rgba8 = f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                            f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        if (rgba8) { uiCand = r; uiDrawn = false; }
+        if (rgba8)
+        {
+            if (uiLogLeft.load() > 0 && g_running.load())
+            {
+                uiLogLeft--;
+                LOGI("BFI Presenter: HUD capture: frame %u: HUD texture candidate %p cleared (the one before: %p, %u draws into it)", presents.load(),
+                     (void *)r, (void *)uiCand.load(), uiDraws.load());
+            }
+            uiCand = r; uiDrawn = false; uiDraws = 0;
+        }
     }
     return false;
 }
