@@ -1000,6 +1000,12 @@ struct Swapchain
     std::atomic<bool> crtBaseOk[kStage] = {};
     bool           crtBaseMade = false, crtBaseFailed = false;
     std::atomic<uint32_t> crtBaseGen{0};
+    // 1.0.58-t4: freed 5 s after ReShade's window closes (a game near its video memory budget went over it with them):
+    // the presenter switches to sets without them (crtBaseGenAck), and a second later they go
+    std::atomic<uint32_t> crtBaseGenAck{0};
+    bool           crtBaseRetiring = false;
+    uint32_t       crtBaseRetireGen = 0;
+    double         crtBaseClosedT = 0.0, crtBaseRetireT = 0.0;
 
     // presenter
     uint32_t       nReal = 0;
@@ -8373,8 +8379,32 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
         refH = DefAt(vals, "SCANLINE_REFERENCE_HEIGHT");
     }
     if (!sc->crtSlotsMade) for (int k = 0; k < 3; k++) sc->crtCurHas[k] = has[k];
+    // 1.0.58-t4: ReShade's window closed for 5 s -- the copies made for it freed (see Swapchain::crtBaseRetiring)
+    if (!g_rsOverlayOpen.load())
+    {
+        const double tn = Now();
+        if ((sc->crtBaseMade || sc->crtBaseCur) && !sc->crtBaseRetiring)
+        {
+            if (sc->crtBaseClosedT == 0.0) sc->crtBaseClosedT = tn;
+            else if (tn - sc->crtBaseClosedT > 5.0)
+            {
+                sc->crtBaseMade = false;                // the presenter's next sets go without them
+                sc->crtBaseCurOk = false;
+                for (uint32_t s = 0; s < kStage; s++) sc->crtBaseOk[s] = false;
+                sc->crtBaseRetireGen = ++sc->crtBaseGen;
+                sc->crtBaseRetiring = true; sc->crtBaseRetireT = tn;
+            }
+        }
+        else if (sc->crtBaseRetiring && sc->crtBaseGenAck.load() == sc->crtBaseRetireGen && tn - sc->crtBaseRetireT > 1.0)
+        {
+            crtvk::DestroyBase(d, sc);
+            sc->crtBaseRetiring = false; sc->crtBaseClosedT = 0.0;
+            LOGI("BFI Presenter: CRT hand-off: the copies made for ReShade's window freed (closed for 5 s)");
+        }
+    }
+    else sc->crtBaseClosedT = 0.0;
     // h4: ReShade's window open -- the finished frame as it is now (its window is drawn on it after this)
-    if (ok && g_rsOverlayOpen.load() && !sc->crtBaseCurFailed)
+    if (ok && g_rsOverlayOpen.load() && !sc->crtBaseCurFailed && !sc->crtBaseRetiring)
     {
         typedef resource *(*Fn)(effect_runtime *self, resource *ret, uint32_t index);
         resource r = {};

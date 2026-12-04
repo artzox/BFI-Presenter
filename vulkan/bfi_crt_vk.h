@@ -72,6 +72,7 @@ static bool SoftenOn(const float *cp)  { return ParamOf(cp, "crt_soften_strength
 static bool GrainOn(const float *cp)   { return ParamOf(cp, "crt_grain_intensity") > 0.001f; }
 
 // ---- Game's thread, at its present: this frame's halation and glow copies into the staging slot ----
+static void DestroyBase(DeviceData *d, Swapchain *sc);
 static void DestroySlots(DeviceData *d, Swapchain *sc)
 {
     for (int k = 0; k < 3; k++)
@@ -89,6 +90,11 @@ static void DestroySlots(DeviceData *d, Swapchain *sc)
     }
     for (uint32_t s = 0; s < kStage; s++) sc->crtSlotOk[s] = false;
     sc->crtCurOk = false; sc->crtSlotsMade = false;
+    DestroyBase(d, sc);
+}
+// The copies made for ReShade's window (h4): with the slots, or 5 s after the window closes (1.0.58-t4)
+static void DestroyBase(DeviceData *d, Swapchain *sc)
+{
     if (sc->crtBaseCur) d->DestroyImage(d->device, sc->crtBaseCur, nullptr);
     if (sc->crtBaseCurMem) d->FreeMemory(d->device, sc->crtBaseCurMem, nullptr);
     sc->crtBaseCur = VK_NULL_HANDLE; sc->crtBaseCurMem = VK_NULL_HANDLE; sc->crtBaseCurOk = false; sc->crtBaseCurFailed = false;
@@ -107,7 +113,7 @@ static void CopyBaseAtPresent(DeviceData *d, Swapchain *sc, VkCommandBuffer cb, 
 {
     const bool have = sc->crtBaseCurOk.exchange(false);
     sc->crtBaseOk[slot] = false;
-    if (!have || !sc->crtBaseCur || sc->crtBaseFailed) return;
+    if (!have || !sc->crtBaseCur || sc->crtBaseFailed || sc->crtBaseRetiring) return;
     if (!sc->crtBaseMade)
     {
         VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -467,6 +473,7 @@ struct CrtGpu
             baseGenSeen = bg;
             cwBank = 1 - cwBank;
             WriteCW(d, cwBank, sc->crtBaseMade && !sc->crtBaseFailed ? sc->crtBaseView : nullptr);
+            sc->crtBaseGenAck.store(bg);                // 1.0.58-t4: the sets in use from now on are these
         }
         const uint32_t g = sc->crtSlotGen.load();
         if (g == slotGenSeen) return;
