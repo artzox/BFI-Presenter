@@ -9558,11 +9558,50 @@ static void *HookByJumpChain(BYTE *code, size_t at, void *hook, char *why, size_
     return page;
 }
 
+// 1.0.58-t5: a function that starts with someone else's absolute jump -- jmp [rip+d] (FF 25), as another add-on's
+// 14-byte hook puts there (God of War's DLSS 5 DX11 bridge on the driver's D3D11 DLSS calls): the pointer the jump reads
+// is pointed at a relay to hook, and the returned "original" jumps where it pointed before, so that hook runs behind ours.
+static void *HookByAbsJumpChain(BYTE *code, void *hook, char *why, size_t whyLen)
+{
+    int32_t disp;
+    memcpy(&disp, code + 2, 4);
+    BYTE *slot = code + 6 + disp;
+    uint64_t dest;
+    memcpy(&dest, slot, 8);
+    BYTE *page = nullptr;
+    const uintptr_t base = (uintptr_t)code & ~(uintptr_t)0xFFFF;
+    for (uintptr_t d = 0x10000; d < 0x40000000 && !page; d += 0x10000)
+    {
+        page = (BYTE *)VirtualAlloc((void *)(base - d), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (!page) page = (BYTE *)VirtualAlloc((void *)(base + d), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    }
+    if (!page) { snprintf(why, whyLen, "no memory near the function"); return nullptr; }
+    // page+0: the original -- jmp [rip] -> where the jump went; page+64: relay to the hook
+    page[0] = 0xFF; page[1] = 0x25; page[2] = page[3] = page[4] = page[5] = 0;
+    memcpy(page + 6, &dest, 8);
+    BYTE *relay = page + 64;
+    relay[0] = 0xFF; relay[1] = 0x25; relay[2] = relay[3] = relay[4] = relay[5] = 0;
+    const uint64_t h64 = (uint64_t)(uintptr_t)hook;
+    memcpy(relay + 6, &h64, 8);
+    DWORD old;
+    VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), page, 128);
+    if (!VirtualProtect(slot, 8, PAGE_EXECUTE_READWRITE, &old)) { VirtualFree(page, 0, MEM_RELEASE); snprintf(why, whyLen, "can't write the jump's address"); return nullptr; }
+    const uint64_t r64 = (uint64_t)(uintptr_t)relay;
+    if (((uintptr_t)slot & 7) == 0) InterlockedExchange64((volatile LONG64 *)slot, (LONG64)r64);
+    else memcpy(slot, &r64, 8);
+    VirtualProtect(slot, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), code, 16);
+    snprintf(why, whyLen, "chained behind another hook's jump");
+    return page;
+}
+
 // Patches target's first instructions with a jump to hook; returns a callable copy
 // of the original start (nullptr if the start can't be relocated).
 static void *InlineHook64(void *target, void *hook, char *why, size_t whyLen)
 {
     BYTE *code = (BYTE *)target;
+    if (code[0] == 0xFF && code[1] == 0x25) return HookByAbsJumpChain(code, hook, why, whyLen);
     int ins[16], rip[16], n = 0;
     size_t len = 0;
     while (len < 14)
