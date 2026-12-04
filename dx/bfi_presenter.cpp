@@ -11194,7 +11194,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         {
             hudState = 1;
             LOGI("BFI Presenter: frame warp, the game's own motion: the HUD is kept still with %s (%ux%u, format %d, "
-                 "the frame's %d, %s); compared as: %s", gc.hudMode == 3 ? "DLSS's output" : "the game's HUD-less picture",
+                 "the frame's %d, %s); compared as: %s", (hudFromOut && !hlLive) ? "DLSS's output" : "the game's HUD-less picture",
                  (unsigned)hlMap[0], (unsigned)hlMap[1], (int)hlFmt, (int)StageFormat(),
                  hlLive ? "read at the Present" : "copied when tagged", HudModeName(gc.hudMode));
         }
