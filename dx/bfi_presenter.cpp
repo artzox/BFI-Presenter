@@ -74,11 +74,16 @@ static ID3D12Resource *FlowFor(int s, UINT gen);
 static bool PauseNow(UINT64 id, bool letterbox, const char **why);
 static int  CutsTake();
 static UINT FlowGenNow();
+static UINT LayerViewsNow();                          // the HUD layers (1.0.59 test)
+static UINT WriteLayerSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
+static ID3D12Resource *LayerFor(int s, UINT64 id, UINT views, int *r);
 static int  StateNow(char *why, size_t n);
 static int  StateFast();
 static int  ViaNow();
 static int  HudNow();
 static void HudBad(double pct);
+static int  HudModeNow();                        // the HUD mask's way of comparing in use (-1 none; 1.0.59: kept per game)
+static int  LayerNow();                          // the HUD layer drawn lately (its kind, -1 none; 1.0.59)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 }
@@ -95,11 +100,16 @@ static inline ID3D12Resource *FlowFor(int, UINT) { return nullptr; }
 static inline bool PauseNow(UINT64, bool, const char **) { return false; }
 static inline int  CutsTake() { return 0; }
 static inline UINT FlowGenNow() { return 0; }
+static inline UINT LayerViewsNow() { return 0; }
+static inline UINT WriteLayerSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) { return 0; }
+static inline ID3D12Resource *LayerFor(int, UINT64, UINT, int *) { return nullptr; }
 static inline int  StateNow(char *why, size_t n) { if (n) why[0] = 0; return 0; }
 static inline int  StateFast() { return 0; }
 static inline int  ViaNow() { return 0; }
 static inline int  HudNow() { return 0; }
 static inline void HudBad(double) {}
+static inline int HudModeNow() { return -1; }
+static inline int LayerNow() { return -1; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
 }
@@ -171,7 +181,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.58"
+#define BFI_ADDON_VERSION "1.0.59"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -233,6 +243,9 @@ struct Settings
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
+    int   hudLayer = 1;       // FrameWarpHudLayer (1.0.59 test, ini only): where the game hands Streamline its HUD (colour and
+                              // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
+                              // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
     int   warpEase = 1;       // FrameWarpGameMotionEase (test, ini only): with the game's motion and frame generation, the
                               // part of a move past the rendered frame eases off as the game's motion slows (1 = on)
@@ -429,6 +442,7 @@ static void LoadSettings(Settings &s)
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
+    s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
@@ -691,6 +705,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpMinRate", s.warpMinRate);
     IniWriteInt("FrameWarpGameMotion", s.warpGame);
     IniWriteInt("FrameWarpGameHud", s.warpGameHud);
+    IniWriteInt("FrameWarpHudLayer", s.hudLayer);
     IniWriteInt("FrameWarpGameMotionWithFG", s.warpGameFg);
     IniWriteFloat("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
@@ -1960,6 +1975,8 @@ Texture2D<float4> prePrev : register(t6); // and the frame shown before, likewis
 Texture2D<float4> flowTex : register(t3); // frame warp: xy = how far the picture moved since the frame before (uv), z = confidence
 Texture2D<float4> ipFlow  : register(t13); // frame interpolation (flags & 524288, 1.0.54 test): the newer frame's motion at the moment shown
                                            // (kIpShader): z = 1 the newer frame shows it, 0.25 the frame before, 0 not known (searched)
+Texture2D<float4> hudLayer : register(t14); // frame warp's HUD layer (flags & 2097152, 1.0.59 test): the HUD's colour (premultiplied)
+                                            // and transparency over this frame, from the game's HUD buffers (gmo)
 SamplerState linClamp : register(s0);
 
 // Frame warp (dx/bfi_warp.h): how far back along its motion the picture shown at uv is taken from, in uv. The vector
@@ -2199,6 +2216,9 @@ bool InOsd(float2 p) { return osdX1 > osdX0 && p.x >= osdX0 && p.x < osdX1 && p.
 // Where the pixel shown was taken from in the game's frame (moved, with frame warp): the CRT hand-off reads its
 // halation and glow there, so they move with the picture while the mask and scanlines stay on the screen's pixels.
 static float2 gSrcPos = float2(0.0, 0.0);
+// The HUD layer (flags & 2097152, 1.0.59 test): shown = HUD + (1 - a) x scene. A pixel all HUD is shown as rendered; elsewhere
+// the scene is taken from where the motion leads with that place's HUD taken out, and this place's HUD laid back on top.
+static const float kLayerSolid = 0.97;
 bool FetchWarped(float2 pos, out float3 c)
 {
     c = float3(0, 0, 0);
@@ -2207,6 +2227,13 @@ bool FetchWarped(float2 pos, out float3 c)
     float2 size = float2(w, h);
     float2 inv = 1.0 / size;
     float2 cp = pos * srcPerOut;
+    const bool layer = (flags & 2097152) != 0;
+    float4 lHere = float4(0.0, 0.0, 0.0, 0.0);
+    if (layer)
+    {
+        lHere = hudLayer.Load(int3(int2(cp), 0));
+        if (lHere.a > kLayerSolid) return false;          // solid HUD: as rendered
+    }
     float2 d = WarpShift(cp * inv) * size;
     if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
@@ -2218,11 +2245,27 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 4096) != 0) p = EdgeMirror(p, size);
     p = clamp(p, float2(0.5, 0.5), size - 0.5);
     if (InOsd(p)) return false;                           // and nothing moved is taken from it
-    // the game's HUD mask (w = -1): a HUD pixel is never moved, and no moved pixel is taken from the HUD
-    if (warpSrc != 0 && (GameFlow(cp * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
-    if (Still(int2(p), size)) return false;
+    // the game's HUD mask (w = -1): a HUD pixel is never moved, and no moved pixel is taken from the HUD (the HUD layer
+    // instead takes the HUD out of the place the scene comes from and lays this place's back on top)
+    float4 lThere = float4(0.0, 0.0, 0.0, 0.0);
+    if (layer)
+    {
+        lThere = hudLayer.SampleLevel(linClamp, p * inv, 0);
+        if (lThere.a > kLayerSolid) return false;         // the scene there is hidden under solid HUD: as rendered
+        if (lThere.a <= 0.0 && Still(int2(p), size)) return false;
+    }
+    else
+    {
+        if (warpSrc != 0 && (GameFlow(cp * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
+        if (Still(int2(p), size)) return false;
+    }
     gSrcPos = p;
-    if (gFromPrev) { c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb; return true; }   // interpolation: from the frame before
+    if (gFromPrev)                                        // interpolation: from the frame before
+    {
+        if (layer && (lHere.a > 0.0 || lThere.a > 0.0)) return false;   // its HUD layer isn't kept
+        c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
+        return true;
+    }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
     // cyan found uncovered but not filled
     if ((flags & 16384) != 0 && gFillSeen != 0)
@@ -2238,6 +2281,7 @@ bool FetchWarped(float2 pos, out float3 c)
                     src.SampleLevel(linClamp, (p + float2( o.x, -o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2(-o.x,  o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2( o.x,  o.y)) * inv, 0).rgb);
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
         return true;
     }
     float2 tc = floor(p - 0.5) + 0.5;
@@ -2257,6 +2301,7 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
+    if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
     return true;
 }
 
@@ -2994,10 +3039,12 @@ static void Trace(const char *fmt, ...)
 // compile flags: from the second start of a version there is no compile at all.
 static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSAplCells", "PSAplReduce",
                                          "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud",   // six: kWarpShader (dx/bfi_warp.h)
-                                         "CSIpClear", "CSIpLand", "CSIpWrite", "CSIpResolve" };   // frame interpolation (kIpShader, 1.0.54 test)
+                                         "CSIpClear", "CSIpLand", "CSIpWrite", "CSIpResolve",     // frame interpolation (kIpShader, 1.0.54 test)
+                                         "PSWarpHudLayer" };                                      // the HUD layer (kWarpShader, 1.0.59 test)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0" };
-static const int kShN = 15;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0" };
+static const int kShN = 16;
+static const int kShWarpHudLayer = 15;           // the HUD layer from the game's HUD buffers (1.0.59 test)
 static const int kShIp = 11;                     // first of frame interpolation's compute shaders
 static const int kShWarpGame = 9;                // frame warp from the game's own motion vectors and depth
 static const int kShWarpHud = 10;                // and its HUD mask from the game's HUD-less picture
@@ -3470,6 +3517,10 @@ struct LearnRec
     // Frame interpolation, Automatic (1.0.51): it settled on even pacing in an earlier session -- the next one starts on it.
     // Not tied to the refresh rate; written on its own (g_learnIpEven).
     int    ipEven = 0;
+    // The HUD mask (1.0.59): how the game's HUD-less picture is compared with the frame, once a session settled on it (gmo's
+    // hudModes value + 1; 0 = not known) -- the next session starts with it instead of a minute of ways that don't match
+    // (007 First Light: about 70 s with the mask over 99% of the picture before "by structure"). Written on its own.
+    int    hudCompare = 0;
 };
 static SRWLOCK     g_learnLock = SRWLOCK_INIT;
 static std::string g_learnKey;          // section in use ("" = none read yet)
@@ -3481,6 +3532,8 @@ static bool        g_learnDirty = false;
 static std::atomic<bool> g_learnForgetFile{false}, g_learnForgetNow{false};
 static std::atomic<int>  g_learnCrtShort{-1};   // to write: 1 = CrtHandoffMemoryShort, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnIpEven{-1};     // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
+static std::atomic<int>  g_learnHudCompare{-1}; // to write: HudMaskCompare (mode + 1), -1 = nothing
+static std::atomic<int>  g_hudCompareRead{0};   // read for this game (mode + 1, 0 = none): gmo starts with it
 
 static void LearnPost(const LearnRec &r)
 {
@@ -3552,6 +3605,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     const bool forget = g_learnForgetFile.exchange(false);
     const int crtShort = g_learnCrtShort.exchange(-1);
     const int ipEven = g_learnIpEven.exchange(-1);
+    const int hudCmp = g_learnHudCompare.exchange(-1);
     AcquireSRWLockExclusive(&g_learnLock);
     const bool dirty = g_learnDirty && !forget;
     const LearnRec out = g_learnOut;
@@ -3563,6 +3617,11 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
         WritePrivateProfileStringA(cur.c_str(), "CrtHandoffMemoryShort", crtShort ? "1" : nullptr, path);
     if (ipEven >= 0 && !cur.empty() && !forget)
         WritePrivateProfileStringA(cur.c_str(), "InterpolationEvenPacing", ipEven ? "1" : nullptr, path);
+    if (hudCmp >= 0 && !cur.empty() && !forget)
+    {
+        char hb[8]; snprintf(hb, sizeof(hb), "%d", hudCmp);
+        WritePrivateProfileStringA(cur.c_str(), "HudMaskCompare", hudCmp ? hb : nullptr, path);
+    }
     if (dirty && !cur.empty() && out.frames > 0)
     {
         const char *sec = cur.c_str();
@@ -3617,6 +3676,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     }
     r.crtShort = (int)get("CrtHandoffMemoryShort", 0);
     r.ipEven = (int)get("InterpolationEvenPacing", 0);
+    r.hudCompare = (int)get("HudMaskCompare", 0);
     AcquireSRWLockExclusive(&g_learnLock);
     g_learnKey = key;
     g_learnRead = r;
@@ -4194,6 +4254,8 @@ static DWORD WINAPI PresenterThread(void *)
     const UINT kRingSrv = kBakeSrv + 2 * kStage;
     const UINT kIpSrv = kRingSrv + 8;                            // frame interpolation: u0-u2 (landing x, y, resolved), then the resolved as t13
     UINT   ringGenSeen = ~0u, ringRtGen = 0, ringRtSeen = ~0u;
+    const UINT kLayerSrv = kIpSrv + 4;                           // the HUD layers (1.0.59 test, gmo), as t14
+    UINT   layerViewsSeen = ~0u;
     UINT   crtGrainReused = 0, crtGrainMade = 0;                // moved flashes: with their frame's grain, with their own
     double crtGrainLogT = 0.0;
     bool   crtSnapLogged = false;
@@ -4228,7 +4290,7 @@ static DWORD WINAPI PresenterThread(void *)
     hd.NumDescriptors = n;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4;   // + 4: frame interpolation's   // the stage frames, the APL Limiter's cells and its 1x1 average,
+    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 4;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59)   // the stage frames, the APL Limiter's cells and its 1x1 average,
                                                                        // frame warp's textures, the game's own motion per stage slot
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
@@ -4300,7 +4362,9 @@ static DWORD WINAPI PresenterThread(void *)
         rangeCrtPost.BaseShaderRegister = 11; rangeCrtPost.NumDescriptors = 2;   // t11-t12: CRT hand-off's pass before, grain's texture
         D3D12_DESCRIPTOR_RANGE rangeIp = range;
         rangeIp.BaseShaderRegister = 13;                   // t13: frame interpolation's motion at the moment shown (1.0.54 test)
-        D3D12_ROOT_PARAMETER params[12] = {};
+        D3D12_DESCRIPTOR_RANGE rangeLayer = range;
+        rangeLayer.BaseShaderRegister = 14;                // t14: the HUD layer (1.0.59 test)
+        D3D12_ROOT_PARAMETER params[13] = {};
         params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.ShaderRegister = 0;
         params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
@@ -4330,6 +4394,8 @@ static DWORD WINAPI PresenterThread(void *)
         params[10].DescriptorTable.pDescriptorRanges  = &rangeCrtPost;
         params[11] = params[1];
         params[11].DescriptorTable.pDescriptorRanges  = &rangeIp;
+        params[12] = params[1];
+        params[12].DescriptorTable.pDescriptorRanges  = &rangeLayer;
         D3D12_STATIC_SAMPLER_DESC samp = {};
         samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -4337,7 +4403,7 @@ static DWORD WINAPI PresenterThread(void *)
         samp.ShaderRegister = 0;
         samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 12;
+        rsd.NumParameters = 13;
         rsd.pParameters   = params;
         rsd.NumStaticSamplers = 1;
         rsd.pStaticSamplers   = &samp;
@@ -5536,6 +5602,20 @@ static DWORD WINAPI PresenterThread(void *)
             }
         }
         if (cycleStart) secCycles++;
+        // The HUD layer (1.0.59 test): where one was drawn for this frame, the scene under the HUD is moved and the HUD
+        // laid back on top where it was (flags & 2097152, t14).
+        ID3D12Resource *hudLay = nullptr; int hudLayR = 0;
+        if (c.warp != 0.0f && s.hudLayer && s.warpGameHud)
+        {
+            if (gmo::LayerViewsNow() != layerViewsSeen)
+            {
+                D3D12_CPU_DESCRIPTOR_HANDLE lh = srvHeap->GetCPUDescriptorHandleForHeapStart();
+                lh.ptr += (SIZE_T)kLayerSrv * srvStride;
+                layerViewsSeen = gmo::WriteLayerSrvs(lh, srvStride);
+            }
+            hudLay = gmo::LayerFor(pick, pickId, layerViewsSeen, &hudLayR);
+            if (hudLay) c.flags |= 2097152u;
+        }
         if (cycleStart && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame[c.warpSrc <= 2 ? c.warpSrc : 0]++; }
         if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
 
@@ -5679,6 +5759,11 @@ static DWORD WINAPI PresenterThread(void *)
                 D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 list->ResourceBarrier(1, &b4);
             }
+            if (hudLay)
+            {
+                D3D12_RESOURCE_BARRIER b5 = Transition(hudLay, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                list->ResourceBarrier(1, &b5);
+            }
         }
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rtv.ptr += (SIZE_T)bi * rtvStride;
@@ -5689,6 +5774,11 @@ static DWORD WINAPI PresenterThread(void *)
         list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
         list->SetGraphicsRootDescriptorTable(1, srv);
         list->SetGraphicsRootDescriptorTable(11, srv);                     // t13: read only with flags & 524288 (set below)
+        {
+            D3D12_GPU_DESCRIPTOR_HANDLE lt = srv;                          // t14: read only with flags & 2097152
+            if (hudLay) { lt = srvHeap->GetGPUDescriptorHandleForHeapStart(); lt.ptr += (UINT64)(kLayerSrv + (UINT)hudLayR) * srvStride; }
+            list->SetGraphicsRootDescriptorTable(12, lt);
+        }
         D3D12_GPU_DESCRIPTOR_HANDLE aplSrv = srv;                          // unused unless the limiter is on
         if (aplOk)
         {
@@ -5708,7 +5798,7 @@ static DWORD WINAPI PresenterThread(void *)
             int nAll[2] = {}, nOk[2] = {}, nHud = 0; HRESULT mapHr[2] = { E_FAIL, E_FAIL };
             const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
             const double W = (double)fd.Width, H = (double)fd.Height;
-            static int hudBigN = 0;
+            static int hudBigN = 0, hudOkN = 0;
             for (int q = 0; q < 2; q++)
             {
                 void *mp = nullptr;
@@ -5746,7 +5836,17 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.warpGameCheck && hudLogs++ < 30) LOGI("BFI Presenter: frame warp check: the HUD mask covers %.1f%% of the picture", hudPct);
                 // 3 checks in a row over 35% (1.0.48): a single one at a camera cut or a fade switched it off for the session
                 // (Directive 8020: 1-13% for 30 s, then one reading of 70% in a cutscene)
-                if (hudPct > 35.0) { if (++hudBigN >= 3) { gmo::HudBad(hudPct); hudBigN = 0; } } else hudBigN = 0;
+                if (hudPct > 35.0) { if (++hudBigN >= 3) { gmo::HudBad(hudPct); hudBigN = 0; } hudOkN = 0; }
+                else
+                {
+                    hudBigN = 0;
+                    // settled (1.0.59): 10 checks in a row under 35% (about 20 s) -- the way of comparing is kept for the game
+                    if (++hudOkN == 10 && s.learnPerGame)
+                    {
+                        const int m = gmo::HudModeNow();
+                        if (m >= 0 && m + 1 != g_hudCompareRead.load()) { g_learnHudCompare = m + 1; g_hudCompareRead = m + 1; }
+                    }
+                }
             }
             if (!s.warpGameCheck) { }                     // only the HUD mask's coverage was wanted
             else if (!(wsum[0] > 0.0 && wsum[1] > 0.0 && chkFrames > 0))
@@ -6288,6 +6388,11 @@ static DWORD WINAPI PresenterThread(void *)
             {
                 D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
                 list->ResourceBarrier(1, &b4);
+            }
+            if (hudLay)
+            {
+                D3D12_RESOURCE_BARRIER b5 = Transition(hudLay, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                list->ResourceBarrier(1, &b5);
             }
         }
         if (FAILED(list->Close())) LOGE("BFI Presenter: presenter draw list failed to record (Close) -- see BFIPresenter_debug.txt with Diagnostics=2");
@@ -7335,6 +7440,7 @@ static DWORD WINAPI PresenterThread(void *)
                     {
                         // A game (window title) read: start from what it learned once its refresh rate is known.
                         learnGen = g; learnApply = true; learnSavedDown = -1; learnMine = LearnRec();
+                        g_hudCompareRead = (learnRead.hudCompare >= 1 && learnRead.hudCompare <= 4) ? learnRead.hudCompare : 0;
                     }
                     learnWarm = capOn ? learnWarm + 1 : 0;
                     learnHoldAhead = learnApply && capOn && learnRead.down == 1 && learnRead.frames == s.frames && fabs(learnRead.hz - hzA) < 0.05;
@@ -9762,6 +9868,7 @@ static const char *TagName(uint32_t t)
     {
     case 0: return "depth"; case 1: return "motion vectors"; case 2: return "HUD-less colour"; case 3: return "upscaler input colour";
     case 4: return "upscaler output colour"; case 5: return "normals"; case 6: return "roughness"; case 7: return "albedo";
+    case 23: return "HUD colour and transparency"; case 36: return "reactive mask"; case 53: return "back buffer"; case 69: return "HUD transparency";
     default: return nullptr;
     }
 }
@@ -10048,8 +10155,8 @@ struct Entry
     ID3D11Texture2D *mv11 = nullptr, *dp11 = nullptr;
     ID3D11ShaderResourceView *mvSrv11 = nullptr, *dpSrv11 = nullptr;
 };
-struct GConsts { float outTexel[2], mvScale[2], mvMap[4], dMap[4], mvInvalid; uint32_t flags; float pad[2]; float hMap[4]; float hudThr; uint32_t hudMode; float dilAhead, pad2; };
-static_assert(sizeof(GConsts) == 96, "PSWarpGame / PSWarpHud constants");
+struct GConsts { float outTexel[2], mvScale[2], mvMap[4], dMap[4], mvInvalid; uint32_t flags; float pad[2]; float hMap[4]; float hudThr; uint32_t hudMode; float dilAhead, layerKind; float uMap[4]; };
+static_assert(sizeof(GConsts) == 112, "PSWarpGame / PSWarpHud / PSWarpHudLayer constants");
 
 static std::mutex lk;
 static Entry ring[kRing];
@@ -10096,6 +10203,29 @@ static bool hudModesSet = false;
 static bool hudFromOut = false;                          // hudCopy holds DLSS's output, not a HUD-less picture
 static double hudRealT = -10.0;                          // when the game last tagged a real HUD-less picture
 static char hudWhy[160] = "";
+// The HUD layer (1.0.59 test, FrameWarpHudLayer): the game's HUD colour and transparency (Streamline buffer type 23) or its
+// transparency alone (69), copied as the HUD-less picture is; from them (or from the HUD-less picture alone, where it is
+// in the frame's encoding) a layer the frame's size is drawn at the Present: the HUD's colour and transparency. The
+// presenter moves the scene under it and lays the HUD back on top where it was. Kept in a ring of kLayerN, each slot
+// pointing at the one drawn for its frame (one per staging slot would be 7 frame-sized textures).
+static ID3D12Resource *uiCopy = nullptr;
+static DXGI_FORMAT uiFmt = DXGI_FORMAT_UNKNOWN;
+static UINT  uiW = 0, uiH = 0;
+static float uiMap[4] = {};
+static double uiCopyT = -10.0;
+static uint32_t uiType = 0;                              // 23 colour and transparency, 69 transparency only
+static Tag   uiLiveTag; static Res uiLiveRes; static bool uiLive = false; static double uiLiveT = 0.0;
+static const int kLayerN = 3;
+static ID3D12Resource *layerTex[kLayerN] = {};           // COMMON between uses
+static DXGI_FORMAT layerFmt = DXGI_FORMAT_UNKNOWN;
+static UINT  layerW = 0, layerH = 0, layerNext = 0;
+static ID3D12PipelineState *psoLayer = nullptr; static DXGI_FORMAT psoLayerFmt = DXGI_FORMAT_UNKNOWN;
+static int   slotLayer[kStage];                          // the layer drawn for the frame in this slot (-1 none)
+static UINT  slotLayerGen[kStage] = {}, layerGen[kLayerN] = {};
+static std::atomic<UINT> layerViews{0};                  // bumped when the layer textures are made anew (the presenter's views)
+static std::atomic<int> layerKindSeen{-1};               // for the log: the kind last drawn
+static std::atomic<double> layerDrawnT{-10.0};           // when one was last drawn (the settings window's status)
+static bool  layerFailed = false;
 static Consts consts = {}; static bool haveConsts = false;
 static bool depthFailed = false;                         // a copy texture of the game's depth format couldn't be made
 static ID3D12Device *ringDev = nullptr;                  // the device the copies belong to (not owned)
@@ -10215,6 +10345,7 @@ static bool FgUnused() { return (g_status.fgActive && !g_shared.warpGameFg) || (
 // slSetTag: the last depth and motion vectors a game tagged with a resource (games that pass them here rather than to
 // slEvaluateFeature). Only tags that stay valid up to the upscaler call are kept.
 static void CopyHud(const Tag &t, void *cmd);
+static void CopyUi(const Tag &t, void *cmd);
 static void NoteSetTags(const Tag *tags, uint32_t n, void *cmd)
 {
     if (!On() || !tags || n == 0 || n > 64 || !Plaus(tags)) return;
@@ -10223,6 +10354,7 @@ static void NoteSetTags(const Tag *tags, uint32_t n, void *cmd)
     {
         const Tag &t = tags[i];
         if (t.bufType == 2) { if (g_shared.warpGameHud && t.res && Plaus(t.res) && t.res->native) CopyHud(t, cmd); continue; }
+        if (t.bufType == 23 || t.bufType == 69) { if (g_shared.warpGameHud && g_shared.hudLayer && t.res && Plaus(t.res) && t.res->native) CopyUi(t, cmd); continue; }
         if (t.bufType > 1) continue;
         const int k = (int)t.bufType;
         // Any life-cycle: 007 First Light tags its depth here and hands only the vectors to the upscaler call that
@@ -10303,6 +10435,13 @@ static DXGI_FORMAT ColorView(DXGI_FORMAT f)
     case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
     case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT: case DXGI_FORMAT_R32G32B32A32_FLOAT:
         return f;
+    // the game's HUD transparency alone (Streamline buffer type 69, 1.0.59)
+    case DXGI_FORMAT_R8_TYPELESS: return DXGI_FORMAT_R8_UNORM;
+    case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_FLOAT;
+    case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R32_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_UNORM:
+        return f;
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -10346,6 +10485,60 @@ static void CopyHud(const Tag &t, void *cmd)
         hudCopyT = Now();
         hudLive = false;
         hudFromOut = false; hudRealT = hudCopyT;
+    }
+    cl->Release();
+    src->Release();
+}
+
+// The game's HUD colour and transparency (type 23) or its transparency alone (69), for the HUD layer (1.0.59): as the
+// HUD-less picture (lk held). Type 69 is preferred where a game tags both (as DLSS frame generation does).
+static void CopyUi(const Tag &t, void *cmd)
+{
+    if (FgUnused() || !g_device) return;
+    if (uiType == 69 && t.bufType == 23 && Now() - uiCopyT < 1.0) return;
+    static int logged = 0;
+    if (logged < 3)
+    {
+        logged++;
+        LOGI("BFI Presenter: frame warp: the game's HUD buffer (type %u): life-cycle %u (%s), %s command list, state 0x%x", t.bufType, t.lifecycle,
+             t.lifecycle == 0 ? "valid only when tagged" : t.lifecycle == 1 ? "valid until the Present" : "valid until evaluated",
+             cmd ? "with a" : "without a", t.res ? t.res->state : 0u);
+    }
+    // t4: valid until the Present -- read there, when the game has drawn its HUD into it. A copy made when it is tagged (early
+    // in the frame, with the depth and vectors) can hold the frame before's HUD, or none yet.
+    if (!cmd || t.lifecycle == 1)
+    {
+        if (t.lifecycle == 1) { uiLiveTag = t; uiLiveRes = *t.res; uiLiveTag.res = &uiLiveRes; uiLive = true; uiLiveT = Now(); uiType = t.bufType; }
+        return;
+    }
+    D3D12_RESOURCE_DESC ud = {};
+    ID3D12Resource *src = Native(t.res, &ud);
+    if (!src) return;
+    ID3D12GraphicsCommandList *cl = nullptr;
+    const uint32_t st = t.res->state;
+    if (st == UINT_MAX || ColorView(ud.Format) == DXGI_FORMAT_UNKNOWN ||
+        FAILED(((IUnknown *)cmd)->QueryInterface(__uuidof(ID3D12GraphicsCommandList), (void **)&cl)) || !cl)
+    { src->Release(); return; }
+    if (!uiCopy || uiW != (UINT)ud.Width || uiH != ud.Height || uiFmt != ud.Format)
+    {
+        if (uiCopy) retired.push_back({ uiCopy, Now() });
+        uiCopy = MakeCopy(ud, L"BFI frame warp: the game's HUD colour and transparency");
+        uiW = (UINT)ud.Width; uiH = ud.Height; uiFmt = ud.Format;
+    }
+    if (uiCopy)
+    {
+        D3D12_RESOURCE_BARRIER b0, b1;
+        const bool tr = !(st & D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (tr) { b0 = Transition(src, (D3D12_RESOURCE_STATES)st, D3D12_RESOURCE_STATE_COPY_SOURCE); cl->ResourceBarrier(1, &b0); }
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
+        dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = uiCopy; sl.pResource = src;
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
+        if (tr) { b1 = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, (D3D12_RESOURCE_STATES)st); cl->ResourceBarrier(1, &b1); }
+        Map(t, uiW, uiH, uiMap);
+        uiCopyT = Now();
+        uiLive = false;
+        uiType = t.bufType;
     }
     cl->Release();
     src->Release();
@@ -10398,7 +10591,7 @@ static std::atomic<int> via{0};                          // where the game's mot
 static void OnEvaluate(const Base **in, uint32_t n, void *cmd)
 {
     if (!On() || !g_device || !cmd) return;
-    const Tag *tg[2] = {}, *hl = nullptr, *outTag = nullptr;
+    const Tag *tg[2] = {}, *hl = nullptr, *outTag = nullptr, *ui = nullptr;
     if (in && n && n <= 64 && Plaus(in))
         for (uint32_t i = 0; i < n; i++)
             for (const Base *b = in[i]; b && Plaus(b); b = (const Base *)b->next)
@@ -10407,6 +10600,7 @@ static void OnEvaluate(const Base **in, uint32_t n, void *cmd)
                     const Tag *t = (const Tag *)b;
                     if (t->bufType <= 2 && t->res) { if (t->bufType == 2) hl = t; else tg[t->bufType] = t; }
                     else if (t->bufType == 4 && t->res) outTag = t;
+                    else if ((t->bufType == 23 || t->bufType == 69) && t->res && (!ui || t->bufType == 69)) ui = t;
                 }
     // The upscaler's output used only in part, wider than tall against the texture: a letterboxed cutscene.
     if (outTag && Plaus(outTag->res) && outTag->ext.width && outTag->ext.height && outTag->res->width && outTag->res->height)
@@ -10417,6 +10611,7 @@ static void OnEvaluate(const Base **in, uint32_t n, void *cmd)
     }
     std::lock_guard<std::mutex> l(lk);
     if (hl && g_shared.warpGameHud && Plaus(hl->res) && hl->res->native) CopyHud(*hl, cmd);
+    if (ui && g_shared.warpGameHud && g_shared.hudLayer && Plaus(ui->res) && ui->res->native) CopyUi(*ui, cmd);
     for (int k = 0; k < 2; k++) if (!tg[k] && haveSet[k]) tg[k] = &setTag[k];
     // slSetTag's tags valid only when tagged (life-cycle 0): for this upscaler call only
     struct Forget { ~Forget() { for (int k = 0; k < 2; k++) if (haveSet[k] && setTag[k].lifecycle == 0) haveSet[k] = false; } } forget;
@@ -10471,6 +10666,7 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
         // recorded on a list it hasn't submitted yet must still exist when that list runs).
         for (int i = 0; i < kRing; i++) { SafeRelease(ring[i].mv); SafeRelease(ring[i].depth); ring[i] = Entry(); }
         SafeRelease(hudCopy); hudW = hudH = 0; hudFmt = DXGI_FORMAT_UNKNOWN; hudLive = false; hudModesSet = false;
+        SafeRelease(uiCopy); uiW = uiH = 0; uiFmt = DXGI_FORMAT_UNKNOWN; uiLive = false;
         for (auto &r : retired) r.first->Release();
         retired.clear();
         pendN = 0; latest = -1; depthFailed = false;
@@ -10562,9 +10758,9 @@ static bool EnsureGpu()
     if (failed) return false;
     D3D12_DESCRIPTOR_RANGE range = {};
     range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    range.NumDescriptors = 7;
+    range.NumDescriptors = 8;
     range.BaseShaderRegister = 5;                          // t5 the vectors, t6 the depth, t7 the HUD mask, t8-t10 its pass's inputs,
-                                                           // t11 the vectors of the rendered frame before
+                                                           // t11 the vectors of the rendered frame before, t12 the game's HUD buffer (1.0.59)
     D3D12_ROOT_PARAMETER p[2] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     p[0].Constants.ShaderRegister = 1;                     // b1
@@ -10610,9 +10806,9 @@ static bool EnsureGpu()
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         // one block of 6 views per staging slot, written at that slot's Present (its previous use is finished then:
         // the game's side waits for the slot's last copy list before reusing it)
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 7 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 8 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         ok = SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the HUD layers (1.0.59)
         ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
         srvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         rtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -10624,6 +10820,78 @@ static bool EnsureGpu()
         LOGW("BFI Presenter: frame warp, the game's own motion: its pass could not be created -- the picture's own motion is used");
     }
     return ok;
+}
+
+// The HUD layers (1.0.59): kLayerN textures the staging frames' size, 8-bit (16-bit float for a linear frame), and the
+// pass that draws them (its pipeline made for that format).
+static bool EnsureLayer()
+{
+    if (layerFailed || !rtvHeap || !rs || !g_stage[0] || !g_shBlob[kShWarpHudLayer]) return false;
+    const D3D12_RESOURCE_DESC sd = g_stage[0]->GetDesc();
+    const DXGI_FORMAT fmt = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (layerTex[0] && layerW == (UINT)sd.Width && layerH == sd.Height && layerFmt == fmt && psoLayer && psoLayerFmt == fmt) return true;
+    {
+        std::lock_guard<std::mutex> l(flowLk);
+        const double tn = Now();
+        for (int i = 0; i < kLayerN; i++) { if (layerTex[i]) flowRetired.push_back({ layerTex[i], tn }); layerTex[i] = nullptr; layerGen[i]++; }
+        for (UINT i = 0; i < kStage; i++) slotLayerGen[i] = 0;
+        layerViews++;
+    }
+    if (psoLayerFmt != fmt) SafeRelease(psoLayer);
+    if (!psoLayer)
+    {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rs;
+        pd.VS = { g_shBlob[0]->GetBufferPointer(), g_shBlob[0]->GetBufferSize() };
+        pd.PS = { g_shBlob[kShWarpHudLayer]->GetBufferPointer(), g_shBlob[kShWarpHudLayer]->GetBufferSize() };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.RTVFormats[0] = fmt;
+        pd.SampleDesc.Count = 1;
+        if (FAILED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoLayer))))
+        {
+            psoLayer = nullptr; layerFailed = true;
+            LOGW("BFI Presenter: frame warp: the HUD layer's pass could not be created -- the HUD mask is used");
+            return false;
+        }
+        psoLayerFmt = fmt;
+    }
+    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = sd.Width; rd.Height = sd.Height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Format = fmt; rd.SampleDesc.Count = 1;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ID3D12Resource *nt[kLayerN] = {};
+    for (int i = 0; i < kLayerN; i++)
+        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nt[i]))))
+        {
+            for (int j = 0; j < kLayerN; j++) SafeRelease(nt[j]);
+            layerFailed = true;
+            LOGW("BFI Presenter: frame warp: the HUD layer's textures could not be made -- the HUD mask is used");
+            return false;
+        }
+    for (int i = 0; i < kLayerN; i++)
+    {
+        nt[i]->SetName(L"BFI frame warp: the HUD layer");
+        D3D12_CPU_DESCRIPTOR_HANDLE rh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rh.ptr += (SIZE_T)(kStage + 3 + i) * rtvStride;
+        g_device->CreateRenderTargetView(nt[i], nullptr, rh);
+    }
+    {
+        std::lock_guard<std::mutex> l(flowLk);
+        for (int i = 0; i < kLayerN; i++) layerTex[i] = nt[i];
+        layerW = (UINT)sd.Width; layerH = sd.Height; layerFmt = fmt;
+        layerViews++;
+    }
+    LOGI("BFI Presenter: frame warp: the HUD layer's textures made (%ux%u, %s, %u MB)", layerW, layerH,
+         fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? "8-bit" : "16-bit float", (unsigned)((UINT64)layerW * layerH * (fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? 4 : 8) * kLayerN >> 20));
+    return true;
 }
 
 // The motion textures: one vector per pixel of the game's own vectors, at most half the game frame's size (gm1-gm4
@@ -10774,6 +11042,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
+    slotLayerGen[s] = 0;
     if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
     float scale = 1.0f, lag = 0.0f;
@@ -10801,13 +11070,33 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             }
         }
     }
+    const bool hlForMask = hl != nullptr;
+    // The game's HUD colour and transparency, or its transparency alone (the HUD layer, 1.0.59), likewise; and for the
+    // layer the HUD-less picture even where the mask's pass doesn't run.
+    ID3D12Resource *ul = nullptr; uint32_t ulState = 0, ulType = 0; DXGI_FORMAT ulFmt = DXGI_FORMAT_UNKNOWN; float ulMap[4] = {};
+    if (g_shared.warpGameHud && g_shared.hudLayer && !layerFailed)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        if (uiCopy && Now() - uiCopyT < 0.25) { ul = uiCopy; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COPY_DEST; ulFmt = uiFmt; ulType = uiType; memcpy(ulMap, uiMap, sizeof(ulMap)); }
+        else if (uiLive && Now() - uiLiveT < 0.25)
+        {
+            D3D12_RESOURCE_DESC d = {};
+            if ((ul = Native(uiLiveTag.res, &d)) != nullptr)
+            {
+                ulState = uiLiveRes.state; ulFmt = d.Format; ulType = uiType; Map(uiLiveTag, (UINT)d.Width, d.Height, ulMap);
+                if (ulState == UINT_MAX || ColorView(ulFmt) == DXGI_FORMAT_UNKNOWN) { ul->Release(); ul = nullptr; }
+            }
+        }
+        if (!hl && hudCopy && !hudFromOut && Now() - hudCopyT < 0.25)
+        { hl = hudCopy; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
+    }
     // The frame the HUD-less picture is compared with: from before ReShade's effects where it is kept (FrameWarpStillBeforeEffects,
     // 1.0.48) -- a CRT shader's mask, grain and glow differ from the HUD-less picture everywhere -- else the finished frame.
     ID3D12Resource *hFrame = pfx::Peek12();
     if (!hFrame) hFrame = g_stage[s];
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
     D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
-    sh.ptr += (SIZE_T)(7 * s) * srvStride;
+    sh.ptr += (SIZE_T)(8 * s) * srvStride;
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -10827,9 +11116,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         g_device->CreateShaderResourceView(hl, &sv, at(4));
         sv.Format = DXGI_FORMAT_R8_UNORM;
         g_device->CreateShaderResourceView(hudRaw[1 - hudCur], &sv, at(5));
+        sv.Format = ul ? ColorView(ulFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
+        g_device->CreateShaderResourceView(ul, &sv, at(7));
     }
     D3D12_GPU_DESCRIPTOR_HANDLE gh = srvHeap->GetGPUDescriptorHandleForHeapStart();
-    gh.ptr += (UINT64)(7 * s) * srvStride;
+    gh.ptr += (UINT64)(8 * s) * srvStride;
     list->SetDescriptorHeaps(1, &srvHeap);
     list->SetGraphicsRootSignature(rs);
     list->SetGraphicsRootDescriptorTable(1, gh);
@@ -10859,6 +11150,15 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (hlFloat && !fFloat) { hudModes[0] = f == DXGI_FORMAT_R10G10B10A2_UNORM ? 1 : 2; hudModes[1] = hudModes[0] == 1 ? 2 : 1; hudModes[2] = 0; }
         else { hudModes[0] = 0; hudModes[1] = 1; hudModes[2] = 2; }
         hudModes[3] = 3;
+        // kept for this game (1.0.59, LearnPerGame): that way first, the others after it in their order
+        const int lm = g_hudCompareRead.load() - 1;
+        if (lm >= 0 && lm <= 3 && hudModes[0] != lm)
+        {
+            int o[4] = { lm, 0, 0, 0 }, k = 1;
+            for (int j = 0; j < 4; j++) if (hudModes[j] != lm) o[k++] = hudModes[j];
+            for (int j = 0; j < 4; j++) hudModes[j] = o[j];
+            LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask starts compared as %s (kept for this game)", HudModeName((uint32_t)lm));
+        }
         hudModeI = 0; hudModesSet = true;
     }
     gc.hudMode = (uint32_t)hudModes[std::min(hudModeI.load(), hudModeN - 1)];
@@ -10866,7 +11166,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.hudThr = (linear || gc.hudMode != 0) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
-    if (hl)
+    if (hl && hlForMask)
     {
         D3D12_RESOURCE_BARRIER hb[4]; UINT nh = 0;
         hb[nh++] = Transition(hFrame, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -10894,11 +11194,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         {
             hudState = 1;
             LOGI("BFI Presenter: frame warp, the game's own motion: the HUD is kept still with %s (%ux%u, format %d, "
-                 "the frame's %d, %s); compared as: %s", gc.hudMode == 3 ? "DLSS's output" : "the game's HUD-less picture",
+                 "the frame's %d, %s); compared as: %s", (hudFromOut && !hlLive) ? "DLSS's output" : "the game's HUD-less picture",
                  (unsigned)hlMap[0], (unsigned)hlMap[1], (int)hlFmt, (int)StageFormat(),
                  hlLive ? "read at the Present" : "copied when tagged", HudModeName(gc.hudMode));
         }
-        hl->Release();
     }
     else hudMaskOk = false;
     if (hudMaskOk) gc.flags |= 4u;
@@ -10924,6 +11223,64 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     if (prevOk) b[nb++] = Transition(ep.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(nb, b);
     slotPend[s] = true; slotOk[s] = !e.reset; slotDepth[s] = e.hasDepth; slotCut[s] = e.reset; slotLag[s] = lag;
+
+    // 3. The HUD layer (1.0.59 test): from the game's HUD colour and transparency (1); its transparency with the HUD-less
+    // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
+    // buffers are a rendered frame's, and with frame generation the generated frames are shown before it.
+    int kind = -1;
+    // the HUD-less picture only where it is really in the frame's encoding: the same format (t6 -- 007 First Light's linear
+    // 16-bit float picture against its HDR10 frame fell through the mask's modes to "the same encoding", and the layer made
+    // from it was wrong everywhere)
+    const bool realHl = g_shared.hudLayer && hl && !(hudFromOut && !hlLive) && gc.hudMode == 0 && ColorView(hlFmt) == ColorView(StageFormat());
+    if (ul && ulType == 23) kind = 1;
+    else if (ul && ulType == 69 && realHl) kind = 2;
+    else if (realHl && hudState.load() >= 0) kind = 0;
+    if (kind >= 0 && g_status.fgActive && fgIdx < fgK - 1) kind = -1;
+    if (kind >= 0 && EnsureLayer())
+    {
+        const int r = (int)(layerNext++ % (UINT)kLayerN);
+        GConsts lc = gc;
+        lc.layerKind = (float)kind;
+        memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
+        D3D12_RESOURCE_BARRIER lb[4]; UINT nl = 0;
+        lb[nl++] = Transition(hFrame, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const bool hlTr = kind != 1 && !(hlState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const bool ulTr = kind != 0 && !(ulState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (hlTr) lb[nl++] = Transition(hl, (D3D12_RESOURCE_STATES)hlState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (ulTr) lb[nl++] = Transition(ul, (D3D12_RESOURCE_STATES)ulState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(nl, lb);
+        list->SetPipelineState(psoLayer);
+        list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &lc, 0);
+        D3D12_CPU_DESCRIPTOR_HANDLE lh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        lh.ptr += (SIZE_T)(kStage + 3 + r) * rtvStride;
+        list->OMSetRenderTargets(1, &lh, FALSE, nullptr);
+        D3D12_VIEWPORT lv = { 0.0f, 0.0f, (float)layerW, (float)layerH, 0.0f, 1.0f };
+        D3D12_RECT ls = { 0, 0, (LONG)layerW, (LONG)layerH };
+        list->RSSetViewports(1, &lv);
+        list->RSSetScissorRects(1, &ls);
+        list->DrawInstanced(3, 1, 0, 0);
+        nl = 0;
+        lb[nl++] = Transition(hFrame, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+        if (hlTr) lb[nl++] = Transition(hl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)hlState);
+        if (ulTr) lb[nl++] = Transition(ul, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)ulState);
+        list->ResourceBarrier(nl, lb);
+        {
+            std::lock_guard<std::mutex> l(flowLk);
+            layerGen[r]++;
+            slotLayer[s] = r; slotLayerGen[s] = layerGen[r];
+        }
+        layerDrawnT = Now();
+        if (layerKindSeen.exchange(kind) != kind)
+            LOGI("BFI Presenter: frame warp: the HUD is laid back on top of the moved scene (HUD layer, test) -- from %s (%ux%u, format %d; the frame's %d)",
+                 kind == 1 ? "the game's HUD colour and transparency" : kind == 2 ? "the game's HUD transparency and HUD-less picture"
+                           : "the game's HUD-less picture (transparency estimated)",
+                 kind == 0 ? (unsigned)hlMap[0] : (unsigned)ulMap[0], kind == 0 ? (unsigned)hlMap[1] : (unsigned)ulMap[1],
+                 kind == 0 ? (int)hlFmt : (int)ulFmt, (int)StageFormat());
+    }
+    if (hl) hl->Release();
+    if (ul) ul->Release();
 }
 
 // After the frame in slot s is published as game frame id.
@@ -10985,6 +11342,33 @@ static ID3D12Resource *FlowFor(int s, UINT gen)
     return s >= 0 && s < (int)kStage && flowGen.load() == gen ? flow[s] : nullptr;
 }
 static UINT FlowGenNow() { return flowGen.load(); }
+// The HUD layers (1.0.59): the presenter's views of them (written again when they are made anew), and the one drawn for
+// the frame in slot s, if it is still that frame's.
+static UINT LayerViewsNow() { return layerViews.load(); }
+static UINT WriteLayerSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride)
+{
+    std::lock_guard<std::mutex> l(flowLk);
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = layerFmt != DXGI_FORMAT_UNKNOWN ? layerFmt : DXGI_FORMAT_R8G8B8A8_UNORM;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    for (int i = 0; i < kLayerN; i++)
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = base; h.ptr += (SIZE_T)i * stride;
+        g_device->CreateShaderResourceView(layerTex[i], &sv, h);
+    }
+    return layerViews.load();
+}
+static ID3D12Resource *LayerFor(int s, UINT64 id, UINT views, int *r)
+{
+    std::lock_guard<std::mutex> l(flowLk);
+    if (s < 0 || s >= (int)kStage || !id || slotId[s].load() != id || !slotLayerGen[s] || layerViews.load() != views) return nullptr;
+    const int k = slotLayer[s];
+    if (k < 0 || k >= kLayerN || slotLayerGen[s] != layerGen[k] || !layerTex[k]) return nullptr;
+    *r = k;
+    return layerTex[k];
+}
 static ID3D12Resource *FlowRes(int s) { return s >= 0 && s < (int)kStage ? flow[s] : nullptr; }
 static int StateNow(char *w, size_t n) { std::lock_guard<std::mutex> l(lk); snprintf(w, n, "%s", why); return state.load(); }
 static int HudNow() { return hudState.load(); }
@@ -10993,6 +11377,15 @@ static int StateFast() { return state.load(); }
 // The check found the mask covering much of the picture: the HUD-less picture doesn't match the frame shown as it is
 // compared now. The next way of comparing is tried; after the last, the mask is switched off for the session (effects
 // drawn after the HUD-less picture -- ReShade's included -- or an encoding none of the modes undo).
+// The settings window: the HUD layer drawn in the last second (its kind: 0 HUD-less picture, 1 HUD colour and transparency,
+// 2 transparency and HUD-less picture), else -1.
+static int LayerNow() { return Now() - layerDrawnT.load() < 1.0 ? layerKindSeen.load() : -1; }
+static int HudModeNow()
+{
+    if (hudState.load() <= 0 || !hudModesSet) return -1;
+    if (hudFromOut) return -1;                           // DLSS's output: always by structure, nothing to keep
+    return hudModes[std::min(hudModeI.load(), hudModeN - 1)];
+}
 static void HudBad(double pct)
 {
     if (hudState.load() < 0) return;
@@ -11254,7 +11647,14 @@ static void Release()
     flowW = flowH = 0;
     flowGen++;
     SafeRelease(hudRaw[0]); SafeRelease(hudRaw[1]); SafeRelease(hudMask); hudMaskOk = false;
-    pendN = 0; latest = -1; haveSet[0] = haveSet[1] = false; hudLive = false;
+    pendN = 0; latest = -1; haveSet[0] = haveSet[1] = false; hudLive = false; uiLive = false;
+    {
+        std::lock_guard<std::mutex> l2(flowLk);
+        for (int i = 0; i < kLayerN; i++) { SafeRelease(layerTex[i]); layerGen[i]++; }
+        for (UINT i = 0; i < kStage; i++) slotLayerGen[i] = 0;
+        layerW = layerH = 0; layerFmt = DXGI_FORMAT_UNKNOWN; layerViews++;
+    }
+    SafeRelease(psoLayer); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
     for (UINT i = 0; i < kStage; i++) { SafeRelease(flowRtv11[i]); SafeRelease(flow11[i]); }
     Release11Gpu();
@@ -16413,6 +16813,26 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (s.warpGameHud)
                     ImGui::TextDisabled(st.warpHud > 0 ? "HUD mask: in use" : st.warpHud < 0 ? "HUD mask: off (the HUD-less picture doesn't match the frame)"
                                                        : "HUD mask: the game gives no HUD-less picture");
+                if (s.warpGameHud)
+                {
+                    bool lay = s.hudLayer != 0;
+                    if (ImGui::Checkbox("Lay the HUD back on top (the game's HUD buffers)", &lay)) s.hudLayer = lay ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the game hands Streamline its HUD -- its colour and transparency, or a HUD-less picture\n"
+                                                                  "in the frame's own format -- the scene under the HUD is moved and the HUD laid back on top where\n"
+                                                                  "it was, see-through parts included, instead of the HUD mask's pixels shown as rendered. Most games\n"
+                                                                  "hand these over only with DLSS frame generation on (God of War Ragnarok): then turn on Also with\n"
+                                                                  "frame generation too. Rendered frames only.\n"
+                                                                  "DirectX 12.");
+                    if (s.hudLayer)
+                    {
+                        const int lk = gmo::LayerNow();
+                        ImGui::TextDisabled(lk == 1 ? "HUD layer: in use (the game's HUD colour and transparency)" :
+                                            lk == 2 ? "HUD layer: in use (the game's HUD transparency and HUD-less picture)" :
+                                            lk == 0 ? "HUD layer: in use (the game's HUD-less picture, transparency estimated)" :
+                                            (g_status.fgActive && !s.warpGameFg) ? "HUD layer: not in use (frame generation is on: turn on Also with frame generation)" :
+                                                      "HUD layer: not in use (the game hands over no HUD buffer it can use)");
+                    }
+                }
             }
             {
                 bool sp = s.warpStillPre != 0;
