@@ -11068,12 +11068,27 @@ static void Feed11(ID3D11DeviceContext *ctx, ID3D11Texture2D *mv, ID3D11Texture2
     // textures aren't wrapped, so theirs is the device itself, as g_dev11). The copies are made on the immediate context
     // itself (g_ctx11: the same one, unwrapped); a deferred context is left alone.
     {
+        // t7: compared by a tag set on the presenter's device -- ReShade's wrapper of a device passes its private data
+        // through to the device itself, so the tag is found on any wrapper of the same device (t6's object comparison saw
+        // two different wrappers)
+        static const GUID kTag = { 0x6b1f0a52, 0x58e3, 0x4c1d, { 0x9a, 0x41, 0x3e, 0x0b, 0xf1, 0x5a, 0x77, 0x21 } };
+        static ID3D11Device *tagged = nullptr;
+        if (tagged != (ID3D11Device *)g_dev11)
+        {
+            const uint64_t v = (uint64_t)(uintptr_t)g_dev11;
+            g_dev11->SetPrivateData(kTag, sizeof(v), &v);
+            tagged = g_dev11;
+        }
         ID3D11Device *md11 = nullptr; mv->GetDevice(&md11);
-        IUnknown *a = nullptr, *b = nullptr;
-        if (md11) md11->QueryInterface(IID_PPV_ARGS(&a));
-        g_dev11->QueryInterface(IID_PPV_ARGS(&b));
-        const bool same = a && a == b;
-        SafeRelease(a); SafeRelease(b); SafeRelease(md11);
+        uint64_t got = 0; UINT sz = sizeof(got);
+        const bool same = md11 && SUCCEEDED(md11->GetPrivateData(kTag, &sz, &got)) && sz == sizeof(got) && got == (uint64_t)(uintptr_t)g_dev11;
+        if (!same)
+        {
+            static bool logged = false;
+            if (!logged) { logged = true; LOGI("BFI Presenter: frame warp, the game's own motion (DX11): buffers' device %p, the presenter's %p, tag %s",
+                                                (void *)md11, (void *)g_dev11, sz == sizeof(got) ? "of another device" : "not found"); }
+        }
+        SafeRelease(md11);
         if (!same) { SetState(-1, "the game's DLSS buffers (DX11) are on another device than its frames -- the picture's own motion is used"); return; }
         if (ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
         { SetState(-1, "the game calls DLSS (DX11) on a deferred context -- the picture's own motion is used"); return; }
