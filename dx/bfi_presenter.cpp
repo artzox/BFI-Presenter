@@ -3364,7 +3364,19 @@ static void LogThreadStack(DWORD tid, const char *who)
 static char g_crashPath[MAX_PATH] = {};
 static PVOID g_crashHandler = nullptr;
 static bool  g_crashLogOn = true;          // CrashLog in the ini
+static __attribute__((noinline)) LONG CrashLog(EXCEPTION_POINTERS *ep);
+// 1.0.58: only with room left on the thread's stack -- the record takes about 4 KB, and where another module's crash
+// had already nested exception upon exception (Oblivion Remastered: Streamline's handler faulting inside the dispatch of
+// a driver fault), taking that ran the thread out of stack and the last record was a stack overflow in the add-on
 static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS *ep)
+{
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    volatile char here = 0;
+    if (lo && (ULONG_PTR)&here - lo < 64 * 1024) return EXCEPTION_CONTINUE_SEARCH;
+    return CrashLog(ep);
+}
+static __attribute__((noinline)) LONG CrashLog(EXCEPTION_POINTERS *ep)
 {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
