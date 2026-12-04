@@ -80,6 +80,7 @@ static int  ViaNow();
 static int  HudNow();
 static void HudBad(double pct);
 static void Release();
+static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 }
 #else
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
@@ -100,6 +101,7 @@ static inline int  ViaNow() { return 0; }
 static inline int  HudNow() { return 0; }
 static inline void HudBad(double) {}
 static inline void Release() {}
+static inline void AtPresent11(UINT) {}
 }
 #endif
 #include "bfi_crt_gen.h"    // CRT-Standalone's pattern stage, copied from the shader (tools/crt-handoff)
@@ -169,7 +171,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.57"
+#define BFI_ADDON_VERSION "1.0.58"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -228,6 +230,7 @@ struct Settings
                               // before ReShade's effects, while an effect is on (dx/bfi_prefx.h)
     float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
                               // nearest point's vector within this many depth texels (0 off; half steps up to 5 since 1.0.56)
+    int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
@@ -333,6 +336,9 @@ static char     g_logPath[MAX_PATH] = {};
 static char     g_dredPath[MAX_PATH] = {};
 static CRITICAL_SECTION g_cfgLock;             // guards g_shared and g_status
 static Settings g_shared;                      // edited by overlay / hotkeys, read per refresh
+// 1.0.58 automatic edge dilation: the most a frame was moved by the game's motion in the last second (|warp|, in a
+// rendered frame's motion; frame warp's ahead, or interpolation's step back), for the game-motion pass at the game's present
+static std::atomic<float> g_dilAhead{0.0f};
 // LCD saver in Gradual mode: even cycles only (odd ones alternate by themselves), plain strobe only
 // (sine, inverted and rolling-scan cycles keep the Immediate swap).
 static bool GradualSaverOn(const Settings &s)
@@ -424,6 +430,7 @@ static void LoadSettings(Settings &s)
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
+    s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.crtHandoff = IniInt("CrtStandaloneHandoff", 0) ? 1 : 0;
     s.crtTexState = IniInt("CrtTextureState", 0xC0);
@@ -690,6 +697,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
     IniWriteFloat("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
     IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
+    IniWriteInt("FrameWarpGameDilateAuto", s.warpDilAuto);
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
@@ -1183,11 +1191,17 @@ static std::atomic<HRESULT>   g_lastPresentHr{S_OK};
 // presenter shows it through a swap chain of its own on a child window that
 // covers the game's window.
 static std::atomic<bool> g_dx11{false};
+static ID3D11Device5        *g_dev11 = nullptr;
+static ID3D11DeviceContext4 *g_ctx11 = nullptr;
 // DX11GamePresent=1: the game's own swap chain still presents each frame
 // (sync interval 0, under the presenter's window), so the game's driver sees
 // its frame boundaries. Off by default: the game's swap chain normally never
 // presents. For games that slow down more and more without it (Wreckfest).
 static std::atomic<int> g_gamePresent11{0};
+// 1.0.58: 2 = automatic (the default) -- on once the game uses Reflex: NVIDIA's driver keeps a DX11 game's low latency
+// mode off while its swap chain never presents (God of War: Reflex on in the game, the driver answering "off" to each
+// frame's status question, so the game never slept in Reflex and the presenter had none of its reports)
+static std::atomic<int> g_gamePresent11Mode{2};
 static IDXGISwapChain3 *g_sc11 = nullptr;          // the game's DX11 swap chain (not AddRef'd)
 static bool IsGame11(void *sc) { return g_dx11.load() && g_active.load() && sc == (void *)g_sc11; }
 static HRESULT SubmitGameFrame11(IDXGISwapChain *sc, UINT sync, UINT flags);
@@ -3350,7 +3364,19 @@ static void LogThreadStack(DWORD tid, const char *who)
 static char g_crashPath[MAX_PATH] = {};
 static PVOID g_crashHandler = nullptr;
 static bool  g_crashLogOn = true;          // CrashLog in the ini
+static __attribute__((noinline)) LONG CrashLog(EXCEPTION_POINTERS *ep);
+// 1.0.58: only with room left on the thread's stack -- the record takes about 4 KB, and where another module's crash
+// had already nested exception upon exception (Oblivion Remastered: Streamline's handler faulting inside the dispatch of
+// a driver fault), taking that ran the thread out of stack and the last record was a stack overflow in the add-on
 static LONG CALLBACK CrashLogger(EXCEPTION_POINTERS *ep)
+{
+    ULONG_PTR lo = 0, hi = 0;
+    GetCurrentThreadStackLimits(&lo, &hi);
+    volatile char here = 0;
+    if (lo && (ULONG_PTR)&here - lo < 64 * 1024) return EXCEPTION_CONTINUE_SEARCH;
+    return CrashLog(ep);
+}
+static __attribute__((noinline)) LONG CrashLog(EXCEPTION_POINTERS *ep)
 {
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
@@ -4118,6 +4144,7 @@ static DWORD WINAPI PresenterThread(void *)
     int    ipLagN = 0, ipLagAt = 0, ipDN = 0, ipGapN = 0, ipStalls = 0, ipResyncs = 0;
     int    warpPrev = -1;                    // the staging slot of the frame shown before the current one
     UINT64 warpPrevId = 0;
+    float  secDilAhead = 0.0f;                  // 1.0.58: the most a frame was moved by the game's motion this second
     int    secWarpCycles = 0;
     int    secCycles = 0;                 // strobe cycles started this second (the CRT hand-off: share of them moved)
     int    secWarpPaused = 0;   // cycles not filled: a camera cut or a letterboxed cutscene
@@ -5510,6 +5537,7 @@ static DWORD WINAPI PresenterThread(void *)
         }
         if (cycleStart) secCycles++;
         if (cycleStart && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame[c.warpSrc <= 2 ? c.warpSrc : 0]++; }
+        if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
 
         if (pickNew2 < 0) pickNew2 = pick;                       // picked later (the wait above): the same frame
         // CRT hand-off (dx/bfi_crt.h): the CRT build arriving, and whether this refresh is drawn with it
@@ -6831,6 +6859,7 @@ static DWORD WINAPI PresenterThread(void *)
                 winWarpPaused = winCuts = winWarpHeld = 0; winPauseT = t;
             }
             secWarpPaused = 0; secWarpHeld = 0;
+            g_dilAhead.store(secDilAhead, std::memory_order_relaxed); secDilAhead = 0.0f;
             secWarpCycles = 0; secWarpSum = 0.0;
             g_status.unevenRep    = secRepU;
             g_status.unevenSkip   = secSkipU;
@@ -9454,7 +9483,17 @@ static int               g_sleepHooked = 0;           // 0 not tried, 1 hooked, 
 static std::atomic<long> g_sleepCalls{0};
 static int __cdecl hk_NvSleep(IUnknown *dev)
 {
-    g_sleepCalls.fetch_add(1);
+    if (g_sleepCalls.fetch_add(1) == 0)
+    {
+        // 1.0.58-t8: the device from the game's first sleep -- where it set its sleep mode before the hook (God of War:
+        // set at start, the hook a few seconds later), the latency reports are read with the device it uses
+        bool took = false;
+        AcquireSRWLockExclusive(&g_rfxLock);
+        if (!g_rfxGameSeen && dev) { g_rfxDev = dev; took = true; }
+        ReleaseSRWLockExclusive(&g_rfxLock);
+        LOGI("BFI Presenter: game Reflex: the game calls its Reflex sleep (device %p)%s", (void *)dev,
+             took ? " -- its sleep mode was set before the hook: the reports are read with this device" : "");
+    }
     const int us = g_sleepLimitUs.load();
     if (us > 0)
     {
@@ -9545,11 +9584,50 @@ static void *HookByJumpChain(BYTE *code, size_t at, void *hook, char *why, size_
     return page;
 }
 
+// 1.0.58-t5: a function that starts with someone else's absolute jump -- jmp [rip+d] (FF 25), as another add-on's
+// 14-byte hook puts there (God of War's DLSS 5 DX11 bridge on the driver's D3D11 DLSS calls): the pointer the jump reads
+// is pointed at a relay to hook, and the returned "original" jumps where it pointed before, so that hook runs behind ours.
+static void *HookByAbsJumpChain(BYTE *code, void *hook, char *why, size_t whyLen)
+{
+    int32_t disp;
+    memcpy(&disp, code + 2, 4);
+    BYTE *slot = code + 6 + disp;
+    uint64_t dest;
+    memcpy(&dest, slot, 8);
+    BYTE *page = nullptr;
+    const uintptr_t base = (uintptr_t)code & ~(uintptr_t)0xFFFF;
+    for (uintptr_t d = 0x10000; d < 0x40000000 && !page; d += 0x10000)
+    {
+        page = (BYTE *)VirtualAlloc((void *)(base - d), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+        if (!page) page = (BYTE *)VirtualAlloc((void *)(base + d), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    }
+    if (!page) { snprintf(why, whyLen, "no memory near the function"); return nullptr; }
+    // page+0: the original -- jmp [rip] -> where the jump went; page+64: relay to the hook
+    page[0] = 0xFF; page[1] = 0x25; page[2] = page[3] = page[4] = page[5] = 0;
+    memcpy(page + 6, &dest, 8);
+    BYTE *relay = page + 64;
+    relay[0] = 0xFF; relay[1] = 0x25; relay[2] = relay[3] = relay[4] = relay[5] = 0;
+    const uint64_t h64 = (uint64_t)(uintptr_t)hook;
+    memcpy(relay + 6, &h64, 8);
+    DWORD old;
+    VirtualProtect(page, 4096, PAGE_EXECUTE_READ, &old);
+    FlushInstructionCache(GetCurrentProcess(), page, 128);
+    if (!VirtualProtect(slot, 8, PAGE_EXECUTE_READWRITE, &old)) { VirtualFree(page, 0, MEM_RELEASE); snprintf(why, whyLen, "can't write the jump's address"); return nullptr; }
+    const uint64_t r64 = (uint64_t)(uintptr_t)relay;
+    if (((uintptr_t)slot & 7) == 0) InterlockedExchange64((volatile LONG64 *)slot, (LONG64)r64);
+    else memcpy(slot, &r64, 8);
+    VirtualProtect(slot, 8, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), code, 16);
+    snprintf(why, whyLen, "chained behind another hook's jump");
+    return page;
+}
+
 // Patches target's first instructions with a jump to hook; returns a callable copy
 // of the original start (nullptr if the start can't be relocated).
 static void *InlineHook64(void *target, void *hook, char *why, size_t whyLen)
 {
     BYTE *code = (BYTE *)target;
+    if (code[0] == 0xFF && code[1] == 0x25) return HookByAbsJumpChain(code, hook, why, whyLen);
     int ins[16], rip[16], n = 0;
     size_t len = 0;
     while (len < 14)
@@ -9950,7 +10028,7 @@ static void Tick(double t)
 //      queue right after the frame is copied into its staging slot. One per staging slot.
 //   3. The presenter (per refresh) reads that slot's motion texture when it shows the frame moved ahead.
 //
-// Nothing of this runs while frame warp is off. Games without Streamline, DX11 games and games whose motion vectors
+// Nothing of this runs while frame warp is off. Games without Streamline or direct DLSS calls (DX11 games too since 1.0.58) and games whose motion vectors
 // leave out the camera's motion keep the motion measured from the picture; the overlay says which is used.
 namespace gmo
 {
@@ -9966,8 +10044,11 @@ struct Entry
     float mvScale[2] = {}, mvInvalid = 0.0f;
     bool  depthRev = false, hasDepth = false, reset = false;
     UINT  gen = 0;                                        // bumped when the copies are made anew
+    // DX11 games (1.0.58): the copies are D3D11 textures on the game's device instead (mv, depth stay null)
+    ID3D11Texture2D *mv11 = nullptr, *dp11 = nullptr;
+    ID3D11ShaderResourceView *mvSrv11 = nullptr, *dpSrv11 = nullptr;
 };
-struct GConsts { float outTexel[2], mvScale[2], mvMap[4], dMap[4], mvInvalid; uint32_t flags; float pad[2]; float hMap[4]; float hudThr; uint32_t hudMode; float pad2[2]; };
+struct GConsts { float outTexel[2], mvScale[2], mvMap[4], dMap[4], mvInvalid; uint32_t flags; float pad[2]; float hMap[4]; float hudThr; uint32_t hudMode; float dilAhead, pad2; };
 static_assert(sizeof(GConsts) == 96, "PSWarpGame / PSWarpHud constants");
 
 static std::mutex lk;
@@ -10025,6 +10106,8 @@ static ID3D12PipelineState *pso = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr;
 static UINT srvStride = 0, rtvStride = 0;
 static ID3D12Resource *flow[kStage] = {};
+static ID3D11Texture2D *flow11[kStage] = {};             // DX11 (1.0.58): flow[] opened on the game's device, drawn there
+static ID3D11RenderTargetView *flowRtv11[kStage] = {};
 // The motion textures are made anew when the game's vector size changes (Townfall: its cutscenes switch between 2258x1271
 // and a letterboxed 2258x961, twice within 2 s before the GPU hung in 1.0.44-ep1). The old ones were released at once,
 // while the presenter's queue could still be reading one and its command list had a barrier on one and the matching
@@ -10122,7 +10205,7 @@ static DXGI_FORMAT MvView(DXGI_FORMAT f)
     }
 }
 
-static bool On() { return g_shared.frameWarp != 0 && g_shared.warpGame != 0 && !g_dx11.load(); }
+static bool On() { return g_shared.frameWarp != 0 && g_shared.warpGame != 0; }   // DX11 too since 1.0.58 (direct DLSS calls)
 // With frame generation the game's motion isn't used (FrameWarpGameMotionWithFG=0, the default): its vectors, depth and
 // HUD-less picture aren't copied either (1.0.49: they were, on every upscaler call, for nothing)
 static bool FgUnused() { return (g_status.fgActive && !g_shared.warpGameFg) || (g_status.warpOn == 1 && !g_status.ipCan); }
@@ -10559,7 +10642,8 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
             if (tn - flowRetired[i].t > 3.0) { flowRetired[i].r->Release(); flowRetired[i] = flowRetired.back(); flowRetired.pop_back(); }
             else i++;
     }
-    if (flow[0] && flowW == w && flowH == h) return true;
+    const bool dx11 = g_dx11.load() && g_dev11;
+    if (flow[0] && flowW == w && flowH == h && (!dx11 || flow11[0])) return true;
     {
         std::lock_guard<std::mutex> l(flowLk);
         const double tn = Now();
@@ -10567,6 +10651,7 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
         {
             if (flow[i]) flowRetired.push_back({ flow[i], tn });
             flow[i] = nullptr; slotPend[i] = slotOk[i] = false; slotId[i] = 0;
+            SafeRelease(flowRtv11[i]); SafeRelease(flow11[i]);   // D3D11 keeps a texture until its GPU work is done
         }
         ID3D12Resource **hr0[3] = { &hudRaw[0], &hudRaw[1], &hudMask };
         for (auto r : hr0) { if (*r) flowRetired.push_back({ *r, tn }); *r = nullptr; }
@@ -10583,12 +10668,28 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
     ID3D12Resource *nf[kStage] = {};
     for (UINT i = 0; i < kStage; i++)
     {
-        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nf[i]))))
+        if (FAILED(g_device->CreateCommittedResource(&hp, dx11 ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
+                                                     nullptr, IID_PPV_ARGS(&nf[i]))))
         {
             for (UINT j = 0; j < kStage; j++) SafeRelease(nf[j]);
             return false;
         }
         nf[i]->SetName(L"BFI frame warp: the game's motion");
+        if (dx11)
+        {
+            // DX11 (1.0.58): drawn on the game's DX11 context, before the frame's fence -- shared as the staging frames are
+            HANDLE h = nullptr;
+            HRESULT hr = g_device->CreateSharedHandle(nf[i], nullptr, GENERIC_ALL, nullptr, &h);
+            if (SUCCEEDED(hr)) hr = g_dev11->OpenSharedResource1(h, IID_PPV_ARGS(&flow11[i]));
+            if (h) CloseHandle(h);
+            if (SUCCEEDED(hr)) hr = g_dev11->CreateRenderTargetView(flow11[i], nullptr, &flowRtv11[i]);
+            if (FAILED(hr))
+            {
+                LOGW("BFI Presenter: frame warp, the game's own motion (DX11): its motion texture could not be shared (0x%08lX)", (unsigned long)hr);
+                for (UINT j = 0; j < kStage; j++) { SafeRelease(nf[j]); SafeRelease(flowRtv11[j]); SafeRelease(flow11[j]); }
+                return false;
+            }
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
         rh.ptr += (SIZE_T)i * rtvStride;
         g_device->CreateRenderTargetView(nf[i], nullptr, rh);
@@ -10618,14 +10719,11 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
 }
 
 // Step 2, on the copy list that has just copied the game's frame into staging slot s (before it is closed).
-static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
+// Which copy this Present uses (both APIs): the oldest not yet taken, or with frame generation the newest, and the
+// share of its motion one shown frame covers (scale) and how far behind its vectors' frame this one is (lag).
+static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
 {
-    if (s >= kStage) return;
-    slotId[s] = 0; slotPend[s] = slotOk[s] = false;
-    if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
-    Entry e, ep;
     int k;
-    float scale = 1.0f, lag = 0.0f;
     {
         std::lock_guard<std::mutex> l(lk);
         presSec++;
@@ -10649,8 +10747,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             // frame's motion. Every shown frame uses the newest vectors, for the share of that motion one shown frame
             // covers. (A generated frame sits between two rendered ones: its picture is a little off from the vectors'.)
             pendN = 0;
-            if (!g_shared.warpGameFg) return;             // the game's motion isn't used with frame generation (the default)
-            if (latest < 0 || fgK < 2) return;
+            if (!g_shared.warpGameFg) return false;             // the game's motion isn't used with frame generation (the default)
+            if (latest < 0 || fgK < 2) return false;
             // DLSS frame generation shows the generated frames first, then the rendered one the latest vectors are for:
             // the i-th Present since the upscaler call is fgK-1-i shown frames behind it.
             if (seq != fgSeqSeen) { fgSeqSeen = seq; fgIdx = 0; } else if (fgIdx < 8) fgIdx++;
@@ -10661,7 +10759,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         }
         else
         {
-            if (pendN == 0) return;                       // no upscaler call since the last Present (a menu, DLSS off)
+            if (pendN == 0) return false;                       // no upscaler call since the last Present (a menu, DLSS off)
             k = pend[0];
             for (int i = 1; i < pendN; i++) pend[i - 1] = pend[i];
             pendN--;
@@ -10669,6 +10767,17 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         e = ring[k];
         ep = ring[(k + kRing - 1) % kRing];
     }
+    return true;
+}
+
+static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
+{
+    if (s >= kStage) return;
+    slotId[s] = 0; slotPend[s] = slotOk[s] = false;
+    if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
+    Entry e, ep;
+    float scale = 1.0f, lag = 0.0f;
+    if (!Take(e, ep, scale, lag)) return;
     if (!e.mv || !EnsureGpu() || !EnsureFlow(e.mvW, e.mvH)) return;
     // the rendered frame before's vectors (how much the motion kept up), where they are the same kind
     const bool prevOk = ep.mv && ep.mv != e.mv && ep.mvW == e.mvW && ep.mvH == e.mvH && ep.mvFmt == e.mvFmt && !e.reset;
@@ -10737,7 +10846,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16);
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
+             | (g_shared.warpDilAuto ? 1048576u : 0u);
+    gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
     {
@@ -10907,6 +11018,230 @@ static void HudBad(double pct)
 
 // With the frame resources (the swap chain resized or gone): the motion textures and the pass. The copies of the
 // game's buffers stay (see OnEvaluate) until the device changes.
+// ---- DX11 games (1.0.58): direct DLSS calls on a D3D11 context (ngx::OnEval11). At the call the game's vectors and
+// depth are copied on its context into textures of ours on its device (Feed11); at its Present the motion texture is
+// drawn there too, into flow[s] opened on the game's device (AtPresent11), before the frame's fence is signalled -- the
+// presenter's wait for the frame covers it, as on DX12. The game's pipeline state is set aside around the draw
+// (SwapDeviceContextState) and given back as it was. Same pass (PSWarpGame) and the same ring, pending list and frame
+// generation handling as DX12; no HUD mask (no HUD-less picture on this path).
+static ID3D11Device *ring11Dev = nullptr;                // the device the D3D11 copies belong to (not owned)
+static ID3D11VertexShader *vs11 = nullptr;
+static ID3D11PixelShader *ps11 = nullptr;
+static ID3D11Buffer *cb11 = nullptr;
+static ID3D11RasterizerState *rs11 = nullptr;
+static ID3DDeviceContextState *st11 = nullptr;
+static bool gpu11Failed = false;
+static void ReleaseEntry11(Entry &e) { SafeRelease(e.mvSrv11); SafeRelease(e.dpSrv11); SafeRelease(e.mv11); SafeRelease(e.dp11); }
+static void Release11Gpu()
+{
+    SafeRelease(vs11); SafeRelease(ps11); SafeRelease(cb11); SafeRelease(rs11); SafeRelease(st11);
+    gpu11Failed = false;
+}
+static bool EnsureGpu11()
+{
+    if (st11) return true;
+    if (gpu11Failed || !g_dev11 || !g_shDone || !g_shBlob[0] || !g_shBlob[kShWarpGame]) return false;
+    bool ok = SUCCEEDED(g_dev11->CreateVertexShader(g_shBlob[0]->GetBufferPointer(), g_shBlob[0]->GetBufferSize(), nullptr, &vs11)) &&
+              SUCCEEDED(g_dev11->CreatePixelShader(g_shBlob[kShWarpGame]->GetBufferPointer(), g_shBlob[kShWarpGame]->GetBufferSize(), nullptr, &ps11));
+    if (ok)
+    {
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = sizeof(GConsts); bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        ok = SUCCEEDED(g_dev11->CreateBuffer(&bd, nullptr, &cb11));
+    }
+    if (ok)
+    {
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID; rd.CullMode = D3D11_CULL_NONE; rd.DepthClipEnable = TRUE;
+        ok = SUCCEEDED(g_dev11->CreateRasterizerState(&rd, &rs11));
+    }
+    if (ok)
+    {
+        ID3D11Device1 *d1 = nullptr;
+        ok = SUCCEEDED(g_dev11->QueryInterface(IID_PPV_ARGS(&d1))) && d1;
+        if (ok)
+        {
+            const D3D_FEATURE_LEVEL fl = g_dev11->GetFeatureLevel();
+            D3D_FEATURE_LEVEL got = fl;
+            ok = SUCCEEDED(d1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), &got, &st11));
+            d1->Release();
+        }
+    }
+    if (!ok)
+    {
+        gpu11Failed = true;
+        Release11Gpu(); gpu11Failed = true;
+        LOGW("BFI Presenter: frame warp, the game's own motion (DX11): its pass could not be created -- the picture's own motion is used");
+    }
+    return ok;
+}
+// Step 1 (DX11), from ngx::OnEval11 under lk: the game's vectors and depth copied on its context.
+static void Feed11(ID3D11DeviceContext *ctx, ID3D11Texture2D *mv, ID3D11Texture2D *dp, const Tag *const tg[2], const Consts &consts)
+{
+    if (FgUnused()) return;
+    D3D11_TEXTURE2D_DESC md = {}, dd = {};
+    mv->GetDesc(&md);
+    if (dp) dp->GetDesc(&dd);
+    if (dp && (DepthView(dd.Format) == DXGI_FORMAT_UNKNOWN || dd.SampleDesc.Count != 1 || depthFailed)) dp = nullptr;
+    if (MvView(md.Format) == DXGI_FORMAT_UNKNOWN || md.SampleDesc.Count != 1)
+    {
+        if (state.load() > 0) return;
+        SetState(-1, "the game's motion vectors (DX11) are in a format not supported (%d) -- the picture's own motion is used", (int)md.Format);
+        return;
+    }
+    // t6: the game's own buffers on the device the presenter copies its frames with -- compared by the textures' device
+    // (the context the game passes is ReShade's wrapper of the immediate context, whose device is ReShade's wrapper too;
+    // textures aren't wrapped, so theirs is the device itself, as g_dev11). The copies are made on the immediate context
+    // itself (g_ctx11: the same one, unwrapped); a deferred context is left alone.
+    {
+        // t7: compared by a tag set on the presenter's device -- ReShade's wrapper of a device passes its private data
+        // through to the device itself, so the tag is found on any wrapper of the same device (t6's object comparison saw
+        // two different wrappers)
+        static const GUID kTag = { 0x6b1f0a52, 0x58e3, 0x4c1d, { 0x9a, 0x41, 0x3e, 0x0b, 0xf1, 0x5a, 0x77, 0x21 } };
+        static ID3D11Device *tagged = nullptr;
+        if (tagged != (ID3D11Device *)g_dev11)
+        {
+            const uint64_t v = (uint64_t)(uintptr_t)g_dev11;
+            g_dev11->SetPrivateData(kTag, sizeof(v), &v);
+            tagged = g_dev11;
+        }
+        ID3D11Device *md11 = nullptr; mv->GetDevice(&md11);
+        uint64_t got = 0; UINT sz = sizeof(got);
+        const bool same = md11 && SUCCEEDED(md11->GetPrivateData(kTag, &sz, &got)) && sz == sizeof(got) && got == (uint64_t)(uintptr_t)g_dev11;
+        if (!same)
+        {
+            static bool logged = false;
+            if (!logged) { logged = true; LOGI("BFI Presenter: frame warp, the game's own motion (DX11): buffers' device %p, the presenter's %p, tag %s",
+                                                (void *)md11, (void *)g_dev11, sz == sizeof(got) ? "of another device" : "not found"); }
+        }
+        SafeRelease(md11);
+        if (!same) { SetState(-1, "the game's DLSS buffers (DX11) are on another device than its frames -- the picture's own motion is used"); return; }
+        if (ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        { SetState(-1, "the game calls DLSS (DX11) on a deferred context -- the picture's own motion is used"); return; }
+        if (!g_ctx11) return;
+        ctx = g_ctx11;
+    }
+    if (ring11Dev != (ID3D11Device *)g_dev11)
+    {
+        for (int i = 0; i < kRing; i++) { ReleaseEntry11(ring[i]); ring[i] = Entry(); }
+        pendN = 0; latest = -1; depthFailed = false;
+        ring11Dev = g_dev11;
+    }
+    {
+        // the main view only (as Feed)
+        static uint64_t mainArea = 0; static double mainSeen = -1.0;
+        const double tn = Now();
+        const uint64_t area = md.Width * (uint64_t)md.Height;
+        if (area < mainArea && tn - mainSeen < 0.5) return;
+        mainArea = area; mainSeen = tn;
+    }
+    const int k = (int)(seq % kRing);
+    Entry &e = ring[k];
+    auto make = [](const D3D11_TEXTURE2D_DESC &src, DXGI_FORMAT view, ID3D11Texture2D **t, ID3D11ShaderResourceView **v) -> bool
+    {
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = src.Width; td.Height = src.Height; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = CopyFormat(src.Format); td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(g_dev11->CreateTexture2D(&td, nullptr, t))) { *t = nullptr; return false; }
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = view; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        if (FAILED(g_dev11->CreateShaderResourceView(*t, &sv, v))) { SafeRelease(*t); *v = nullptr; return false; }
+        return true;
+    };
+    if (!e.mv11 || e.mvW != md.Width || e.mvH != md.Height || e.mvFmt != md.Format)
+    {
+        SafeRelease(e.mvSrv11); SafeRelease(e.mv11);
+        make(md, MvView(md.Format), &e.mv11, &e.mvSrv11);
+        e.mvW = md.Width; e.mvH = md.Height; e.mvFmt = md.Format; e.gen = genNext++;
+    }
+    if (dp && (!e.dp11 || e.dW != dd.Width || e.dH != dd.Height || e.dFmt != dd.Format))
+    {
+        SafeRelease(e.dpSrv11); SafeRelease(e.dp11);
+        if (!make(dd, DepthView(dd.Format), &e.dp11, &e.dpSrv11))
+        {
+            depthFailed = true;
+            LOGW("BFI Presenter: frame warp, the game's own motion (DX11): no copy of the game's depth (format %d) -- motion vectors only", (int)dd.Format);
+        }
+        e.dW = dd.Width; e.dH = dd.Height; e.dFmt = dd.Format; e.gen = genNext++;
+    }
+    if (!e.mv11) { SetState(-1, "no copy of the game's motion vectors (DX11) could be made"); return; }
+    if (dp && !e.dp11) dp = nullptr;
+    ctx->CopyResource(e.mv11, mv);
+    if (dp) ctx->CopyResource(e.dp11, dp);
+    Map(*tg[1], e.mvW, e.mvH, e.mvMap);
+    if (dp) Map(*tg[0], e.dW, e.dH, e.dMap);
+    e.mvScale[0] = consts.mvecScale[0]; e.mvScale[1] = consts.mvecScale[1];
+    e.mvInvalid = consts.mvInvalid;
+    e.depthRev = consts.depthInverted == 1;
+    e.hasDepth = dp != nullptr;
+    e.reset = consts.reset == 1;
+    if (pendN >= 2) { pend[0] = pend[1]; pendN = 1; }
+    pend[pendN++] = k;
+    latest = k;
+    evalsSec++;
+    seq++;
+    via = 1;
+    if (g_status.fgActive)
+        SetState(e.hasDepth ? 1 : 2, "the game's motion vectors (%ux%u)%s from DLSS (DX11) are used, with frame generation: each shown frame moves by 1/%.0f of a rendered frame's motion",
+                 e.mvW, e.mvH, e.hasDepth ? " and depth" : "", (double)(fgK >= 2 ? fgK : 2));
+    else if (e.hasDepth)
+        SetState(1, "the game's motion vectors (%ux%u) and depth (%ux%u) from DLSS (DX11) are used", e.mvW, e.mvH, e.dW, e.dH);
+    else
+        SetState(2, "the game's motion vectors (%ux%u) from DLSS (DX11) are used, without depth", e.mvW, e.mvH);
+}
+// Step 2 (DX11), at the game's Present (SubmitFrame11Core, under the submit lock) after its frame was copied into slot s.
+static void AtPresent11(UINT s)
+{
+    if (s >= kStage) return;
+    slotId[s] = 0; slotPend[s] = slotOk[s] = false;
+    if (!On() || !g_ctx11 || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
+    Entry e, ep;
+    float scale = 1.0f, lag = 0.0f;
+    if (!Take(e, ep, scale, lag)) return;
+    if (!e.mv11 || !EnsureGpu() || !EnsureGpu11() || !EnsureFlow(e.mvW, e.mvH) || !flowRtv11[s]) return;
+    const bool prevOk = ep.mv11 && ep.mv11 != e.mv11 && ep.mvW == e.mvW && ep.mvH == e.mvH && ep.mvFmt == e.mvFmt && !e.reset;
+    GConsts gc = {};
+    gc.outTexel[0] = 1.0f / (float)flowW; gc.outTexel[1] = 1.0f / (float)flowH;
+    gc.mvScale[0] = e.mvScale[0] * (float)g_shared.warpGameSign * scale; gc.mvScale[1] = e.mvScale[1] * (float)g_shared.warpGameSign * scale;
+    memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
+    gc.mvInvalid = e.mvInvalid;
+    gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
+    gc.pad[1] = prevOk ? 1.0f : 0.0f;
+    const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
+             | (g_shared.warpDilAuto ? 1048576u : 0u);
+    gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
+    ID3D11DeviceContext1 *c1 = nullptr;
+    if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;
+    ID3DDeviceContextState *prev = nullptr;
+    c1->SwapDeviceContextState(st11, &prev);                // the game's pipeline state set aside
+    c1->UpdateSubresource(cb11, 0, nullptr, &gc, 0, 0);
+    c1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c1->IASetInputLayout(nullptr);
+    c1->VSSetShader(vs11, nullptr, 0);
+    c1->PSSetShader(ps11, nullptr, 0);
+    c1->PSSetConstantBuffers(1, 1, &cb11);
+    ID3D11ShaderResourceView *sv[7] = { e.mvSrv11, e.hasDepth ? e.dpSrv11 : nullptr, nullptr, nullptr, nullptr, nullptr, prevOk ? ep.mvSrv11 : nullptr };
+    c1->PSSetShaderResources(5, 7, sv);                     // t5 vectors, t6 depth, t11 the vectors of the rendered frame before
+    c1->RSSetState(rs11);
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)flowW, (float)flowH, 0.0f, 1.0f };
+    c1->RSSetViewports(1, &vp);
+    c1->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    c1->OMSetDepthStencilState(nullptr, 0);
+    c1->OMSetRenderTargets(1, &flowRtv11[s], nullptr);
+    c1->Draw(3, 0);
+    ID3D11ShaderResourceView *none[7] = {};
+    c1->PSSetShaderResources(5, 7, none);
+    c1->OMSetRenderTargets(0, nullptr, nullptr);
+    c1->SwapDeviceContextState(prev, nullptr);               // and given back
+    SafeRelease(prev);
+    c1->Release();
+    slotPend[s] = true; slotOk[s] = !e.reset; slotDepth[s] = e.hasDepth; slotCut[s] = e.reset; slotLag[s] = lag;
+    static bool logged = false;
+    if (!logged) { logged = true; LOGI("BFI Presenter: frame warp, the game's own motion (DX11): motion texture %ux%u drawn on the game's context", flowW, flowH); }
+}
+
 static void Release()
 {
     std::lock_guard<std::mutex> l(lk);
@@ -10921,6 +11256,8 @@ static void Release()
     SafeRelease(hudRaw[0]); SafeRelease(hudRaw[1]); SafeRelease(hudMask); hudMaskOk = false;
     pendN = 0; latest = -1; haveSet[0] = haveSet[1] = false; hudLive = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
+    for (UINT i = 0; i < kStage; i++) { SafeRelease(flowRtv11[i]); SafeRelease(flow11[i]); }
+    Release11Gpu();
 }
 } // namespace gmo
 
@@ -10939,9 +11276,10 @@ struct Handle { unsigned int id; };
 typedef int (*PFN_Create)(void *cl, int feature, void *params, Handle **out);
 typedef int (*PFN_Eval)(void *cl, const Handle *h, const void *params, void *cb);
 typedef int (*PFN_Get)(const void *self, const char *name, void *out);
-// hooked in up to two modules: a nvngx.dll in the game's folder (OptiScaler) and the driver's _nvngx.dll
-static PFN_Create o_Creates[2] = {};
-static PFN_Eval o_Eval[2] = {}, o_EvalC[2] = {};
+// hooked in up to two modules: a nvngx.dll in the game's folder (OptiScaler) and the driver's _nvngx.dll; 0-1 their
+// D3D12 calls, 2-3 their D3D11 calls (1.0.58: DX11 games; same shapes, the command list a D3D11 device context)
+static PFN_Create o_Creates[4] = {};
+static PFN_Eval o_Eval[4] = {}, o_EvalC[4] = {};
 static const int kSuccess = 1;                         // NVSDK_NGX_Result_Success
 enum { kSR = 1, kRR = 13 };                            // NVSDK_NGX_Feature_SuperSampling, _RayReconstruction
 enum { kMVLowRes = 1 << 1, kDepthInverted = 1 << 3 };  // NVSDK_NGX_DLSS_Feature_Flags
@@ -10959,6 +11297,8 @@ static thread_local bool usedNow = false;              // this call was taken as
 // is found once, from the first DLSS call, by asking for "MotionVectors" and checking that what comes back is a D3D12
 // texture. Int and unsigned int getters are slots 11 and 12 either way round (both read a 4-byte value).
 static int slotRes = 0, slotF = 0;                     // 0 = not found yet, -1 = not recognised (NGX left alone)
+// D3D11 (1.0.58): Get(ID3D11Resource**) is the overload next to the D3D12 one -- slot 10 in MSVC's order, 13 in declaration order
+static int slotRes11 = 0;
 static uint32_t nEval = 0, nUsed = 0, nOther = 0, nUnknown = 0, nNoMv = 0, nSl = 0;
 static std::map<int, uint32_t> nFeat;
 static double winT = 0.0; static int reports = 0;
@@ -11017,6 +11357,49 @@ static bool Layout(const void *p)
     LOGI("BFI Presenter: frame warp, the game's own motion: DLSS parameters read in %s order", slotRes == 9 ? "MSVC's" : "declaration");
     return true;
 }
+
+static bool LooksLikeD3D11(void *p)
+{
+    if (!Plaus(p) || !Readable(p, 8)) return false;
+    void **vt = *(void ***)p;
+    if (!Plaus(vt) || !Readable(vt, 24)) return false;
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)vt[0], &m) || !m) return false;
+    ID3D11Texture2D *r = nullptr;
+    if (FAILED(((IUnknown *)p)->QueryInterface(__uuidof(ID3D11Texture2D), (void **)&r)) || !r) return false;
+    r->Release();
+    return true;
+}
+static bool Layout11(const void *p)
+{
+    if (slotRes11) return slotRes11 > 0;
+    const int tryRes[2] = { 10, 13 };
+    for (int i = 0; i < 2 && !slotRes11; i++)
+        for (const char *nm : { "MotionVectors", "#\x27" })
+        {
+            uint64_t v = 0;
+            if (Get(p, tryRes[i], nm, &v) == kSuccess && v && LooksLikeD3D11((void *)(uintptr_t)v)) { slotRes11 = tryRes[i]; break; }
+        }
+    if (!slotRes11)
+    {
+        slotRes11 = -1;
+        LOGW("BFI Presenter: frame warp, the game's own motion (DX11): DLSS's parameter object isn't laid out as expected -- left alone");
+        return false;
+    }
+    if (!slotF) slotF = slotRes11 == 10 ? 14 : 9;       // the float getter, in the same order
+    LOGI("BFI Presenter: frame warp, the game's own motion (DX11): DLSS parameters read in %s order", slotRes11 == 10 ? "MSVC's" : "declaration");
+    return true;
+}
+static ID3D11Texture2D *GetTex11(const void *p, const char *name, const char *enc)
+{
+    uint64_t v = 0;
+    if (!(Get(p, slotRes11, name, &v) == kSuccess && v)) { v = 0; if (!enc || Get(p, slotRes11, enc, &v) != kSuccess || !v) return nullptr; }
+    void *r = (void *)(uintptr_t)v;
+    ID3D11Texture2D *t = nullptr;
+    if (!Plaus(r) || FAILED(((IUnknown *)r)->QueryInterface(__uuidof(ID3D11Texture2D), (void **)&t))) return nullptr;
+    return t;                                           // AddRef'd
+}
+static void OnEval11(void *ctx, const Handle *h, const void *params);
 
 static void OnCreate(int feature, const void *params, Handle *h)
 {
@@ -11117,6 +11500,81 @@ static void OnEval(void *cmd, const Handle *h, const void *params)
     usedNow = true;
 }
 
+// DX11 games (1.0.58): as OnEval, from a D3D11 call -- the buffers are D3D11 textures, copied on the game's context.
+static void OnEval11(void *ctx, const Handle *h, const void *params)
+{
+    if (!gmo::On() || !g_dx11.load() || !g_dev11 || !ctx || !params || !Plaus(params) || !h || !Plaus(h)) return;
+    Feat f = { 0, -1, 0, 0 };
+    bool known;
+    {
+        std::lock_guard<std::mutex> l(lk);
+        nEval++;
+        auto it = feats.find((uintptr_t)h);
+        known = it != feats.end();
+        if (known) f = it->second;
+        nFeat[known ? f.feature : -1]++;
+        if (known && f.feature != kSR && f.feature != kRR) { nOther++; return; }
+        if (!known) nUnknown++;
+        if (!Layout11(params)) return;
+    }
+    ID3D11Texture2D *mv = GetTex11(params, "MotionVectors", "#\x27");
+    if (!mv) { std::lock_guard<std::mutex> l(lk); nNoMv++; return; }
+    ID3D11Texture2D *dp = GetTex11(params, "Depth", "#\x3d");
+    float sx = 1.0f, sy = 1.0f;
+    if (Get(params, slotF, "MV.Scale.X", &sx) != kSuccess) Get(params, slotF, "#\x2c", &sx);
+    if (Get(params, slotF, "MV.Scale.Y", &sy) != kSuccess) Get(params, slotF, "#\x2d", &sy);
+    unsigned reset = 0, rw = 0, rh = 0, flags = 0, mvX = 0, mvY = 0, dX = 0, dY = 0, cw = 0, ch = 0;
+    GetU(params, "Reset", reset);
+    GetU(params, "DLSS.Render.Subrect.Dimensions.Width", rw); GetU(params, "DLSS.Render.Subrect.Dimensions.Height", rh);
+    GetU(params, "DLSS.Input.MV.Subrect.Base.X", mvX); GetU(params, "DLSS.Input.MV.Subrect.Base.Y", mvY);
+    GetU(params, "DLSS.Input.Depth.Subrect.Base.X", dX); GetU(params, "DLSS.Input.Depth.Subrect.Base.Y", dY);
+    if (!rw || !rh) { rw = f.w; rh = f.h; }
+    if ((!rw || !rh) && GetU(params, "Width", cw) && GetU(params, "Height", ch)) { rw = cw; rh = ch; }
+    bool flagsGiven = f.flags >= 0;
+    if (flagsGiven) flags = (unsigned)f.flags;
+    else if (GetU(params, "DLSS.Feature.Create.Flags", flags)) flagsGiven = true;
+    else flags = kMVLowRes | kDepthInverted;
+    D3D11_TEXTURE2D_DESC md = {};
+    mv->GetDesc(&md);
+    const UINT mvW = md.Width, mvH = md.Height;
+    const bool low = (flags & kMVLowRes) != 0;
+    if (!rw || !rh) { rw = mvW; rh = mvH; }
+    slp::Res res[2] = {}; slp::Tag tag[2] = {};
+    tag[1].res = &res[1]; tag[1].bufType = 1;
+    if (low) tag[1].ext = { mvY, mvX, rw, rh };
+    if (dp) { tag[0].res = &res[0]; tag[0].bufType = 0; tag[0].ext = { dY, dX, rw, rh }; }
+    slp::Consts c = {};
+    c.mvecScale[0] = sx / (float)(low ? rw : mvW);
+    c.mvecScale[1] = sy / (float)(low ? rh : mvH);
+    c.depthInverted = (flags & kDepthInverted) ? 1 : 0;
+    c.cameraMotionIncluded = 1;
+    c.reset = reset ? 1 : 0;
+    if (known && f.ow && f.oh && g_stage[0])
+    {
+        const D3D12_RESOURCE_DESC sd = g_stage[0]->GetDesc();
+        gmo::NoteLetterbox(f.oh < 0.9 * sd.Height && f.ow >= 0.9 * sd.Width, f.ow, f.oh, (unsigned)sd.Width, sd.Height, "DLSS");
+    }
+    c.mvInvalid = 3.402823466e38f;
+    static int logged = 0;
+    if (logged < 4)
+    {
+        logged++;
+        D3D11_TEXTURE2D_DESC dd = {};
+        if (dp) dp->GetDesc(&dd);
+        LOGI("BFI Presenter: DLSS (DX11) call (feature %d%s): vectors %ux%u format %d%s, scale %.3g x %.3g, render %ux%u, depth %s (format %d), flags 0x%x%s",
+             known ? f.feature : -1, known ? "" : ", created before the hook", mvW, mvH, (int)md.Format, low ? " (render size)" : " (output size)", sx, sy, rw, rh,
+             dp ? ((flags & kDepthInverted) ? "reversed" : "standard") : "none", dp ? (int)dd.Format : 0, flags, flagsGiven ? "" : " (assumed: not stated)");
+    }
+    const slp::Tag *tg[2] = { dp ? &tag[0] : nullptr, &tag[1] };
+    {
+        std::lock_guard<std::mutex> l(gmo::lk);
+        gmo::Feed11((ID3D11DeviceContext *)ctx, mv, dp, tg, c);
+    }
+    mv->Release(); if (dp) dp->Release();
+    std::lock_guard<std::mutex> l(lk);
+    nUsed++;
+}
+
 template <int I> static int hk_Create(void *cl, int feature, void *params, Handle **out)
 {
     inside++;
@@ -11138,20 +11596,20 @@ static void AfterEval(void *cmd, const void *params)
 }
 template <int I> static int hk_Eval(void *cl, const Handle *h, const void *params, void *cb)
 {
-    if (inside == 0) OnEval(cl, h, params);
+    if (inside == 0) { if (I >= 2) OnEval11(cl, h, params); else OnEval(cl, h, params); }
     inside++;
     const int r = o_Eval[I](cl, h, params, cb);
     inside--;
-    if (inside == 0 && r == kSuccess) AfterEval(cl, params);
+    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params);
     return r;
 }
 template <int I> static int hk_EvalC(void *cl, const Handle *h, const void *params, void *cb)
 {
-    if (inside == 0) OnEval(cl, h, params);
+    if (inside == 0) { if (I >= 2) OnEval11(cl, h, params); else OnEval(cl, h, params); }
     inside++;
     const int r = o_EvalC[I](cl, h, params, cb);
     inside--;
-    if (inside == 0 && r == kSuccess) AfterEval(cl, params);
+    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params);
     return r;
 }
 
@@ -11170,14 +11628,25 @@ static void Tick(double t)
             LOGI("BFI Presenter: %s found, not hooked (DlssHooks=0)", mods[i]);
             continue;
         }
-        void *fC = (void *)GetProcAddress(m, "NVSDK_NGX_D3D12_CreateFeature");
-        void *fE = (void *)GetProcAddress(m, "NVSDK_NGX_D3D12_EvaluateFeature");
-        void *fEC = (void *)GetProcAddress(m, "NVSDK_NGX_D3D12_EvaluateFeature_C");
-        if (!fE && !fEC) { LOGI("BFI Presenter: %s has no D3D12 DLSS calls -- not hooked", mods[i]); continue; }
+        // 1.0.58: a DX11 game's D3D11 calls instead (its D3D12 ones are never made, and the reverse)
+        const bool d11 = g_dx11.load();
+        const char *api = d11 ? "D3D11" : "D3D12";
+        char nC[64], nE[64], nEC[64];
+        snprintf(nC, sizeof(nC), "NVSDK_NGX_%s_CreateFeature", api);
+        snprintf(nE, sizeof(nE), "NVSDK_NGX_%s_EvaluateFeature", api);
+        snprintf(nEC, sizeof(nEC), "NVSDK_NGX_%s_EvaluateFeature_C", api);
+        void *fC = (void *)GetProcAddress(m, nC);
+        void *fE = (void *)GetProcAddress(m, nE);
+        void *fEC = (void *)GetProcAddress(m, nEC);
+        if (!fE && !fEC) { LOGI("BFI Presenter: %s has no %s DLSS calls -- not hooked", mods[i], api); continue; }
+        const int j = i + (d11 ? 2 : 0);
+        void *hc[4] = { (void *)&hk_Create<0>, (void *)&hk_Create<1>, (void *)&hk_Create<2>, (void *)&hk_Create<3> };
+        void *he[4] = { (void *)&hk_Eval<0>, (void *)&hk_Eval<1>, (void *)&hk_Eval<2>, (void *)&hk_Eval<3> };
+        void *hec[4] = { (void *)&hk_EvalC<0>, (void *)&hk_EvalC<1>, (void *)&hk_EvalC<2>, (void *)&hk_EvalC<3> };
         struct { const char *name; void *fn; void *hook; void **orig; } fns[3] = {
-            { "CreateFeature", fC, i ? (void *)&hk_Create<1> : (void *)&hk_Create<0>, (void **)&o_Creates[i] },
-            { "EvaluateFeature", fE, i ? (void *)&hk_Eval<1> : (void *)&hk_Eval<0>, (void **)&o_Eval[i] },
-            { "EvaluateFeature_C", fEC, i ? (void *)&hk_EvalC<1> : (void *)&hk_EvalC<0>, (void **)&o_EvalC[i] },
+            { "CreateFeature", fC, hc[j], (void **)&o_Creates[j] },
+            { "EvaluateFeature", fE, he[j], (void **)&o_Eval[j] },
+            { "EvaluateFeature_C", fEC, hec[j], (void **)&o_EvalC[j] },
         };
         char list[400] = "";
         for (auto &f : fns)
@@ -11191,7 +11660,7 @@ static void Tick(double t)
         }
         char path[MAX_PATH] = "";
         GetModuleFileNameA(m, path, MAX_PATH);
-        LOGI("BFI Presenter: DLSS (NGX, test build): %s: %s", path, list);
+        LOGI("BFI Presenter: DLSS (NGX, %s): %s: %s", api, path, list);
         if (!winT) winT = t;
     }
     if (!hooked || reports >= 30 || t - winT < 10.0) return;
@@ -11238,12 +11707,67 @@ static bool ReflexApi()
     return g_rfxApi == 1;
 }
 
+// 1.0.58-t9 (God of War, DX11: Reflex on in the game, none of its calls seen): what the game asks NvAPI for and gets --
+// its sleep status query and its latency markers, logged the first time and counted
+typedef int (__cdecl *PFN_NvMarker)(IUnknown *, void *);
+static PFN_NvGetSleepStatus o_NvGetSleepStatus = nullptr;
+static PFN_NvMarker g_nvMarker = nullptr, o_NvMarker = nullptr;
+static std::atomic<long> g_rfxStatusCalls{0}, g_rfxMarkerCalls{0};
+static void RfxTakeDev(IUnknown *dev);
+static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
+{
+    const int r = o_NvGetSleepStatus(dev, st);
+    if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
+    if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
+    {
+        g_gamePresent11.store(1);
+        LOGI("BFI Presenter: DX11: the game uses Reflex (its markers, low latency %s) -- its own swap chain presents too, so the driver runs "
+             "its Reflex (DX11GamePresent=2: automatic)", r == 0 && st ? (st->lowLatency ? "on" : "off") : "unknown");
+    }
+    if (g_rfxStatusCalls.fetch_add(1) < 3)
+        LOGI("BFI Presenter: Reflex probe: the game asks for its sleep status (device %p): result %d, low latency %d", (void *)dev, r, st && r == 0 ? st->lowLatency : -1);
+    return r;
+}
+static void RfxTakeDev(IUnknown *dev)
+{
+    // the device the game's Reflex calls use (its D3D11 device as ReShade hands it out): NvAPI keeps the game's latency
+    // reports by that pointer, so they are read with it (t9: the presenter's own pointer to the same device gave none)
+    if (!dev) return;
+    AcquireSRWLockExclusive(&g_rfxLock);
+    if (!g_rfxGameSeen && g_rfxDev != dev) g_rfxDev = dev;
+    ReleaseSRWLockExclusive(&g_rfxLock);
+}
+static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
+{
+    const int r = o_NvMarker(dev, p);
+    if (g_rfxMarkerCalls.load() == 0) RfxTakeDev(dev);
+    if (g_rfxMarkerCalls.fetch_add(1) == 0)
+        LOGI("BFI Presenter: Reflex probe: the game sends latency markers (device %p): result %d", (void *)dev, r);
+    return r;
+}
+static void ReflexProbe()
+{
+    static bool done = false;
+    if (done || !g_nvGetSleepStatus) return;
+    done = true;
+    HMODULE nv = GetModuleHandleA("nvapi64.dll");
+    PFN_NvQI qi = nv ? (PFN_NvQI)(void *)GetProcAddress(nv, "nvapi_QueryInterface") : nullptr;
+    if (qi) g_nvMarker = (PFN_NvMarker)qi(0xD9984C05);
+    char why[96] = "";
+    if (void *o = InlineHook64((void *)g_nvGetSleepStatus, (void *)&hk_NvGetSleepStatus, why, sizeof(why))) o_NvGetSleepStatus = (PFN_NvGetSleepStatus)o;
+    else LOGI("BFI Presenter: Reflex probe: sleep status not hooked (%s)", why);
+    why[0] = 0;
+    if (g_nvMarker) { if (void *o = InlineHook64((void *)g_nvMarker, (void *)&hk_NvMarker, why, sizeof(why))) o_NvMarker = (PFN_NvMarker)o;
+                      else LOGI("BFI Presenter: Reflex probe: latency markers not hooked (%s)", why); }
+    LOGI("BFI Presenter: Reflex probe: the game's NvAPI Reflex calls are counted from now (sleep mode, sleep, sleep status, markers)");
+}
+
 static void ReflexWatch()
 {
     if (g_rfxHooked != 0 || !g_nvSetSleepMode) return;
     char why[96] = "";
     void *orig = InlineHook64((void *)g_nvSetSleepMode, (void *)&hk_NvSetSleepMode, why, sizeof(why));
-    if (orig) { o_NvSetSleepMode = (PFN_NvSetSleepMode)orig; g_rfxHooked = 1; }
+    if (orig) { o_NvSetSleepMode = (PFN_NvSetSleepMode)orig; g_rfxHooked = 1; LOGI("BFI Presenter: Reflex: the game's sleep mode watched%s%s%s", why[0] ? " (" : "", why, why[0] ? ")" : ""); }
     else
     {
         o_NvSetSleepMode = g_nvSetSleepMode;
@@ -11339,7 +11863,18 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
     }
     if (atSleep) limitUs = 0;
     g_rfxWantLimitUs.store(limitUs);
-    if (limitAll > 0 || g_rfxLimitBad.load() || g_sleepActive.load() || g_sleepFgStrip.load()) ReflexWatch();
+    ReflexWatch();    // 1.0.58-t9: always, to see the game's sleep mode (before: only while a limit was sent)
+    ReflexProbe();
+    {
+        static double t = 0.0;
+        if (Now() - t >= 10.0)
+        {
+            static int nLog = 0;
+            if (t > 0.0 && nLog++ < 3) LOGI("BFI Presenter: Reflex, first 10-30 s: sleep %ld, sleep status %ld, markers %ld calls in all; the game's sleep mode %s",
+                              g_sleepCalls.load(), g_rfxStatusCalls.load(), g_rfxMarkerCalls.load(), g_rfxGameSeen ? "seen" : "not seen");
+            t = Now();
+        }
+    }
     // DX11: NvAPI's Reflex calls on the game's D3D11 device are made on the game's own present thread (ReflexServe11),
     // not here. From the presenter thread GetLatency deadlocked with the game's Present (Days Gone: the game's present
     // thread waited in NvAPI inside dxgi's Present, the presenter in NvAPI inside d3d11 -- the game never started).
@@ -11373,7 +11908,18 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     memset(&res, 0, sizeof(res));
     res.version = BFI_NVVER(NvLatencyResult);
     bool markers = false;
-    if (g_nvGetLatency(dev, &res) == 0)
+    const int lr = g_nvGetLatency(dev, &res);
+    {
+        static int lastLr = 12345;
+        if (lr != lastLr)
+        {
+            int nf = 0; for (const NvFrameReport &r : res.r) if (r.frameID) nf++;
+            LOGI("BFI Presenter: Reflex: the game's latency reports (device %p%s): %s, %d frames", (void *)dev,
+                 dev == ReflexOwnDevice() ? ", the presenter's own" : "", lr == 0 ? "read" : "not read", nf);
+            lastLr = lr;
+        }
+    }
+    if (lr == 0)
     {
         double a = 0, b = 0, c = 0, g = 0, q = 0, ga = 0, sim = 0, sub = 0;
         int n = 0, ni = 0;
@@ -12470,14 +13016,12 @@ static bool DetectPresentHooks()
 }
 
 // ---------------------------------------------------------------- Direct3D 11 front end
-static ID3D11Device5        *g_dev11 = nullptr;
 // The game's device, for Reflex calls the presenter makes itself.
 static IUnknown *ReflexOwnDevice()
 {
     if (g_dx11.load()) return (IUnknown *)g_dev11;
     return (IUnknown *)g_device;
 }
-static ID3D11DeviceContext4 *g_ctx11 = nullptr;
 static ID3D11Fence          *g_gameFence11 = nullptr, *g_presFence11 = nullptr;
 static ID3D11Texture2D      *g_stage11[kStage] = {};
 static ID3D11Texture2D      *g_pre11[kStage] = {};         // FrameWarpStillBeforeEffects: g_pre[s] opened on the game's DX11 device
@@ -12974,7 +13518,11 @@ static bool InitDx11(reshade::api::swapchain *swapchain)
         snprintf(g_scOwner, sizeof(g_scOwner), "%s (Present in %s)", objMod, presMod);
         DetectFrameGen();
     }
-    g_gamePresent11.store(GetPrivateProfileIntA("BFI", "DX11GamePresent", 0, g_iniPath));
+    {
+        const int m = std::max(0, std::min(2, (int)GetPrivateProfileIntA("BFI", "DX11GamePresent", 2, g_iniPath)));
+        g_gamePresent11Mode.store(m);
+        g_gamePresent11.store(m == 1 ? 1 : 0);
+    }
     LOGI("BFI Presenter: DX11 init 1/5 -- swap chain %p, %ux%u, format %u, %u buffers, swap effect %u, flags 0x%X",
          (void *)sc3, d.Width, d.Height, (unsigned)d.Format, d.BufferCount, (unsigned)d.SwapEffect, (unsigned)d.Flags);
 
@@ -13362,11 +13910,13 @@ static HRESULT SubmitFrame11Core(GetFrame getFrame, ShowOwn showOwn)
         }
         g_preOk[s] = preOk;
     }
+    gmo::AtPresent11(s);                                 // frame warp: this frame's motion from the game's own vectors (1.0.58)
     g_ctx11->Signal(g_gameFence11, ++g_gameFenceVal);
     g_ctx11->Flush();
     EnterCriticalSection(&g_lock);                       // publish: selectable from here on
     g_stageFence[s] = g_gameFenceVal;
     g_stageId[s]    = ++g_frameId;
+    gmo::Published(s, g_frameId);
     g_recentFence[g_frameId % 8] = g_gameFenceVal;
     g_stageTime[s]  = Now();
     LeaveCriticalSection(&g_lock);
@@ -13419,7 +13969,7 @@ static HRESULT SubmitGameFrame11(IDXGISwapChain *sc, UINT sync, UINT flags)
             const HRESULT ph = (direct && direct != (PFN_Present)&hk_Present) ? direct(sc, 0, DXGI_PRESENT_DO_NOT_WAIT)
                                                                                 : o_Present(sc, 0, DXGI_PRESENT_DO_NOT_WAIT);
             static bool logged = false;
-            if (!logged) { logged = true; LOGI("BFI Presenter: DX11: the game's own swap chain presents too (DX11GamePresent=1): 0x%08lX", (unsigned long)ph); }
+            if (!logged) { logged = true; LOGI("BFI Presenter: DX11: the game's own swap chain presents too (DX11GamePresent=%d): 0x%08lX", g_gamePresent11Mode.load(), (unsigned long)ph); }
         }
         return hr;
     }
@@ -15706,14 +16256,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "scanline soften, grain, noise floor, gamut expand, corner round -- are drawn by the presenter\n"
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
-                                                          "settings stay in its own window. DirectX 12; not with its PIPELINE 1/2 or ENABLE_SCANLINE_SS=1 yet.\n"
+                                                          "settings stay in its own window. DirectX 12; not with its ENABLE_SCANLINE_SS=1 yet. HDR games (1.0.58):\n"
+                                                          "with CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB).\n"
                                                           "Costs GPU time (the CRT picture once per frame, and again on every flash frame warp moves) and\n"
                                                           "video memory: only turn it on in a game where the moire is visible, and leave it off elsewhere.");
             if (s.crtHandoff)
             {
                 const int cs = crt::StateNow();
                 ImGui::SameLine();
-                ImGui::TextDisabled(cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs < 0 ? "(not with this CRT-Standalone setup)" : "(waiting)");
+                ImGui::TextDisabled(cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" :
+                                    cs == -3 ? "(CRT-Standalone's PIPELINE doesn't match this game's frames: see the log)" :
+                                    cs < 0 ? "(not with this CRT-Standalone setup)" : "(waiting)");
             }
         }
         if (s.frameWarp)
@@ -15876,6 +16429,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
+            {
+                bool da = s.warpDilAuto != 0;
+                if (ImGui::Checkbox("Automatic edge dilation (test)", &da)) s.warpDilAuto = da ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.58 test. The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
+                                                              "the thing in front moves against what is behind it, times how far frames are being moved\n"
+                                                              "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
+                                                              "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");
+                if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
+            }
             {
                 int em = s.warpEdge;
                 if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;

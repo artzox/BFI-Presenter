@@ -62,7 +62,7 @@
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
 
-#define BFI_VERSION "1.0.57"
+#define BFI_VERSION "1.0.58"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -300,6 +300,7 @@ struct Settings
     int   warpStillPre = 1;   // FrameWarpStillBeforeEffects (1.0.48, as DX): what stands still is found in the frame from before
                               // ReShade's effects (made with the swap chain: a change takes effect when the game recreates it)
     float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48, as DX): the game's vectors dilated by depth (half steps up to 5, 1.0.56)
+    int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (as DX 1.0.58 test)
     int   warpEaseNoFg = 1;   // FrameWarpGameMotionEaseNoFG (as DX 1.0.45): the ease without frame generation too
     int   warpEase = 1;       // FrameWarpGameMotionEase (ini only, as DX): moves past the rendered frame ease off as the motion slows
     float warpEaseStr = 1.0f; // FrameWarpGameMotionEaseStrength (as DX 1.0.49): how hard, 0-3 (1 = as before)
@@ -373,6 +374,9 @@ struct Settings
 
 static std::mutex g_cfgLock;            // guards g_shared and g_status
 static Settings   g_shared;
+// 1.0.58 automatic edge dilation: the most a frame was moved by the game's motion in the last second (|warp|, in a
+// rendered frame's motion; frame warp's ahead, or interpolation's step back), for the game-motion pass at the game's present
+static std::atomic<float> g_dilAhead{0.0f};
 // LCD saver in Gradual mode (see the DX add-on): even cycles, plain strobe only.
 static bool GradualSaverOn(const Settings &s)
 {
@@ -439,6 +443,7 @@ static void LoadSettings(Settings &s)
     s.warpEaseNoFg = KvInt(kv, "FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, KvFloat(kv, "FrameWarpGameMotionEaseStrength", 1.0f)));
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
+    s.warpDilAuto = KvInt(kv, "FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = KvInt(kv, "FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.warpGuard = KvInt(kv, "FrameWarpGuard", 1) ? 1 : 0;
     s.warpPauseLb = KvInt(kv, "FrameWarpPauseCutscenes", 1) ? 1 : 0;
@@ -524,7 +529,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -995,6 +1000,12 @@ struct Swapchain
     std::atomic<bool> crtBaseOk[kStage] = {};
     bool           crtBaseMade = false, crtBaseFailed = false;
     std::atomic<uint32_t> crtBaseGen{0};
+    // 1.0.58-t4: freed 5 s after ReShade's window closes (a game near its video memory budget went over it with them):
+    // the presenter switches to sets without them (crtBaseGenAck), and a second later they go
+    std::atomic<uint32_t> crtBaseGenAck{0};
+    bool           crtBaseRetiring = false;
+    uint32_t       crtBaseRetireGen = 0;
+    double         crtBaseClosedT = 0.0, crtBaseRetireT = 0.0;
 
     // presenter
     uint32_t       nReal = 0;
@@ -1634,6 +1645,14 @@ static void CreateRtRes(Swapchain *sc, PresenterRes &R)
 // Creates what the presenter needs. Returns false only if nothing can be
 // shown at all; without the BFI pipeline the presenter falls back to copying
 // frames straight to the screen (copy mode).
+// 1.0.58: the CRT hand-off's PIPELINE for a game's frames, by its swap chain's colour space (CRT-Standalone draws an
+// HDR10 game with PIPELINE 2 and an scRGB one with PIPELINE 1)
+static int CrtPipeFor(const Swapchain *sc)
+{
+    if (sc->colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) return 2;
+    if (sc->colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT || sc->format == VK_FORMAT_R16G16B16A16_SFLOAT) return 1;
+    return 0;
+}
 static bool CreatePresenterRes(Swapchain *sc, PresenterRes &R)
 {
     DeviceData *d = sc->d;
@@ -1876,7 +1895,7 @@ static bool CreatePresenterRes(Swapchain *sc, PresenterRes &R)
     {
         // Frame warp: set 2 is needed by the BFI pipelines; its passes are optional.
         // CRT hand-off: its textures first (the final one is set 2 binding 6); its passes after the realtime queue's resources
-        if (g_shared.crtHandoff && !R.crt.InitImages(d, sc->extent.width, sc->extent.height))
+        if (g_shared.crtHandoff && !R.crt.InitImages(d, sc->extent.width, sc->extent.height, CrtPipeFor(sc)))
             LOGW("BFI Presenter: CRT hand-off: its textures could not be made -- off");
         p = R.warp.Init(d, sc->stageView, sc->gFlowView, sc->preView, sc->extent.width, sc->extent.height, R.crt.FinalView());
         if (p && !R.warp.ok) LOGW("BFI Presenter: frame warp unavailable (its compute passes could not be created)");
@@ -2328,15 +2347,15 @@ static void PresenterThread(Swapchain *sc)
 #endif
     const double runStartT = Now();     // automatic frame cap: no step down in the first seconds (warm-up, intros)
     LOGI("BFI Presenter: presenter running (%s, %s queue, %u real images)", copyMode ? "copy mode" : R.rt ? "BFI, compute" : "BFI",
-         R.rt ? (d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "global realtime" : "high-priority") :
+         R.rt ? (d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "global realtime" : d->rtPrio ? "high-priority" : "own compute") :
          d->sharedQueue ? "the game's" : "its own", sc->nReal);
     {
         std::lock_guard<std::mutex> l(g_cfgLock);
         g_status.running = 1;
         if (R.rt)
-            snprintf(g_status.queueInfo, sizeof(g_status.queueInfo), "global %s (compute family %u%s)",
-                     d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime" : "high", d->rtFamily,
-                     sc->rtPresent ? "" : ", presented on the graphics queue");
+            snprintf(g_status.queueInfo, sizeof(g_status.queueInfo), "%s (compute family %u%s)",
+                     d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "global realtime" : d->rtPrio ? "global high" :
+                     "normal, own compute queue", d->rtFamily, sc->rtPresent ? "" : ", presented on the graphics queue");
         else
             snprintf(g_status.queueInfo, sizeof(g_status.queueInfo), "%s", d->sharedQueue ? "the game's graphics queue (shared)" : "normal (graphics queue)");
     }
@@ -2462,6 +2481,7 @@ static void PresenterThread(Swapchain *sc)
     int      warpPrev = -1;
     uint64_t warpPrevId = 0;
     bool     warpPrevReady = false, cycleStartW = false;
+    float    secDilAhead = 0.0f;                 // 1.0.58: the most a frame was moved by the game's motion this second
     int      secWarpCycles = 0, secWarpGame = 0, secWarpCut = 0;   // per second: cycles moved, of them with the game's motion; paused at cuts
     int      secWarpLb = 0, secWarpHeld = 0, winWarpLb = 0, winWarpHeld = 0;   // ... in letterboxed cutscenes; repeats held by the guard
     bool     cycRepeatW = false;          // this strobe cycle repeats the frame shown before
@@ -3217,6 +3237,7 @@ static void PresenterThread(Swapchain *sc)
             if (c.warp == 0.0f) c.flags &= ~2048u;
         }
         if (cycleStartW && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame += c.warpSrc != 0 ? 1 : 0; }
+        if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
         if (sc->format == VK_FORMAT_R16G16B16A16_SFLOAT) c.flags |= 1024u;   // linear frames (frame warp's comparisons)
 
         bool dumpNow = false;
@@ -3364,8 +3385,12 @@ static void PresenterThread(Swapchain *sc)
             }
             // CRT hand-off (1.0.54 test): CRT-Standalone's pattern drawn after frame warp, into the final texture the BFI
             // pass then shows (flags & 524288); with the shader handing off, every picture is drawn here
+            // 1.0.58: HDR games too -- the frames as the passes were made for (CRT-Standalone's PIPELINE 0: 8-bit sRGB-encoded,
+            // 1: scRGB, 2: HDR10), which crtvk::on_finish also checks against the shader's PIPELINE
+            const bool crtFrames = R.crt.pipe == 0 ? ((c.flags & 1024u) == 0 && c.outType != 3 && c.outType != 5)
+                                 : R.crt.pipe == 1 ? c.outType == 1 : c.outType == 2;
             if (s.crtHandoff && R.crt.ok && R.rt && !copyMode && crtvk::state.load() == 2 && sc->crtSlotOk[pick].load() &&
-                (c.flags & 1024u) == 0 && c.outType != 3 && c.outType != 5 && R.warp.ready)   // 8-bit sRGB-encoded frames (as CRT-Standalone's PIPELINE 0)
+                crtFrames && R.warp.ready)
             {
                 const int pv = c.warp != 0.0f ? warpPrev : pick;
                 R.crt.tsPool = (R.crtTsPool && logf) ? R.crtTsPool : VK_NULL_HANDLE;   // with the timing log, as DX
@@ -3949,7 +3974,7 @@ static void PresenterThread(Swapchain *sc)
         }
         // 1.0.57: the CRT hand-off turned on while the game runs: its textures and passes are made with the swap chain, so
         // until then CRT-Standalone leaves its pattern to the presenter and nobody draws it -- the swap chain is rebuilt once
-        g_crtReady.store(R.crt.ok ? 1 : 0, std::memory_order_relaxed);
+        g_crtReady.store(R.crt.ok ? 1 : !R.rt ? 2 : 0, std::memory_order_relaxed);   // 2: no compute queue for the presenter
         if (!s.crtHandoff) g_crtRebuildAsked = false;
         else if (!R.crt.ok && R.rt && !g_crtRebuildAsked && crtvk::state.load() == 2 && !rebuildReq && t - g_lastRebuildT > 2.0)
         {
@@ -4051,6 +4076,7 @@ static void PresenterThread(Swapchain *sc)
                 }
                 gvk::Tick(t);
                 secWarpCycles = 0; secWarpSum = 0.0; secWarpGame = 0; secWarpCut = 0; secWarpLb = 0; secWarpHeld = 0;
+                g_dilAhead.store(secDilAhead, std::memory_order_relaxed); secDilAhead = 0.0f;
             }
             Osd::AddSecond(secFrameSkips, g_status.ipNow > 0 ? secPicRepeats : secFrameRepeats, secLate, Now());   // interpolation: real repeats only
             g_status.unevenRep    = secRepU;
@@ -5592,7 +5618,7 @@ static VkDescriptorSet sets[kRing][kStage] = {};
 static VkImageView setMv[kRing][kStage] = {}, setDp[kRing][kStage] = {}, setOut[kRing][kStage] = {};
 static bool gpuFailed = false;
 static std::atomic<int> state{0};                      // 0 none seen, 1 vectors and depth, 2 vectors only (the panel)
-struct GPush { float outTexel[2], mvScale[2], mvMap[4], dMap[4]; uint32_t flags; float mvInvalid, perRendered, prevOk; };
+struct GPush { float outTexel[2], mvScale[2], mvMap[4], dMap[4]; uint32_t flags; float mvInvalid, perRendered, prevOk, dilAhead, pad0; };
 static VkImageView setPv[kRing][kStage] = {};
 // Letterboxed cutscenes (as DX, ep3): DLSS's output smaller than the screen, wider than tall against it. Only a letterbox
 // that follows full-screen output in this session counts, and one that lasts over 10 minutes is play.
@@ -5909,7 +5935,9 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
     gp.mvScale[0] = e.mvScale[0] * scale; gp.mvScale[1] = e.mvScale[1] * scale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
-    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 4);
+    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 4)
+             | (g_shared.warpDilAuto ? 256u : 0u);
+    gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
     gp.prevOk = prevOk ? 1.0f : 0.0f;
@@ -7453,6 +7481,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
     // Realtime queue (see DeviceData::rtFamily)
     uint32_t rtFamily = UINT32_MAX;
     float rtQPrio = 1.0f;
+    // 1.0.58: where the game uses the compute family itself, the presenter still takes a queue of its own there, at the
+    // ordinary priority (raising it would raise the game's compute work too): the compute path -- and with it the CRT
+    // hand-off -- works there as well (Indiana Jones and the Great Circle)
+    uint32_t rtIndex = 0;
+    int rtInGame = -1;                                   // the game's queue create info the presenter's queue was added to
+    std::vector<float> prioC;
     VkDeviceQueueGlobalPriorityCreateInfoKHR gpci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR };
     const char *gpAdded = nullptr;
     bool gpK = false, gpE = false;
@@ -7526,6 +7560,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                 LOGI("BFI Presenter: presenter GPU queue priority not raised -- %s", used != UINT32_MAX ?
                      "the game uses the compute queue family itself (raising it would raise the game's compute work too)" :
                      "the GPU has no separate compute queue family");
+            if ((gpK || gpE) && cf == UINT32_MAX && used != UINT32_MAX)
+            {
+                for (size_t i = 0; i < qci.size() && rtInGame < 0; i++)
+                    if (qci[i].queueFamilyIndex == used && !(qci[i].flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) &&
+                        fp[used].queueCount > qci[i].queueCount)
+                    {
+                        prioC.assign(qci[i].pQueuePriorities, qci[i].pQueuePriorities + qci[i].queueCount);
+                        prioC.push_back(1.0f);
+                        rtIndex = qci[i].queueCount;
+                        qci[i].queueCount++;
+                        qci[i].pQueuePriorities = prioC.data();
+                        mci.pQueueCreateInfos = qci.data();
+                        rtFamily = used; rtInGame = (int)i;
+                        gpci.globalPriority = (VkQueueGlobalPriorityKHR)0;
+                    }
+            }
             else
             {
                 rtFamily = cf;
@@ -7568,6 +7618,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                  !fseSupported ? "the driver has no VK_EXT_full_screen_exclusive" : "VK_KHR_get_surface_capabilities2 could not be enabled");
     }
     VkResult r = create(phys, &mci, a, out);
+    if (r != VK_SUCCESS && rtInGame >= 0)
+    {
+        LOGW("BFI Presenter: a queue of the presenter's own in compute family %u was refused (%d) -- its GPU work stays on the graphics queue", rtFamily, (int)r);
+        qci[rtInGame].queueCount--;
+        qci[rtInGame].pQueuePriorities = ci->pQueueCreateInfos[rtInGame].pQueuePriorities;
+        rtFamily = UINT32_MAX; rtInGame = -1;
+        r = create(phys, &mci, a, out);
+    }
     while (r != VK_SUCCESS && rtFamily != UINT32_MAX)
     {
         if (gpci.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR)
@@ -7659,7 +7717,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                 LOGW("BFI Presenter: compute entry points missing -- the realtime queue is not used");
             else
             {
-                d->GetDeviceQueue(*out, rtFamily, 0, &d->rtQueue);
+                d->GetDeviceQueue(*out, rtFamily, rtIndex, &d->rtQueue);
                 if (d->rtQueue && d->setLoaderData) d->setLoaderData(*out, d->rtQueue);
             }
             if (d->rtQueue)
@@ -7668,8 +7726,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                 d->rtPrio = (int)gpci.globalPriority;
                 if (std::find(d->families.begin(), d->families.end(), rtFamily) == d->families.end())
                     d->families.push_back(rtFamily);   // the staging images are read there too
-                LOGI("BFI Presenter: presenter GPU queue: compute family %u at global %s priority", rtFamily,
-                     d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime" : "high");
+                if (rtInGame >= 0)
+                    LOGI("BFI Presenter: presenter GPU queue: compute family %u, a queue of its own (index %u) at the ordinary priority", rtFamily, rtIndex);
+                else
+                    LOGI("BFI Presenter: presenter GPU queue: compute family %u at global %s priority", rtFamily,
+                         d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime" : "high");
             }
         }
     }
@@ -8238,7 +8299,10 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
     int vals[kDefN];
     for (int i = 0; i < kDefN; i++) vals[i] = DefValue(rt, kDefs[i]);
     int st = (!on || DefAt(vals, "BFI_PRESENTER_HANDOFF") != 1) ? 1 : 2;
-    if (st == 2 && (DefAt(vals, "PIPELINE") != 0 || DefAt(vals, "ENABLE_SCANLINE_SS") != 0)) st = -1;
+    // 1.0.58: PIPELINE 1/2 for HDR games; the shader's PIPELINE must be the one for this game's frames
+    const int wantPipe = CrtPipeFor(sc);
+    if (st == 2 && DefAt(vals, "ENABLE_SCANLINE_SS") != 0) st = -1;
+    else if (st == 2 && DefAt(vals, "PIPELINE") != wantPipe) st = -3;
     if (st == 2 && sc->crtCurFailed) st = -2;
     static int lastState = -9;
     if (st != lastState)
@@ -8246,7 +8310,10 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
         lastState = st;
         if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp");
         else if (st == 1) LOGI("BFI Presenter: CRT hand-off on, but CRT-Standalone %s", on ? "doesn't hand off (BFI_PRESENTER_HANDOFF=1 in its preprocessor definitions)" : "isn't on");
-        else if (st == -1) LOGW("BFI Presenter: CRT hand-off: not with CRT-Standalone's PIPELINE 1/2 or ENABLE_SCANLINE_SS=1 yet -- the shader's own pass is needed");
+        else if (st == -1) LOGW("BFI Presenter: CRT hand-off: not with CRT-Standalone's ENABLE_SCANLINE_SS=1 yet -- the shader's own pass is needed");
+        else if (st == -3) LOGW("BFI Presenter: CRT hand-off: CRT-Standalone's PIPELINE is %d, but this game's frames are %s (PIPELINE %d) -- "
+                                "the pattern isn't drawn by the presenter; set PIPELINE to %d", DefAt(vals, "PIPELINE"),
+                                wantPipe == 2 ? "HDR10" : wantPipe == 1 ? "scRGB" : "SDR", wantPipe, wantPipe);
         if (st == 2 && DefAt(vals, "ENABLE_DECAY") && DefAt(vals, "ENABLE_INTERLACE"))
             LOGI("BFI Presenter: CRT hand-off: ENABLE_DECAY's interlace timing isn't followed (each frame alternates the field)");
     }
@@ -8312,8 +8379,32 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
         refH = DefAt(vals, "SCANLINE_REFERENCE_HEIGHT");
     }
     if (!sc->crtSlotsMade) for (int k = 0; k < 3; k++) sc->crtCurHas[k] = has[k];
+    // 1.0.58-t4: ReShade's window closed for 5 s -- the copies made for it freed (see Swapchain::crtBaseRetiring)
+    if (!g_rsOverlayOpen.load())
+    {
+        const double tn = Now();
+        if ((sc->crtBaseMade || sc->crtBaseCur) && !sc->crtBaseRetiring)
+        {
+            if (sc->crtBaseClosedT == 0.0) sc->crtBaseClosedT = tn;
+            else if (tn - sc->crtBaseClosedT > 5.0)
+            {
+                sc->crtBaseMade = false;                // the presenter's next sets go without them
+                sc->crtBaseCurOk = false;
+                for (uint32_t s = 0; s < kStage; s++) sc->crtBaseOk[s] = false;
+                sc->crtBaseRetireGen = ++sc->crtBaseGen;
+                sc->crtBaseRetiring = true; sc->crtBaseRetireT = tn;
+            }
+        }
+        else if (sc->crtBaseRetiring && sc->crtBaseGenAck.load() == sc->crtBaseRetireGen && tn - sc->crtBaseRetireT > 1.0)
+        {
+            crtvk::DestroyBase(d, sc);
+            sc->crtBaseRetiring = false; sc->crtBaseClosedT = 0.0;
+            LOGI("BFI Presenter: CRT hand-off: the copies made for ReShade's window freed (closed for 5 s)");
+        }
+    }
+    else sc->crtBaseClosedT = 0.0;
     // h4: ReShade's window open -- the finished frame as it is now (its window is drawn on it after this)
-    if (ok && g_rsOverlayOpen.load() && !sc->crtBaseCurFailed)
+    if (ok && g_rsOverlayOpen.load() && !sc->crtBaseCurFailed && !sc->crtBaseRetiring)
     {
         typedef resource *(*Fn)(effect_runtime *self, resource *ret, uint32_t index);
         resource r = {};
@@ -8956,15 +9047,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "scanline soften, grain, noise floor, gamut expand, corner round -- are drawn by the presenter\n"
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
-                                                          "settings stay in its own window. Not with its PIPELINE 1/2 or ENABLE_SCANLINE_SS=1, nor\n"
-                                                          "10-bit or HDR games, nor without the realtime compute queue (64-bit only) yet. Turned on while the game runs, the swap\n"
+                                                          "settings stay in its own window. Not with its ENABLE_SCANLINE_SS=1, nor without the\n"
+                                                          "realtime compute queue (64-bit only) yet. HDR games (1.0.58): with CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB). Turned on while the game runs, the swap\n"
                                                           "chain is rebuilt once for it (a short pause). Costs GPU time (the CRT picture for every flash with a new picture) and about 230 MB\n"
                                                           "of video memory at 4K: only turn it on in a game where the moire is visible.");
             if (s.crtHandoff)
             {
                 const int cs = crtvk::state.load();
                 ImGui::SameLine();
-                ImGui::TextDisabled(cs == 2 && !g_crtReady.load() ? "(the swap chain is rebuilt for it: Ctrl+Shift+O if the pattern doesn't show)" : cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" :
+                ImGui::TextDisabled(cs == 2 && g_crtReady.load() == 2 ? "(off: the presenter has no compute queue in this game -- see the log)" :
+                                    cs == 2 && !g_crtReady.load() ? "(the swap chain is rebuilt for it: Ctrl+Shift+O if the pattern doesn't show)" : cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" : cs == -3 ? "(CRT-Standalone's PIPELINE doesn't match this game's frames: see the log)" :
                                     cs == -2 ? "(off: see BFIPresenterVK.log)" : "(waiting)");
             }
         }
@@ -9094,6 +9186,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
+            {
+                bool da = s.warpDilAuto != 0;
+                if (ImGui::Checkbox("Automatic edge dilation (test)", &da)) s.warpDilAuto = da ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.58 test. The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
+                                                              "the thing in front moves against what is behind it, times how far frames are being moved\n"
+                                                              "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
+                                                              "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");
+                if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
+            }
             {
                 int em = s.warpEdge;
                 if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;

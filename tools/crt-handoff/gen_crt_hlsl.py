@@ -39,6 +39,35 @@ tail = [l for l in block(g0, g1) if 'BFI_PRESENTER_HANDOFF' not in l]  # the sha
 body = ['float3 CrtPattern(float3 c, float2 fc, float2 texcoord)', '{'] + block(b0, b1) + tail + ['    return c;', '}']
 out += body
 
+# HDR (1.0.58, PIPELINE 1/2): the shader runs its pattern in a "sandwich" -- SoopBefore turns the HDR frame into an
+# SDR-like signal, the main pass and the passes after it work on that, SoopAfter turns it back. The presenter gets the
+# frame after SoopAfter, so it undoes that step (CrtSoopIn) before the pattern and does it again (CrtSoopOut) where the
+# shader does: after the noise floor, before gamut expand and the corners. The shader's own functions, copied.
+i = find('// PQ constants for HDR10'); i0 = i
+while not src[i0].startswith('#if PIPELINE >= 1'): i0 -= 1
+i1 = find('#endif // PIPELINE >= 1', i)
+out += block(i0, i1)
+out += ['#if PIPELINE >= 1',
+        '// The inverse of crt_soop_after_PS: the frame as ReShade shows it, back into the shader\'s sandwich',
+        'float3 CrtSoopIn(float3 c)', '{',
+        '#if PIPELINE == 1',
+        '    float3 t = pow(max(c, 0.0), 1.0 / crt_soop_shadow_gamma);',
+        '    return t / (1.0 + t);',
+        '#else',
+        '    return soop_linear_to_srgb(soop_reinhard_simple(soop_pq_to_linear(c, crt_soop_hdr10_peak_nits)));',
+        '#endif', '}',
+        '// crt_soop_after_PS',
+        'float3 CrtSoopOut(float3 c)', '{',
+        '#if PIPELINE == 1',
+        '    return soop_inv_reinhard(c, crt_soop_shadow_gamma);',
+        '#else',
+        '    return soop_linear_to_pq(soop_inv_reinhard_simple(soop_srgb_to_linear(c)), crt_soop_hdr10_peak_nits);',
+        '#endif', '}',
+        '#else',
+        'float3 CrtSoopIn(float3 c) { return c; }',
+        'float3 CrtSoopOut(float3 c) { return c; }',
+        '#endif']
+
 
 # The passes after the main pass that work on the patterned picture (1.0.49): with the hand-off they are drawn by the
 # presenter too, after the pattern, each a full-screen pass (they read the pixels around each one). Each is copied with

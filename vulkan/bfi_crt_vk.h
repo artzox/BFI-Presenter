@@ -72,6 +72,7 @@ static bool SoftenOn(const float *cp)  { return ParamOf(cp, "crt_soften_strength
 static bool GrainOn(const float *cp)   { return ParamOf(cp, "crt_grain_intensity") > 0.001f; }
 
 // ---- Game's thread, at its present: this frame's halation and glow copies into the staging slot ----
+static void DestroyBase(DeviceData *d, Swapchain *sc);
 static void DestroySlots(DeviceData *d, Swapchain *sc)
 {
     for (int k = 0; k < 3; k++)
@@ -89,6 +90,11 @@ static void DestroySlots(DeviceData *d, Swapchain *sc)
     }
     for (uint32_t s = 0; s < kStage; s++) sc->crtSlotOk[s] = false;
     sc->crtCurOk = false; sc->crtSlotsMade = false;
+    DestroyBase(d, sc);
+}
+// The copies made for ReShade's window (h4): with the slots, or 5 s after the window closes (1.0.58-t4)
+static void DestroyBase(DeviceData *d, Swapchain *sc)
+{
     if (sc->crtBaseCur) d->DestroyImage(d->device, sc->crtBaseCur, nullptr);
     if (sc->crtBaseCurMem) d->FreeMemory(d->device, sc->crtBaseCurMem, nullptr);
     sc->crtBaseCur = VK_NULL_HANDLE; sc->crtBaseCurMem = VK_NULL_HANDLE; sc->crtBaseCurOk = false; sc->crtBaseCurFailed = false;
@@ -107,7 +113,7 @@ static void CopyBaseAtPresent(DeviceData *d, Swapchain *sc, VkCommandBuffer cb, 
 {
     const bool have = sc->crtBaseCurOk.exchange(false);
     sc->crtBaseOk[slot] = false;
-    if (!have || !sc->crtBaseCur || sc->crtBaseFailed) return;
+    if (!have || !sc->crtBaseCur || sc->crtBaseFailed || sc->crtBaseRetiring) return;
     if (!sc->crtBaseMade)
     {
         VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -251,6 +257,9 @@ struct CrtGpu
     uint8_t       *uboPtr = nullptr;
     uint32_t       uboStride = 0;
     bool     imgOk = false, ok = false, inGeneral = false;
+    // 1.0.58: the game's frames -- 0 SDR (CRT-Standalone's PIPELINE 0, 8-bit textures), 1 scRGB, 2 HDR10 (PIPELINE 1/2:
+    // 16-bit float textures, the passes built for that PIPELINE: the frame taken into the shader's sandwich and back)
+    int      pipe = 0;
     uint32_t slotGenSeen = ~0u;
     // the last picture drawn (a strobe cycle's dark refresh, or a repeat, reuses it)
     uint64_t keyId = 0; float keyWarp = 0.0f; uint32_t keySrc = 0, keyFlags = 0; int keyPrev = -2, keyPick = -1;
@@ -267,16 +276,18 @@ struct CrtGpu
         return d->CreateImageView(d->device, &vci, nullptr, &view[i]) == VK_SUCCESS;
     }
     // Before frame warp's set 2 is written (its binding 6 is F): the textures, about 230 MB at 4K.
-    bool InitImages(DeviceData *d, uint32_t fw, uint32_t fh)
+    bool InitImages(DeviceData *d, uint32_t fw, uint32_t fh, int pipeline)
     {
-        w = fw; h = fh;
+        w = fw; h = fh; pipe = pipeline;
+        // 1.0.58-t3: HDR10 on 10-bit textures, as the frame (and DX): 16-bit float doubled the memory in a game near its budget
+        const VkFormat cf = pipe == 2 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : pipe ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
         const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         bool p = true;
         for (int i = 0; p && i < kImgN; i++)
         {
             if (i == kS) p = MakeImg(d, i, VK_FORMAT_R32_UINT, fw, fh, su);
-            else if (i == kDummy) p = MakeImg(d, i, VK_FORMAT_R8G8B8A8_UNORM, 1, 1, su);
-            else p = MakeImg(d, i, VK_FORMAT_R8G8B8A8_UNORM, fw, fh, su);
+            else if (i == kDummy) p = MakeImg(d, i, cf, 1, 1, su);
+            else p = MakeImg(d, i, cf, fw, fh, su);
         }
         VkSamplerCreateInfo smi = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         smi.magFilter = smi.minFilter = VK_FILTER_LINEAR;
@@ -330,7 +341,8 @@ struct CrtGpu
             VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             pli.setLayoutCount = 4; pli.pSetLayouts = sl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
             p = p && d->CreatePipelineLayout(dev, &pli, nullptr, &plCW) == VK_SUCCESS;
-            csCW = p ? MakeShader(d, kCrtWarpSpv, sizeof(kCrtWarpSpv)) : VK_NULL_HANDLE;
+            csCW = !p ? VK_NULL_HANDLE : pipe == 2 ? MakeShader(d, kCrtWarp10Spv, sizeof(kCrtWarp10Spv)) :
+                   pipe ? MakeShader(d, kCrtWarp16Spv, sizeof(kCrtWarp16Spv)) : MakeShader(d, kCrtWarpSpv, sizeof(kCrtWarpSpv));
             psoCW = csCW ? MakeComputePipeline(d, plCW, csCW) : VK_NULL_HANDLE;
             p = psoCW != VK_NULL_HANDLE;
             if (!p) LOGW("BFI Presenter: CRT hand-off: its warp pass could not be made");
@@ -350,9 +362,17 @@ struct CrtGpu
             VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             pli.setLayoutCount = 1; pli.pSetLayouts = &dslP;
             p = p && d->CreatePipelineLayout(dev, &pli, nullptr, &plP) == VK_SUCCESS;
-            const uint32_t *code[kPassN] = { kCrtPattern0Spv, kCrtPattern1Spv, kCrtSharpenSpv, kCrtSoftenSpv, kCrtGrainRawSpv, kCrtTailSpv };
-            const size_t bytes[kPassN] = { sizeof(kCrtPattern0Spv), sizeof(kCrtPattern1Spv), sizeof(kCrtSharpenSpv), sizeof(kCrtSoftenSpv),
-                                           sizeof(kCrtGrainRawSpv), sizeof(kCrtTailSpv) };
+            const uint32_t *code0[kPassN] = { kCrtPattern0Spv, kCrtPattern1Spv, kCrtSharpenSpv, kCrtSoftenSpv, kCrtGrainRawSpv, kCrtTailSpv };
+            const size_t bytes0[kPassN] = { sizeof(kCrtPattern0Spv), sizeof(kCrtPattern1Spv), sizeof(kCrtSharpenSpv), sizeof(kCrtSoftenSpv),
+                                            sizeof(kCrtGrainRawSpv), sizeof(kCrtTailSpv) };
+            const uint32_t *code1[kPassN] = { kCrtPattern0P1Spv, kCrtPattern1P1Spv, kCrtSharpenP1Spv, kCrtSoftenP1Spv, kCrtGrainRawP1Spv, kCrtTailP1Spv };
+            const size_t bytes1[kPassN] = { sizeof(kCrtPattern0P1Spv), sizeof(kCrtPattern1P1Spv), sizeof(kCrtSharpenP1Spv), sizeof(kCrtSoftenP1Spv),
+                                            sizeof(kCrtGrainRawP1Spv), sizeof(kCrtTailP1Spv) };
+            const uint32_t *code2[kPassN] = { kCrtPattern0P2Spv, kCrtPattern1P2Spv, kCrtSharpenP2Spv, kCrtSoftenP2Spv, kCrtGrainRawP2Spv, kCrtTailP2Spv };
+            const size_t bytes2[kPassN] = { sizeof(kCrtPattern0P2Spv), sizeof(kCrtPattern1P2Spv), sizeof(kCrtSharpenP2Spv), sizeof(kCrtSoftenP2Spv),
+                                            sizeof(kCrtGrainRawP2Spv), sizeof(kCrtTailP2Spv) };
+            const uint32_t *const *code = pipe == 2 ? code2 : pipe == 1 ? code1 : code0;
+            const size_t *bytes = pipe == 2 ? bytes2 : pipe == 1 ? bytes1 : bytes0;
             for (int i = 0; p && i < kPassN; i++)
             {
                 cs[i] = MakeShader(d, code[i], bytes[i]);
@@ -453,6 +473,7 @@ struct CrtGpu
             baseGenSeen = bg;
             cwBank = 1 - cwBank;
             WriteCW(d, cwBank, sc->crtBaseMade && !sc->crtBaseFailed ? sc->crtBaseView : nullptr);
+            sc->crtBaseGenAck.store(bg);                // 1.0.58-t4: the sets in use from now on are these
         }
         const uint32_t g = sc->crtSlotGen.load();
         if (g == slotGenSeen) return;

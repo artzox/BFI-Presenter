@@ -20,6 +20,8 @@ layout(push_constant) uniform G
     float mvInvalid;  // the value written where a vector is not valid
     float perRendered;  // shown frames per rendered one (frame generation; 1 without): mvScale * this = a rendered frame's motion
     float prevOk;     // 1 = gMvPrev holds the vectors of the rendered frame before
+    float dilAhead;   // automatic dilation (flags & 256, 1.0.58): the most a frame was moved lately, in rendered frames' motion
+    float pad0;
 } g;
 void main()
 {
@@ -42,7 +44,11 @@ void main()
         // this one (8 directions), so the edge of something in front moves with it instead of staying behind with the background.
         // 1.0.56 (as DX): half texels up to 5, the rings spread evenly out to the reach
         float Rf = float((g.flags >> 4) & 15u) * 0.5;
-        int n = int(ceil(Rf));
+        // 1.0.58, automatic (as DX): a nearer point's vector only within 1 texel plus its motion against this point's
+        // times how far the frame is moved, up to Rf; rings every half texel
+        bool dAuto = (g.flags & 256u) != 0u;
+        vec2 m0 = m;
+        int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
         const ivec2 dirs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
         vec2 dt = 1.0 / g.dMap.xy;
         for (int r = 1; r <= n; r++)
@@ -55,6 +61,7 @@ void main()
                 if (nn <= nearv) continue;
                 vec2 mn = texelFetch(gMv, clamp(ivec2(nu * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
                 if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
+                if (dAuto && dist > 1.0 + length((mn - m0) * g.mvScale * g.dMap.xy) * g.perRendered * g.dilAhead) continue;
                 nearv = nn; m = mn;
             }
     }

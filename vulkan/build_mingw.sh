@@ -28,6 +28,21 @@ if command -v glslangValidator >/dev/null 2>&1; then
         glslangValidator -V -D -S comp -e main --source-entrypoint CSPattern -DBEAM=$b shaders/crt.hlsl -o "$tmp/crtPattern$b.spv" >/dev/null
         python3 tools/spvfmt.py "$tmp/crtPattern$b.spv" 4 2>/dev/null
     done
+    # 1.0.58: HDR games, CRT-Standalone's PIPELINE 1 (scRGB) and 2 (HDR10): the same passes on 16-bit float textures
+    # (PIPELINE 2, HDR10: 10-bit textures like the frame and DX's -- half the memory of 16-bit float; PIPELINE 1, scRGB: 16-bit float)
+    glslangValidator -V -DOUT16 shaders/crtwarp.comp -o "$tmp/crtwarp16.comp.spv" >/dev/null
+    glslangValidator -V -DOUT10 shaders/crtwarp.comp -o "$tmp/crtwarp10.comp.spv" >/dev/null
+    for p in 1 2; do
+        f=2; [ $p = 2 ] && f=11
+        for e in Sharpen Soften GrainRaw Tail; do
+            glslangValidator -V -D -S comp -e main --source-entrypoint CS$e -DBEAM=1 -DPIPELINE=$p shaders/crt.hlsl -o "$tmp/crt${e}_p$p.spv" >/dev/null
+            python3 tools/spvfmt.py "$tmp/crt${e}_p$p.spv" $f 2>/dev/null
+        done
+        for b in 0 1; do
+            glslangValidator -V -D -S comp -e main --source-entrypoint CSPattern -DBEAM=$b -DPIPELINE=$p shaders/crt.hlsl -o "$tmp/crtPattern${b}_p$p.spv" >/dev/null
+            python3 tools/spvfmt.py "$tmp/crtPattern${b}_p$p.spv" $f 2>/dev/null
+        done
+    done
     # frame interpolation: the newer frame's motion pushed forward to the moment shown (clear, land, write, fill)
     for n in 0 1 2 3; do glslangValidator -V -DPASS=$n shaders/ipsplat.comp -o "$tmp/ipsplat$n.comp.spv" >/dev/null; done
     python3 tools/genspv.py "$tmp" shaders_spv.h

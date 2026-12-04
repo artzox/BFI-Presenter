@@ -4,7 +4,9 @@
 // switches when they change; the layer has no compiler with it, so here every switch is compiled in and one that is off
 // is given its off value instead (bfi_crt_vk.h: a strength of 0 -- the shader's own test then leaves the picture as it is).
 // ENABLE_BEAM_MODULATION changes the code rather than a strength: two builds of the pattern (BEAM 0/1).
-#define PIPELINE 0
+#ifndef PIPELINE
+#define PIPELINE 0      // 1.0.58: also 1 (scRGB) and 2 (HDR10), built separately (build_mingw.sh), with 16-bit float textures
+#endif
 #define ENABLE_MASK 1
 #define ENABLE_BEAM_MODULATION BEAM
 #define ENABLE_HALATION 1
@@ -33,9 +35,12 @@
 [[vk::binding(4, 0)]] Texture2D<float4> crtPrev;     // the passes after it: the pass before
 [[vk::binding(5, 0)]] Texture2D<float4> crtGrainRaw; // and grain's own texture
 [[vk::binding(6, 0)]] SamplerState linClamp;
-[[vk::binding(7, 0)]] RWTexture2D<float4> outPic;   // rgba8, as ReShade's back buffer (build_mingw.sh sets it in the SPIR-V: glslang declares Rgba32f)
+[[vk::binding(7, 0)]] RWTexture2D<float4> outPic;   // rgba8, as ReShade's back buffer (build_mingw.sh sets it in the SPIR-V: glslang declares Rgba32f); rgba16f for PIPELINE 1/2
 [[vk::binding(9, 0)]] Texture2D<uint> srcShift;      // where each pixel came from: the offset, two halves (crtwarp.comp)
-float4 CrtBB(float2 uv) { return inPic.SampleLevel(linClamp, uv, 0); }
+float3 CrtSoopIn(float3 c);
+// PIPELINE 1/2 (1.0.58): the frame is HDR as ReShade shows it, after the shader's SoopAfter -- taken back into the
+// shader's sandwich wherever the pattern reads it (crt_gen.hlsl: CrtSoopIn)
+float4 CrtBB(float2 uv) { const float4 v = inPic.SampleLevel(linClamp, uv, 0); return float4(CrtSoopIn(v.rgb), v.a); }
 float4 CrtHalo(float2 uv) { return crtHalo.SampleLevel(linClamp, uv, 0); }
 float4 CrtGlow(float2 uv) { return crtGlow.SampleLevel(linClamp, uv, 0); }
 float4 CrtGlowWide(float2 uv) { return crtGlowWide.SampleLevel(linClamp, uv, 0); }
@@ -57,7 +62,7 @@ void CSPattern(uint3 id : SV_DispatchThreadID)
     const uint sh = srcShift.Load(int3(id.xy, 0));
     if (sh == 0xFFFFFFFFu) { outPic[id.xy] = float4(c, 1.0); return; }   // ReShade's window (crtwarp.comp): as it is
     const float2 from = fc + float2(f16tof32(sh & 0xFFFFu), f16tof32(sh >> 16));
-    outPic[id.xy] = float4(CrtPattern(c, fc, from * CrtPixelSize), 1.0);
+    outPic[id.xy] = float4(CrtPattern(CrtSoopIn(c), fc, from * CrtPixelSize), 1.0);
 }
 [numthreads(8, 8, 1)]
 void CSSharpen(uint3 id : SV_DispatchThreadID) { if (InFrame(id.xy)) outPic[id.xy] = PSCrtSharpen(float4(float2(id.xy) + 0.5, 0.0, 1.0)); }
@@ -78,6 +83,7 @@ void CSTail(uint3 id : SV_DispatchThreadID)
     crt_grain_diffuse_PS(pos, uv, o);
     crtFusing = true;
     crtFused = o; crt_noise_floor_PS(pos, uv, o);
+    o.rgb = CrtSoopOut(o.rgb);          // PIPELINE 1/2: SoopAfter, where the shader does it (before gamut and the corners)
     crtFused = o; crt_gamut_expand_PS(pos, uv, o);
     crtFused = o; crt_corner_round_PS(pos, uv, o);
     outPic[id.xy] = o;
