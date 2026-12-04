@@ -53,6 +53,7 @@
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
+#include "../common/bfi_gpuload.h"
 #include "../common/bfi_syscheck.h"
 #include "../common/bfi_vram.h"
 #include "../common/bfi_osd.h"
@@ -155,6 +156,7 @@ static void Log(reshade::log::level lvl, const char *fmt, ...)
 #define LOGI(...) Log(reshade::log::level::info, __VA_ARGS__)
 #define LOGW(...) Log(reshade::log::level::warning, __VA_ARGS__)
 static SysCheck g_sysCheck;      // power plan, GPUs, displays (checked on the watchdog thread)
+static GpuLoad  g_gpuLoad;       // how busy the GPU is (1.0.57; read on the watchdog thread)
 #define LOGE(...) Log(reshade::log::level::error, __VA_ARGS__)
 
 static double g_qpcFreq = 1.0;
@@ -167,7 +169,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.56"
+#define BFI_ADDON_VERSION "1.0.57"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -267,7 +269,8 @@ struct Settings
     int   smoothCatchUp = 0;  // Smooth: 1 = skip a frame when two have waited for 3 cycles (standing latency)
     int   autoAhead = 1;      // automatic: 1 frame ahead, 2 while the game keeps missing strobe cycles
     int   presBuffers = 3;    // real swap chain buffers for the presenter (read when presentation moves)
-    int   queueAhead = 0;     // with vblank pacing: keep this many extra presents queued (0 or 1)
+    int   queueAhead = 0;     // with vblank pacing: keep one extra present queued -- 0 off, 1 on, 2 automatic (1.0.57: on only while
+                              // the GPU keeps holding up the presenter's refreshes, off again after a minute without)
     int   queueDark = 1;      // QueueDarkRefresh: the cycle's second refresh is drawn and queued right after the lit one
     int   laterRelease = 0;   // Lowest latency + Refresh cap: release the game just in time for the pick
     int   capJit = 1;         // Half / Quarter cap: release just in time for the lit refresh (both pacing modes)
@@ -474,7 +477,7 @@ static void LoadSettings(Settings &s)
     s.autoAhead = IniInt("AutoFramesAhead", 1) ? 1 : 0;
     s.smoothCatchUp = IniInt("SmoothCatchUp", 0) ? 1 : 0;
     s.presBuffers = IniInt("PresenterBuffers", 3);
-    s.queueAhead = IniInt("QueueAhead", 0) ? 1 : 0;
+    s.queueAhead = std::max(0, std::min(2, IniInt("QueueAhead", 0)));
     s.queueDark = IniInt("QueueDarkRefresh", 1) ? 1 : 0;
     s.laterRelease = IniInt("LaterRelease", 0) ? 1 : 0;
     s.capJit = IniInt("CapJustInTime", 1) ? 1 : 0;
@@ -839,6 +842,12 @@ struct Status
     bool   vramOver = false;                    // the game uses more video memory than its budget (D3DKMT)
     double vramUse = 0.0, vramBudget = 0.0;     // MB
     double ownMB = 0.0, crtMB = 0.0;            // MB of it that BFI Presenter holds, and of that the CRT hand-off's
+    // 1.0.57: how busy the GPU is (Windows' counters; -1 unknown) and how often the presenter's refreshes waited behind
+    // GPU work for longer than a refresh (last 10 s), the longest such wait (ms), and Queue one refresh ahead automatic
+    double gpuLoad = -1.0, gpuGame = -1.0;
+    int    gpuStalls = 0;
+    double gpuWaitMax = 0.0;
+    int    qaAuto = 0;                          // with QueueAhead=2: 1 while it is on
 };
 static Status g_status;
 // The video memory BFI Presenter holds (1.0.50), counted where each part is made and kept, in bytes
@@ -3716,6 +3725,8 @@ static DWORD WINAPI WatchdogThread(void *)
         if (g_running.load())
             g_sysCheck.Tick(g_watchHwnd.load() ? GetAncestor(g_watchHwnd.load(), GA_ROOT) : nullptr,
                             [](int lvl, const char *m) { if (lvl) LOGW("BFI Presenter: %s", m); else LOGI("BFI Presenter: %s", m); });
+        if (g_running.load())
+            g_gpuLoad.Tick([](int lvl, const char *m) { if (lvl) LOGW("BFI Presenter: %s", m); else LOGI("BFI Presenter: %s", m); });
         // Learned per game: written and read here, every 2 s, once the game has a window.
         if (++learnTicks % 4 == 0 && g_iniPath[0])
         {
@@ -4035,6 +4046,7 @@ static DWORD WINAPI PresenterThread(void *)
             gf->Release();
         }
         g_sysCheck.SetRenderGpu(rl, gpuName);
+        g_gpuLoad.SetRenderGpu(rl);
     }
     ID3D12DescriptorHeap *rtvHeap = nullptr, *srvHeap = nullptr;
     ID3D12CommandAllocator *alloc[kMaxBuf] = {};
@@ -4630,7 +4642,7 @@ static DWORD WINAPI PresenterThread(void *)
     double hgMissTimes[4] = {};
     int    hgMissIdx = 0;
     UINT   hgLastSync = 0, hgLastPC = 0;
-    bool   hgHave = false, hgStatsOk = true;
+    bool   hgHave = false, hgStatsOk = true, hgStatsLate = false;   // hgStatsLate: not readable yet (still tried, 1.0.57)
     int    hgSecMiss = 0, hgSecLate = 0, hgOddSecs = 0;
     double hgSecT = 0.0;
     double lastNewFrameT = 0.0, hitchUntil = 0.0;
@@ -4647,6 +4659,14 @@ static DWORD WINAPI PresenterThread(void *)
     int    flashWin[10] = {}, flashIdx = 0;    // seconds with missed refreshes, outside loading
     double flashLastT = -1e9;
     bool   flashOn = false;
+    // 1.0.57: the presenter's waits behind GPU work (per refresh: from the vblank to its buffer free), and Queue one refresh
+    // ahead automatic (QueueAhead=2)
+    int    secGpuStalls = 0, gpuStallWin[10] = {}, gpuStallIdx = 0;
+    double secGpuWaitMax = 0.0, gpuWaitWin[10] = {};
+    double gpuLoadWin[10] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+    bool   qaAuto = false;
+    int    qaSetting = 0;
+    double qaLastNeedT = 0.0, qaOnT = 0.0;
     UINT lastSync = 0, lastPC = 0;
     bool haveStats = false;
     bool kb = false, km = false, kr = false, krs = false, kk = false, ksp = false, kosd = false;
@@ -4706,6 +4726,8 @@ static DWORD WINAPI PresenterThread(void *)
 
         EnterCriticalSection(&g_cfgLock);
         s = g_shared;
+        qaSetting = s.queueAhead;
+        if (s.queueAhead == 2) s.queueAhead = qaAuto ? 1 : 0;   // automatic (1.0.57): the rest of the loop sees on or off
         // BFI off: a plain presenter, a new game frame every refresh. Kept at
         // the strobe's cycle, every second frame of a 120 fps game was dropped
         // and each shown twice (60 Hz motion), which also made a CRT shader's
@@ -4778,7 +4800,8 @@ static DWORD WINAPI PresenterThread(void *)
                               "rfx_reports,rfx_sim_to_gpu_ms,rfx_sim_to_present_ms,rfx_input_to_gpu_ms,rfx_gpu_frame_ms,"
                               "rfx_gpu_active_ms,rfx_sim_ms,rfx_submit_ms,rfx_queue_ms,rendered_fps,align_slack_p10_ms,align_shift_ms,"
                               "frame_repeats,warp_state,warp_filled,warp_ahead,warp_pass_gpu_ms,warp_passes,draw_gpu_ms,draw_warped_gpu_ms,"
-                              "sec_block_ms,rfx_tick_ms,vram_ms,stats_max_ms,ip_state,ip_between,ip_asis,pic_repeats\n");
+                              "sec_block_ms,rfx_tick_ms,vram_ms,stats_max_ms,ip_state,ip_between,ip_asis,pic_repeats,"
+                              "gpu_load,gpu_game,gpu_stalls_10s,gpu_wait_max_ms,queue_ahead_auto\n");
         }
         else if (!s.log && logf)
         {
@@ -5573,6 +5596,12 @@ static DWORD WINAPI PresenterThread(void *)
             PresStage(ST_SUBMIT);
         }
         tFence = Now();
+        {
+            // 1.0.57: waited behind GPU work for longer than a refresh (Mortal Shell: 26 ms, every ~10 s, with the GPU at 99 %)
+            const double gw = tFence - tVb;
+            if (gw > secGpuWaitMax) secGpuWaitMax = gw;
+            if (gw > 1.0 / (modeHz > 0.0 ? modeHz : 120.0)) secGpuStalls++;
+        }
         if (reuse) secReused++;
         else
         {
@@ -6515,11 +6544,20 @@ static DWORD WINAPI PresenterThread(void *)
                         if (missed > 0) hgSecMiss += missed;
                     }
                     if (!hgHave || hs.PresentCount != hgLastPC) { hgLastSync = hs.SyncRefreshCount; hgLastPC = hs.PresentCount; hgHave = true; }
+                    if (hgStatsLate)
+                    {
+                        hgStatsLate = false;
+                        LOGI("BFI Presenter: hitch guard: the swap chain's statistics can be read now -- missed refreshes counted from them");
+                    }
                 }
-                else if (!hgHave && presents > 120)
+                else if (!hgHave && presents > 120 && !hgStatsLate)
                 {
-                    hgStatsOk = false;
-                    LOGI("BFI Presenter: hitch guard: the swap chain's statistics can't be read -- missed refreshes judged by the presenter's own timing");
+                    // 1.0.57: not given up for the session. Mortal Shell's weren't ready in the first second (120 presents)
+                    // and were read normally afterwards (the timing log had them), while the guard went by the presenter's
+                    // own timing all session. Tried every refresh until they answer; the timing judges until then.
+                    hgStatsLate = true;
+                    LOGI("BFI Presenter: hitch guard: the swap chain's statistics can't be read yet -- missed refreshes judged by the "
+                         "presenter's own timing until they can");
                 }
             }
             // Statistics that count refreshes without a present all the time while the presenter's own timing sees none
@@ -6811,6 +6849,51 @@ static DWORD WINAPI PresenterThread(void *)
                 for (int k = 0; k < 10; k++) nfl += flashWin[k];
                 if (!flashOn && nfl >= 3) flashOn = true;
                 else if (flashOn && t - flashLastT > 30.0) flashOn = false;
+                // 1.0.57: the presenter's GPU waits over the last 10 s, and the GPU's load
+                gpuStallWin[gpuStallIdx % 10] = secStalled ? 0 : secGpuStalls;
+                gpuWaitWin[gpuStallIdx++ % 10] = secStalled ? 0.0 : secGpuWaitMax;
+                int gst = 0; double gwm = 0.0;
+                for (int k = 0; k < 10; k++) { gst += gpuStallWin[k]; gwm = std::max(gwm, gpuWaitWin[k]); }
+                g_status.gpuStalls  = gst;
+                g_status.gpuWaitMax = gwm * 1000.0;
+                g_status.gpuLoad    = g_gpuLoad.Total();
+                g_status.gpuGame    = g_gpuLoad.Game();
+                // Queue one refresh ahead, automatic: on once refreshes keep being missed (the flash hint's 3 of the last
+                // 10 s) where it can help -- not with VRR, a frame limiter or VSync overridden (the red warnings: queuing
+                // doesn't fix those) -- off again after 60 s without a missed refresh or a GPU wait over a refresh
+                // (still waiting with it on = still needed). Each switch logged.
+                // t2: the presenter's long GPU waits keep it on only while the GPU is busy (95 % or more, or unknown) -- with
+                // the GPU lighter (Mortal Shell: DLSS Balanced to Performance, -10 %) it goes off after 30 s without a missed
+                // refresh, else after 60 s
+                // t3: 90 %, the busiest second of the last 10 (Mortal Shell at Balanced read 94-99 %, at Performance ~85 %)
+                gpuLoadWin[(gpuStallIdx + 9) % 10] = g_status.gpuLoad;   // this second's slot (the index moved on above)
+                double gpuLoadMax = -1.0;
+                for (int k = 0; k < 10; k++) gpuLoadMax = std::max(gpuLoadMax, gpuLoadWin[k]);
+                const bool qaGpuKnown = gpuLoadMax >= 0.0, qaGpuBusy = !qaGpuKnown || gpuLoadMax >= 90.0;
+                if ((fl || (!secStalled && secGpuStalls > 0)) && qaAuto) qaLastNeedT = t;
+                const bool qaRed = g_status.vrrSuspect || g_status.limitSuspect || vsyncOverridden;
+                if (qaSetting == 2 && s.pacing && n >= 3 && s.enabled)
+                {
+                    if (!qaAuto && nfl >= 3 && !qaRed)   // t2: refreshes missed now (3 of the last 10 s), not the hint still up
+                    {
+                        qaAuto = true; qaOnT = qaLastNeedT = t;
+                        LOGI("BFI Presenter: Queue one refresh ahead (automatic): on -- refreshes missed in %d of the last 10 s "
+                             "(GPU %.0f %%, the presenter waited up to %.1f ms behind GPU work)", nfl, g_status.gpuLoad, gwm * 1000.0);
+                    }
+                    // t4: with the GPU still at 90 % or more it stays on -- once a refresh is queued the misses and the long
+                    // waits stop, so going by them alone it went off after a minute and came back 6-18 s later, all along
+                    // (Mortal Shell at Balanced, 100 %). Off after 30 s without a missed refresh once the GPU is lighter; with
+                    // its load unknown, after 60 s without a missed refresh or a long wait.
+                    else if (qaAuto && (qaGpuKnown ? (!qaGpuBusy && t - qaLastNeedT > 30.0) : t - qaLastNeedT > 60.0))
+                    {
+                        qaAuto = false;
+                        LOGI("BFI Presenter: Queue one refresh ahead (automatic): off -- %.0f s without missed refreshes%s (GPU up to %.0f %% in the last 10 s; "
+                             "was on %.0f s)", t - qaLastNeedT, qaGpuKnown ? "" : " or long GPU waits", gpuLoadMax, t - qaOnT);
+                    }
+                }
+                else if (qaAuto && qaSetting != 2) qaAuto = false;
+                g_status.qaAuto = qaAuto ? 1 : 0;
+                secGpuStalls = 0; secGpuWaitMax = 0.0;
                 secStalled = false;
                 g_status.flashHint = flashOn ? 1 : 0;
                 g_status.presBufs  = (int)n;
@@ -7907,7 +7990,7 @@ static DWORD WINAPI PresenterThread(void *)
                 LeaveCriticalSection(&g_cfgLock);
                 if (rfxf)
                 {
-                    fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d\n",
+                    fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d\n",
                             t, stNow.gameFps, userCap, perNow, stNow.autoCapDown, stNow.autoCapProbe, stNow.fgActive, s.pacingMode,
                             s.capJit, stNow.lrState, stNow.lrEst, stNow.aheadInUse, rs.limitUs,
                             relN ? relSum / relN : -1.0, relN ? relMax : -1.0, relN, rs.frames, rs.simGpuMs, rs.simPresentMs,
@@ -7919,7 +8002,8 @@ static DWORD WINAPI PresenterThread(void *)
                             secDrawPlainN ? secDrawPlainMs / secDrawPlainN : -1.0,
                             secDrawWarpN ? secDrawWarpMs / secDrawWarpN : -1.0,
                             (Now() - t) * 1000.0, g_rtMs.load(), secVramMs, secStatsMs,
-                            !s.warpInterp ? -3 : stNow.ipNow, secIpBetween, secIpAsIs, stNow.picRepeats);
+                            !s.warpInterp ? -3 : stNow.ipNow, secIpBetween, secIpAsIs, stNow.picRepeats,
+                            stNow.gpuLoad, stNow.gpuGame, stNow.gpuStalls, stNow.gpuWaitMax, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1);
                     secWarpPassMs = secDrawWarpMs = secDrawPlainMs = 0.0;
                     secWarpPassN = secDrawWarpN = secDrawPlainN = 0;
                     fflush(rfxf);
@@ -14947,6 +15031,8 @@ static void on_osd(reshade::api::effect_runtime *rt)
               : (g_shared.warpGame && !fgOff && g_status.warpGameState > 0 ? g_status.warpGameState : 0);
     d.warpVia = g_status.warpGameVia;
     d.vramUse = g_status.vramUse; d.vramBudget = g_status.vramBudget; d.ownMB = g_status.ownMB; d.crtMB = g_status.crtMB;
+    d.gpuLoad = g_status.gpuLoad;
+    d.queueAhead = !g_shared.pacing ? 0 : g_shared.queueAhead == 1 ? 1 : (g_shared.queueAhead == 2 && g_status.qaAuto) ? 2 : 0;
     LeaveCriticalSection(&g_cfgLock);
     if (on) Osd::Draw(d, corner, graph != 0, loads != 0, scale);
 }
@@ -14977,6 +15063,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
         ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Device removed -- report written to BFIPresenter_dred.txt");
     if (st.managed) ImGui::TextWrapped("%s", st.reason);
     else            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", st.reason);
+    // 1.0.57: how busy the GPU is, and how often the presenter's refreshes waited behind GPU work for over a refresh
+    if (st.managed && st.gpuLoad >= 0.0)
+    {
+        char gw[160] = "";
+        if (st.gpuStalls > 0)
+            snprintf(gw, sizeof(gw), "; refreshes held up by GPU work: %d in the last 10 s (up to %.0f ms)", st.gpuStalls, st.gpuWaitMax);
+        ImGui::PushStyleColor(ImGuiCol_Text, st.gpuStalls > 0 || st.gpuLoad >= 97.0 ? kAmber : ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
+        if (st.gpuGame >= 0.0) ImGui::TextWrapped("GPU %.0f %% (the game %.0f %%)%s", st.gpuLoad, st.gpuGame, gw);
+        else ImGui::TextWrapped("GPU %.0f %%%s", st.gpuLoad, gw);
+        ImGui::PopStyleColor();
+    }
 
     // ================================================================ warnings (only when something needs attention)
     if (RelimiterLoaded())
@@ -15014,7 +15111,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                "Turn G-SYNC off for this game in the NVIDIA profile, and Dynamic refresh rate off in Windows' display\n"
                                "settings (Advanced display), or turn on Queue one refresh ahead.");
         if (st.limitSuspect)
-            ImGui::TextColored(kRed, "A frame limiter is holding the presenter below the display's refresh rate.\nSet the RTSS frame limit to 0 for this game (and check NVIDIA Profile Inspector).");
+            ImGui::TextColored(kRed, "A frame limiter is holding the presenter below the display's refresh rate.\nSet the RTSS frame limit to 0 for this game, and NVIDIA's Max Frame Rate off (global and for this exe).");
         if (st.vramOver)
             ImGui::TextColored(kRed, "The game uses more video memory than Windows gives it (%.0f of %.0f MB): the GPU stalls,\n"
                                "refreshes are missed, frame generation drops frames. Lower its texture or memory settings.",
@@ -15052,7 +15149,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
         }
         if (st.flashHint && s.flashHints && s.enabled && !redWarn && !st.driftOn)
         {
+            // 1.0.57: the steps by what holds the refreshes up. The GPU at its limit (the presenter's refreshes waiting
+            // behind its work for over a refresh, or 97 % or more) is named, with its numbers, on 4 presenter buffers
+            // first (no latency) and then Queue one refresh ahead, offered as Automatic (on only while needed) or On.
             ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
+            const bool gpuBound = st.gpuStalls > 0 || st.gpuLoad >= 97.0;
+            const bool qaNow = s.queueAhead == 1 || (s.queueAhead == 2 && st.qaAuto);
+            char gpuWhy[160];
+            if (st.gpuStalls > 0 && st.gpuLoad >= 0.0)
+                snprintf(gpuWhy, sizeof(gpuWhy), "GPU %.0f %%, the presenter's refreshes waited behind the game's GPU work %d times in 10 s, up to %.0f ms",
+                         st.gpuLoad, st.gpuStalls, st.gpuWaitMax);
+            else if (st.gpuStalls > 0)
+                snprintf(gpuWhy, sizeof(gpuWhy), "the presenter's refreshes waited behind the game's GPU work %d times in 10 s, up to %.0f ms",
+                         st.gpuStalls, st.gpuWaitMax);
+            else
+                snprintf(gpuWhy, sizeof(gpuWhy), "the GPU is at %.0f %%", st.gpuLoad);
             if (s.queuePriority >= 2 && g_queuePriority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
                 ImGui::TextWrapped("Flashes? Give the presenter's GPU queue realtime priority, so the game's GPU work can't hold up the "
                                    "flashes: BFI Presenter Manager > GPU priority > Allow for my account (then sign out of Windows and "
@@ -15062,27 +15173,55 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                    "once (and back), or restart the game.");
             else if (s.reuseBuffers && (s.frames == 2 || s.frames == 4) && st.presBufs > 0 && st.presBufs < 4 && !vramTight)
             {
-                ImGui::TextWrapped("Flashes? Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same "
-                                   "picture again need no drawing. No extra latency.");
+                if (gpuBound)
+                    ImGui::TextWrapped("Flashes: the GPU is at its limit (%s). First try 4 presenter buffers: each refresh then waits "
+                                       "on a buffer the GPU finished longer ago, and refreshes that show the same picture again need no "
+                                       "drawing. No extra latency.", gpuWhy);
+                else
+                    ImGui::TextWrapped("Flashes? Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same "
+                                       "picture again need no drawing. No extra latency.");
                 if (ImGui::SmallButton("Use 4 presenter buffers")) { s.presBuffers = 4; IniWriteInt("PresenterBuffers", 4); }
                 ImGui::SameLine();
             }
-            else if (s.pacing && !s.queueAhead)
+            else if (gpuBound && !qaNow && s.pacing)
+            {
+                ImGui::TextWrapped("Flashes: the GPU is at its limit (%s). Lower the game's settings or resolution until it stays below "
+                                   "about 95 %%, or queue one refresh ahead: a finished refresh waits ready, so a late one doesn't flash "
+                                   "(about %.0f ms more latency; Automatic adds it only while this keeps happening).",
+                                   gpuWhy, st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
+                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; IniWriteInt("QueueAhead", 2); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; IniWriteInt("QueueAhead", 1); }
+                ImGui::SameLine();
+            }
+            else if (gpuBound)
+                ImGui::TextWrapped("Still flashing with a refresh queued ahead: the GPU is at its limit (%s). Lower the game's settings or "
+                                   "resolution until it stays below about 95 %%, or use the Half refresh cap.", gpuWhy);
+            else if (s.pacing && !qaNow)
             {
                 ImGui::TextWrapped("Still flashing? Queue one refresh ahead keeps a finished refresh ready, so a late one doesn't "
-                                   "flash. It adds one refresh of latency (about %.0f ms).", st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
-                if (ImGui::SmallButton("Queue one refresh ahead")) { s.queueAhead = 1; IniWriteInt("QueueAhead", 1); }
+                                   "flash. It adds one refresh of latency (about %.0f ms); Automatic adds it only while refreshes keep "
+                                   "being missed.", st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
+                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; IniWriteInt("QueueAhead", 2); }
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; IniWriteInt("QueueAhead", 1); }
                 ImGui::SameLine();
             }
             else
-                ImGui::TextWrapped("Still flashing: the GPU is at its limit. Lower the game's settings or resolution, or use the "
-                                   "Half refresh cap.");
+                ImGui::TextWrapped("Still flashing, and the presenter isn't waiting on the GPU: something else holds it up -- background "
+                                   "programs, overlays, or the CPU at its limit. Close what isn't needed, or use the Half refresh cap.");
             ImGui::PopStyleColor(1);
             if (ImGui::SmallButton("Hide flash hints")) { s.flashHints = 0; IniWriteInt("FlashHints", 0); }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("For this game. Advanced > Flash hints brings them back.");
         }
         else if (!s.flashHints && (st.repeats > 0 || st.late > 0))
-            ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
+        {
+            if (st.gpuStalls > 0)
+                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: the GPU is holding up the presenter's refreshes\n"
+                                   "(%d times in 10 s, up to %.0f ms). Lower the game's settings, or queue one refresh ahead.", st.gpuStalls, st.gpuWaitMax);
+            else
+                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
+        }
         if (st.hitchPaused)
             ImGui::TextColored(kAmber, "Hitch guard: BFI paused (loading or missed refreshes)");
         // Only when it persists: a stray repeat now and then is not worth a warning.
@@ -15094,12 +15233,19 @@ static void draw_overlay(reshade::api::effect_runtime *)
             const double capRate = autoDown ? st.refreshHz / std::max(1, s.frames)
                                             : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
             if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate)
-                ImGui::TextColored(kAmber, "The game is below the cap's frame rate (%.0f of %.0f fps): motion stutters.\n"
-                                   "Lower its settings or resolution, or use a lower cap (Half refresh).", st.gameFps, capRate);
+            {
+                char gp[48] = "";
+                if (st.gpuLoad >= 0.0) snprintf(gp, sizeof(gp), " (GPU %.0f %%)", st.gpuLoad);
+                ImGui::TextColored(kAmber, "The game is below the cap's frame rate (%.0f of %.0f fps%s): motion stutters.\n"
+                                   "Lower its settings or resolution, or use a lower cap (Half refresh).", st.gameFps, capRate, gp);
+            }
             else
                 ImGui::TextColored(kAmber, "%s", st.fgActive && s.pacingMode == 1
                     ? "Game frames reach the strobe unevenly: frame generation is handing frames over in bunches,\n"
                       "and Lowest latency shows only the newest of each. Use Smooth pacing (every frame once, in order)."
+                    : st.gpuLoad >= 0.0 && st.gpuLoad < 90.0
+                    ? "Game frames reach the strobe unevenly: motion may stutter. The GPU has room, so the game is\n"
+                      "finishing frames right at the refresh on its own clock -- try Smooth pacing or the Half refresh cap."
                     : "Game frames reach the strobe unevenly: motion may stutter. If it persists, the GPU\n"
                       "is probably finishing frames right at the refresh -- lower settings or try Smooth pacing.");
         }
@@ -15818,9 +15964,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "the desktop compositor use), which runs it ahead of every normal thread, the game's included.\n"
                                                       "A late strobe flickers; a late game frame is only a stutter. On by default; the log says\n"
                                                       "whether it took effect. Power throttling is turned off for the thread either way.");
-        bool qa = s.queueAhead != 0;
-        if (ImGui::Checkbox("Queue one refresh ahead (needs 3 presenter buffers, Wait for vblank on)", &qa)) s.queueAhead = qa ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps exactly one extra present queued, so an occasional late slot is covered\nwithout a flash. +1 refresh (8 ms) of latency. Unlike Wait for vblank off, the\nqueue never grows, so the driver doesn't throttle the game.");
+        {
+            static const char *kQa[] = { "Off", "On", "Automatic" };
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
+            ImGui::Combo("Queue one refresh ahead (needs 3 presenter buffers, Wait for vblank on)", &s.queueAhead, kQa, 3);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps exactly one extra present queued, so an occasional late slot is covered\nwithout a flash. +1 refresh (8 ms) of latency. Unlike Wait for vblank off, the\nqueue never grows, so the driver doesn't throttle the game.\n"
+                                                          "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
+                                                          "one once the GPU is below 90 %% (it stays on while the GPU is busier). Not with VRR, a frame\n"
+                                                          "limiter or VSync overridden (it can't fix those). Each switch is logged. Off by default.");
+            if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
+        }
         bool qd = s.queueDark != 0;
         if (ImGui::Checkbox("Queue the dark refresh with the lit one (needs 3 presenter buffers, Wait for vblank on)", &qd)) s.queueDark = qd ? 1 : 0;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("The dark refresh shows the same game frame, so it is drawn and presented right after the lit one\n"
@@ -15832,7 +15985,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             // Why it isn't running: the settings that rule it out, then what the presenter found.
             const int bufs = st.presBufs > 0 ? st.presBufs : s.presBuffers;
             const char *why = !s.pacing ? "not in use: needs Wait for vblank on" :
-                              s.queueAhead ? "not in use while Queue one refresh ahead is on" :
+                              (s.queueAhead == 1 || (s.queueAhead == 2 && st.qaAuto)) ? "not in use while Queue one refresh ahead is on" :
                               bufs < 3 ? (s.presBuffers >= 3 ? "not in use yet: 3 presenter buffers apply at the game's next resize"
                                                              : "not in use: needs 3 presenter buffers") :
                               GradualSaverOn(s) ? "not in use while an LCD saver is on" :
@@ -15847,7 +16000,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
                 ImGui::TextWrapped("Dark refresh queue %s.", why);
                 ImGui::PopStyleColor(1);
-                if (!s.queueAhead && s.pacing && s.presBuffers < 3)
+                if (s.queueAhead != 1 && s.pacing && s.presBuffers < 3)
                 {
                     if (ImGui::SmallButton("Use 3 presenter buffers")) { s.presBuffers = 3; IniWriteInt("PresenterBuffers", 3); }
                 }

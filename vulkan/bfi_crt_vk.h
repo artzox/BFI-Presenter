@@ -461,6 +461,17 @@ struct CrtGpu
             WriteP(d, dsPat[s], view[kW], sc->crtSlotView[0][s], sc->crtSlotView[1][s], sc->crtSlotView[2][s], VK_NULL_HANDLE, VK_NULL_HANDLE, view[kA]);
     }
 
+    // 1.0.57: each pass's GPU time (with the timing log, as DX): set by the caller before Record -- a timestamp before the
+    // passes (0) and after each (1 the frame as shown, 2 the pattern, 3 sharpen, 4 soften, 5 grain, 6 the tail);
+    // tsMask says which were written
+    VkQueryPool tsPool = VK_NULL_HANDLE;
+    uint32_t tsBase = 0, tsMask = 0;
+    void Stamp(DeviceData *d, VkCommandBuffer cb, int k)
+    {
+        if (!tsPool) return;
+        d->CmdWriteTimestamp(cb, k == 0 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, tsPool, tsBase + (uint32_t)k);
+        tsMask |= 1u << k;
+    }
     static void Barrier(DeviceData *d, VkCommandBuffer cb, VkPipelineStageFlags from, VkPipelineStageFlags to)
     {
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -499,6 +510,7 @@ struct CrtGpu
         }
         // an earlier refresh's BFI pass read F, its passes wrote the rest
         Barrier(d, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);   // (the compute queue only)
+        Stamp(d, cb, 0);
         // the frame as shown
         C cw = c;
         cw.flags = (cw.flags & ~(524288u | 1048576u)) | ovl;
@@ -508,6 +520,7 @@ struct CrtGpu
         d->CmdPushConstants(cb, plCW, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cw), &cw);
         d->CmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
         Barrier(d, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        Stamp(d, cb, 1);
         (void)plC;
         // the settings
         float *cp = (float *)(uboPtr + (size_t)ring * uboStride);
@@ -516,11 +529,13 @@ struct CrtGpu
         const uint32_t off = ring * uboStride;
         // the pattern, then the passes after it that are on
         Pass(d, cb, bm ? kPat1 : kPat0, dsPat[pick], off);
+        Stamp(d, cb, 2);
         int at = 0;                                       // 0: the picture is in A, 1: in B
-        if (crtvk::SharpenOn(cp)) { Pass(d, cb, kSharpen, dsSharpen, off); at = 1; }
-        if (crtvk::SoftenOn(cp)) { Pass(d, cb, kSoften, dsSoften[at], off); at = 1 - at; }
-        if (crtvk::GrainOn(cp)) Pass(d, cb, kGrain, dsGrain[at], off);
+        if (crtvk::SharpenOn(cp)) { Pass(d, cb, kSharpen, dsSharpen, off); at = 1; Stamp(d, cb, 3); }
+        if (crtvk::SoftenOn(cp)) { Pass(d, cb, kSoften, dsSoften[at], off); at = 1 - at; Stamp(d, cb, 4); }
+        if (crtvk::GrainOn(cp)) { Pass(d, cb, kGrain, dsGrain[at], off); Stamp(d, cb, 5); }
         Pass(d, cb, kTail, dsTail[at], off);              // always: it writes F
+        Stamp(d, cb, 6);
         Barrier(d, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         keyId = pickId; keyWarp = c.warp; keySrc = c.warpSrc; keyFlags = keyF; keyPrev = prev; keyPick = (int)pick;
         return true;
