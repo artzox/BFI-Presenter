@@ -35,6 +35,11 @@ static std::atomic<uint32_t> secFinals{0};
 static std::atomic<ID3D12Resource *> uiCand[2] = { {nullptr}, {nullptr} };
 static std::atomic<bool> uiDrawn[2] = { {false}, {false} };
 static std::atomic<int> uiCandN{0};                            // candidates this frame
+// t20: a HUD texture was cleared, and the game's next copy of a frame-sized target not 8-bit is its scene, copied right
+// before the HUD textures are blended over it (Directive 8020: the scene -> a copy, then one pass back into the scene)
+static std::atomic<bool> uiSceneNext{false};
+static std::atomic<uint32_t> secUiScene{0};
+static std::atomic<int> sceneLogLeft{6};
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
 static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
 static std::atomic<int> uiLogLeft{24};                         // t17: the first candidates and copies, logged
@@ -165,8 +170,36 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
             for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) k = i;
             if (k < 0) { k = uiCandN.load(); if (k > 1) return false; uiCandN = k + 1; }
             uiCand[k] = r; uiDrawn[k] = false; uiDraws = 0;
+            uiSceneNext = true;
         }
     }
+    return false;
+}
+// t20: the game's copy of its scene before the HUD textures are blended over it -- copied as well (the source is in
+// COPY_SOURCE already; ReShade calls this before the game's copy is recorded)
+static void Copy(command_list *cl, resource src, resource dst)
+{
+    if (!On() || !uiSceneNext.load()) return;
+    ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
+    if (!FrameSized(s) || !FrameSized(d)) return;
+    for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == s || g_virt[i] == d) return;
+    const DXGI_FORMAT f = s->GetDesc().Format;
+    if (f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+        f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return;
+    if (!uiSceneNext.exchange(false)) return;
+    const bool ok = gmo::CaptureHudLess((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), s, true);
+    if (ok) secUiScene++;
+    if (sceneLogLeft.load() > 0 && g_running.load())
+    {
+        sceneLogLeft--;
+        LOGI("BFI Presenter: HUD capture: frame %u: the game's scene copied before its HUD textures are blended over it (%p, format %d) -- %s",
+             presents.load(), (void *)s, (int)f, ok ? "copied" : "not copied");
+    }
+}
+static bool on_copy(command_list *cl, resource src, resource dst) { Copy(cl, src, dst); return false; }
+static bool on_copy_region(command_list *cl, resource src, uint32_t ss, const subresource_box *sb, resource dst, uint32_t ds, const subresource_box *db, filter_mode)
+{
+    if (ss == 0 && ds == 0 && !sb && !db) Copy(cl, src, dst);
     return false;
 }
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t) { Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false; }
@@ -195,10 +228,10 @@ static void AtPresent()
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty)",
-                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load());
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty), %u of its scene before that layer",
+                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiScene.load());
         }
-        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; logT = t;
+        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiScene = 0; logT = t;
     }
 }
 
@@ -219,6 +252,8 @@ static void Register(bool on)
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::register_event<reshade::addon_event::barrier>(on_barrier);
         reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
+        reshade::register_event<reshade::addon_event::copy_resource>(on_copy);
+        reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_region);
     }
     else
     {
@@ -228,6 +263,8 @@ static void Register(bool on)
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
         reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
+        reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
+        reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
     }
 #endif
 }

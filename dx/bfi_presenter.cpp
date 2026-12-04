@@ -65,7 +65,7 @@ namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, te
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
 {
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
-static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);   // HUD capture (1.0.60 test)
+static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy = false);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot);   // t11: the game's own HUD layer (Unreal Engine)
@@ -96,7 +96,7 @@ static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion te
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
 {
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
-static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
+static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
 static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int) { return false; }
@@ -10570,7 +10570,9 @@ static void CopyHud(const Tag &t, void *cmd)
 // HUD capture (1.0.60 test, HudCapture=1, dx/bfi_hudcap.h): the game's own frame-sized render target, copied on the game's
 // list right before the first draw after its last full-screen pass -- the HUD's first draw, where a game draws its HUD over
 // the finished scene. Used as the HUD-less picture (the HUD mask, the HUD layer); not while the game tags one itself.
-static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
+// t20 (fromCopy): the game's own copy of its scene right before it blends its HUD textures over it (Unreal Engine) -- the
+// source is in COPY_SOURCE already, and stays there
+static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy)
 {
     if (!cl || !src || !g_device || !g_shared.warpGameHud || FgUnused()) return false;
     std::lock_guard<std::mutex> l(lk);
@@ -10591,14 +10593,14 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     EnsureMarkers();
     const uint32_t seq = ++capSeq;
     Mark(cl, 0, seq);
-    cl->ResourceBarrier(1, &b0);
+    if (!fromCopy) cl->ResourceBarrier(1, &b0);
     {
         D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
         dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.pResource = hudCopy; sl.pResource = src;
         cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
     }
-    cl->ResourceBarrier(1, &b1);
+    if (!fromCopy) cl->ResourceBarrier(1, &b1);
     Mark(cl, 1, seq);
     hudMap[0] = (float)hudW; hudMap[1] = (float)hudH; hudMap[2] = hudMap[3] = 0.0f;
     hudCopyT = Now();
@@ -11478,6 +11480,21 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (uiB) uiB->AddRef();
     }
     ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = StageFormat();
+    ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
+    bool capLess = false;
+    { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
+    if (kind < 0 && uiA && g_shared.hudLayer && !ul && hl && capLess && ColorView(hlFmt) == ColorView(StageFormat()))
+    {
+        // t20: the game's HUD textures' alpha (the larger of the two) and its own scene copied right before it blends them over
+        // it (t9 the HUD-less picture, in the frame's encoding) -- the HUD as it was blended: frame - (1 - a) x scene, as with
+        // the game's HUD colour and transparency under frame generation (kind 1); see-through HUD lets the scene move under it
+        ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
+        const D3D12_RESOURCE_DESC sd = ul->GetDesc();
+        ulMap[0] = (float)sd.Width; ulMap[1] = (float)sd.Height; ulMap[2] = ulMap[3] = 0.0f;
+        hFrameL = uiA; hFrameLF = uiAF;
+        uiAl = uiB ? uiB : uiA; uiAlF = uiB ? uiBF : uiAF;   // (the captures are retired, not released, when replaced -- as kind 5's)
+        kind = 6;
+    }
     if (kind < 0 && uiA && g_shared.hudLayer && !ul)
     {
         // t11: the game's own HUD layer (its alpha the HUD's transparency, t9) and the frame shown (t12) -- kind 4
@@ -11519,6 +11536,14 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             auto at = [&](int k) { D3D12_CPU_DESCRIPTOR_HANDLE h = lb0; h.ptr += (SIZE_T)k * srvStride; return h; };
             sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             for (int k : { 0, 1, 2, 5, 6 }) g_device->CreateShaderResourceView(nullptr, &sv, at(k));
+            if (uiAl)
+            {
+                // t20: t10 is read as one channel -- the alpha, put there by the view
+                D3D12_SHADER_RESOURCE_VIEW_DESC av = sv;
+                av.Format = ColorView(uiAlF) != DXGI_FORMAT_UNKNOWN ? ColorView(uiAlF) : DXGI_FORMAT_B8G8R8A8_UNORM;
+                av.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(3, 3, 3, 3);
+                g_device->CreateShaderResourceView(uiAl, &av, at(5));
+            }
             sv.Format = ColorView(hFrameLF) != DXGI_FORMAT_UNKNOWN ? ColorView(hFrameLF) : StageFormat();
             g_device->CreateShaderResourceView(hFrameL, &sv, at(3));
             sv.Format = hl && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN ? ColorView(hlFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -11529,8 +11554,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             lg.ptr += (UINT64)(8 * kStage + 8 * s) * srvStride;
             list->SetGraphicsRootDescriptorTable(1, lg);
         }
-        D3D12_RESOURCE_BARRIER lb[4]; UINT nl = 0;
+        D3D12_RESOURCE_BARRIER lb[5]; UINT nl = 0;
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const bool alTr = uiAl && uiAl != hFrameL;
+        if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         const bool hlTr = kind != 1 && !(hlState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const bool ulTr = kind != 0 && !(ulState & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -11549,6 +11576,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         list->DrawInstanced(3, 1, 0, 0);
         nl = 0;
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         if (hlTr) lb[nl++] = Transition(hl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)hlState);
         if (ulTr) lb[nl++] = Transition(ul, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)ulState);
@@ -11565,6 +11593,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                            : kind == 3 ? "the frame captured before and after its HUD (transparency from them, colour from the frame)"
                            : kind == 4 ? "the game's own HUD layer, captured (its transparency; colour from the frame)"
                            : kind == 5 ? "the game's own two HUD layers, captured (their transparency; colour from the frame)"
+                           : kind == 6 ? "the game's own HUD layers and its scene before them, captured (the HUD as it was blended)"
                            : "the game's HUD-less picture (transparency estimated)",
                  kind == 0 ? (unsigned)hlMap[0] : (unsigned)ulMap[0], kind == 0 ? (unsigned)hlMap[1] : (unsigned)ulMap[1],
                  kind == 0 ? (int)hlFmt : (int)ulFmt, (int)StageFormat());

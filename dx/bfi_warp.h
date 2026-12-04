@@ -392,6 +392,22 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     const float2 uv = pos.xy / float2(fw, fh);
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
     const int kind = (int)(gLayerKind + 0.5);
+    if (kind == 6)
+    {
+        // 1.0.60 t20: the game's HUD textures' alpha (t8, and t10 read as the alpha of the second, or the first again), its
+        // scene copied right before it blends them over it (t9, the frame's encoding) and the frame shown (t12): the HUD as
+        // it was blended, frame - (1 - a) x scene -- as the game's own HUD colour and transparency (kind 1)
+        uint lw, lh, uw, uh, pw, ph;
+        hLess.GetDimensions(lw, lh);
+        hUi.GetDimensions(uw, uh);
+        hPrev.GetDimensions(pw, ph);
+        float ua = hFinal.Load(int3(q, 0)).a;
+        ua = saturate(max(ua, hPrev.Load(int3(clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1), 0))));
+        if (ua <= 0.004) return float4(0.0, 0.0, 0.0, 0.0);
+        const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+        const float3 h = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+        return float4(max(shown - (1.0 - ua) * h, 0.0), ua);
+    }
     if (kind == 4 || kind == 5)
     {
         // 1.0.60 t11: the game's own HUD layer (Unreal Engine: a texture the frame's size the HUD is drawn into and blended over
