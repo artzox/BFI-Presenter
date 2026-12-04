@@ -10647,7 +10647,9 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
 {
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
     std::lock_guard<std::mutex> l(lk);
-    if (Now() - hudTagT < 1.0) return false;
+    // (t15: also while the game tags a HUD-less picture -- Directive 8020 with frame generation tags one that matches its frame
+    // only by structure, and a HUD colour and transparency with no texture; its own HUD texture's alpha is better than both.
+    // A real HUD colour and transparency from the game still comes first, see AtPresent)
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (uiCap)
     {
