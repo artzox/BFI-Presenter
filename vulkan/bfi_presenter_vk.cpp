@@ -4070,20 +4070,24 @@ static void PresenterThread(Swapchain *sc)
                 g_status.gpuWaitMax = gwm * 1000.0;
                 g_status.gpuLoad    = g_gpuLoad.Total();
                 g_status.gpuGame    = g_gpuLoad.Game();
-                if ((fl || (!secStalled && secGpuStalls > 0)) && qaAuto) qaLastNeedT = t;
+                // t2: the presenter's long GPU waits keep it on only while the GPU is busy (95 % or more, or unknown) -- with
+                // the GPU lighter (Mortal Shell: DLSS Balanced to Performance, -10 %) it goes off after 30 s without a missed
+                // refresh, else after 60 s
+                const bool qaGpuBusy = g_status.gpuLoad < 0.0 || g_status.gpuLoad >= 95.0;
+                if ((fl || (!secStalled && secGpuStalls > 0 && qaGpuBusy)) && qaAuto) qaLastNeedT = t;
                 if (qaSetting == 2 && s.pacing && s.enabled)
                 {
-                    if (!qaAuto && flashOn && !g_status.limitSuspect)
+                    if (!qaAuto && nfl >= 3 && !g_status.limitSuspect)   // t2: refreshes missed now (3 of the last 10 s), not the hint still up
                     {
                         qaAuto = true; qaOnT = qaLastNeedT = t;
                         LOGI("BFI Presenter: Queue one refresh ahead (automatic): on -- refreshes missed in %d of the last 10 s "
                              "(GPU %.0f %%, the presenter waited up to %.1f ms behind GPU work)", nfl, g_status.gpuLoad, gwm * 1000.0);
                     }
-                    else if (qaAuto && t - qaLastNeedT > 60.0)
+                    else if (qaAuto && t - qaLastNeedT > (qaGpuBusy ? 60.0 : 30.0))
                     {
                         qaAuto = false;
-                        LOGI("BFI Presenter: Queue one refresh ahead (automatic): off -- a minute without missed refreshes or long "
-                             "GPU waits (was on %.0f s)", t - qaOnT);
+                        LOGI("BFI Presenter: Queue one refresh ahead (automatic): off -- %.0f s without missed refreshes%s (GPU %.0f %%; "
+                             "was on %.0f s)", t - qaLastNeedT, qaGpuBusy ? " or long GPU waits" : "", g_status.gpuLoad, t - qaOnT);
                     }
                 }
                 else if (qaAuto && qaSetting != 2) qaAuto = false;
@@ -9174,8 +9178,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps one extra finished refresh queued, so a draw delayed by the game's GPU work is\n"
                                                           "covered instead of the display holding a lit or dark refresh (a flash). +1 refresh\n"
                                                           "(~8 ms) of latency. For GPU-heavy games that flash.\n"
-                                                          "Automatic (1.0.57): on only once refreshes keep being missed (3 of 10 s), off again after a\n"
-                                                          "minute without a missed refresh or the GPU holding the presenter up. Not while a frame\n"
+                                                          "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
+                                                          "one with the GPU below 95 %, or a minute without one or the GPU holding the presenter up. Not while a frame\n"
                                                           "limiter or VRR holds the presenter. Each switch is logged. Off by default.");
             if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
         }
