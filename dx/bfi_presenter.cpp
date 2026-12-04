@@ -181,7 +181,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.59"
+#define BFI_ADDON_VERSION "1.0.60"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2870,6 +2870,7 @@ struct Constants
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
+namespace hp { static void AtPresent(); }   // HUD capture probe (1.0.60 test), dx/bfi_hudprobe.h
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
 // ABL guard: the screen average of the brightest refresh in the cycle when
@@ -9150,6 +9151,7 @@ static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT 
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present(sc, sync, flags); ReleaseGameSlot(); return hr; }
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
         return o_Present(sc, sync, flags);
+    hp::AtPresent();
     const HRESULT hr = SubmitGameFrame();
     FgPaceAfterPresent();
     return hr;
@@ -9161,6 +9163,7 @@ static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UIN
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present1(sc, sync, flags, p); ReleaseGameSlot(); return hr; }
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
         return o_Present1(sc, sync, flags, p);
+    hp::AtPresent();
     const HRESULT hr = SubmitGameFrame();
     FgPaceAfterPresent();
     return hr;
@@ -17126,6 +17129,7 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool resize
 
 #include "bfi_prefx.h"      // the frame from before ReShade's effects (FrameWarpStillBeforeEffects)
 #include "bfi_crt.h"        // CRT-Standalone's mask and scanlines after frame warp (CrtStandaloneHandoff)
+#include "bfi_hudprobe.h"   // HUD capture probe (1.0.60 test, HudCaptureProbe=1)
 
 // ---------------------------------------------------------------- entry
 // Unregister from ReShade. The module is pinned (the watchdog thread runs for
@@ -17147,6 +17151,7 @@ static void UnregisterAll(HMODULE hModule)
     reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_osd);
     pfx::Register(false);
     crt::Register(false);
+    hp::Register(false);
     RemoveHooks();
     reshade::unregister_addon(hModule);
 }
@@ -17174,6 +17179,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE)
     reshade::register_event<reshade::addon_event::reshade_overlay>(on_osd);
     pfx::Register(true);
     crt::Register(true);
+    hp::Register(true);
     if (!g_crashHandler && g_crashLogOn) g_crashHandler = AddVectoredExceptionHandler(0, CrashLogger);
     return true;
 }
@@ -17233,6 +17239,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::reshade_overlay>(on_osd);
         pfx::Register(true);
         crt::Register(true);
+        hp::Register(true);
         ShaderPrepare();                                // compiled (or loaded) while the game starts up
         // DRED must be switched on before the game creates its device; a
         // thread avoids calling into D3D12 under the loader lock.
