@@ -408,7 +408,17 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         const float3 hud = max(shown - (1.0 - ua) * h, 0.0);
         // t23: HUD drawn added on with no alpha of its own (Directive 8020's glowing frame lines around its prompts) -- the
         // frame brighter than the scene under it: kept as HUD laid over the moved scene (a = 0), not moved with it
-        if (ua <= 0.004 && max(max(hud.r, hud.g), hud.b) < 0.004) return float4(0.0, 0.0, 0.0, 0.0);
+        // t24: only where the HUD textures themselves have colour (t8 the first, t11 the second's green and red) -- t23 took
+        // any place brighter than the scene copy, and bright edges of the scene (lamps) were held as HUD
+        if (ua <= 0.004)
+        {
+            const float3 ca = hFinal.Load(int3(q, 0)).rgb;
+            uint mw, mh;
+            gMvPrev.GetDimensions(mw, mh);
+            const float2 cb = gMvPrev.Load(int3(clamp(int2(uv * float2(mw, mh)), int2(0, 0), int2(mw, mh) - 1), 0));
+            const float ui = max(max(max(ca.r, ca.g), ca.b), max(cb.x, cb.y));
+            if (ui < 0.01 || max(max(hud.r, hud.g), hud.b) < 0.004) return float4(0.0, 0.0, 0.0, 0.0);
+        }
         return float4(hud, ua);
     }
     if (kind == 4 || kind == 5)

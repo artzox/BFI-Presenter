@@ -11564,6 +11564,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                 av.Format = ColorView(uiAlF) != DXGI_FORMAT_UNKNOWN ? ColorView(uiAlF) : DXGI_FORMAT_B8G8R8A8_UNORM;
                 av.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(3, 3, 3, 3);
                 g_device->CreateShaderResourceView(uiAl, &av, at(5));
+                // t24: t11 (two channels) the same texture's green and red -- whether it has colour where its alpha is 0
+                av.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 0, 0, 0);
+                g_device->CreateShaderResourceView(uiAl, &av, at(6));
             }
             sv.Format = ColorView(hFrameLF) != DXGI_FORMAT_UNKNOWN ? ColorView(hFrameLF) : StageFormat();
             g_device->CreateShaderResourceView(hFrameL, &sv, at(3));
