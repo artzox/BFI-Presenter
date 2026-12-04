@@ -10006,19 +10006,41 @@ static int hk_DlssgSet(const void *vp, const void *opts)
     return o_DlssgSet(vp, opts);
 }
 static int g_dlssgTries = 0;
-static void HookDlssg(HMODULE sl)
+static std::mutex g_dlssgLk;
+static void HookDlssgFn(void *fn, const char *how)
 {
-    if (o_DlssgSet || g_dlssgTries < 0 || ++g_dlssgTries > 600) return;
-    PFN_GetFeatureFunction gf = (PFN_GetFeatureFunction)(void *)GetProcAddress(sl, "slGetFeatureFunction");
-    if (!gf) { g_dlssgTries = -1; return; }
-    void *fn = nullptr;
-    if (gf(1000, "slDLSSGSetOptions", fn) != 0 || !fn) return;   // not loaded yet (or no DLSS-G): tried again next second
+    std::lock_guard<std::mutex> l(g_dlssgLk);
+    if (o_DlssgSet || !fn) return;
     char why[96] = "";
     void *orig = InlineHook64(fn, (void *)&hk_DlssgSet, why, sizeof(why));
     if (orig) o_DlssgSet = (PFN_DlssgSetOptions)orig;
     g_dlssgTries = -1;
-    LOGI("BFI Presenter: DLSS frame generation's options call %s%s%s", orig ? "hooked" : "not hooked -- ", orig ? "" : why,
-         orig && g_shared.fgHudOnly ? " (FrameGenHudOnly on: frame generation asked for by the game is passed on as off)" : "");
+    LOGI("BFI Presenter: DLSS frame generation's options call (%s) %s%s%s", how, orig ? "hooked" : "not hooked -- ", orig ? "" : why,
+         orig ? " (FrameGenHudOnly on: frame generation asked for by the game is passed on as off)" : "");
+}
+// slGetFeatureFunction hooked too (t3): a game that fetches slDLSSGSetOptions after the hook gets the hooked one either way.
+static PFN_GetFeatureFunction o_GetFeatureFunction = nullptr;
+static int hk_GetFeatureFunction(uint32_t feature, const char *name, void *&fn)
+{
+    const int r = o_GetFeatureFunction(feature, name, fn);
+    if (r == 0 && feature == 1000 && fn && name && Plaus(name) && strcmp(name, "slDLSSGSetOptions") == 0 && !o_DlssgSet)
+        HookDlssgFn(fn, "fetched by the game");
+    return r;
+}
+static void HookDlssg(HMODULE sl)
+{
+    if (o_DlssgSet || g_dlssgTries < 0 || ++g_dlssgTries > 600) return;
+    PFN_GetFeatureFunction gf = o_GetFeatureFunction ? o_GetFeatureFunction : (PFN_GetFeatureFunction)(void *)GetProcAddress(sl, "slGetFeatureFunction");
+    if (!gf) { g_dlssgTries = -1; LOGW("BFI Presenter: FrameGenHudOnly: sl.interposer.dll has no slGetFeatureFunction"); return; }
+    void *fn = nullptr;
+    const int r = gf(1000, "slDLSSGSetOptions", fn);
+    if (r != 0 || !fn)                                   // not loaded yet (or no DLSS-G): tried again next second
+    {
+        if (g_dlssgTries == 1 || g_dlssgTries % 30 == 0)
+            LOGI("BFI Presenter: FrameGenHudOnly: DLSS frame generation's options call not available yet (Streamline result %d, try %d)", r, g_dlssgTries);
+        return;
+    }
+    HookDlssgFn(fn, "asked for by the presenter");
 }
 
 // Once a second from the presenter: hooks Streamline when it is loaded, and reports every 10 s.
@@ -10070,6 +10092,15 @@ static void Tick(double t)
             strncat(list, one, sizeof(list) - strlen(list) - 1);
         }
         LOGI("BFI Presenter: Streamline probe (test build): sl.interposer.dll %s: %s", g_slVer, list);
+        if (g_shared.fgHudOnly)
+        {
+            void *p = (void *)GetProcAddress(sl, "slGetFeatureFunction");
+            char why[96] = "not exported";
+            void *orig = p ? InlineHook64(p, (void *)&hk_GetFeatureFunction, why, sizeof(why)) : nullptr;
+            if (orig) o_GetFeatureFunction = (PFN_GetFeatureFunction)orig;
+            LOGI("BFI Presenter: FrameGenHudOnly on: slGetFeatureFunction %s%s; DLSS frame generation's options call is hooked once Streamline has it",
+                 orig ? "hooked" : "not hooked -- ", orig ? "" : why);
+        }
         g_winT = t;
         return;
     }
