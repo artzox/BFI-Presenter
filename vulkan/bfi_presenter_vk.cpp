@@ -1342,6 +1342,9 @@ struct PresenterRes
     VkQueryPool           tsPool = VK_NULL_HANDLE;
     double                tsToMs = 0.0;
     bool                  tsPending[kMaxImg] = {}, tsPasses[kMaxImg] = {}, tsWarped[kMaxImg] = {};
+    // 1.0.57: the CRT hand-off's passes, 8 timestamps per swap chain image (bfi_crt_vk.h Stamp), and which were written
+    VkQueryPool           crtTsPool = VK_NULL_HANDLE;
+    uint32_t              crtTsMask[kMaxImg] = {};
 };
 
 static VkRenderPass MakeRenderPass(DeviceData *d, VkFormat fmt, VkImageLayout finalLayout)
@@ -1995,6 +1998,8 @@ static bool CreatePresenterRes(Swapchain *sc, PresenterRes &R)
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
             qi.queryCount = 4 * kMaxImg;
             if (d->CreateQueryPool(dev, &qi, nullptr, &R.tsPool) == VK_SUCCESS) R.tsToMs = (double)pp.limits.timestampPeriod * 1e-6;
+            qi.queryCount = 8 * kMaxImg;
+            if (R.tsPool && d->CreateQueryPool(dev, &qi, nullptr, &R.crtTsPool) != VK_SUCCESS) R.crtTsPool = VK_NULL_HANDLE;
         }
     }
     return true;
@@ -2007,6 +2012,9 @@ static void DestroyPresenterRes(DeviceData *d, PresenterRes &R)
     R.crt.Release(d);
     if (R.tsPool && d->DestroyQueryPool) d->DestroyQueryPool(dev, R.tsPool, nullptr);
     R.tsPool = VK_NULL_HANDLE;
+    if (R.crtTsPool && d->DestroyQueryPool) d->DestroyQueryPool(dev, R.crtTsPool, nullptr);
+    R.crtTsPool = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < kMaxImg; i++) R.crtTsMask[i] = 0;
     for (uint32_t i = 0; i < kMaxImg; i++)
     {
         if (R.fb[i]) d->DestroyFramebuffer(dev, R.fb[i], nullptr);
@@ -2472,6 +2480,9 @@ static void PresenterThread(Swapchain *sc)
     int      ipToEven = 0;
     int      winWarpCut = 0; double winCutT = 0.0;
     double   tsPassMs = -1.0, tsDrawMs = -1.0;   // the last GPU times read back (timing log)
+    double   tsCrtMs = -1.0;                     // 1.0.57: the CRT hand-off's passes together, the last read back
+    double   crtPassSum[8] = {}, crtLogT = 0.0;  // ... per pass over 10 s (logged)
+    int      crtPassCnt[8] = {}, crtFramesTimed = 0;
     int      tsDrawWarped = 0;
     FILE *logf = nullptr;
     double monitorCheckT = Now();
@@ -2562,7 +2573,7 @@ static void PresenterThread(Swapchain *sc)
                 fprintf(logf, "time_ms,present,slot,frame_id,frame_age_ms,interval_ms,bfi,method,frames,gain,floor,rolloff,"
                               "pacing,cap,ahead,vblank,wait_vblank_ms,acquire_ms,wait_gpu_ms,submit_ms,present_ms,reused,"
                               "hitch_paused,ceiling_nits,lit_avg_nits,raw_avg_nits,lr_state,lr_lead_ms,lr_est_ms,lr_margin_ms,queue_ahead,smooth_catchup,"
-                              "release_to_flash_ms,ready_before_pick_ms,warp_ahead,warp_pass_gpu_ms,draw_gpu_ms,draw_was_warped,ip,pic_rep,ip_pos,gpu_load,gpu_stalls_10s,queue_ahead_auto\n");
+                              "release_to_flash_ms,ready_before_pick_ms,warp_ahead,warp_pass_gpu_ms,draw_gpu_ms,draw_was_warped,ip,pic_rep,ip_pos,gpu_load,gpu_stalls_10s,queue_ahead_auto,crt_gpu_ms\n");
                 LOGI("BFI Presenter: timing log started: %s", path.c_str());
             }
         }
@@ -3269,6 +3280,59 @@ static void PresenterThread(Swapchain *sc)
                 }
                 d->CmdResetQueryPool(cb, R.tsPool, 4 * idx, 4);
             }
+            if (R.crtTsPool)
+            {
+                // 1.0.57: the CRT hand-off's passes from this image's last command buffer (done: its fence was waited above),
+                // each from the timestamp before it; logged every 10 s (as DX), the total per refresh in the timing log
+                if (const uint32_t m = R.crtTsMask[idx])
+                {
+                    uint64_t q[8] = {};
+                    bool okq[8] = {};
+                    for (int k = 0; k < 7; k++)
+                        if (m & (1u << k))
+                            okq[k] = d->GetQueryPoolResults(dev, R.crtTsPool, 8 * idx + k, 1, sizeof(uint64_t), &q[k], sizeof(uint64_t),
+                                                            VK_QUERY_RESULT_64_BIT) == VK_SUCCESS;
+                    if (okq[0])
+                    {
+                        int prev = 0;
+                        for (int k = 1; k < 7; k++)
+                        {
+                            if (!okq[k]) continue;
+                            const double ms = q[k] >= q[prev] ? (double)(q[k] - q[prev]) * R.tsToMs : -1.0;
+                            if (ms >= 0.0 && ms < 50.0) { crtPassSum[k] += ms; crtPassCnt[k]++; }
+                            prev = k;
+                        }
+                        if (okq[6] && q[6] >= q[0]) tsCrtMs = (double)(q[6] - q[0]) * R.tsToMs;
+                        crtFramesTimed++;
+                    }
+                    R.crtTsMask[idx] = 0;
+                }
+                d->CmdResetQueryPool(cb, R.crtTsPool, 8 * idx, 8);
+                if (crtLogT <= 0.0) crtLogT = tLoop0;
+                if (tLoop0 - crtLogT >= 10.0)
+                {
+                    if (crtFramesTimed > 0)
+                    {
+                        static const char *kNm[7] = { "", "the frame as shown", "pattern", "sharpen", "soften", "grain", "tail" };
+                        std::string pl;
+                        char one[96];
+                        double tot = 0.0;
+                        for (int k = 1; k < 7; k++)
+                        {
+                            if (!crtPassCnt[k]) continue;
+                            const double a = crtPassSum[k] / crtPassCnt[k];
+                            tot += a * crtPassCnt[k] / crtFramesTimed;
+                            snprintf(one, sizeof(one), "%s%s %.3f (%.0f%%)", pl.empty() ? "" : ", ", kNm[k], a, 100.0 * crtPassCnt[k] / crtFramesTimed);
+                            pl += one;
+                        }
+                        LOGI("BFI Presenter: CRT hand-off, its passes per drawn picture, last %.0f s (%d pictures; ms, %% of them): %s; "
+                             "together %.3f", tLoop0 - crtLogT, crtFramesTimed, pl.c_str(), tot);
+                    }
+                    for (int k = 0; k < 8; k++) { crtPassSum[k] = 0.0; crtPassCnt[k] = 0; }
+                    crtFramesTimed = 0;
+                    crtLogT = tLoop0;
+                }
+            }
             const bool tsOn = R.tsPool && logf && !copyMode;
             if (tsOn) d->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, R.tsPool, 4 * idx + 0);
             bool warpTouched = false;
@@ -3301,8 +3365,12 @@ static void PresenterThread(Swapchain *sc)
                 (c.flags & 1024u) == 0 && c.outType != 3 && c.outType != 5 && R.warp.ready)   // 8-bit sRGB-encoded frames (as CRT-Standalone's PIPELINE 0)
             {
                 const int pv = c.warp != 0.0f ? warpPrev : pick;
+                R.crt.tsPool = (R.crtTsPool && logf) ? R.crtTsPool : VK_NULL_HANDLE;   // with the timing log, as DX
+                R.crt.tsBase = 8 * idx; R.crt.tsMask = 0;
                 if (R.crt.Record(d, cb, sc, c, (uint32_t)pick, pickId, pv, idx, R.plC, R.dsC[pick], R.dsN[pickNew2], R.warp.dsW[pick][pv]))
                     c.flags |= 524288u;
+                R.crtTsMask[idx] = R.crt.tsMask;
+                R.crt.tsPool = VK_NULL_HANDLE;
             }
             if (tsOn) d->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, R.tsPool, 4 * idx + 1);
             VkDescriptorSet warpSet = R.warp.ready ? R.warp.dsW[pick][c.warp != 0.0f ? warpPrev : pick] : VK_NULL_HANDLE;
@@ -4898,7 +4966,7 @@ static void PresenterThread(Swapchain *sc)
                 std::lock_guard<std::mutex> l(g_cfgLock);
                 lrSt = g_status.lrState; lrE = g_status.lrEst; lrM = g_status.lrMargin;
             }
-            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.1f,%d,%d\n",
+            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.1f,%d,%d,%.3f\n",
                     t * 1000.0, (unsigned long long)presents, c.slot, (unsigned long long)pickId, (t - pickTime) * 1000.0,
                     (t - lastT) * 1000.0, s.enabled, s.method, s.frames, s.gain, s.dfloor, s.rolloff, s.pacingMode, s.gameCap,
                     sc->maxAhead.load(), vblank ? 1 : 0, (tVb - tLoop0) * 1000.0, (tAcq - tVb) * 1000.0, (tFence - tAcq) * 1000.0,
@@ -4906,8 +4974,8 @@ static void PresenterThread(Swapchain *sc)
                     litAvg, rawAvg, lrSt, sc->lrLead.load() * 1000.0, lrE, lrM, qa ? (primeIter ? 2 : qaPrimed ? 1 : 0) : -1, s.smoothCatchUp,
                     relFlashMs, pickReadyMs, c.warp != 0.0f ? warpAhead : 0.0, tsPassMs, tsDrawMs, tsDrawWarped,
                     ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), cycPicRep, ipOn ? ipP : -1.0,
-                    g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1);   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
-            tsPassMs = tsDrawMs = -1.0;
+                    g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1, tsCrtMs);   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
+            tsPassMs = tsDrawMs = tsCrtMs = -1.0;
             if ((presents % 120) == 0) fflush(logf);
         }
         lastT = pairIter ? lastT + 1.0 / (vb.modeHz > 1.0 ? vb.modeHz : 120.0) : t;
