@@ -11691,6 +11691,43 @@ static bool ReflexApi()
     return g_rfxApi == 1;
 }
 
+// 1.0.58-t9 (God of War, DX11: Reflex on in the game, none of its calls seen): what the game asks NvAPI for and gets --
+// its sleep status query and its latency markers, logged the first time and counted
+typedef int (__cdecl *PFN_NvMarker)(IUnknown *, void *);
+static PFN_NvGetSleepStatus o_NvGetSleepStatus = nullptr;
+static PFN_NvMarker g_nvMarker = nullptr, o_NvMarker = nullptr;
+static std::atomic<long> g_rfxStatusCalls{0}, g_rfxMarkerCalls{0};
+static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
+{
+    const int r = o_NvGetSleepStatus(dev, st);
+    if (g_rfxStatusCalls.fetch_add(1) < 3)
+        LOGI("BFI Presenter: Reflex probe: the game asks for its sleep status (device %p): result %d, low latency %d", (void *)dev, r, st && r == 0 ? st->lowLatency : -1);
+    return r;
+}
+static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
+{
+    const int r = o_NvMarker(dev, p);
+    if (g_rfxMarkerCalls.fetch_add(1) == 0)
+        LOGI("BFI Presenter: Reflex probe: the game sends latency markers (device %p): result %d", (void *)dev, r);
+    return r;
+}
+static void ReflexProbe()
+{
+    static bool done = false;
+    if (done || !g_nvGetSleepStatus) return;
+    done = true;
+    HMODULE nv = GetModuleHandleA("nvapi64.dll");
+    PFN_NvQI qi = nv ? (PFN_NvQI)(void *)GetProcAddress(nv, "nvapi_QueryInterface") : nullptr;
+    if (qi) g_nvMarker = (PFN_NvMarker)qi(0xD9984C05);
+    char why[96] = "";
+    if (void *o = InlineHook64((void *)g_nvGetSleepStatus, (void *)&hk_NvGetSleepStatus, why, sizeof(why))) o_NvGetSleepStatus = (PFN_NvGetSleepStatus)o;
+    else LOGI("BFI Presenter: Reflex probe: sleep status not hooked (%s)", why);
+    why[0] = 0;
+    if (g_nvMarker) { if (void *o = InlineHook64((void *)g_nvMarker, (void *)&hk_NvMarker, why, sizeof(why))) o_NvMarker = (PFN_NvMarker)o;
+                      else LOGI("BFI Presenter: Reflex probe: latency markers not hooked (%s)", why); }
+    LOGI("BFI Presenter: Reflex probe: the game's NvAPI Reflex calls are counted from now (sleep mode, sleep, sleep status, markers)");
+}
+
 static void ReflexWatch()
 {
     if (g_rfxHooked != 0 || !g_nvSetSleepMode) return;
@@ -11792,7 +11829,17 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
     }
     if (atSleep) limitUs = 0;
     g_rfxWantLimitUs.store(limitUs);
-    if (limitAll > 0 || g_rfxLimitBad.load() || g_sleepActive.load() || g_sleepFgStrip.load()) ReflexWatch();
+    ReflexWatch();    // 1.0.58-t9: always, to see the game's sleep mode (before: only while a limit was sent)
+    ReflexProbe();
+    {
+        static double t = 0.0;
+        if (Now() - t >= 10.0)
+        {
+            if (t > 0.0) LOGI("BFI Presenter: Reflex probe, last 10 s: sleep %ld, sleep status %ld, markers %ld calls in all; the game's sleep mode %s",
+                              g_sleepCalls.load(), g_rfxStatusCalls.load(), g_rfxMarkerCalls.load(), g_rfxGameSeen ? "seen" : "not seen");
+            t = Now();
+        }
+    }
     // DX11: NvAPI's Reflex calls on the game's D3D11 device are made on the game's own present thread (ReflexServe11),
     // not here. From the presenter thread GetLatency deadlocked with the game's Present (Days Gone: the game's present
     // thread waited in NvAPI inside dxgi's Present, the presenter in NvAPI inside d3d11 -- the game never started).
