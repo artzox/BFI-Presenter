@@ -16820,7 +16820,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the game hands Streamline its HUD -- its colour and transparency, or a HUD-less picture\n"
                                                                   "in the frame's own format -- the scene under the HUD is moved and the HUD laid back on top where\n"
                                                                   "it was, see-through parts included, instead of the HUD mask's pixels shown as rendered. Most games\n"
-                                                                  "hand these over only with DLSS frame generation on (God of War Ragnarok). Rendered frames only.\n"
+                                                                  "hand these over only with DLSS frame generation on (God of War Ragnarok): then turn on Also with\n"
+                                                                  "frame generation too. Rendered frames only.\n"
                                                                   "DirectX 12.");
                     if (s.hudLayer)
                     {
@@ -16828,6 +16829,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         ImGui::TextDisabled(lk == 1 ? "HUD layer: in use (the game's HUD colour and transparency)" :
                                             lk == 2 ? "HUD layer: in use (the game's HUD transparency and HUD-less picture)" :
                                             lk == 0 ? "HUD layer: in use (the game's HUD-less picture, transparency estimated)" :
+                                            (g_status.fgActive && !s.warpGameFg) ? "HUD layer: not in use (frame generation is on: turn on Also with frame generation)" :
                                                       "HUD layer: not in use (the game hands over no HUD buffer it can use)");
                     }
                 }
