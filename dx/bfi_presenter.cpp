@@ -9467,7 +9467,17 @@ static int               g_sleepHooked = 0;           // 0 not tried, 1 hooked, 
 static std::atomic<long> g_sleepCalls{0};
 static int __cdecl hk_NvSleep(IUnknown *dev)
 {
-    g_sleepCalls.fetch_add(1);
+    if (g_sleepCalls.fetch_add(1) == 0)
+    {
+        // 1.0.58-t8: the device from the game's first sleep -- where it set its sleep mode before the hook (God of War:
+        // set at start, the hook a few seconds later), the latency reports are read with the device it uses
+        bool took = false;
+        AcquireSRWLockExclusive(&g_rfxLock);
+        if (!g_rfxGameSeen && dev) { g_rfxDev = dev; took = true; }
+        ReleaseSRWLockExclusive(&g_rfxLock);
+        LOGI("BFI Presenter: game Reflex: the game calls its Reflex sleep (device %p)%s", (void *)dev,
+             took ? " -- its sleep mode was set before the hook: the reports are read with this device" : "");
+    }
     const int us = g_sleepLimitUs.load();
     if (us > 0)
     {
@@ -11686,7 +11696,7 @@ static void ReflexWatch()
     if (g_rfxHooked != 0 || !g_nvSetSleepMode) return;
     char why[96] = "";
     void *orig = InlineHook64((void *)g_nvSetSleepMode, (void *)&hk_NvSetSleepMode, why, sizeof(why));
-    if (orig) { o_NvSetSleepMode = (PFN_NvSetSleepMode)orig; g_rfxHooked = 1; }
+    if (orig) { o_NvSetSleepMode = (PFN_NvSetSleepMode)orig; g_rfxHooked = 1; LOGI("BFI Presenter: Reflex: the game's sleep mode watched%s%s%s", why[0] ? " (" : "", why, why[0] ? ")" : ""); }
     else
     {
         o_NvSetSleepMode = g_nvSetSleepMode;
@@ -11816,7 +11826,18 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     memset(&res, 0, sizeof(res));
     res.version = BFI_NVVER(NvLatencyResult);
     bool markers = false;
-    if (g_nvGetLatency(dev, &res) == 0)
+    const int lr = g_nvGetLatency(dev, &res);
+    {
+        static int lastLr = 12345;
+        if (lr != lastLr)
+        {
+            int nf = 0; for (const NvFrameReport &r : res.r) if (r.frameID) nf++;
+            LOGI("BFI Presenter: Reflex: the game's latency reports (device %p%s): %s, %d frames", (void *)dev,
+                 dev == ReflexOwnDevice() ? ", the presenter's own" : "", lr == 0 ? "read" : "not read", nf);
+            lastLr = lr;
+        }
+    }
+    if (lr == 0)
     {
         double a = 0, b = 0, c = 0, g = 0, q = 0, ga = 0, sim = 0, sub = 0;
         int n = 0, ni = 0;
