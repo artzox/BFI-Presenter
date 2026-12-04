@@ -29,6 +29,11 @@ static std::atomic<uint32_t> lastFullAt{0};                       // the Present
 static std::atomic<uint32_t> presents{0};
 static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
 static std::atomic<uint32_t> secFinals{0};
+// t11: Unreal Engine's HUD texture -- a frame-sized target cleared, drawn into (not a full-screen pass), then switched from
+// render target: copied right before that switch
+static std::atomic<ID3D12Resource *> uiCand{nullptr};
+static std::atomic<bool> uiDrawn{false};
+static std::atomic<uint32_t> secUi{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
@@ -71,6 +76,7 @@ static void Draw(command_list *cl, bool fullScreen)
     for (UINT i = 0; i < g_bufCount; i++)
         if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
+    if (uiCand.load() == tl.rt) uiDrawn = true;
     ID3D12Resource *expect = tl.rt;
     if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
     // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
@@ -85,6 +91,18 @@ static void Draw(command_list *cl, bool fullScreen)
 static void on_barrier(command_list *cl, uint32_t count, const resource *res, const resource_usage *from, const resource_usage *to)
 {
     if (!On() || !res || !from || !to) return;
+    ID3D12Resource *u = uiCand.load();
+    if (u && uiDrawn.load())
+        for (uint32_t i = 0; i < count; i++)
+            if ((ID3D12Resource *)(uintptr_t)res[i].handle == u && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
+                (to[i] & resource_usage::render_target) != resource_usage::render_target)
+            {
+                ID3D12Resource *expect = u;
+                if (!uiCand.compare_exchange_strong(expect, nullptr)) break;
+                uiDrawn = false;
+                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u)) secUi++;
+                break;
+            }
     ID3D12Resource *c = capRes.load();
     if (!c) return;
     for (uint32_t i = 0; i < count; i++)
@@ -97,6 +115,15 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
             if (gmo::CaptureHudFinal(n, c)) secFinals++;
             return;
         }
+}
+static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_t, const rect *)
+{
+    if (!On()) return false;
+    ID3D12Resource *r = hp::ViewRes(rtv.handle);
+    bool ours = false;
+    for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) ours = true;
+    if (r && !ours && FrameSized(r)) { uiCand = r; uiDrawn = false; }
+    return false;
 }
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t) { Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false; }
 static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Draw(cl, false); return false; }
@@ -122,10 +149,10 @@ static void AtPresent()
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it", t - logT, secFrames.load(),
-                 secCaps.load(), secFinals.load());
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer",
+                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load());
         }
-        secFrames = 0; secCaps = 0; secFinals = 0; logT = t;
+        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; logT = t;
     }
 }
 
@@ -145,6 +172,7 @@ static void Register(bool on)
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::register_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
     }
     else
     {
@@ -153,6 +181,7 @@ static void Register(bool on)
         reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
     }
 #endif
 }
