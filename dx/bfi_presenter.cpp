@@ -10678,6 +10678,8 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     cl->ResourceBarrier(2, b);
     Mark(cl, 5, seq);
     uiCapFresh = true; uiCapT = Now();
+    hudRealT = uiCapT;                                    // t12: DLSS's output isn't used as a stand-in meanwhile (its mask by
+                                                          // structure covered up to 82% in Oblivion and switched itself off)
     return true;
 }
 
@@ -11444,7 +11446,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         g_device->CreateShaderResourceView(ul, &sv, h);
         kind = 3;
     }
-    if (kind < 0 && uiFresh && uiCap && g_shared.hudLayer && !ul)
+    // t12: a frame without its own copy (Oblivion: 133-322 of 470-510 frames a few times) uses the one before, up to 0.1 s old
+    // -- the HUD barely changes between frames; without it the frame had no HUD protection at all
+    bool uiUse = uiFresh;
+    if (!uiUse) { std::lock_guard<std::mutex> l(lk); uiUse = uiCap && Now() - uiCapT < 0.1; }
+    if (kind < 0 && uiUse && uiCap && g_shared.hudLayer && !ul)
     {
         // t11: the game's own HUD layer (its alpha the HUD's transparency, t9) and the frame shown (t12) -- kind 4
         ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
