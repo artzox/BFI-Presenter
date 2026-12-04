@@ -6869,8 +6869,8 @@ static DWORD WINAPI PresenterThread(void *)
                 gpuLoadWin[(gpuStallIdx + 9) % 10] = g_status.gpuLoad;   // this second's slot (the index moved on above)
                 double gpuLoadMax = -1.0;
                 for (int k = 0; k < 10; k++) gpuLoadMax = std::max(gpuLoadMax, gpuLoadWin[k]);
-                const bool qaGpuBusy = gpuLoadMax < 0.0 || gpuLoadMax >= 90.0;
-                if ((fl || (!secStalled && secGpuStalls > 0 && qaGpuBusy)) && qaAuto) qaLastNeedT = t;
+                const bool qaGpuKnown = gpuLoadMax >= 0.0, qaGpuBusy = !qaGpuKnown || gpuLoadMax >= 90.0;
+                if ((fl || (!secStalled && secGpuStalls > 0)) && qaAuto) qaLastNeedT = t;
                 const bool qaRed = g_status.vrrSuspect || g_status.limitSuspect || vsyncOverridden;
                 if (qaSetting == 2 && s.pacing && n >= 3 && s.enabled)
                 {
@@ -6880,11 +6880,15 @@ static DWORD WINAPI PresenterThread(void *)
                         LOGI("BFI Presenter: Queue one refresh ahead (automatic): on -- refreshes missed in %d of the last 10 s "
                              "(GPU %.0f %%, the presenter waited up to %.1f ms behind GPU work)", nfl, g_status.gpuLoad, gwm * 1000.0);
                     }
-                    else if (qaAuto && t - qaLastNeedT > (qaGpuBusy ? 60.0 : 30.0))
+                    // t4: with the GPU still at 90 % or more it stays on -- once a refresh is queued the misses and the long
+                    // waits stop, so going by them alone it went off after a minute and came back 6-18 s later, all along
+                    // (Mortal Shell at Balanced, 100 %). Off after 30 s without a missed refresh once the GPU is lighter; with
+                    // its load unknown, after 60 s without a missed refresh or a long wait.
+                    else if (qaAuto && (qaGpuKnown ? (!qaGpuBusy && t - qaLastNeedT > 30.0) : t - qaLastNeedT > 60.0))
                     {
                         qaAuto = false;
                         LOGI("BFI Presenter: Queue one refresh ahead (automatic): off -- %.0f s without missed refreshes%s (GPU up to %.0f %% in the last 10 s; "
-                             "was on %.0f s)", t - qaLastNeedT, qaGpuBusy ? " or long GPU waits" : "", gpuLoadMax, t - qaOnT);
+                             "was on %.0f s)", t - qaLastNeedT, qaGpuKnown ? "" : " or long GPU waits", gpuLoadMax, t - qaOnT);
                     }
                 }
                 else if (qaAuto && qaSetting != 2) qaAuto = false;
@@ -15966,7 +15970,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             ImGui::Combo("Queue one refresh ahead (needs 3 presenter buffers, Wait for vblank on)", &s.queueAhead, kQa, 3);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps exactly one extra present queued, so an occasional late slot is covered\nwithout a flash. +1 refresh (8 ms) of latency. Unlike Wait for vblank off, the\nqueue never grows, so the driver doesn't throttle the game.\n"
                                                           "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
-                                                          "one with the GPU below 90 %, or a minute without one or the GPU holding the presenter up. Not with VRR, a frame\n"
+                                                          "one once the GPU is below 90 % (it stays on while the GPU is busier). Not with VRR, a frame\n"
                                                           "limiter or VSync overridden (it can't fix those). Each switch is logged. Off by default.");
             if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
         }
