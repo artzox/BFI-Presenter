@@ -82,6 +82,8 @@ static int  StateFast();
 static int  ViaNow();
 static int  HudNow();
 static void HudBad(double pct);
+static int  HudModeNow();                        // the HUD mask's way of comparing in use (-1 none; 1.0.59: kept per game)
+static int  LayerNow();                          // the HUD layer drawn lately (its kind, -1 none; 1.0.59)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 }
@@ -106,6 +108,8 @@ static inline int  StateFast() { return 0; }
 static inline int  ViaNow() { return 0; }
 static inline int  HudNow() { return 0; }
 static inline void HudBad(double) {}
+static inline int HudModeNow() { return -1; }
+static inline int LayerNow() { return -1; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
 }
@@ -239,9 +243,6 @@ struct Settings
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
-    int   fgHudOnly = 0;      // FrameGenHudOnly (1.0.59 test, ini only): with DLSS frame generation on in the game's menu, Streamline is
-                              // told it is off -- no frames are generated, but the game still hands over its HUD buffers (most games
-                              // tag them only with frame generation on) for the HUD layer
     int   hudLayer = 1;       // FrameWarpHudLayer (1.0.59 test, ini only): where the game hands Streamline its HUD (colour and
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
@@ -442,7 +443,6 @@ static void LoadSettings(Settings &s)
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
-    s.fgHudOnly = IniInt("FrameGenHudOnly", 0) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
@@ -705,6 +705,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpMinRate", s.warpMinRate);
     IniWriteInt("FrameWarpGameMotion", s.warpGame);
     IniWriteInt("FrameWarpGameHud", s.warpGameHud);
+    IniWriteInt("FrameWarpHudLayer", s.hudLayer);
     IniWriteInt("FrameWarpGameMotionWithFG", s.warpGameFg);
     IniWriteFloat("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
@@ -3516,6 +3517,10 @@ struct LearnRec
     // Frame interpolation, Automatic (1.0.51): it settled on even pacing in an earlier session -- the next one starts on it.
     // Not tied to the refresh rate; written on its own (g_learnIpEven).
     int    ipEven = 0;
+    // The HUD mask (1.0.59): how the game's HUD-less picture is compared with the frame, once a session settled on it (gmo's
+    // hudModes value + 1; 0 = not known) -- the next session starts with it instead of a minute of ways that don't match
+    // (007 First Light: about 70 s with the mask over 99% of the picture before "by structure"). Written on its own.
+    int    hudCompare = 0;
 };
 static SRWLOCK     g_learnLock = SRWLOCK_INIT;
 static std::string g_learnKey;          // section in use ("" = none read yet)
@@ -3527,6 +3532,8 @@ static bool        g_learnDirty = false;
 static std::atomic<bool> g_learnForgetFile{false}, g_learnForgetNow{false};
 static std::atomic<int>  g_learnCrtShort{-1};   // to write: 1 = CrtHandoffMemoryShort, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnIpEven{-1};     // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
+static std::atomic<int>  g_learnHudCompare{-1}; // to write: HudMaskCompare (mode + 1), -1 = nothing
+static std::atomic<int>  g_hudCompareRead{0};   // read for this game (mode + 1, 0 = none): gmo starts with it
 
 static void LearnPost(const LearnRec &r)
 {
@@ -3598,6 +3605,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     const bool forget = g_learnForgetFile.exchange(false);
     const int crtShort = g_learnCrtShort.exchange(-1);
     const int ipEven = g_learnIpEven.exchange(-1);
+    const int hudCmp = g_learnHudCompare.exchange(-1);
     AcquireSRWLockExclusive(&g_learnLock);
     const bool dirty = g_learnDirty && !forget;
     const LearnRec out = g_learnOut;
@@ -3609,6 +3617,11 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
         WritePrivateProfileStringA(cur.c_str(), "CrtHandoffMemoryShort", crtShort ? "1" : nullptr, path);
     if (ipEven >= 0 && !cur.empty() && !forget)
         WritePrivateProfileStringA(cur.c_str(), "InterpolationEvenPacing", ipEven ? "1" : nullptr, path);
+    if (hudCmp >= 0 && !cur.empty() && !forget)
+    {
+        char hb[8]; snprintf(hb, sizeof(hb), "%d", hudCmp);
+        WritePrivateProfileStringA(cur.c_str(), "HudMaskCompare", hudCmp ? hb : nullptr, path);
+    }
     if (dirty && !cur.empty() && out.frames > 0)
     {
         const char *sec = cur.c_str();
@@ -3663,6 +3676,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     }
     r.crtShort = (int)get("CrtHandoffMemoryShort", 0);
     r.ipEven = (int)get("InterpolationEvenPacing", 0);
+    r.hudCompare = (int)get("HudMaskCompare", 0);
     AcquireSRWLockExclusive(&g_learnLock);
     g_learnKey = key;
     g_learnRead = r;
@@ -5784,7 +5798,7 @@ static DWORD WINAPI PresenterThread(void *)
             int nAll[2] = {}, nOk[2] = {}, nHud = 0; HRESULT mapHr[2] = { E_FAIL, E_FAIL };
             const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
             const double W = (double)fd.Width, H = (double)fd.Height;
-            static int hudBigN = 0;
+            static int hudBigN = 0, hudOkN = 0;
             for (int q = 0; q < 2; q++)
             {
                 void *mp = nullptr;
@@ -5822,7 +5836,17 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.warpGameCheck && hudLogs++ < 30) LOGI("BFI Presenter: frame warp check: the HUD mask covers %.1f%% of the picture", hudPct);
                 // 3 checks in a row over 35% (1.0.48): a single one at a camera cut or a fade switched it off for the session
                 // (Directive 8020: 1-13% for 30 s, then one reading of 70% in a cutscene)
-                if (hudPct > 35.0) { if (++hudBigN >= 3) { gmo::HudBad(hudPct); hudBigN = 0; } } else hudBigN = 0;
+                if (hudPct > 35.0) { if (++hudBigN >= 3) { gmo::HudBad(hudPct); hudBigN = 0; } hudOkN = 0; }
+                else
+                {
+                    hudBigN = 0;
+                    // settled (1.0.59): 10 checks in a row under 35% (about 20 s) -- the way of comparing is kept for the game
+                    if (++hudOkN == 10 && s.learnPerGame)
+                    {
+                        const int m = gmo::HudModeNow();
+                        if (m >= 0 && m + 1 != g_hudCompareRead.load()) { g_learnHudCompare = m + 1; g_hudCompareRead = m + 1; }
+                    }
+                }
             }
             if (!s.warpGameCheck) { }                     // only the HUD mask's coverage was wanted
             else if (!(wsum[0] > 0.0 && wsum[1] > 0.0 && chkFrames > 0))
@@ -7416,6 +7440,7 @@ static DWORD WINAPI PresenterThread(void *)
                     {
                         // A game (window title) read: start from what it learned once its refresh rate is known.
                         learnGen = g; learnApply = true; learnSavedDown = -1; learnMine = LearnRec();
+                        g_hudCompareRead = (learnRead.hudCompare >= 1 && learnRead.hudCompare <= 4) ? learnRead.hudCompare : 0;
                     }
                     learnWarm = capOn ? learnWarm + 1 : 0;
                     learnHoldAhead = learnApply && capOn && learnRead.down == 1 && learnRead.frames == s.frames && fabs(learnRead.hz - hzA) < 0.05;
@@ -9843,6 +9868,7 @@ static const char *TagName(uint32_t t)
     {
     case 0: return "depth"; case 1: return "motion vectors"; case 2: return "HUD-less colour"; case 3: return "upscaler input colour";
     case 4: return "upscaler output colour"; case 5: return "normals"; case 6: return "roughness"; case 7: return "albedo";
+    case 23: return "HUD colour and transparency"; case 36: return "reactive mask"; case 53: return "back buffer"; case 69: return "HUD transparency";
     default: return nullptr;
     }
 }
@@ -9976,73 +10002,6 @@ static const char *FeatureName(uint32_t f)
     }
 }
 
-// FrameGenHudOnly (1.0.59 test): DLSS frame generation's options call (slDLSSGSetOptions, from slGetFeatureFunction) is
-// hooked in the DLSS-G plugin itself, so the game's own pointer to it goes through the hook whenever it fetched it. While
-// the setting is on, the mode the game asks for (on, auto, dynamic) is passed on as off for the call and put back after:
-// Streamline generates no frames, and the game, which still has frame generation on, keeps tagging its HUD-less picture
-// and HUD colour and transparency. sl::DLSSGOptions: BaseStructure (32 bytes), then the mode (uint32).
-typedef int (*PFN_GetFeatureFunction)(uint32_t feature, const char *name, void *&fn);
-typedef int (*PFN_DlssgSetOptions)(const void *viewport, const void *options);
-static PFN_DlssgSetOptions o_DlssgSet = nullptr;
-static const uint8_t kDlssgOptsGuid[16] = { 0xcb,0xf1,0xc5,0xfa, 0xfd,0x2d, 0x36,0x4f, 0xa1,0xe6,0x3a,0x9e,0x86,0x52,0x56,0xc5 };
-static std::atomic<int> g_fgAsked{-1};                 // the mode the game last asked for (-1 not seen)
-static int hk_DlssgSet(const void *vp, const void *opts)
-{
-    if (opts && Plaus(opts) && memcmp(((const Base *)opts)->type, kDlssgOptsGuid, 16) == 0)
-    {
-        uint32_t *mode = (uint32_t *)((uint8_t *)opts + sizeof(Base));
-        const uint32_t m = *mode;
-        if (g_fgAsked.exchange((int)m) != (int)m)
-            LOGI("BFI Presenter: DLSS frame generation: the game sets mode %u (%s)%s", m, m == 0 ? "off" : m == 1 ? "on" : m == 2 ? "auto" : "dynamic",
-                 m != 0 && g_shared.fgHudOnly ? " -- passed on as off (FrameGenHudOnly: no frames generated, the game's HUD buffers kept)" : "");
-        if (m != 0 && g_shared.fgHudOnly)
-        {
-            *mode = 0;
-            const int r = o_DlssgSet(vp, opts);
-            *mode = m;
-            return r;
-        }
-    }
-    return o_DlssgSet(vp, opts);
-}
-static int g_dlssgTries = 0;
-static std::mutex g_dlssgLk;
-static void HookDlssgFn(void *fn, const char *how)
-{
-    std::lock_guard<std::mutex> l(g_dlssgLk);
-    if (o_DlssgSet || !fn) return;
-    char why[96] = "";
-    void *orig = InlineHook64(fn, (void *)&hk_DlssgSet, why, sizeof(why));
-    if (orig) o_DlssgSet = (PFN_DlssgSetOptions)orig;
-    g_dlssgTries = -1;
-    LOGI("BFI Presenter: DLSS frame generation's options call (%s) %s%s%s", how, orig ? "hooked" : "not hooked -- ", orig ? "" : why,
-         orig ? " (FrameGenHudOnly on: frame generation asked for by the game is passed on as off)" : "");
-}
-// slGetFeatureFunction hooked too (t3): a game that fetches slDLSSGSetOptions after the hook gets the hooked one either way.
-static PFN_GetFeatureFunction o_GetFeatureFunction = nullptr;
-static int hk_GetFeatureFunction(uint32_t feature, const char *name, void *&fn)
-{
-    const int r = o_GetFeatureFunction(feature, name, fn);
-    if (r == 0 && feature == 1000 && fn && name && Plaus(name) && strcmp(name, "slDLSSGSetOptions") == 0 && !o_DlssgSet)
-        HookDlssgFn(fn, "fetched by the game");
-    return r;
-}
-static void HookDlssg(HMODULE sl)
-{
-    if (o_DlssgSet || g_dlssgTries < 0 || ++g_dlssgTries > 600) return;
-    PFN_GetFeatureFunction gf = o_GetFeatureFunction ? o_GetFeatureFunction : (PFN_GetFeatureFunction)(void *)GetProcAddress(sl, "slGetFeatureFunction");
-    if (!gf) { g_dlssgTries = -1; LOGW("BFI Presenter: FrameGenHudOnly: sl.interposer.dll has no slGetFeatureFunction"); return; }
-    void *fn = nullptr;
-    const int r = gf(1000, "slDLSSGSetOptions", fn);
-    if (r != 0 || !fn)                                   // not loaded yet (or no DLSS-G): tried again next second
-    {
-        if (g_dlssgTries == 1 || g_dlssgTries % 30 == 0)
-            LOGI("BFI Presenter: FrameGenHudOnly: DLSS frame generation's options call not available yet (Streamline result %d, try %d)", r, g_dlssgTries);
-        return;
-    }
-    HookDlssgFn(fn, "asked for by the presenter");
-}
-
 // Once a second from the presenter: hooks Streamline when it is loaded, and reports every 10 s.
 static void Tick(double t)
 {
@@ -10092,20 +10051,10 @@ static void Tick(double t)
             strncat(list, one, sizeof(list) - strlen(list) - 1);
         }
         LOGI("BFI Presenter: Streamline probe (test build): sl.interposer.dll %s: %s", g_slVer, list);
-        if (g_shared.fgHudOnly)
-        {
-            void *p = (void *)GetProcAddress(sl, "slGetFeatureFunction");
-            char why[96] = "not exported";
-            void *orig = p ? InlineHook64(p, (void *)&hk_GetFeatureFunction, why, sizeof(why)) : nullptr;
-            if (orig) o_GetFeatureFunction = (PFN_GetFeatureFunction)orig;
-            LOGI("BFI Presenter: FrameGenHudOnly on: slGetFeatureFunction %s%s; DLSS frame generation's options call is hooked once Streamline has it",
-                 orig ? "hooked" : "not hooked -- ", orig ? "" : why);
-        }
         g_winT = t;
         return;
     }
     if (!g_hooked) return;
-    if (g_shared.fgHudOnly && !o_DlssgSet && g_dlssgTries >= 0) HookDlssg(GetModuleHandleA("sl.interposer.dll"));
     g_deepDue = true;                                  // one sampled (fully checked) call a second
     if (g_reports >= 60 || t - g_winT < 10.0) return;
     // Take the window's numbers under the lock, then log without it (the game's render thread waits on the lock).
@@ -10275,6 +10224,7 @@ static int   slotLayer[kStage];                          // the layer drawn for 
 static UINT  slotLayerGen[kStage] = {}, layerGen[kLayerN] = {};
 static std::atomic<UINT> layerViews{0};                  // bumped when the layer textures are made anew (the presenter's views)
 static std::atomic<int> layerKindSeen{-1};               // for the log: the kind last drawn
+static std::atomic<double> layerDrawnT{-10.0};           // when one was last drawn (the settings window's status)
 static bool  layerFailed = false;
 static Consts consts = {}; static bool haveConsts = false;
 static bool depthFailed = false;                         // a copy texture of the game's depth format couldn't be made
@@ -11200,6 +11150,15 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (hlFloat && !fFloat) { hudModes[0] = f == DXGI_FORMAT_R10G10B10A2_UNORM ? 1 : 2; hudModes[1] = hudModes[0] == 1 ? 2 : 1; hudModes[2] = 0; }
         else { hudModes[0] = 0; hudModes[1] = 1; hudModes[2] = 2; }
         hudModes[3] = 3;
+        // kept for this game (1.0.59, LearnPerGame): that way first, the others after it in their order
+        const int lm = g_hudCompareRead.load() - 1;
+        if (lm >= 0 && lm <= 3 && hudModes[0] != lm)
+        {
+            int o[4] = { lm, 0, 0, 0 }, k = 1;
+            for (int j = 0; j < 4; j++) if (hudModes[j] != lm) o[k++] = hudModes[j];
+            for (int j = 0; j < 4; j++) hudModes[j] = o[j];
+            LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask starts compared as %s (kept for this game)", HudModeName((uint32_t)lm));
+        }
         hudModeI = 0; hudModesSet = true;
     }
     gc.hudMode = (uint32_t)hudModes[std::min(hudModeI.load(), hudModeN - 1)];
@@ -11312,6 +11271,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             layerGen[r]++;
             slotLayer[s] = r; slotLayerGen[s] = layerGen[r];
         }
+        layerDrawnT = Now();
         if (layerKindSeen.exchange(kind) != kind)
             LOGI("BFI Presenter: frame warp: the HUD is laid back on top of the moved scene (HUD layer, test) -- from %s (%ux%u, format %d; the frame's %d)",
                  kind == 1 ? "the game's HUD colour and transparency" : kind == 2 ? "the game's HUD transparency and HUD-less picture"
@@ -11417,6 +11377,15 @@ static int StateFast() { return state.load(); }
 // The check found the mask covering much of the picture: the HUD-less picture doesn't match the frame shown as it is
 // compared now. The next way of comparing is tried; after the last, the mask is switched off for the session (effects
 // drawn after the HUD-less picture -- ReShade's included -- or an encoding none of the modes undo).
+// The settings window: the HUD layer drawn in the last second (its kind: 0 HUD-less picture, 1 HUD colour and transparency,
+// 2 transparency and HUD-less picture), else -1.
+static int LayerNow() { return Now() - layerDrawnT.load() < 1.0 ? layerKindSeen.load() : -1; }
+static int HudModeNow()
+{
+    if (hudState.load() <= 0 || !hudModesSet) return -1;
+    if (hudFromOut) return -1;                           // DLSS's output: always by structure, nothing to keep
+    return hudModes[std::min(hudModeI.load(), hudModeN - 1)];
+}
 static void HudBad(double pct)
 {
     if (hudState.load() < 0) return;
@@ -16844,6 +16813,24 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (s.warpGameHud)
                     ImGui::TextDisabled(st.warpHud > 0 ? "HUD mask: in use" : st.warpHud < 0 ? "HUD mask: off (the HUD-less picture doesn't match the frame)"
                                                        : "HUD mask: the game gives no HUD-less picture");
+                if (s.warpGameHud)
+                {
+                    bool lay = s.hudLayer != 0;
+                    if (ImGui::Checkbox("Lay the HUD back on top (the game's HUD buffers)", &lay)) s.hudLayer = lay ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the game hands Streamline its HUD -- its colour and transparency, or a HUD-less picture\n"
+                                                                  "in the frame's own format -- the scene under the HUD is moved and the HUD laid back on top where\n"
+                                                                  "it was, see-through parts included, instead of the HUD mask's pixels shown as rendered. Most games\n"
+                                                                  "hand these over only with DLSS frame generation on (God of War Ragnarok). Rendered frames only.\n"
+                                                                  "DirectX 12.");
+                    if (s.hudLayer)
+                    {
+                        const int lk = gmo::LayerNow();
+                        ImGui::TextDisabled(lk == 1 ? "HUD layer: in use (the game's HUD colour and transparency)" :
+                                            lk == 2 ? "HUD layer: in use (the game's HUD transparency and HUD-less picture)" :
+                                            lk == 0 ? "HUD layer: in use (the game's HUD-less picture, transparency estimated)" :
+                                                      "HUD layer: not in use (the game hands over no HUD buffer it can use)");
+                    }
+                }
             }
             {
                 bool sp = s.warpStillPre != 0;
