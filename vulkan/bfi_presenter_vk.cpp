@@ -2442,6 +2442,7 @@ static void PresenterThread(Swapchain *sc)
     // 1.0.57 (as DX): the presenter's waits behind GPU work (its buffer's fence), and Queue one refresh ahead automatic
     int secGpuStalls = 0, gpuStallWin[10] = {}, gpuStallIdx = 0;
     double secGpuWaitMax = 0.0, gpuWaitWin[10] = {};
+    double gpuLoadWin[10] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
     bool qaAuto = false;
     int qaSetting = 0;
     double qaLastNeedT = 0.0, qaOnT = 0.0;
@@ -4073,7 +4074,11 @@ static void PresenterThread(Swapchain *sc)
                 // t2: the presenter's long GPU waits keep it on only while the GPU is busy (95 % or more, or unknown) -- with
                 // the GPU lighter (Mortal Shell: DLSS Balanced to Performance, -10 %) it goes off after 30 s without a missed
                 // refresh, else after 60 s
-                const bool qaGpuBusy = g_status.gpuLoad < 0.0 || g_status.gpuLoad >= 95.0;
+                // t3: 90 %, the busiest second of the last 10 (Mortal Shell at Balanced read 94-99 %, at Performance ~85 %)
+                gpuLoadWin[(gpuStallIdx + 9) % 10] = g_status.gpuLoad;   // this second's slot (the index moved on above)
+                double gpuLoadMax = -1.0;
+                for (int k = 0; k < 10; k++) gpuLoadMax = std::max(gpuLoadMax, gpuLoadWin[k]);
+                const bool qaGpuBusy = gpuLoadMax < 0.0 || gpuLoadMax >= 90.0;
                 if ((fl || (!secStalled && secGpuStalls > 0 && qaGpuBusy)) && qaAuto) qaLastNeedT = t;
                 if (qaSetting == 2 && s.pacing && s.enabled)
                 {
@@ -4086,8 +4091,8 @@ static void PresenterThread(Swapchain *sc)
                     else if (qaAuto && t - qaLastNeedT > (qaGpuBusy ? 60.0 : 30.0))
                     {
                         qaAuto = false;
-                        LOGI("BFI Presenter: Queue one refresh ahead (automatic): off -- %.0f s without missed refreshes%s (GPU %.0f %%; "
-                             "was on %.0f s)", t - qaLastNeedT, qaGpuBusy ? " or long GPU waits" : "", g_status.gpuLoad, t - qaOnT);
+                        LOGI("BFI Presenter: Queue one refresh ahead (automatic): off -- %.0f s without missed refreshes%s (GPU up to %.0f %% in the last 10 s; "
+                             "was on %.0f s)", t - qaLastNeedT, qaGpuBusy ? " or long GPU waits" : "", gpuLoadMax, t - qaOnT);
                     }
                 }
                 else if (qaAuto && qaSetting != 2) qaAuto = false;
@@ -8381,6 +8386,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
         d.ipNow = g_status.ipNow; d.ipCan = g_status.ipCan; d.ipBetween = g_status.ipBetween;
         d.vramUse = g_status.vramUse; d.vramBudget = g_status.vramBudget;   // (BFI Presenter's own share isn't counted here)
         d.gpuLoad = g_status.gpuLoad;
+        d.queueAhead = !g_shared.pacing ? 0 : g_shared.queueAhead == 1 ? 1 : (g_shared.queueAhead == 2 && g_status.qaAuto) ? 2 : 0;
     }
     if (on) Osd::Draw(d, corner, graph != 0, loads != 0, scale);
 }
@@ -8483,7 +8489,22 @@ static void draw_overlay(reshade::api::effect_runtime *)
                          st.gpuStalls, st.gpuWaitMax);
             else
                 snprintf(gpuWhy, sizeof(gpuWhy), "the GPU is at %.0f %%", st.gpuLoad);
-            if (gpuBound && !qaNow && s.pacing)
+            if (fits4 && s.presBuffers == 4)
+                ImGui::TextWrapped("4 presenter buffers apply when the swap chain is made again: press Ctrl+Shift+O, or "
+                                   "restart the game.");
+            else if (fits4)
+            {
+                if (gpuBound)
+                    ImGui::TextWrapped("Flashes: the GPU is at its limit (%s). First try 4 presenter buffers: each refresh then waits "
+                                       "on a buffer the GPU finished longer ago, and refreshes that show the same picture again need no "
+                                       "drawing. No extra latency.", gpuWhy);
+                else
+                    ImGui::TextWrapped("Flashes? Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same "
+                                       "picture again need no drawing. No extra latency.");
+                if (ImGui::SmallButton("Use 4 presenter buffers")) { s.presBuffers = 4; WriteIni({ { "PresenterBuffers", "4" } }, false); }
+                ImGui::SameLine();
+            }
+            else if (gpuBound && !qaNow && s.pacing)
             {
                 ImGui::TextWrapped("Flashes: the GPU is at its limit (%s). Lower the game's settings or resolution until it stays below "
                                    "about 95 %%, or queue one refresh ahead: a finished refresh waits ready, so a late one doesn't flash "
@@ -8497,16 +8518,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
             else if (gpuBound)
                 ImGui::TextWrapped("Still flashing with a refresh queued ahead: the GPU is at its limit (%s). Lower the game's settings or "
                                    "resolution until it stays below about 95 %%, or use the Half refresh cap.", gpuWhy);
-            else if (fits4 && s.presBuffers == 4)
-                ImGui::TextWrapped("4 presenter buffers apply when the swap chain is made again: press Ctrl+Shift+O, or "
-                                   "restart the game.");
-            else if (fits4)
-            {
-                ImGui::TextWrapped("Flashes? Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same "
-                                   "picture again need no drawing. No extra latency.");
-                if (ImGui::SmallButton("Use 4 presenter buffers")) { s.presBuffers = 4; WriteIni({ { "PresenterBuffers", "4" } }, false); }
-                ImGui::SameLine();
-            }
             else if (s.pacing && !qaNow)
             {
                 ImGui::TextWrapped("Still flashing? Queue one refresh ahead keeps a finished refresh ready, so a late one doesn't "
@@ -9179,7 +9190,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "covered instead of the display holding a lit or dark refresh (a flash). +1 refresh\n"
                                                           "(~8 ms) of latency. For GPU-heavy games that flash.\n"
                                                           "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
-                                                          "one with the GPU below 95 %, or a minute without one or the GPU holding the presenter up. Not while a frame\n"
+                                                          "one with the GPU below 90 %, or a minute without one or the GPU holding the presenter up. Not while a frame\n"
                                                           "limiter or VRR holds the presenter. Each switch is logged. Off by default.");
             if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
         }

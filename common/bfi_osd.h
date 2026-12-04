@@ -31,6 +31,7 @@ struct OsdData
     double ownMB = -1.0;       // MB of it that BFI Presenter holds (-1: not counted, e.g. the Vulkan layer)
     double crtMB = 0.0;        // of that, the CRT hand-off's
     double gpuLoad = -1.0;     // percent, from Windows' GPU counters (1.0.57; -1: unknown, NVML is asked instead)
+    int    queueAhead = 0;     // Queue one refresh ahead in use: 1 set on, 2 automatic and on now (1.0.57; the extra latency)
     double now = 0.0;          // Now() seconds, for the totals' time
 };
 
@@ -178,7 +179,10 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
         const int el = since > 0.0 && d.now > since ? (int)(d.now - since) : 0;
         ImGui::TextDisabled("(totals for %d:%02d:%02d, Ctrl+Shift+Z resets)", el / 3600, el / 60 % 60, el % 60);
     }
-    if (d.relFlashMs > 0.0) ImGui::TextDisabled("release to flash %.1f ms", d.relFlashMs);
+    // 1.0.57: Queue one refresh ahead named after it -- why release to flash goes up a refresh (automatic: when it came on)
+    const char *qa = d.queueAhead == 2 ? ", queue one ahead (automatic)" : d.queueAhead == 1 ? ", queue one ahead" : "";
+    if (d.relFlashMs > 0.0) ImGui::TextDisabled("release to flash %.1f ms%s", d.relFlashMs, qa);
+    else if (d.queueAhead) ImGui::TextDisabled("%s", qa + 2);
     if (d.vramBudget > 0.0)
     {
         // the game's video memory against what Windows gives it: over it, part of it goes to system memory (stalls)
