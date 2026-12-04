@@ -10224,7 +10224,8 @@ static bool hudModesSet = false;
 static bool hudFromOut = false;                          // hudCopy holds DLSS's output, not a HUD-less picture
 static double hudRealT = -10.0;                          // when the game last tagged a real HUD-less picture
 static double hudTagT = -10.0;                           // when the game itself tagged one (not the HUD capture's; 1.0.60)
-static bool hudFromCap = false;                          // hudCopy is the HUD capture's (1.0.60)
+static bool hudFromCap = false;
+static bool hudCapScene = false;                          // t21: and it is the game's own copy of its scene before its HUD (Unreal)                          // hudCopy is the HUD capture's (1.0.60)
 static std::atomic<bool> hudCapFresh{false};             // and one was made since the last Present (t4: a frame without one
                                                          // compared the frame before's with this one -- the mask grew in motion)
 // t7: the same target again once the HUD is drawn into it (copied as the game switches it from render target to what its
@@ -10606,7 +10607,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
     hudCopyT = Now();
     hudLive = false;
     hudFromOut = false; hudRealT = hudCopyT;
-    hudFromCap = true; hudCapFresh = true;
+    hudFromCap = true; hudCapFresh = true; hudCapScene = fromCopy;
     return true;
 }
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
@@ -11393,6 +11394,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     gc.hudMode = (uint32_t)hudModes[std::min(hudModeI.load(), hudModeN - 1)];
     if (hl && hudFromOut && !hlLive) gc.hudMode = 3;        // DLSS's output: by structure
+    // t21: the game's own scene copied right before its HUD is blended over it is in the frame's encoding exactly -- compared
+    // as it is (Directive 8020 kept "by structure" from earlier sessions: the mask found 0-1% of the picture, its HUD missed)
+    { std::lock_guard<std::mutex> l(lk);
+      if (hl && hl == hudCopy && hudFromCap && hudCapScene && ColorView(hlFmt) == ColorView(StageFormat())) gc.hudMode = 0; }
     gc.hudThr = (linear || gc.hudMode != 0) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
