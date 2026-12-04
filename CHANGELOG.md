@@ -19,6 +19,7 @@ Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply 
 - **[Vulkan] CRT hand-off: the copies made for ReShade's window are freed 5 s after it closes.** While the window is open, the hand-off keeps copies of the finished frame so the window is shown without the pattern (about 170 MB at 4K); they stayed until the game next made its swap chain, and in a game near its video memory budget (Indiana Jones and the Great Circle) that pushed it over for the rest of the session.
 - **[DX] [Vulkan] Automatic edge dilation (test).** `FrameWarpGameDilateAuto`, off by default: the reach set for edge dilation becomes the most, and around each edge it is 1 depth texel plus how far the thing in front moves against what is behind it, times how far frames are being moved (frame warp's ahead, or interpolation's step back). The settings window shows how far frames were moved lately.
 - **[Docs]** Settings guide and example ini: DX11 games with the game's own motion, the CRT hand-off in HDR games, automatic edge dilation.
+- **[Docs]** Tested games: God of War (2018) with the game's own motion and Reflex, Indiana Jones and the Great Circle with the CRT hand-off in HDR.
 
 ## [1.0.57] — 2026-12-04
 

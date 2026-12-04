@@ -41,7 +41,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Control | Working | Works (2×, 3×, 4× with the [Control-FG](https://github.com/Frooglemcdoo/Control-FG) mod, also with DLSS 5); Refresh cap | v0.54 | G-SYNC off (with it on, VRR took over in heavy scenes and the strobe flickered); G-SYNC-off freeze gone as of v0.54. v1.0.39, 3× frame generation, Lowest latency: 0.05–0.19 frames missing a second (1.7 in v1.0.38), about 28 ms from release to flash |
 | Marvel's Spider-Man 2 | Working | Works in borderless (the game's "Fullscreen"), not in exclusive fullscreen; Refresh + automatic frame cap (v1.0.20) | v1.0.16 | Recommended without FG and ray tracing, in exclusive fullscreen (BFI starts with the game); with FG: borderless and change resolution once to start BFI |
 | Sifu | Working (DX11) | Not tested | — | Borderless window |
-| God of War (2018) | Working (DX11) | Not tested | v0.60 | Borderless window |
+| God of War (2018) | Working (DX11) | Frame warp and interpolation with the game's own motion (DLSS, v1.0.58) | v0.60 | Borderless window |
 | No Rest for the Wicked | Working | Not tested | v0.61 | Standard setup (froze on a resize after loading before v0.61) |
 | Mirror's Edge Catalyst | Working (DX11) | Not tested | v0.65 | Borderless window, not exclusive fullscreen; with Windows Auto HDR lower Gain or Auto HDR's intensity (bright scenes trigger the TV's ABL; the ABL guard can't see Auto HDR's output) |
 | Grip | Working | Not tested | v0.65 | Standard setup (didn't load in v0.64) |
@@ -319,6 +319,8 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 ### God of War (2018)
 
 - DirectX 11 game, runs through the add-on's own presenter. Use a borderless window.
+- **v1.0.58: frame warp and interpolation take the game's own motion vectors and depth** from its DLSS calls (DLSS Quality tested), with the DLSS 5 DX11 bridge loaded or not. Before, DX11 games used the motion measured from the picture. If the overlay still shows warp after switching to interpolation mid-session, restart the game.
+- **Reflex: turn it on (with markers) in the game's menu.** From v1.0.58 the presenter picks it up on its own (`DX11GamePresent` automatic) and the frame limit runs at the game's Reflex sleep.
 
 ### No Rest for the Wicked
 
@@ -389,6 +391,7 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 - **v1.0.23: 2× frame generation + Refresh rate cap + automatic frame cap.** The layer caps frame generation with the game's Reflex frame limit: a steady 30 rendered / 60 presented, a new frame on every flash, about 55 ms from frame start to the GPU. 3× (20 rendered for 60) lagged badly and presented unevenly, so 3× stays at the Refresh cap (about 115 presented, frames dropped unevenly).
 - **v1.0.24: keep video memory under its budget.** At 4K with 2× frame generation on an RTX 5080 (16 GB) the game ran 150–250 MB over the budget Windows gives it. Every 20–90 s presentation slowed (late image returns), frame generation stopped presenting its generated frames, the Reflex frame limit went off and BFI paused and resumed (flicker); after checkpoint reloads it stayed that way until the swap chain was rebuilt. With **Texture Pool Size** lowered (low here, DLSS Performance) it stays about 300 MB under and the limit holds through loads and reloads; other settings can go up while the presenter's video memory warning stays off. 3 presenter buffers (each 4K buffer is about 33 MB).
 - **v1.0.40: the Reflex limit keeps its place in the strobe cycle and starts frames closer to their flash.** 2× frame generation, automatic frame cap: 26 ms from release to flash, steady for minutes (33 ms with the place where the limit happened to start; on the PC's clock it drifted from 21 to 27 ms in 4 minutes toward the next burst of repeated frames). Short bursts of repeated frames remain where frame generation drops its generated frames for 2–3 s (presentation slowing), as before.
+- **v1.0.58: CRT hand-off in HDR.** The game is native HDR: set CRT-Standalone's `PIPELINE=2` (HDR10). The presenter draws the pattern on a compute queue of its own (the game uses the compute family itself); the layer rebuilds the swap chain by itself when the hand-off is turned on. Opening ReShade's window adds about 170 MB of copies, enough to push the game over its video memory budget: they are freed 5 s after the window closes, so keep Texture Pool Size one step lower while tuning in the window.
 
 ### shadPS4
 
