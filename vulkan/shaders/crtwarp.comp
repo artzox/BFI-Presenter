@@ -6,8 +6,10 @@
 #include "common.glsl"
 #include "bfi_shade.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
-#ifdef OUT16
-layout(set = 3, binding = 0, rgba16f) uniform writeonly image2D outW;  // 1.0.58: HDR frames (CRT-Standalone's PIPELINE 1/2)
+#if defined(OUT16)
+layout(set = 3, binding = 0, rgba16f) uniform writeonly image2D outW;  // 1.0.58: scRGB frames (CRT-Standalone's PIPELINE 1)
+#elif defined(OUT10)
+layout(set = 3, binding = 0, rgb10_a2) uniform writeonly image2D outW; // 1.0.58: HDR10 frames (PIPELINE 2), 10-bit as the frame
 #else
 layout(set = 3, binding = 0, rgba8) uniform writeonly image2D outW;   // 8-bit, as the game's frame and ReShade's back buffer CRT-Standalone draws into
 #endif

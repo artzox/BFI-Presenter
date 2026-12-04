@@ -273,7 +273,8 @@ struct CrtGpu
     bool InitImages(DeviceData *d, uint32_t fw, uint32_t fh, int pipeline)
     {
         w = fw; h = fh; pipe = pipeline;
-        const VkFormat cf = pipe ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
+        // 1.0.58-t3: HDR10 on 10-bit textures, as the frame (and DX): 16-bit float doubled the memory in a game near its budget
+        const VkFormat cf = pipe == 2 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : pipe ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R8G8B8A8_UNORM;
         const VkImageUsageFlags su = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         bool p = true;
         for (int i = 0; p && i < kImgN; i++)
@@ -334,7 +335,8 @@ struct CrtGpu
             VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             pli.setLayoutCount = 4; pli.pSetLayouts = sl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pr;
             p = p && d->CreatePipelineLayout(dev, &pli, nullptr, &plCW) == VK_SUCCESS;
-            csCW = !p ? VK_NULL_HANDLE : pipe ? MakeShader(d, kCrtWarp16Spv, sizeof(kCrtWarp16Spv)) : MakeShader(d, kCrtWarpSpv, sizeof(kCrtWarpSpv));
+            csCW = !p ? VK_NULL_HANDLE : pipe == 2 ? MakeShader(d, kCrtWarp10Spv, sizeof(kCrtWarp10Spv)) :
+                   pipe ? MakeShader(d, kCrtWarp16Spv, sizeof(kCrtWarp16Spv)) : MakeShader(d, kCrtWarpSpv, sizeof(kCrtWarpSpv));
             psoCW = csCW ? MakeComputePipeline(d, plCW, csCW) : VK_NULL_HANDLE;
             p = psoCW != VK_NULL_HANDLE;
             if (!p) LOGW("BFI Presenter: CRT hand-off: its warp pass could not be made");

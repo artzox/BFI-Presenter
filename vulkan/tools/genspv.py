@@ -6,7 +6,7 @@ for name,f in [('kVertSpv','fullscreen.vert.spv'),('kBfiSpv','bfi.frag.spv'),('k
                 ('kWarpLumaSpv','warp0.comp.spv'),('kWarpDownSpv','warp1.comp.spv'),('kWarpFlowSpv','warp2.comp.spv'),('kWarpSmoothSpv','warp3.comp.spv'),('kGameFlowSpv','gameflow.comp.spv'),
                 ('kCrtWarpSpv','crtwarp.comp.spv'),('kCrtPattern0Spv','crtPattern0.spv'),('kCrtPattern1Spv','crtPattern1.spv'),
                 ('kCrtSharpenSpv','crtSharpen.spv'),('kCrtSoftenSpv','crtSoften.spv'),('kCrtGrainRawSpv','crtGrainRaw.spv'),('kCrtTailSpv','crtTail.spv'),
-                ('kCrtWarp16Spv','crtwarp16.comp.spv'),
+                ('kCrtWarp16Spv','crtwarp16.comp.spv'),('kCrtWarp10Spv','crtwarp10.comp.spv'),
                 ('kCrtPattern0P1Spv','crtPattern0_p1.spv'),('kCrtPattern1P1Spv','crtPattern1_p1.spv'),('kCrtSharpenP1Spv','crtSharpen_p1.spv'),
                 ('kCrtSoftenP1Spv','crtSoften_p1.spv'),('kCrtGrainRawP1Spv','crtGrainRaw_p1.spv'),('kCrtTailP1Spv','crtTail_p1.spv'),
                 ('kCrtPattern0P2Spv','crtPattern0_p2.spv'),('kCrtPattern1P2Spv','crtPattern1_p2.spv'),('kCrtSharpenP2Spv','crtSharpen_p2.spv'),
