@@ -49,6 +49,10 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 static void Draw(command_list *cl, bool fullScreen)
 {
     if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
+    // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
+    // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
+    for (UINT i = 0; i < g_bufCount; i++)
+        if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
     ID3D12Resource *expect = tl.rt;
     if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
