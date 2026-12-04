@@ -471,7 +471,7 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 ### Mortal Shell
 
 - **Keep the GPU below 99 %, or turn Queue one refresh ahead on (1.0.56).** About once every 10 s the game's GPU work held the GPU for about 26 ms in one piece; the presenter, already at realtime GPU priority, waited behind it and the display skipped 4 refreshes: a flash. With DLSS 5 (OptiScaler NR) and DLSS Performance at 4K the GPU stays under 99 % and it runs clean; Balanced takes it straight to 99 % and the flicker starts. Queue one refresh ahead hands each present over a refresh earlier, so most of a stall passes before anything shows late (about 8 ms more latency; Queue the dark refresh with the lit one isn't used then).
-- ReShade's DXGI wrapper hides the swap chain's statistics here, so the hitch guard goes by the presenter's own timing.
+- The swap chain's statistics weren't ready in the first second here, so before v1.0.57 the hitch guard went by the presenter's own timing for the whole session (9 pauses in 6 minutes); since v1.0.57 it switches to the statistics once they answer. Queue one refresh ahead: **Automatic** (v1.0.57) turns it on only while the stalls keep coming.
 
 ### DOOM Eternal
 

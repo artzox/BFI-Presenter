@@ -7,6 +7,17 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.57] — 2026-12-04
+
+**The overlay names the graphics card when it holds the strobe up, and Queue one refresh ahead can turn itself on only while that keeps happening.**
+
+- **[DX] [Vulkan] GPU load and the presenter's waits behind it.** Under the status line, the settings window shows how busy the graphics card is (Windows' own GPU counters, as Task Manager shows them, on any graphics card) and the game's share of it, and how often in the last 10 s the presenter's refreshes had to wait behind the game's GPU work for longer than a refresh, with the longest wait. The line turns amber when that happens or the card is at 97 % or more. The OSD's GPU load comes from the same counters (NVIDIA's NVML is still used where they aren't available). The DX reflex log and the Vulkan timing log have them as `gpu_load`, `gpu_game`, `gpu_stalls_10s`, `gpu_wait_max_ms`.
+- **[DX] [Vulkan] Queue one refresh ahead: Automatic.** `QueueAhead=2` turns it on once refreshes keep being missed (3 of the last 10 s, loading screens not counted) and off after a minute without a missed refresh or a long GPU wait. It doesn't turn on while VRR, a frame limiter or a VSync override holds the presenter. The settings window shows "(on now)" or "(off now)", and the log notes each switch. Off stays the default: the extra refresh of latency is added only when you choose it. Found in Mortal Shell: at DLSS Balanced the card sits at 99 % and holds the presenter up for ~26 ms about every 10 s.
+- **[DX] [Vulkan] Flash hints and warnings by cause.** When the graphics card is what holds the refreshes up, the flash hint says so with its numbers and offers Queue one refresh ahead as Automatic or On, before 4 presenter buffers (which don't help there). When the card has room and the presenter isn't waiting on it, the last hint points at background programs, overlays and the CPU instead of the GPU. "Below the cap's frame rate" shows the GPU load; "frames reach the strobe unevenly" no longer blames the GPU when it has room. The DX frame-limiter warning names NVIDIA's Max Frame Rate as well as RTSS.
+- **[DX] Hitch guard: the swap chain's statistics tried until they answer.** They are checked in the first second; where they weren't ready yet (Mortal Shell), the guard went by the presenter's own timing for the whole session. It now keeps trying and switches to them when they answer, so one stall that skips several refreshes counts once (as since 1.0.55) and pauses BFI less often. The log says when it switches.
+- **[Vulkan] CRT hand-off: each pass's GPU time.** With the timing log on, the log lists every 10 s what each pass costs per drawn picture (the frame as shown, pattern, sharpen, soften, grain, tail) and their total, as DX does; the timing log has the total per refresh (`crt_gpu_ms`).
+- **[Docs]** Settings guide, example ini; tested games: Mortal Shell's note corrected (the statistics weren't ready in the first second, not hidden by ReShade).
+
 ## [1.0.56] — 2026-12-03
 
 **ReShade's window shows its own colours again in HDR10 games that turn SDR to HDR off; edge dilation goes in half steps up to 5.**
