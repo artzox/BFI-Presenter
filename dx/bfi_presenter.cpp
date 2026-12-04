@@ -15097,7 +15097,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                "Turn G-SYNC off for this game in the NVIDIA profile, and Dynamic refresh rate off in Windows' display\n"
                                "settings (Advanced display), or turn on Queue one refresh ahead.");
         if (st.limitSuspect)
-            ImGui::TextColored(kRed, "A frame limiter is holding the presenter below the display's refresh rate.\nSet the RTSS frame limit to 0 for this game (and check NVIDIA Profile Inspector).");
+            ImGui::TextColored(kRed, "A frame limiter is holding the presenter below the display's refresh rate.\nSet the RTSS frame limit to 0 for this game, and NVIDIA's Max Frame Rate off (global and for this exe).");
         if (st.vramOver)
             ImGui::TextColored(kRed, "The game uses more video memory than Windows gives it (%.0f of %.0f MB): the GPU stalls,\n"
                                "refreshes are missed, frame generation drops frames. Lower its texture or memory settings.",
@@ -15196,7 +15196,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("For this game. Advanced > Flash hints brings them back.");
         }
         else if (!s.flashHints && (st.repeats > 0 || st.late > 0))
-            ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
+        {
+            if (st.gpuStalls > 0)
+                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: the GPU is holding up the presenter's refreshes\n"
+                                   "(%d times in 10 s, up to %.0f ms). Lower the game's settings, or queue one refresh ahead.", st.gpuStalls, st.gpuWaitMax);
+            else
+                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
+        }
         if (st.hitchPaused)
             ImGui::TextColored(kAmber, "Hitch guard: BFI paused (loading or missed refreshes)");
         // Only when it persists: a stray repeat now and then is not worth a warning.
@@ -15218,6 +15224,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::TextColored(kAmber, "%s", st.fgActive && s.pacingMode == 1
                     ? "Game frames reach the strobe unevenly: frame generation is handing frames over in bunches,\n"
                       "and Lowest latency shows only the newest of each. Use Smooth pacing (every frame once, in order)."
+                    : st.gpuLoad >= 0.0 && st.gpuLoad < 90.0
+                    ? "Game frames reach the strobe unevenly: motion may stutter. The GPU has room, so the game is\n"
+                      "finishing frames right at the refresh on its own clock -- try Smooth pacing or the Half refresh cap."
                     : "Game frames reach the strobe unevenly: motion may stutter. If it persists, the GPU\n"
                       "is probably finishing frames right at the refresh -- lower settings or try Smooth pacing.");
         }

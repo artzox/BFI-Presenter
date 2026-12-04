@@ -8453,7 +8453,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("For this game. Advanced > Flash hints brings them back.");
         }
         else if (!s.flashHints && st.late > 0)
-            ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
+        {
+            if (st.gpuStalls > 0)
+                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: the GPU is holding up the presenter's refreshes\n"
+                                   "(%d times in 10 s, up to %.0f ms). Lower the game's settings, or queue one refresh ahead.", st.gpuStalls, st.gpuWaitMax);
+            else
+                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
+        }
         if (st.hitchPaused)
             ImGui::TextColored(kAmber, "Hitch guard: BFI paused (loading or missed refreshes)");
         if (st.unevenRep + st.unevenSkip >= 3)
@@ -8472,6 +8478,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::TextColored(kAmber, "%s", st.fgActive && s.pacingMode == 1
                     ? "Game frames reach the strobe unevenly: frame generation is handing frames over in bunches,\n"
                       "and Lowest latency shows only the newest of each. Use Smooth pacing (every frame once, in order)."
+                    : st.gpuLoad >= 0.0 && st.gpuLoad < 90.0
+                    ? "Game frames reach the strobe unevenly: motion may stutter. The GPU has room, so the game is\n"
+                      "finishing frames right at the refresh on its own clock -- try Smooth pacing or the Half refresh cap."
                     : "Game frames reach the strobe unevenly: motion may stutter. If it persists, the GPU\n"
                       "is probably finishing frames right at the refresh -- lower settings or try Smooth pacing.");
         }
