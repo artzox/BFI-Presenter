@@ -11697,6 +11697,7 @@ typedef int (__cdecl *PFN_NvMarker)(IUnknown *, void *);
 static PFN_NvGetSleepStatus o_NvGetSleepStatus = nullptr;
 static PFN_NvMarker g_nvMarker = nullptr, o_NvMarker = nullptr;
 static std::atomic<long> g_rfxStatusCalls{0}, g_rfxMarkerCalls{0};
+static void RfxTakeDev(IUnknown *dev);
 static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
 {
     const int r = o_NvGetSleepStatus(dev, st);
