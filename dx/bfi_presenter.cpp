@@ -65,6 +65,7 @@ namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, te
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
 {
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
+static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);   // HUD capture (1.0.60 test)
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -91,6 +92,7 @@ static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion te
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
 {
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
+static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -2870,7 +2872,8 @@ struct Constants
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
-namespace hp { static void AtPresent(); }   // HUD capture probe (1.0.60 test), dx/bfi_hudprobe.h
+namespace hp { static void AtPresent(); }
+namespace hc { static void AtPresent(); }   // HUD capture (1.0.60 test), dx/bfi_hudcap.h   // HUD capture probe (1.0.60 test), dx/bfi_hudprobe.h
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
 // ABL guard: the screen average of the brightest refresh in the cycle when
@@ -9152,6 +9155,7 @@ static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT 
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
         return o_Present(sc, sync, flags);
     hp::AtPresent();
+    hc::AtPresent();
     const HRESULT hr = SubmitGameFrame();
     FgPaceAfterPresent();
     return hr;
@@ -9164,6 +9168,7 @@ static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UIN
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
         return o_Present1(sc, sync, flags, p);
     hp::AtPresent();
+    hc::AtPresent();
     const HRESULT hr = SubmitGameFrame();
     FgPaceAfterPresent();
     return hr;
@@ -10205,6 +10210,7 @@ static bool hudModesSet = false;
 // mapping, grading, bloom and vignette as well as the HUD, so it is compared by structure (gHudMode 3), not value.
 static bool hudFromOut = false;                          // hudCopy holds DLSS's output, not a HUD-less picture
 static double hudRealT = -10.0;                          // when the game last tagged a real HUD-less picture
+static double hudTagT = -10.0;                           // when the game itself tagged one (not the HUD capture's; 1.0.60)
 static char hudWhy[160] = "";
 // The HUD layer (1.0.59 test, FrameWarpHudLayer): the game's HUD colour and transparency (Streamline buffer type 23) or its
 // transparency alone (69), copied as the HUD-less picture is; from them (or from the HUD-less picture alone, where it is
@@ -10457,7 +10463,7 @@ static void CopyHud(const Tag &t, void *cmd)
     if (hudState.load() < 0 || !g_device) return;
     if (!cmd)
     {
-        if (t.lifecycle == 1) { hudLiveTag = t; hudLiveRes = *t.res; hudLiveTag.res = &hudLiveRes; hudLive = true; hudLiveT = Now(); }
+        if (t.lifecycle == 1) { hudLiveTag = t; hudLiveRes = *t.res; hudLiveTag.res = &hudLiveRes; hudLive = true; hudLiveT = Now(); hudTagT = hudLiveT; }
         return;
     }
     D3D12_RESOURCE_DESC hd = {};
@@ -10487,10 +10493,38 @@ static void CopyHud(const Tag &t, void *cmd)
         Map(t, hudW, hudH, hudMap);
         hudCopyT = Now();
         hudLive = false;
-        hudFromOut = false; hudRealT = hudCopyT;
+        hudFromOut = false; hudRealT = hudCopyT; hudTagT = hudCopyT;
     }
     cl->Release();
     src->Release();
+}
+
+// HUD capture (1.0.60 test, HudCapture=1, dx/bfi_hudcap.h): the game's own frame-sized render target, copied on the game's
+// list right before the first draw after its last full-screen pass -- the HUD's first draw, where a game draws its HUD over
+// the finished scene. Used as the HUD-less picture (the HUD mask, the HUD layer); not while the game tags one itself.
+static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
+{
+    if (!cl || !src || !g_device || !g_shared.warpGameHud || FgUnused()) return false;
+    std::lock_guard<std::mutex> l(lk);
+    if (Now() - hudTagT < 1.0) return false;
+    const D3D12_RESOURCE_DESC hd = src->GetDesc();
+    if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
+    {
+        if (hudCopy) retired.push_back({ hudCopy, Now() });
+        hudCopy = MakeCopy(hd, L"BFI frame warp: the frame before its HUD (captured)");
+        hudW = (UINT)hd.Width; hudH = hd.Height; hudFmt = hd.Format;
+    }
+    if (!hudCopy) return false;
+    D3D12_RESOURCE_BARRIER b0 = Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_RESOURCE_BARRIER b1 = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    cl->ResourceBarrier(1, &b0);
+    cl->CopyResource(hudCopy, src);
+    cl->ResourceBarrier(1, &b1);
+    hudMap[0] = (float)hudW; hudMap[1] = (float)hudH; hudMap[2] = hudMap[3] = 0.0f;
+    hudCopyT = Now();
+    hudLive = false;
+    hudFromOut = false; hudRealT = hudCopyT;
+    return true;
 }
 
 // The game's HUD colour and transparency (type 23) or its transparency alone (69), for the HUD layer (1.0.59): as the
@@ -17130,6 +17164,7 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool resize
 #include "bfi_prefx.h"      // the frame from before ReShade's effects (FrameWarpStillBeforeEffects)
 #include "bfi_crt.h"        // CRT-Standalone's mask and scanlines after frame warp (CrtStandaloneHandoff)
 #include "bfi_hudprobe.h"   // HUD capture probe (1.0.60 test, HudCaptureProbe=1)
+#include "bfi_hudcap.h"     // HUD capture (1.0.60 test, HudCapture=1)
 
 // ---------------------------------------------------------------- entry
 // Unregister from ReShade. The module is pinned (the watchdog thread runs for
@@ -17152,6 +17187,7 @@ static void UnregisterAll(HMODULE hModule)
     pfx::Register(false);
     crt::Register(false);
     hp::Register(false);
+    hc::Register(false);
     RemoveHooks();
     reshade::unregister_addon(hModule);
 }
@@ -17180,6 +17216,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE)
     pfx::Register(true);
     crt::Register(true);
     hp::Register(true);
+    hc::Register(true);
     if (!g_crashHandler && g_crashLogOn) g_crashHandler = AddVectoredExceptionHandler(0, CrashLogger);
     return true;
 }
@@ -17240,6 +17277,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         pfx::Register(true);
         crt::Register(true);
         hp::Register(true);
+        hc::Register(true);
         ShaderPrepare();                                // compiled (or loaded) while the game starts up
         // DRED must be switched on before the game creates its device; a
         // thread avoids calling into D3D12 under the loader lock.

@@ -1,0 +1,126 @@
+// ============================================================================
+// BFI Presenter -- HUD capture (1.0.60 test, HudCapture=1, ini only, DX12 64-bit)
+//
+// Copyright (C) 2026 artzox -- https://github.com/artzox/BFI-Presenter
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The frame without its HUD, taken by the presenter itself where the game hands none over (DLSS frame generation off).
+// The HUD capture probe (God of War Ragnarok) showed the pattern: the finished scene is drawn into a texture the frame's
+// size with one full-screen pass, the HUD is drawn into the same texture after it (indexed quads), and one more
+// full-screen pass puts it into the back buffer. So: the render target bound on each command list is followed (per
+// recording thread -- a list is recorded on one thread at a time); a full-screen pass (3 vertices, one instance) into a
+// frame-sized target marks it; the next draw into that target that is not a full-screen pass is taken as the HUD's
+// first, and right before it the target is copied on the game's list (gmo::CaptureHudLess). The last copy before the
+// Present is the frame's HUD-less picture. Not while the game tags a HUD-less picture itself.
+// ============================================================================
+#pragma once
+#include <unordered_map>
+
+namespace hc
+{
+using namespace reshade::api;
+
+static bool enabled = false;
+static std::mutex lk;
+static std::unordered_map<uint64_t, ID3D12Resource *> rtvs;    // render-target views -> their resource
+struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; };
+static thread_local TL tl;
+static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
+static std::atomic<uint32_t> secCaps{0}, secFrames{0};
+static std::atomic<uint32_t> frameCaps{0};
+static double logT = 0.0; static int logs = 0;
+
+static bool FrameSized(ID3D12Resource *r)
+{
+    if (!r) return false;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == g_desc.Width && d.Height == g_desc.Height && d.SampleDesc.Count == 1;
+}
+static inline bool On() { return enabled && g_active.load(std::memory_order_relaxed) && !g_dx11.load(std::memory_order_relaxed); }
+
+static void on_init_view(device *, resource res, resource_usage usage, const resource_view_desc &, resource_view view)
+{
+    if (!enabled || usage != resource_usage::render_target || !res.handle) return;
+    std::lock_guard<std::mutex> l(lk);
+    if (rtvs.size() > 200000) rtvs.clear();
+    rtvs[view.handle] = (ID3D12Resource *)(uintptr_t)res.handle;
+}
+static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
+{
+    if (!On()) return;
+    ID3D12Resource *r = nullptr;
+    if (count && rv && rv[0].handle)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        auto it = rtvs.find(rv[0].handle);
+        if (it != rtvs.end()) r = it->second;
+    }
+    tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+}
+// a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
+static void Draw(command_list *cl, bool fullScreen)
+{
+    if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
+    if (fullScreen) { lastFull = tl.rt; return; }
+    ID3D12Resource *expect = tl.rt;
+    if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
+    if (frameCaps.load() >= 4) return;                            // a few a frame at most
+    ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; }
+}
+static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t) { Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false; }
+static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Draw(cl, false); return false; }
+static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
+{
+    if (type != indirect_command::dispatch) Draw(cl, false);
+    return false;
+}
+
+// At the game's Present: a new frame; once in 10 s, how often it was captured.
+static void AtPresent()
+{
+    if (!enabled) return;
+    lastFull = nullptr;
+    secFrames++;
+    frameCaps = 0;
+    const double t = Now();
+    if (logT == 0.0) logT = t;
+    if (t - logT >= 10.0)
+    {
+        if (logs < 30)
+        {
+            logs++;
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD", t - logT, secFrames.load(), secCaps.load());
+        }
+        secFrames = 0; secCaps = 0; logT = t;
+    }
+}
+
+static void Register(bool on)
+{
+#ifndef _WIN64
+    return;
+#else
+    static bool read = false;
+    if (on && !read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
+                       if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1, test): the frame before its HUD is taken from the game's own drawing"); }
+    if (!enabled) return;
+    if (on)
+    {
+        reshade::register_event<reshade::addon_event::init_resource_view>(on_init_view);
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
+        reshade::register_event<reshade::addon_event::draw>(on_draw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+    }
+    else
+    {
+        reshade::unregister_event<reshade::addon_event::init_resource_view>(on_init_view);
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
+        reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+    }
+#endif
+}
+} // namespace hc
