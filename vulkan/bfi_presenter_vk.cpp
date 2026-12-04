@@ -2341,15 +2341,15 @@ static void PresenterThread(Swapchain *sc)
 #endif
     const double runStartT = Now();     // automatic frame cap: no step down in the first seconds (warm-up, intros)
     LOGI("BFI Presenter: presenter running (%s, %s queue, %u real images)", copyMode ? "copy mode" : R.rt ? "BFI, compute" : "BFI",
-         R.rt ? (d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "global realtime" : "high-priority") :
+         R.rt ? (d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "global realtime" : d->rtPrio ? "high-priority" : "own compute") :
          d->sharedQueue ? "the game's" : "its own", sc->nReal);
     {
         std::lock_guard<std::mutex> l(g_cfgLock);
         g_status.running = 1;
         if (R.rt)
-            snprintf(g_status.queueInfo, sizeof(g_status.queueInfo), "global %s (compute family %u%s)",
-                     d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime" : "high", d->rtFamily,
-                     sc->rtPresent ? "" : ", presented on the graphics queue");
+            snprintf(g_status.queueInfo, sizeof(g_status.queueInfo), "%s (compute family %u%s)",
+                     d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "global realtime" : d->rtPrio ? "global high" :
+                     "normal, own compute queue", d->rtFamily, sc->rtPresent ? "" : ", presented on the graphics queue");
         else
             snprintf(g_status.queueInfo, sizeof(g_status.queueInfo), "%s", d->sharedQueue ? "the game's graphics queue (shared)" : "normal (graphics queue)");
     }
@@ -3968,7 +3968,7 @@ static void PresenterThread(Swapchain *sc)
         }
         // 1.0.57: the CRT hand-off turned on while the game runs: its textures and passes are made with the swap chain, so
         // until then CRT-Standalone leaves its pattern to the presenter and nobody draws it -- the swap chain is rebuilt once
-        g_crtReady.store(R.crt.ok ? 1 : 0, std::memory_order_relaxed);
+        g_crtReady.store(R.crt.ok ? 1 : !R.rt ? 2 : 0, std::memory_order_relaxed);   // 2: no compute queue for the presenter
         if (!s.crtHandoff) g_crtRebuildAsked = false;
         else if (!R.crt.ok && R.rt && !g_crtRebuildAsked && crtvk::state.load() == 2 && !rebuildReq && t - g_lastRebuildT > 2.0)
         {
@@ -7475,6 +7475,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
     // Realtime queue (see DeviceData::rtFamily)
     uint32_t rtFamily = UINT32_MAX;
     float rtQPrio = 1.0f;
+    // 1.0.58: where the game uses the compute family itself, the presenter still takes a queue of its own there, at the
+    // ordinary priority (raising it would raise the game's compute work too): the compute path -- and with it the CRT
+    // hand-off -- works there as well (Indiana Jones and the Great Circle)
+    uint32_t rtIndex = 0;
+    int rtInGame = -1;                                   // the game's queue create info the presenter's queue was added to
+    std::vector<float> prioC;
     VkDeviceQueueGlobalPriorityCreateInfoKHR gpci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR };
     const char *gpAdded = nullptr;
     bool gpK = false, gpE = false;
@@ -7548,6 +7554,22 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                 LOGI("BFI Presenter: presenter GPU queue priority not raised -- %s", used != UINT32_MAX ?
                      "the game uses the compute queue family itself (raising it would raise the game's compute work too)" :
                      "the GPU has no separate compute queue family");
+            if ((gpK || gpE) && cf == UINT32_MAX && used != UINT32_MAX)
+            {
+                for (size_t i = 0; i < qci.size() && rtInGame < 0; i++)
+                    if (qci[i].queueFamilyIndex == used && !(qci[i].flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) &&
+                        fp[used].queueCount > qci[i].queueCount)
+                    {
+                        prioC.assign(qci[i].pQueuePriorities, qci[i].pQueuePriorities + qci[i].queueCount);
+                        prioC.push_back(1.0f);
+                        rtIndex = qci[i].queueCount;
+                        qci[i].queueCount++;
+                        qci[i].pQueuePriorities = prioC.data();
+                        mci.pQueueCreateInfos = qci.data();
+                        rtFamily = used; rtInGame = (int)i;
+                        gpci.globalPriority = (VkQueueGlobalPriorityKHR)0;
+                    }
+            }
             else
             {
                 rtFamily = cf;
@@ -7590,6 +7612,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                  !fseSupported ? "the driver has no VK_EXT_full_screen_exclusive" : "VK_KHR_get_surface_capabilities2 could not be enabled");
     }
     VkResult r = create(phys, &mci, a, out);
+    if (r != VK_SUCCESS && rtInGame >= 0)
+    {
+        LOGW("BFI Presenter: a queue of the presenter's own in compute family %u was refused (%d) -- its GPU work stays on the graphics queue", rtFamily, (int)r);
+        qci[rtInGame].queueCount--;
+        qci[rtInGame].pQueuePriorities = ci->pQueueCreateInfos[rtInGame].pQueuePriorities;
+        rtFamily = UINT32_MAX; rtInGame = -1;
+        r = create(phys, &mci, a, out);
+    }
     while (r != VK_SUCCESS && rtFamily != UINT32_MAX)
     {
         if (gpci.globalPriority == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR)
@@ -7681,7 +7711,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                 LOGW("BFI Presenter: compute entry points missing -- the realtime queue is not used");
             else
             {
-                d->GetDeviceQueue(*out, rtFamily, 0, &d->rtQueue);
+                d->GetDeviceQueue(*out, rtFamily, rtIndex, &d->rtQueue);
                 if (d->rtQueue && d->setLoaderData) d->setLoaderData(*out, d->rtQueue);
             }
             if (d->rtQueue)
@@ -7690,8 +7720,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateDevice(VkPhysicalDevice phys, co
                 d->rtPrio = (int)gpci.globalPriority;
                 if (std::find(d->families.begin(), d->families.end(), rtFamily) == d->families.end())
                     d->families.push_back(rtFamily);   // the staging images are read there too
-                LOGI("BFI Presenter: presenter GPU queue: compute family %u at global %s priority", rtFamily,
-                     d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime" : "high");
+                if (rtInGame >= 0)
+                    LOGI("BFI Presenter: presenter GPU queue: compute family %u, a queue of its own (index %u) at the ordinary priority", rtFamily, rtIndex);
+                else
+                    LOGI("BFI Presenter: presenter GPU queue: compute family %u at global %s priority", rtFamily,
+                         d->rtPrio == VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR ? "realtime" : "high");
             }
         }
     }
@@ -8992,7 +9025,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
             {
                 const int cs = crtvk::state.load();
                 ImGui::SameLine();
-                ImGui::TextDisabled(cs == 2 && !g_crtReady.load() ? "(the swap chain is rebuilt for it: Ctrl+Shift+O if the pattern doesn't show)" : cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" : cs == -3 ? "(CRT-Standalone's PIPELINE doesn't match this game's frames: see the log)" :
+                ImGui::TextDisabled(cs == 2 && g_crtReady.load() == 2 ? "(off: the presenter has no compute queue in this game -- see the log)" :
+                                    cs == 2 && !g_crtReady.load() ? "(the swap chain is rebuilt for it: Ctrl+Shift+O if the pattern doesn't show)" : cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" : cs == -3 ? "(CRT-Standalone's PIPELINE doesn't match this game's frames: see the log)" :
                                     cs == -2 ? "(off: see BFIPresenterVK.log)" : "(waiting)");
             }
         }
