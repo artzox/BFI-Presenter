@@ -22,7 +22,6 @@ using namespace reshade::api;
 
 static bool enabled = false;
 static std::mutex lk;
-static std::unordered_map<uint64_t, ID3D12Resource *> rtvs;    // render-target views -> their resource
 struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; };
 static thread_local TL tl;
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
@@ -38,23 +37,10 @@ static bool FrameSized(ID3D12Resource *r)
 }
 static inline bool On() { return enabled && g_active.load(std::memory_order_relaxed) && !g_dx11.load(std::memory_order_relaxed); }
 
-static void on_init_view(device *, resource res, resource_usage usage, const resource_view_desc &, resource_view view)
-{
-    if (!enabled || usage != resource_usage::render_target || !res.handle) return;
-    std::lock_guard<std::mutex> l(lk);
-    if (rtvs.size() > 200000) rtvs.clear();
-    rtvs[view.handle] = (ID3D12Resource *)(uintptr_t)res.handle;
-}
 static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
 {
     if (!On()) return;
-    ID3D12Resource *r = nullptr;
-    if (count && rv && rv[0].handle)
-    {
-        std::lock_guard<std::mutex> l(lk);
-        auto it = rtvs.find(rv[0].handle);
-        if (it != rtvs.end()) r = it->second;
-    }
+    ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
 }
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
@@ -107,7 +93,6 @@ static void Register(bool on)
     if (!enabled) return;
     if (on)
     {
-        reshade::register_event<reshade::addon_event::init_resource_view>(on_init_view);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::register_event<reshade::addon_event::draw>(on_draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
@@ -115,7 +100,6 @@ static void Register(bool on)
     }
     else
     {
-        reshade::unregister_event<reshade::addon_event::init_resource_view>(on_init_view);
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::unregister_event<reshade::addon_event::draw>(on_draw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);

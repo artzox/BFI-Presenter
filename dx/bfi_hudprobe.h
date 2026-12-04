@@ -1,5 +1,5 @@
 // ============================================================================
-// BFI Presenter -- HUD capture probe (1.0.60 test, HudCaptureProbe=1, ini only, DX12)
+// BFI Presenter -- HUD capture probe (1.0.60 test, DX12 64-bit): "Log how the game draws its HUD" in the settings window
 //
 // Copyright (C) 2026 artzox -- https://github.com/artzox/BFI-Presenter
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -7,9 +7,12 @@
 // Frame warp's HUD layer needs the frame without its HUD. Games hand Streamline one mostly with DLSS frame generation
 // on. Without it, the presenter could take one itself: most games draw the finished scene into the back buffer (or a
 // texture its size) with a full-screen pass, then draw the HUD on top before presenting -- a copy of the back buffer
-// between the two is the HUD-less picture. This probe only looks: once every 10 s for the first minute it records what
-// the game's command lists of one frame do with the back buffer and textures its size (render targets bound, viewports,
-// draws, clears, copies), in the order the lists are executed, and writes it to the log. Nothing is changed.
+// between the two is the HUD-less picture. This probe only looks: when asked (a button in the settings window; t1 did it
+// on its own every 10 s for the first minute) it records what the game's command lists of 3 frames, a second apart, do
+// with the back buffer and textures its size (render targets bound, viewports, draws, clears, copies), in the order the
+// lists are executed, and writes it to the log. Nothing is changed. Its draw events are registered at the first press;
+// the render-target views are followed from the start (a view the game made before would be unknown), as for the HUD
+// capture (dx/bfi_hudcap.h), which uses the same table.
 // ============================================================================
 #pragma once
 #include <unordered_map>
@@ -18,11 +21,12 @@ namespace hp
 {
 using namespace reshade::api;
 
-static bool enabled = false;                       // HudCaptureProbe=1 (read once at load)
+static std::atomic<bool> enabled{false};          // draw events registered (the first press)
 static std::atomic<int> armed{0};                  // 0 off, 1 lists recorded (P0..P1, discarded), 2 collected (P1..P2)
 static std::mutex lk;
-static double t0 = 0.0, nextT = 10.0;
-static int samples = 0;
+static double t0 = 0.0, nextT = 0.0;
+static std::atomic<int> left{0};                   // frames still to log
+static std::atomic<int> done{0};                   // logged since the last press (the settings window)
 
 struct Ev { uint8_t kind; uint32_t a, b; int tgt; };
 // kind: 1 render targets bound (a count, tgt the first), 2 draw (a vertices, b instances), 3 indexed draw (a indices,
@@ -60,12 +64,19 @@ static void Push(command_list *cl, const Ev &e)
 
 static void on_init_view(device *, resource res, resource_usage usage, const resource_view_desc &, resource_view view)
 {
-    if (!enabled || usage != resource_usage::render_target || !res.handle) return;
+    if (usage != resource_usage::render_target || !res.handle) return;
     std::lock_guard<std::mutex> l(lk);
     if (rtvs.size() > 200000) rtvs.clear();
     rtvs[view.handle] = (ID3D12Resource *)(uintptr_t)res.handle;
 }
 static inline bool On() { return armed.load(std::memory_order_relaxed) != 0 && !g_dx11.load(); }
+// the resource of a render-target view (the HUD capture too)
+static ID3D12Resource *ViewRes(uint64_t view)
+{
+    std::lock_guard<std::mutex> l(lk);
+    auto it = rtvs.find(view);
+    return it == rtvs.end() ? nullptr : it->second;
+}
 static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
 {
     if (!On()) return;
@@ -158,8 +169,8 @@ static bool Full(int t)
 // into the same target are folded ("37 draws idx 6-1200 x1").
 static void Dump(double at)
 {
-    LOGI("BFI Presenter: HUD probe @%.0f s: %d lists executed in the frame, %zu recorded; back buffer %ux%u format %d",
-         at, executed, frame.size(), g_desc.Width, g_desc.Height, (int)StageFormat());
+    LOGI("BFI Presenter: HUD probe, frame %d of 3 (%.0f s after the press): %d lists executed in the frame, %zu recorded; back buffer %ux%u format %d",
+         3 - left.load() + 1, at, executed, frame.size(), g_desc.Width, g_desc.Height, (int)StageFormat());
     int shown = 0;
     for (auto &fl : frame)
     {
@@ -210,13 +221,12 @@ static void Dump(double at)
 // At the game's Present (the game's thread).
 static void AtPresent()
 {
-    if (!enabled || g_dx11.load()) return;
+    if (!enabled.load() || g_dx11.load() || left.load() <= 0) return;
     const double t = Now();
-    if (t0 == 0.0) { t0 = t; return; }
     const int a = armed.load();
     if (a == 0)
     {
-        if (samples >= 6 || t - t0 < nextT) return;
+        if (t < nextT) return;
         std::lock_guard<std::mutex> l(lk);
         for (auto &kv : lists) { kv.second.ev.clear(); kv.second.cur = -1; }
         frame.clear(); executed = 0;
@@ -229,21 +239,17 @@ static void AtPresent()
     Dump(t - t0);
     frame.clear(); table.clear(); executed = 0;
     for (auto &kv : lists) { kv.second.ev.clear(); kv.second.cur = -1; }
-    samples++; nextT += 10.0;
+    nextT = t + 1.0;
+    if (--left <= 0) LOGI("BFI Presenter: HUD probe: done");
+    done++;
 }
 
-static void Register(bool on)
+// The settings window's button: 3 frames, a second apart, from the next Present.
+static void Start()
 {
-#ifndef _WIN64
-    return;
-#else
-    static bool read = false;
-    if (on && !read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCaptureProbe", 0, g_iniPath) != 0;
-                       if (enabled) LOGI("BFI Presenter: HUD probe on (HudCaptureProbe=1): one frame every 10 s for the first minute is logged"); }
-    if (!enabled) return;
-    if (on)
+#ifdef _WIN64
+    if (!enabled.exchange(true))
     {
-        reshade::register_event<reshade::addon_event::init_resource_view>(on_init_view);
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::register_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::register_event<reshade::addon_event::draw>(on_draw);
@@ -255,19 +261,36 @@ static void Register(bool on)
         reshade::register_event<reshade::addon_event::reset_command_list>(on_reset);
         reshade::register_event<reshade::addon_event::execute_command_list>(on_execute);
     }
+    t0 = Now(); nextT = 0.0; done = 0;
+    left = 3;
+    LOGI("BFI Presenter: HUD probe started (settings window): 3 frames, a second apart");
+#endif
+}
+static bool Running() { return left.load() > 0; }
+static int Done() { return done.load(); }
+
+static void Register(bool on)
+{
+#ifndef _WIN64
+    return;
+#else
+    if (on) reshade::register_event<reshade::addon_event::init_resource_view>(on_init_view);
     else
     {
         reshade::unregister_event<reshade::addon_event::init_resource_view>(on_init_view);
-        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
-        reshade::unregister_event<reshade::addon_event::bind_viewports>(on_viewports);
-        reshade::unregister_event<reshade::addon_event::draw>(on_draw);
-        reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
-        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
-        reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
-        reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
-        reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
-        reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset);
-        reshade::unregister_event<reshade::addon_event::execute_command_list>(on_execute);
+        if (enabled.exchange(false))
+        {
+            reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
+            reshade::unregister_event<reshade::addon_event::bind_viewports>(on_viewports);
+            reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+            reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+            reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+            reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
+            reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
+            reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
+            reshade::unregister_event<reshade::addon_event::reset_command_list>(on_reset);
+            reshade::unregister_event<reshade::addon_event::execute_command_list>(on_execute);
+        }
     }
 #endif
 }

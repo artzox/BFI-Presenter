@@ -2872,7 +2872,7 @@ struct Constants
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
-namespace hp { static void AtPresent(); }
+namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); }
 namespace hc { static void AtPresent(); }   // HUD capture (1.0.60 test), dx/bfi_hudcap.h   // HUD capture probe (1.0.60 test), dx/bfi_hudprobe.h
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
@@ -16869,6 +16869,19 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                             (g_status.fgActive && !s.warpGameFg) ? "HUD layer: not in use (frame generation is on: turn on Also with frame generation)" :
                                                       "HUD layer: not in use (the game hands over no HUD buffer it can use)");
                     }
+#ifdef _WIN64
+                    // 1.0.60 test: what the game's command lists do with the back buffer, for finding where its HUD is drawn
+                    if (!g_dx11.load())
+                    {
+                        if (hp::Running()) ImGui::TextDisabled("Logging how the game draws its HUD ...");
+                        else if (ImGui::Button("Log how the game draws its HUD (test)")) hp::Start();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.60 test. Writes to ReShade.log what the game's command lists of 3 frames, a second\n"
+                                                                      "apart, do with the back buffer and textures its size: render targets, viewports, draws,\n"
+                                                                      "clears, copies. For finding where the game draws its HUD over the finished scene.\n"
+                                                                      "Press it in play, with the HUD on screen. Nothing on the screen changes.");
+                        if (!hp::Running() && hp::Done() > 0) { ImGui::SameLine(); ImGui::TextDisabled("(logged)"); }
+                    }
+#endif
                 }
             }
             {
