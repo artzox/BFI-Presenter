@@ -131,7 +131,16 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
     ID3D12Resource *r = hp::ViewRes(rtv.handle);
     bool ours = false;
     for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) ours = true;
-    if (r && !ours && FrameSized(r)) { uiCand = r; uiDrawn = false; }
+    // t16: an 8-bit RGBA / BGRA target only -- a HUD texture with its own alpha. Directive 8020 also clears a frame-sized
+    // R10G10B10A2 target each frame: taken as the HUD texture too, the copy was made anew at every switch between the two
+    // formats, and the replaced ones (kept 5 s) filled video memory
+    if (r && !ours && FrameSized(r))
+    {
+        const DXGI_FORMAT f = r->GetDesc().Format;
+        const bool rgba8 = f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                           f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        if (rgba8) { uiCand = r; uiDrawn = false; }
+    }
     return false;
 }
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t) { Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false; }

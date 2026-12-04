@@ -10576,6 +10576,9 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
     {
+        static double madeT = -10.0;                      // t16: made anew at most once a second
+        if (hudCopy && Now() - madeT < 1.0) return false;
+        madeT = Now();
         if (hudCopy) retired.push_back({ hudCopy, Now() });
         hudCopy = MakeCopy(hd, L"BFI frame warp: the frame before its HUD (captured)");
         hudW = (UINT)hd.Width; hudH = hd.Height; hudFmt = hd.Format;
@@ -10610,7 +10613,13 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     if (hudFinal)
     {
         const D3D12_RESOURCE_DESC fd = hudFinal->GetDesc();
-        if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != CopyFormat(hd.Format)) { retired.push_back({ hudFinal, Now() }); hudFinal = nullptr; }
+        if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != CopyFormat(hd.Format))
+        {
+            static double madeT = -10.0;                  // t16: made anew at most once a second
+            if (Now() - madeT < 1.0) return false;
+            madeT = Now();
+            retired.push_back({ hudFinal, Now() }); hudFinal = nullptr;
+        }
     }
     if (!hudFinal)
     {
@@ -10654,7 +10663,13 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     if (uiCap)
     {
         const D3D12_RESOURCE_DESC fd = uiCap->GetDesc();
-        if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != hd.Format) { retired.push_back({ uiCap, Now() }); uiCap = nullptr; }
+        if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != hd.Format)
+        {
+            static double madeT = -10.0;                  // t16: made anew at most once a second
+            if (Now() - madeT < 1.0) return false;
+            madeT = Now();
+            retired.push_back({ uiCap, Now() }); uiCap = nullptr;
+        }
     }
     if (!uiCap)
     {
