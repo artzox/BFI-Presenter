@@ -10576,7 +10576,12 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     const uint32_t seq = ++capSeq;
     Mark(cl, 0, seq);
     cl->ResourceBarrier(1, &b0);
-    cl->CopyResource(hudCopy, src);
+    {
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
+        dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = hudCopy; sl.pResource = src;
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
+    }
     cl->ResourceBarrier(1, &b1);
     Mark(cl, 1, seq);
     hudMap[0] = (float)hudW; hudMap[1] = (float)hudH; hudMap[2] = hudMap[3] = 0.0f;
@@ -10613,7 +10618,12 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     const uint32_t seq = ++capSeq;
     Mark(cl, 2, seq);
     cl->ResourceBarrier(2, b);
-    cl->CopyResource(hudFinal, src);
+    {
+        D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
+        dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = hudFinal; sl.pResource = src;
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
+    }
     b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     b[1] = Transition(hudFinal, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     cl->ResourceBarrier(2, b);

@@ -33,11 +33,26 @@ static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
 
+static bool ColorFmt(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT:
+        return true;
+    default: return false;
+    }
+}
 static bool FrameSized(ID3D12Resource *r)
 {
     if (!r) return false;
     const D3D12_RESOURCE_DESC d = r->GetDesc();
-    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == g_desc.Width && d.Height == g_desc.Height && d.SampleDesc.Count == 1;
+    // t10: one mip, one layer, a colour format -- CopyResource into the single-mip copy was invalid for a target with a mip
+    // chain or layers (a GPU hang in the copy, God of War Ragnarok); copies are of subresource 0 now as well
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == g_desc.Width && d.Height == g_desc.Height && d.SampleDesc.Count == 1 &&
+           d.MipLevels == 1 && d.DepthOrArraySize == 1 && ColorFmt(d.Format);
 }
 static inline bool On() { return enabled && g_active.load(std::memory_order_relaxed) && !g_dx11.load(std::memory_order_relaxed); }
 
