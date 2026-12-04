@@ -401,7 +401,10 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         const float3 e = abs(f - h);
         float d = max(max(e.r, e.g), e.b);
         if ((gFlags & 8) != 0) d /= 0.2 + max(max(max(abs(f.r), abs(f.g)), abs(f.b)), max(max(abs(h.r), abs(h.g)), abs(h.b)));
-        const float t0 = gHudThr * 0.25, t1 = gHudThr * 3.0;
+        // t9: solid sooner (t1 3x -> 1x the threshold): the colour comes from the frame shown, so a see-through part of the
+        // HUD (God of War Ragnarok's compass band) carried the scene under it unmoved into the moved one -- held as rendered
+        // now, while only a faint wash over the screen (a small difference) still lets the scene move under it
+        const float t0 = gHudThr * 0.25, t1 = gHudThr;
         if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);
         const float a = saturate((d - t0) / (t1 - t0));
         uint uw, uh;
