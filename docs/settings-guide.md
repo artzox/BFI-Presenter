@@ -453,8 +453,8 @@ Lets the add-on handle older games. They're shown through BFI Presenter's own wi
 **Borderless fullscreen** · `BorderlessFullscreen` · default: on\
 For those older games: turns the game's window into a borderless full-screen one, since true exclusive fullscreen doesn't work with BFI Presenter's window.
 
-**Let the DX11 game present too** · `DX11GamePresent` · default: off\
-A fix for a few DX11 games that slow down over time while BFI runs (Wreckfest).
+**Let the DX11 game present too** · `DX11GamePresent` · default: automatic (v1.0.58; off before)\
+A fix for a few DX11 games that slow down over time while BFI runs (Wreckfest). Automatic (2) turns it on once the game uses Reflex: NVIDIA's driver keeps a DX11 game's Reflex off while the game's own swap chain never presents, so the game never slept in Reflex and the presenter had none of its reports (God of War, with Reflex on in the game). 1 = always, 0 = never.
 
 **OpenGL: don't wait for vblank** · `OpenGLSwapInterval0` · default: on\
 OpenGL games are told not to wait for the screen themselves, since BFI Presenter does the waiting.

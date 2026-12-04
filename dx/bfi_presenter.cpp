@@ -1198,6 +1198,10 @@ static ID3D11DeviceContext4 *g_ctx11 = nullptr;
 // its frame boundaries. Off by default: the game's swap chain normally never
 // presents. For games that slow down more and more without it (Wreckfest).
 static std::atomic<int> g_gamePresent11{0};
+// 1.0.58: 2 = automatic (the default) -- on once the game uses Reflex: NVIDIA's driver keeps a DX11 game's low latency
+// mode off while its swap chain never presents (God of War: Reflex on in the game, the driver answering "off" to each
+// frame's status question, so the game never slept in Reflex and the presenter had none of its reports)
+static std::atomic<int> g_gamePresent11Mode{2};
 static IDXGISwapChain3 *g_sc11 = nullptr;          // the game's DX11 swap chain (not AddRef'd)
 static bool IsGame11(void *sc) { return g_dx11.load() && g_active.load() && sc == (void *)g_sc11; }
 static HRESULT SubmitGameFrame11(IDXGISwapChain *sc, UINT sync, UINT flags);
@@ -11702,6 +11706,12 @@ static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
 {
     const int r = o_NvGetSleepStatus(dev, st);
     if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
+    if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
+    {
+        g_gamePresent11.store(1);
+        LOGI("BFI Presenter: DX11: the game uses Reflex (its markers, low latency %s) -- its own swap chain presents too, so the driver runs "
+             "its Reflex (DX11GamePresent=2: automatic)", r == 0 && st ? (st->lowLatency ? "on" : "off") : "unknown");
+    }
     if (g_rfxStatusCalls.fetch_add(1) < 3)
         LOGI("BFI Presenter: Reflex probe: the game asks for its sleep status (device %p): result %d, low latency %d", (void *)dev, r, st && r == 0 ? st->lowLatency : -1);
     return r;
@@ -11847,7 +11857,8 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
         static double t = 0.0;
         if (Now() - t >= 10.0)
         {
-            if (t > 0.0) LOGI("BFI Presenter: Reflex probe, last 10 s: sleep %ld, sleep status %ld, markers %ld calls in all; the game's sleep mode %s",
+            static int nLog = 0;
+            if (t > 0.0 && nLog++ < 3) LOGI("BFI Presenter: Reflex, first 10-30 s: sleep %ld, sleep status %ld, markers %ld calls in all; the game's sleep mode %s",
                               g_sleepCalls.load(), g_rfxStatusCalls.load(), g_rfxMarkerCalls.load(), g_rfxGameSeen ? "seen" : "not seen");
             t = Now();
         }
@@ -13495,7 +13506,11 @@ static bool InitDx11(reshade::api::swapchain *swapchain)
         snprintf(g_scOwner, sizeof(g_scOwner), "%s (Present in %s)", objMod, presMod);
         DetectFrameGen();
     }
-    g_gamePresent11.store(GetPrivateProfileIntA("BFI", "DX11GamePresent", 0, g_iniPath));
+    {
+        const int m = std::max(0, std::min(2, (int)GetPrivateProfileIntA("BFI", "DX11GamePresent", 2, g_iniPath)));
+        g_gamePresent11Mode.store(m);
+        g_gamePresent11.store(m == 1 ? 1 : 0);
+    }
     LOGI("BFI Presenter: DX11 init 1/5 -- swap chain %p, %ux%u, format %u, %u buffers, swap effect %u, flags 0x%X",
          (void *)sc3, d.Width, d.Height, (unsigned)d.Format, d.BufferCount, (unsigned)d.SwapEffect, (unsigned)d.Flags);
 
@@ -13942,7 +13957,7 @@ static HRESULT SubmitGameFrame11(IDXGISwapChain *sc, UINT sync, UINT flags)
             const HRESULT ph = (direct && direct != (PFN_Present)&hk_Present) ? direct(sc, 0, DXGI_PRESENT_DO_NOT_WAIT)
                                                                                 : o_Present(sc, 0, DXGI_PRESENT_DO_NOT_WAIT);
             static bool logged = false;
-            if (!logged) { logged = true; LOGI("BFI Presenter: DX11: the game's own swap chain presents too (DX11GamePresent=1): 0x%08lX", (unsigned long)ph); }
+            if (!logged) { logged = true; LOGI("BFI Presenter: DX11: the game's own swap chain presents too (DX11GamePresent=%d): 0x%08lX", g_gamePresent11Mode.load(), (unsigned long)ph); }
         }
         return hr;
     }
