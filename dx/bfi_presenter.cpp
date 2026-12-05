@@ -235,6 +235,7 @@ struct Settings
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, cyan nothing found
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
+    int   warpLayerDebug = 0;      // FrameWarpHudLayerDebug (1.0.60 t44): the HUD layer tinted green where it is used
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
@@ -479,6 +480,7 @@ static void LoadSettings(Settings &s)
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
+    s.warpLayerDebug = IniInt("FrameWarpHudLayerDebug", 0) ? 1 : 0;
     s.warpInterp = std::max(0, std::min(3, IniInt("FrameWarpInterpolate", 0)));   // 1 only the missing frames, 2 even pacing, 3 automatic
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
@@ -2348,7 +2350,16 @@ bool FetchWarped(float2 pos, out float3 c)
 
 // The game's frame at output pixel pos. Same size: the pixel itself. Larger (a 5K frame in a 4K window): four bilinear
 // taps across the output pixel's footprint, an area filter for up to 2x.
+float3 FetchIn(float2 pos);
+// FrameWarpHudLayerDebug (flags & 4194304, 1.0.60 t44): green as strong as the HUD layer here -- none at all: no layer used
 float3 Fetch(float2 pos)
+{
+    float3 r = FetchIn(pos);
+    if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
+        r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
+    return r;
+}
+float3 FetchIn(float2 pos)
 {
     gSrcPos = pos * srcPerOut;
     if (warp != 0.0)
@@ -5660,6 +5671,7 @@ static DWORD WINAPI PresenterThread(void *)
             }
             hudLay = gmo::LayerFor(pick, pickId, layerViewsSeen, &hudLayR);
             if (hudLay) c.flags |= 2097152u;
+            if (hudLay && s.warpLayerDebug) c.flags |= 4194304u;   // t44: tinted where it holds the HUD (FrameWarpHudLayerDebug)
         }
         if (cycleStart && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame[c.warpSrc <= 2 ? c.warpSrc : 0]++; }
         if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
@@ -10344,6 +10356,11 @@ static UINT  slotLayerGen[kStage] = {}, layerGen[kLayerN] = {};
 static std::atomic<UINT> layerViews{0};                  // bumped when the layer textures are made anew (the presenter's views)
 static std::atomic<int> layerKindSeen{-1};               // for the log: the kind last drawn
 static std::atomic<double> layerDrawnT{-10.0};           // when one was last drawn (the settings window's status)
+// t44 (DX11): the layer drawn last, for a refresh whose own frame has none (DX11 has no HUD mask to hold the HUD then:
+// it moved with the scene for that refresh -- God of War 2018's HUD doubled); and how often each was used, for the log
+static int   lastLayer = -1; static UINT lastLayerGen = 0;
+static std::atomic<UINT> secLayOwn{0}, secLayNear{0}, secLayNone{0}, secLay11Drawn{0}, secLay11Skip{0};
+static double layStatT = 0.0; static int layStatLogs = 0;
 static bool  layerFailed = false;
 static Consts consts = {}; static bool haveConsts = false;
 static bool depthFailed = false;                         // a copy texture of the game's depth format couldn't be made
@@ -11710,6 +11727,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             std::lock_guard<std::mutex> l(flowLk);
             layerGen[r]++;
             slotLayer[s] = r; slotLayerGen[s] = layerGen[r];
+            lastLayer = r; lastLayerGen = layerGen[r];
         }
         layerDrawnT = Now();
         if (layerKindSeen.exchange(kind) != kind)
@@ -11804,14 +11822,42 @@ static UINT WriteLayerSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride)
     }
     return layerViews.load();
 }
+static void LayerStats()
+{
+    const double t = Now();
+    if (layStatT == 0.0) layStatT = t;
+    if (t - layStatT < 10.0) return;
+    if (layStatLogs < 30 && secLayOwn + secLayNear + secLayNone > 0)
+    {
+        layStatLogs++;
+        if (g_dx11.load())
+            LOGI("BFI Presenter: HUD layer: last %.0f s: %u moved refreshes with their frame's own layer, %u with the one drawn last, %u without; %u layers drawn, %u frames without one",
+                 t - layStatT, secLayOwn.load(), secLayNear.load(), secLayNone.load(), secLay11Drawn.load(), secLay11Skip.load());
+        else
+            LOGI("BFI Presenter: HUD layer: last %.0f s: %u moved refreshes with their frame's own layer, %u without",
+                 t - layStatT, secLayOwn.load(), secLayNone.load());
+    }
+    secLayOwn = 0; secLayNear = 0; secLayNone = 0; secLay11Drawn = 0; secLay11Skip = 0; layStatT = t;
+}
 static ID3D12Resource *LayerFor(int s, UINT64 id, UINT views, int *r)
 {
     std::lock_guard<std::mutex> l(flowLk);
-    if (s < 0 || s >= (int)kStage || !id || slotId[s].load() != id || !slotLayerGen[s] || layerViews.load() != views) return nullptr;
-    const int k = slotLayer[s];
-    if (k < 0 || k >= kLayerN || slotLayerGen[s] != layerGen[k] || !layerTex[k]) return nullptr;
-    *r = k;
-    return layerTex[k];
+    LayerStats();
+    if (layerViews.load() != views) { secLayNone++; return nullptr; }
+    if (s >= 0 && s < (int)kStage && id && slotId[s].load() == id && slotLayerGen[s])
+    {
+        const int k = slotLayer[s];
+        if (k >= 0 && k < kLayerN && slotLayerGen[s] == layerGen[k] && layerTex[k]) { secLayOwn++; *r = k; return layerTex[k]; }
+    }
+    // t44 (DX11): none for this frame -- the one drawn last, if recent (the HUD stands still from frame to frame far more
+    // often than not; without one it is moved with the scene)
+    if (g_dx11.load() && lastLayer >= 0 && lastLayer < kLayerN && lastLayerGen == layerGen[lastLayer] && layerTex[lastLayer] &&
+        Now() - layerDrawnT.load() < 0.1)
+    {
+        secLayNear++; *r = lastLayer; return layerTex[lastLayer];
+    }
+    secLayNone++;
+    return nullptr;
 }
 static ID3D12Resource *FlowRes(int s) { return s >= 0 && s < (int)kStage ? flow[s] : nullptr; }
 static int StateNow(char *w, size_t n) { std::lock_guard<std::mutex> l(lk); snprintf(w, n, "%s", why); return state.load(); }
@@ -12202,6 +12248,7 @@ static void AtPresent11(UINT s)
             }
             hl11Fresh = hf11Fresh = false;
         }
+        if (layerR < 0 && g_shared.hudLayer && g_shared.hudCapture) secLay11Skip++;
     }
     c1->OMSetRenderTargets(0, nullptr, nullptr);
     c1->SwapDeviceContextState(prev, nullptr);               // and given back
@@ -12214,7 +12261,9 @@ static void AtPresent11(UINT s)
             std::lock_guard<std::mutex> l(flowLk);
             layerGen[layerR]++;
             slotLayer[s] = layerR; slotLayerGen[s] = layerGen[layerR];
+            lastLayer = layerR; lastLayerGen = layerGen[layerR];
         }
+        secLay11Drawn++;
         layerDrawnT = Now();
         if (layerKindSeen.exchange(3) != 3)
             LOGI("BFI Presenter: frame warp (DX11): the HUD is laid back on top of the moved scene (HUD layer, test) -- from the frame captured before and after its HUD (%ux%u, format %d)",

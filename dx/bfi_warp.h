@@ -463,6 +463,13 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         uint uw, uh;
         hUi.GetDimensions(uw, uh);
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+        // t44: where the frame shown is the captured picture itself (the game's last pass left it as it was: God of War 2018),
+        // the scene under see-through HUD is known -- the HUD as blended, shown - (1 - a) x the picture before it, which the
+        // presenter takes out wholly (shown x a left the HUD's soft parts in the scene, and they moved with it)
+        const float3 es = abs(shown - f);
+        float ds = max(max(es.r, es.g), es.b);
+        if ((gFlags & 8) != 0) ds /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+        if (ds <= gHudThr * 0.5) return float4(max(shown - (1.0 - a) * h, 0.0), a);
         return float4(max(shown * a, 0.0), a);
     }
     if (kind == 1 || kind == 2)
