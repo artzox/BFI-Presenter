@@ -31,6 +31,8 @@ static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before
 static std::atomic<uint32_t> secFinals{0};
 static std::atomic<uint32_t> capDraws{0};                         // t28: draws into it between the two copies (the log)
 static std::atomic<int> capLogLeft{8};
+static std::atomic<uint32_t> capAt{0};                            // t29: the Present count at the copy before the HUD
+static std::atomic<int> capFinalsN{0};                            // and copies after it since
 // t11: Unreal Engine's HUD texture -- a frame-sized target cleared, drawn into (not a full-screen pass), then switched from
 // render target: copied right before that switch
 // t18: up to two a frame (Directive 8020 draws its HUD into one and one more element into a second; both are blended)
@@ -92,7 +94,12 @@ static void Draw(command_list *cl, bool fullScreen)
     for (UINT i = 0; i < g_bufCount; i++)
         if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
     for (int i = 0; i < 2; i++) if (uiCand[i].load() == tl.rt) { uiDrawn[i] = true; uiDraws++; return; }
-    if (capRes.load() == tl.rt) capDraws++;
+    if (capRes.load() == tl.rt)
+    {
+        // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
+        if (fullScreen) capRes = nullptr;
+        else capDraws++;
+    }
     if (uiPattern.load() || drawnFrames.load() < 300) return;
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
     ID3D12Resource *expect = tl.rt;
@@ -102,7 +109,7 @@ static void Draw(command_list *cl, bool fullScreen)
     if (presents.load() - lastFullAt.load() > 1) return;
     if (frameCaps.load() >= 4) return;                            // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capDraws = 1; }
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
 }
 // t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
 // again right before that switch (ReShade calls this before the barrier is recorded), still a render target
@@ -142,14 +149,18 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
         if ((ID3D12Resource *)(uintptr_t)res[i].handle == c && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
             (to[i] & resource_usage::render_target) != resource_usage::render_target)
         {
-            ID3D12Resource *expect = c;
-            if (!capRes.compare_exchange_strong(expect, nullptr)) return;
+            // t29: copied again at each switch with HUD drawn into it since (the last copy is the one used) -- 007 First Light
+            // switches it after the HUD's first 23 draws and draws the rest (its text, 69 more) after switching it back
+            const uint32_t nd = capDraws.exchange(0);
+            if (nd == 0) return;
+            if (presents.load() - capAt.load() > 1 || capFinalsN.load() >= 4) { capRes = nullptr; return; }
+            capFinalsN++;
             if (capLogLeft.load() > 0 && g_running.load())
             {
                 capLogLeft--;
                 const D3D12_RESOURCE_DESC d = c->GetDesc();
-                LOGI("BFI Presenter: HUD capture: frame %u: target %p (%llux%u, format %d) copied again after %u draws, switched from usage 0x%x to 0x%x",
-                     presents.load(), (void *)c, (unsigned long long)d.Width, d.Height, (int)d.Format, capDraws.load(), (unsigned)from[i], (unsigned)to[i]);
+                LOGI("BFI Presenter: HUD capture: frame %u: target %p (%llux%u, format %d) copied again after %u more draws (copy %d), switched from usage 0x%x to 0x%x",
+                     presents.load(), (void *)c, (unsigned long long)d.Width, d.Height, (int)d.Format, nd, capFinalsN.load(), (unsigned)from[i], (unsigned)to[i]);
             }
             ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
             if (gmo::CaptureHudFinal(n, c)) secFinals++;
