@@ -17314,21 +17314,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         ImGui::Unindent(16.0f);
                     }
 #endif
-#ifdef _WIN64
-                    // 1.0.60 test: what the game's command lists do with the back buffer, for finding where its HUD is drawn
-                    if (!g_dx11.load())
-                    {
-                        if (hp::Running()) ImGui::TextDisabled("Logging how the game draws its HUD ...");
-                        else if (ImGui::Button("Log how the game draws its HUD (test)")) hp::Start();
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.60 test. Writes to ReShade.log what the game's command lists of 3 frames, a second\n"
-                                                                      "apart, do with the back buffer and textures its size: render targets, viewports, draws,\n"
-                                                                      "clears, copies. For finding where the game draws its HUD over the finished scene.\n"
-                                                                      "Press it in play, with the HUD on screen. Nothing on the screen changes.");
-                        if (!hp::Running() && hp::Done() > 0) { ImGui::SameLine(); ImGui::TextDisabled("(logged)"); }
-                    }
-#endif
                 }
             }
+#ifdef _WIN64
+            {
+                // 1.0.60 test: what the game's command lists do with the back buffer, for finding where its HUD is drawn --
+                // here, outside the HUD options above: DX11 has neither the HUD mask nor the layer yet (t39)
+                if (hp::Running()) ImGui::TextDisabled("Logging how the game draws its HUD ...");
+                else if (ImGui::Button("Log how the game draws its HUD (test)")) hp::Start();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.60 test. Writes to ReShade.log what the game's command lists of 3 frames, a second\n"
+                                                              "apart, do with the back buffer and textures its size: render targets, viewports, draws,\n"
+                                                              "clears, copies. For finding where the game draws its HUD over the finished scene.\n"
+                                                              "Press it in play, with the HUD on screen. Nothing on the screen changes.");
+                if (!hp::Running() && hp::Done() > 0) { ImGui::SameLine(); ImGui::TextDisabled("(logged)"); }
+            }
+#endif
             {
                 bool sp = s.warpStillPre != 0;
                 if (ImGui::Checkbox("Find the HUD before ReShade's effects", &sp)) s.warpStillPre = sp ? 1 : 0;
