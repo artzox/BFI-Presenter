@@ -12185,7 +12185,9 @@ static void AtPresent11(UINT s)
                 const DXGI_FORMAT cv = ColorView(cap11Desc.Format);
                 const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
                 lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
-                lc.hudThr = lin ? 0.08f : 0.04f;
+                // t43: lower than on DX12 -- the two copies are of one frame, equal to the bit outside the HUD, and DX11 has
+                // no HUD mask to hold the faint parts the layer leaves out (God of War 2018: less steady than Ragnarok)
+                lc.hudThr = lin ? 0.02f : 0.01f;
                 c1->UpdateSubresource(cb11, 0, nullptr, &lc, 0, 0);
                 c1->PSSetShader(psLayer11, nullptr, 0);
                 ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, nullptr, stageSrv11 };   // t8 after, t9 before, t12 the frame
