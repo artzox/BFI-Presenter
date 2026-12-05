@@ -2279,6 +2279,9 @@ bool FetchWarped(float2 pos, out float3 c)
         // t23: HUD added on with no alpha (glow) counts as HUD there and here as well
         if (lThere.a <= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
         if (lHere.a <= 0.0 && any(lHere.rgb > 0.0)) lHere.a = 1e-4;
+        // t37: where the layer has nothing, the HUD mask still holds -- HUD the layer's source leaves out (Returnal: the
+        // captured texture held little of its HUD, and its item boxes and text were moved with the scene, doubled)
+        if (warpSrc != 0 && ((lHere.a <= 0.0 && GameFlow(cp * inv).w < -0.5) || (lThere.a <= 0.0 && GameFlow(p * inv).w < -0.5))) return false;
     }
     else
     {
