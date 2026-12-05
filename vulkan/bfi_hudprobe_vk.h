@@ -227,7 +227,9 @@ static bool Full(int t)
     if (t >= 100) return true;
     if (t < 0 || t >= (int)table.size()) return false;
     auto it = imgs.find(table[t]);
-    return it != imgs.end() && it->second.w == bbW && it->second.h == bbH;
+    // t2: also images at least half the swap chain's width and height -- a game (an emulated one) drawing its picture and
+    // HUD at its own resolution (Uncharted: 1920x1080 and the like under a 3840x2160 swap chain)
+    return it != imgs.end() && it->second.w * 2 >= bbW && it->second.h * 2 >= bbH && it->second.w <= bbW * 2;
 }
 static void Dump(double at)
 {
@@ -239,7 +241,7 @@ static void Dump(double at)
         bool touches = false;
         for (auto &e : fl.second) if (Full(e.tgt) || ((e.kind == 6 || e.kind == 7) && Full((int)e.a))) { touches = true; break; }
         if (!touches) continue;
-        if (++shown > 12) { LOGI("BFI Presenter: HUD probe: (more command buffers left out)"); break; }
+        if (++shown > 30) { LOGI("BFI Presenter: HUD probe: (more command buffers left out)"); break; }
         std::string line;
         char b[200], tn[48], sn[48];
         const auto &ev = fl.second;
@@ -266,10 +268,10 @@ static void Dump(double at)
             else { Name((int)e.a, sn, sizeof(sn)); Name(e.tgt, tn, sizeof(tn)); snprintf(b, sizeof(b), " | %s %s -> %s", e.kind == 6 ? "copy" : "blit", sn, tn); }
             line += b; i++;
         }
-        for (size_t p = 0, part = 0; p < line.size() && part < 8; p += 380, part++)
+        for (size_t p = 0, part = 0; p < line.size() && part < 12; p += 380, part++)
             LOGI("BFI Presenter: HUD probe: command buffer #%d%s%s", fl.first, part ? " (cont.)" : ":", line.substr(p, 380).c_str());
     }
-    if (!shown) LOGI("BFI Presenter: HUD probe: no command buffer touched the swap chain images or an image their size");
+    if (!shown) LOGI("BFI Presenter: HUD probe: no command buffer touched the swap chain images or an image at least half their size");
 }
 
 // At the game's present: its swap chain images (the layer's stand-ins) and size.
