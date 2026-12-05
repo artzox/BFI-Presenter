@@ -48,9 +48,8 @@ void main()
             {
                 vec3 f = texelFetch(hudAfter, ivec2(x, y), 0).rgb, h = texelFetch(hudBefore, ivec2(x, y), 0).rgb;
                 vec3 e = abs(f - h);
-                float m = max(max(abs(f.r), abs(f.g)), abs(f.b));
                 // the two copies are of one frame: outside the HUD the same to the bit
-                if (max(max(e.r, e.g), e.b) > 0.0005 + 0.002 * m) { hud = true; break; }
+                if (max(max(e.r, e.g), e.b) > 0.0001) { hud = true; break; }   // t7: any change at all (a faint see-through backdrop too)
             }
         if (hud) { imageStore(outImg, p, vec4(0.0, 0.0, 0.0, -1.0)); return; }
     }
