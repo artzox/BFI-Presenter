@@ -20,7 +20,7 @@ namespace hcv
 {
 #ifdef _WIN64
 static std::mutex lk;
-static int  want = -1;                              // HudCapture when the first image was made (-1 not read yet)
+static int  want = -1;                              // the targets made copyable (-1 not decided yet: at the first image)
 struct ImgInfo { uint32_t w, h; VkFormat fmt; VkImageUsageFlags use; };
 struct ViewInfo { VkImage img; uint32_t mip, layer; };
 struct RpInfo { int att = -1; VkImageLayout init = VK_IMAGE_LAYOUT_UNDEFINED, fin = VK_IMAGE_LAYOUT_UNDEFINED; VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_LOAD; };
@@ -51,8 +51,12 @@ static bool Want()
 {
     if (want < 0)
     {
-        want = g_shared.hudCapture ? 1 : 0;           // read once: the targets' use is fixed when they are made
-        if (want) LOGI("BFI Presenter: HUD capture on (HudCapture=1, test): the game's colour targets are made so they can be copied");
+        // t4: at every start (HudCaptureTargets=1, the default), so the capture can be turned on in the settings window
+        // while the game runs -- its targets' use is fixed when they are made, and the game remakes them only on a
+        // resolution change. HudCaptureTargets=0 leaves them as the game makes them unless HudCapture is on at the start.
+        want = (g_shared.hudCapTargets || g_shared.hudCapture) ? 1 : 0;
+        if (want) LOGI("BFI Presenter: HUD capture: the game's colour targets are made so they can be copied (HudCapture %s)",
+                       g_shared.hudCapture ? "on" : "off for now: it can be turned on in the settings window");
     }
     return want == 1;
 }
@@ -163,7 +167,7 @@ static void Begin(VkCommandBuffer cb, uint64_t v, VkImageLayout L, VkImageLayout
     if (!(ii->second.use & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
     {
         secNoSrc++;
-        if (!loggedSrc) { loggedSrc = true; LOGW("BFI Presenter: HUD capture: the game's target can't be copied (made before HudCapture was on) -- restart the game"); }
+        if (!loggedSrc) { loggedSrc = true; LOGW("BFI Presenter: HUD capture: the game's target can't be copied (made while HudCapture was off, with HudCaptureTargets=0) -- restart the game"); }
         return;
     }
     DeviceData *d = vhp::D(cb);

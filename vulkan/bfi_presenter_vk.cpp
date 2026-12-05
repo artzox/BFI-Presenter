@@ -297,6 +297,8 @@ struct Settings
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
                               // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
+    int   hudCapTargets = 1;  // HudCaptureTargets (1.0.60 t4, ini only): the game's colour targets made copyable at every start,
+                              // so HudCapture can be turned on while it runs (0: only when HudCapture is on at the start)
     int   warpLayerDebug = 0; // FrameWarpHudLayerDebug (1.0.60 test, as DX): what the HUD capture holds still, tinted green
     int   warpInterp = 0;     // FrameWarpInterpolate (as DX, 1.0.51): 0 off (move the last frame), 1 only the missing frames, 2 even pacing, 3 automatic
     int   warpEven = 0;       // FrameWarpEvenPacing (as DX): with the game's motion, every strobe cycle moved to where its motion is
@@ -444,6 +446,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
+    s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
     s.warpLayerDebug = KvInt(kv, "FrameWarpHudLayerDebug", 0) ? 1 : 0;
     s.warpFgLag = Clamp(KvInt(kv, "FrameWarpGameMotionFGLag", 1), -1, 1);
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
@@ -9215,7 +9218,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         ImGui::SetTooltip("1.0.60 test. With the game's own motion: the game's frame is copied right before and after it\n"
                                           "draws its HUD, and where the two differ frame warp holds the picture still -- the HUD isn't\n"
                                           "moved with the scene. For games that draw the HUD over the finished picture in passes of their\n"
-                                          "own (Uncharted, DriveClub). Turning it on takes effect when the game is started again.");
+                                          "own (Uncharted, DriveClub). It can be turned on and off while the game runs.");
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader, set it\n"
