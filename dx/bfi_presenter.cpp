@@ -10235,6 +10235,7 @@ static bool hudModesSet = false;
 static bool hudFromOut = false;                          // hudCopy holds DLSS's output, not a HUD-less picture
 static double hudRealT = -10.0;                          // when the game last tagged a real HUD-less picture
 static double hudTagT = -10.0;                           // when the game itself tagged one (not the HUD capture's; 1.0.60)
+static bool hudTagSame = true;                            // t26: and that one is in the frame's encoding (else the capture still runs)
 static bool hudFromCap = false;
 static bool hudCapScene = false;                          // t21: and it is the game's own copy of its scene before its HUD (Unreal)                          // hudCopy is the HUD capture's (1.0.60)
 static std::atomic<bool> hudCapFresh{false};             // and one was made since the last Present (t4: a frame without one
@@ -10543,7 +10544,16 @@ static void CopyHud(const Tag &t, void *cmd)
     if (hudState.load() < 0 || !g_device) return;
     if (!cmd)
     {
-        if (t.lifecycle == 1) { hudLiveTag = t; hudLiveRes = *t.res; hudLiveTag.res = &hudLiveRes; hudLive = true; hudLiveT = Now(); hudTagT = hudLiveT; }
+        if (t.lifecycle == 1)
+        {
+            hudLiveTag = t; hudLiveRes = *t.res; hudLiveTag.res = &hudLiveRes; hudLive = true; hudLiveT = Now(); hudTagT = hudLiveT;
+            // t26: 007 First Light tags a linear float HUD-less picture against its HDR10 frame -- no HUD layer from it, only
+            // the mask: the HUD capture (its two copies in one encoding) is let run beside it
+            D3D12_RESOURCE_DESC d = {};
+            ID3D12Resource *r = Native(t.res, &d);
+            hudTagSame = !r || ColorView(d.Format) == ColorView(StageFormat());
+            if (r) r->Release();
+        }
         return;
     }
     D3D12_RESOURCE_DESC hd = {};
@@ -10573,7 +10583,7 @@ static void CopyHud(const Tag &t, void *cmd)
         Map(t, hudW, hudH, hudMap);
         hudCopyT = Now();
         hudLive = false;
-        hudFromOut = false; hudRealT = hudCopyT; hudTagT = hudCopyT; hudFromCap = false;
+        hudFromOut = false; hudRealT = hudCopyT; hudTagT = hudCopyT; hudTagSame = true; hudFromCap = false;
     }
     cl->Release();
     src->Release();
@@ -10588,7 +10598,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
 {
     if (!cl || !src || !g_device || !g_shared.warpGameHud || FgUnused()) return false;
     std::lock_guard<std::mutex> l(lk);
-    if (Now() - hudTagT < 1.0) return false;
+    if (Now() - hudTagT < 1.0 && hudTagSame) return false;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
     {
@@ -11337,8 +11347,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     bool capPair = false;
     {
         std::lock_guard<std::mutex> l(lk);
+        // t26: the two copies in one encoding, not necessarily the frame's -- the HUD's transparency is found between them,
+        // its colour taken from the frame (007 First Light: both linear float, the frame HDR10)
         capPair = hudFromCap && capFresh && finFresh && hudFinal && hl && !hudFromOut &&
-                  ColorView(hudFinal->GetDesc().Format) == ColorView(StageFormat()) && ColorView(hlFmt) == ColorView(StageFormat());
+                  ColorView(hudFinal->GetDesc().Format) == ColorView(hlFmt);
         if (capPair) hFrame = hudFinal;
     }
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
@@ -11545,6 +11557,12 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         const int r = (int)(layerNext++ % (UINT)kLayerN);
         GConsts lc = gc;
         lc.layerKind = (float)kind;
+        if (kind == 3)                                     // t26: the copies' encoding, not the frame's
+        {
+            const DXGI_FORMAT cv = ColorView(hlFmt);
+            const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
+            lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
+        }
         memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
         // t18: the layer pass's own views (a block after the slots'): the mask's and the motion's passes recorded above read
         // theirs when the list runs, so rewriting those here changed their inputs too
