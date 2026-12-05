@@ -17346,10 +17346,20 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 // frames, though it decides the motion -- and the HUD buffers -- for both)
                 ImGui::Indent(16.0f);
                 ImGui::SliderFloat("Motion vector scale", &s.warpGameScale, 0.25f, 2.0f, "%.3f");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's own motion vectors times this. 1 = as the game hands them over. A game whose\n"
-                                                              "vectors claim more or less motion than the picture shows (DriveClub-PC on Vulkan: 0.667)\n"
-                                                              "makes moved frames shrink and grow, or lag behind, as you drive or turn: lower it if they\n"
-                                                              "overshoot, raise it if they fall short. Ctrl+click to type a value.");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Leave at 1.0 (the game's motion vectors as it hands them over) -- right for nearly every game.\n"
+                                                              "Change it only if moved or in-between frames visibly overshoot or fall short of the real\n"
+                                                              "frames: the picture shrinks and grows as you drive forward, or jumps ahead and back as you\n"
+                                                              "turn (too much motion: lower it), or still stutters the same way (too little: raise it).\n"
+                                                              "A game whose vectors are in another unit than it says needs it (DriveClub-PC on Vulkan: 0.667).\n"
+                                                              "A wrong value makes every moved frame wrong. Saved per game; Ctrl+click to type a value.");
+                // 1.0.60: back to 1.0 in one click, and a reminder while it isn't
+                ImGui::SameLine();
+                ImGui::BeginDisabled(s.warpGameScale == 1.0f);
+                if (ImGui::Button("Reset##mvscale")) s.warpGameScale = 1.0f;
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Back to 1.0: the game's motion vectors as it hands them over.");
+                if (s.warpGameScale != 1.0f)
+                    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Motion vectors scaled by %.3f -- only for a game whose vectors are off (see the tooltip).", s.warpGameScale);
                 bool gf = s.warpGameFg != 0;
                 if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"
