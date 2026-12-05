@@ -52,6 +52,14 @@ static int Tgt(uint64_t r)
     // t41: described through the resource itself (COM) -- a DX11 game can have a D3D12 device as well (DLSS, a mod's
     // proxy), and asking ReShade's device for it crashed God of War (2018) twice (t39, t40)
     IUnknown *u = (IUnknown *)(uintptr_t)r;
+    // and only when it looks like an object: readable, with a readable table of functions in a loaded module
+    auto readable = [](const void *p) {
+        MEMORY_BASIC_INFORMATION mi = {};
+        if (!p || !VirtualQuery(p, &mi, sizeof(mi)) || mi.State != MEM_COMMIT) return false;
+        return (mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) != 0 &&
+               !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS));
+    };
+    if (!readable(u) || !readable(*(void **)u) || !readable(**(void ***)u)) return -2;
     ID3D11Texture2D *t11 = nullptr; ID3D12Resource *t12 = nullptr;
     struct { UINT w, h; int f; } d = { 0, 0, -1 };
     if (SUCCEEDED(u->QueryInterface(__uuidof(ID3D11Texture2D), (void **)&t11)) && t11)
