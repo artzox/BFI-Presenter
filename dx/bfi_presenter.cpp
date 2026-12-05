@@ -11585,6 +11585,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     else if (ul && ulType == 23) kind = 1;
     else if (ul && ulType == 69 && realHl) kind = 2;
     else if (realHl && hudState.load() >= 0) kind = 0;
+    // t33: the game's own HUD buffers, and a HUD texture the capture found besides (what those buffers leave out): its
+    // alpha and colour in t10 / t11 (the captures are retired, not released, when replaced)
+    if ((kind == 1 || kind == 2) && uiA && !uiAl) { uiAl = uiA; uiAlF = uiAF; }
     if (kind >= 0 && g_status.fgActive && fgIdx < fgK - 1) kind = -1;
     if (kind >= 0 && EnsureLayer())
     {

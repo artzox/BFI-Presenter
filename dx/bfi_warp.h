@@ -470,13 +470,32 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         uint uw, uh;
         hUi.GetDimensions(uw, uh);
         const float4 u = hUi.Load(int3(clamp(int2(uv * gUMap.xy + gUMap.zw), int2(0, 0), int2(uw, uh) - 1), 0));
-        if (kind == 1) return float4(max(u.rgb, 0.0), saturate(u.a));
-        const float a = saturate(u.r);
-        if (a <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
-        uint lw, lh;
-        hLess.GetDimensions(lw, lh);
-        const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
-        return float4(max(f - (1.0 - a) * h, 0.0), a);
+        float4 r = float4(0.0, 0.0, 0.0, 0.0);
+        if (kind == 1) r = float4(max(u.rgb, 0.0), saturate(u.a));
+        else
+        {
+            const float a = saturate(u.r);
+            if (a > 0.0)
+            {
+                uint lw, lh;
+                hLess.GetDimensions(lw, lh);
+                const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+                r = float4(max(f - (1.0 - a) * h, 0.0), a);
+            }
+        }
+        // 1.0.60 t33: with the HUD capture, a HUD texture of the game's own the HUD buffers it hands over leave out (Control's
+        // crosshair): t10 its alpha, t11 its green and red (unbound: 0) -- held where it covers more, its colour from the frame
+        uint pw, ph;
+        hPrev.GetDimensions(pw, ph);
+        if (pw > 1)
+        {
+            const int2 cq = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1);
+            const float2 cb = gMvPrev.Load(int3(cq, 0));
+            const float cc = max(hPrev.Load(int3(cq, 0)), max(cb.x, cb.y));
+            const float a2 = saturate((cc - 0.02) / 0.3);
+            if (a2 > r.a) r = float4(max(f * a2, 0.0), a2);
+        }
+        return r;
     }
     uint lw, lh;
     hLess.GetDimensions(lw, lh);
