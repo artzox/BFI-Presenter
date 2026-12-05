@@ -33,7 +33,6 @@ struct Ev { uint8_t kind; uint32_t a, b; int tgt; };
 // b instances), 4 indirect (a count), 5 clear (tgt), 6 copy (a source tgt, tgt destination), 7 viewport (a w, b h),
 // 8 region copy (a source tgt, tgt destination), 9 dispatch
 struct Res { uint64_t r; UINT w, h; int fmt; };
-static device *dev = nullptr;                      // the device of the event being recorded (t40: each event's own)
 static std::atomic<uint64_t> bb11{0};              // DX11: the game's back buffer this frame
 struct ListRec { std::vector<Ev> ev; int cur = -1; };
 static std::unordered_map<uint64_t, ID3D12Resource *> rtvs;   // render-target views -> their resource
@@ -50,23 +49,28 @@ static int Tgt(uint64_t r)
     if (g_dx11.load()) { if (r == bb11.load()) return 100; }
     else for (UINT i = 0; i < g_bufCount; i++) if ((uint64_t)(uintptr_t)g_virt[i] == r) return 100 + (int)i;
     for (size_t i = 0; i < table.size(); i++) if (table[i].r == r) return (int)i;
-    // t40: described through the event's own device, whatever its API -- a DX11 game can have a D3D12 device as well
-    // (DLSS, a mod's proxy): God of War (2018) crashed when one's resource was read as the other's
-    if (!dev) return -2;
-    const resource_desc d = dev->get_resource_desc(resource{ r });
-    if (d.type != resource_type::texture_2d) return -2;
-    table.push_back({ r, d.texture.width, d.texture.height, (int)d.texture.format });
+    // t41: described through the resource itself (COM) -- a DX11 game can have a D3D12 device as well (DLSS, a mod's
+    // proxy), and asking ReShade's device for it crashed God of War (2018) twice (t39, t40)
+    IUnknown *u = (IUnknown *)(uintptr_t)r;
+    ID3D11Texture2D *t11 = nullptr; ID3D12Resource *t12 = nullptr;
+    struct { UINT w, h; int f; } d = { 0, 0, -1 };
+    if (SUCCEEDED(u->QueryInterface(__uuidof(ID3D11Texture2D), (void **)&t11)) && t11)
+    { D3D11_TEXTURE2D_DESC dd; t11->GetDesc(&dd); d = { dd.Width, dd.Height, (int)dd.Format }; t11->Release(); }
+    else if (SUCCEEDED(u->QueryInterface(__uuidof(ID3D12Resource), (void **)&t12)) && t12)
+    {
+        const D3D12_RESOURCE_DESC dd = t12->GetDesc(); t12->Release();
+        if (dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return -2;
+        d = { (UINT)dd.Width, dd.Height, (int)dd.Format };
+    }
+    else return -2;
+    table.push_back({ r, d.w, d.h, d.f });
     return (int)table.size() - 1;
 }
 static int TgtView(uint64_t view)
 {
-    if (!dev || !view) return -3;
-    if (dev->get_api() == device_api::d3d12)
-    {
-        auto it = rtvs.find(view);
-        if (it != rtvs.end()) return Tgt((uint64_t)(uintptr_t)it->second);
-    }
-    return Tgt(dev->get_resource_from_view(resource_view{ view }).handle);
+    // the views the game made, followed from the start (init_resource_view, either API)
+    auto it = rtvs.find(view);
+    return it == rtvs.end() ? -3 : Tgt((uint64_t)(uintptr_t)it->second);
 }
 static void Push(command_list *cl, const Ev &e)
 {
@@ -93,7 +97,6 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 {
     if (!On()) return;
     std::lock_guard<std::mutex> l(lk);
-    dev = cl->get_device();
     const int t = (count && rv) ? TgtView(rv[0].handle) : -1;
     lists[cl].cur = t;
     Push(cl, { 1, count, 0, t });
@@ -129,7 +132,6 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
-    dev = cl->get_device();
     Push(cl, { 5, 0, 0, TgtView(rtv.handle) });
     return false;
 }
@@ -137,7 +139,6 @@ static bool on_copy(command_list *cl, resource src, resource dst)
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
-    dev = cl->get_device();
     Push(cl, { 6, (uint32_t)Tgt(src.handle), 0, Tgt(dst.handle) });
     return false;
 }
@@ -145,7 +146,6 @@ static bool on_copy_region(command_list *cl, resource src, uint32_t, const subre
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
-    dev = cl->get_device();
     Push(cl, { 8, (uint32_t)Tgt(src.handle), 0, Tgt(dst.handle) });
     return false;
 }
