@@ -9171,9 +9171,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Motion vectors scaled by %.3f -- only for a game whose vectors are off (see the tooltip).", s.warpGameScale);
                 // 1.0.60 test: the HUD capture (vulkan/bfi_hudcap_vk.h)
                 bool hc = s.hudCapture != 0;
-                if (ImGui::Checkbox("Keep the HUD still (HUD capture, test)", &hc)) s.hudCapture = hc ? 1 : 0;
+                if (ImGui::Checkbox("Keep the HUD still (HUD capture)", &hc)) s.hudCapture = hc ? 1 : 0;
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("1.0.60 test. With the game's own motion: the game's frame is copied right before and after it\n"
+                    ImGui::SetTooltip("With the game's own motion: the game's frame is copied right before and after it\n"
                                       "draws its HUD, and where the two differ frame warp holds the picture still -- the HUD isn't\n"
                                       "moved with the scene. For games that draw the HUD over the finished picture in passes of their\n"
                                       "own (Uncharted, DriveClub). It can be turned on and off while the game runs.");
@@ -9294,8 +9294,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             {
                 bool da = s.warpDilAuto != 0;
-                if (ImGui::Checkbox("Automatic edge dilation (test)", &da)) s.warpDilAuto = da ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.58 test. The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
+                if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
                                                               "the thing in front moves against what is behind it, times how far frames are being moved\n"
                                                               "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
                                                               "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");

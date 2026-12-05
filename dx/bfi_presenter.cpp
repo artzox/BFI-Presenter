@@ -11738,7 +11738,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         }
         layerDrawnT = Now();
         if (layerKindSeen.exchange(kind) != kind)
-            LOGI("BFI Presenter: frame warp: the HUD is laid back on top of the moved scene (HUD layer, test) -- from %s (%ux%u, format %d; the frame's %d)",
+            LOGI("BFI Presenter: frame warp: the HUD is laid back on top of the moved scene (HUD layer) -- from %s (%ux%u, format %d; the frame's %d)",
                  kind == 1 ? "the game's HUD colour and transparency" : kind == 2 ? "the game's HUD transparency and HUD-less picture"
                            : kind == 3 ? "the frame captured before and after its HUD (transparency from them, colour from the frame)"
                            : kind == 4 ? "the game's own HUD layer, captured (its transparency; colour from the frame)"
@@ -12280,7 +12280,7 @@ static void AtPresent11(UINT s)
         secLay11Drawn++;
         layerDrawnT = Now();
         if (layerKindSeen.exchange(3) != 3)
-            LOGI("BFI Presenter: frame warp (DX11): the HUD is laid back on top of the moved scene (HUD layer, test) -- from the frame captured before and after its HUD (%ux%u, format %d)",
+            LOGI("BFI Presenter: frame warp (DX11): the HUD is laid back on top of the moved scene (HUD layer) -- from the frame captured before and after its HUD (%ux%u, format %d)",
                  cap11Desc.Width, cap11Desc.Height, (int)cap11Desc.Format);
     }
     static bool logged = false;
@@ -17527,9 +17527,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     {
                         ImGui::Indent(16.0f);
                         bool hc = s.hudCapture != 0;
-                        if (ImGui::Checkbox("Capture the HUD from the game's drawing (test)", &hc)) s.hudCapture = hc ? 1 : 0;
+                        if (ImGui::Checkbox("Capture the HUD from the game's drawing", &hc)) s.hudCapture = hc ? 1 : 0;
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                            ImGui::SetTooltip("1.0.60 test. Where the game hands over no HUD buffers (most games with frame generation off),\n"
+                            ImGui::SetTooltip("Where the game hands over no HUD buffers (most games with frame generation off),\n"
                                               "the presenter finds the HUD in the game's own drawing: a texture the game draws its HUD\n"
                                               "into (Unreal Engine and others: Directive 8020, Oblivion Remastered, Onimusha, Witcher 3), or\n"
                                               "the frame copied right before and after its HUD (God of War Ragnarok, 007 First Light).\n"
@@ -17575,8 +17575,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             {
                 bool da = s.warpDilAuto != 0;
-                if (ImGui::Checkbox("Automatic edge dilation (test)", &da)) s.warpDilAuto = da ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.58 test. The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
+                if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
                                                               "the thing in front moves against what is behind it, times how far frames are being moved\n"
                                                               "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
                                                               "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");
@@ -17928,7 +17928,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         {
             char mod[MAX_PATH];
             GetModuleFileNameA(hModule, mod, MAX_PATH);
-            LOGI("BFI Presenter: v" BFI_ADDON_VERSION " (test build t46) loaded from %s", mod);
+            LOGI("BFI Presenter: v" BFI_ADDON_VERSION " loaded from %s", mod);
         }
         strncat(g_logPath, "BFIPresenter_log.csv", MAX_PATH - strlen(g_logPath) - 1);
         strncat(g_dredPath, "BFIPresenter_dred.txt", MAX_PATH - strlen(g_dredPath) - 1);

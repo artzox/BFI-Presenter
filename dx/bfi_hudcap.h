@@ -376,7 +376,7 @@ static void Register(bool on)
     {
         static bool read = false;
         if (!read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
-                     if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1, test): the frame before its HUD is taken from the game's own drawing"); }
+                     if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1): the frame before its HUD is taken from the game's own drawing"); }
         if (enabled) Events(true);
     }
     else Events(false);
