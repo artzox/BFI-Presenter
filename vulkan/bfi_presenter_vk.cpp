@@ -62,7 +62,7 @@
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
 
-#define BFI_VERSION "1.0.59"
+#define BFI_VERSION "1.0.60"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -660,7 +660,10 @@ struct InstanceData
     X(GetSwapchainStatusKHR) X(ReleaseSwapchainImagesEXT) X(GetDeviceQueue2) \
     X(AcquireFullScreenExclusiveModeEXT) X(ReleaseFullScreenExclusiveModeEXT) \
     X(SetLatencySleepModeNV) X(LatencySleepNV) X(CreateComputePipelines) X(CmdDispatch) \
- X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults)
+ X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
+    X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) X(CmdBeginRendering) X(CmdBeginRenderingKHR) X(CmdDrawIndexed) \
+    X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdBlitImage2) \
+    X(CmdBlitImage2KHR) X(CmdClearColorImage)
 
 struct Swapchain;
 struct DeviceData
@@ -7114,6 +7117,7 @@ static void CheckCaller(void *ret)
 #define BFI_RETADDR() __builtin_return_address(0)
 #endif
 
+#include "bfi_hudprobe_vk.h"   // HUD probe (1.0.60 test): "Log how the game draws its HUD"
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
 {
     DeviceData *d = GetDev(Key(queue));
@@ -7131,6 +7135,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueuePresentKHR(VkQueue queue, const V
     // No queue lock held here: GameFrame locks around its own submit only (it
     // may wait for the presenter in the frame cap).
     CheckCaller(BFI_RETADDR());
+    if (vhp::Running())                                  // 1.0.60: the HUD probe -- the game's images this frame
+        if (Swapchain *psc = GetSC(pi->pSwapchains[ours[0]])) vhp::AtPresent(psc->virt, psc->nVirt, psc->extent);
 
     const uint64_t *ids = nullptr;
     const VkFence *presentFences = nullptr;     // swapchain maintenance1 (DXVK 3)
@@ -7244,6 +7250,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueueSubmit(VkQueue q, uint32_t n, con
     DeviceData *d = GetDev(Key(q));
     std::unique_lock<std::recursive_mutex> l(d->qlock, std::defer_lock);
     if (IsOurQueue(d, q)) l.lock();
+    vhp::Submit(n, s);
     return d->QueueSubmit(q, n, s, f);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f)
@@ -7251,6 +7258,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueueSubmit2(VkQueue q, uint32_t n, co
     DeviceData *d = GetDev(Key(q));
     std::unique_lock<std::recursive_mutex> l(d->qlock, std::defer_lock);
     if (IsOurQueue(d, q)) l.lock();
+    vhp::Submit2(n, s);
     return d->QueueSubmit2(q, n, s, f);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueueSubmit2KHR(VkQueue q, uint32_t n, const VkSubmitInfo2 *s, VkFence f)
@@ -7258,6 +7266,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueueSubmit2KHR(VkQueue q, uint32_t n,
     DeviceData *d = GetDev(Key(q));
     std::unique_lock<std::recursive_mutex> l(d->qlock, std::defer_lock);
     if (IsOurQueue(d, q)) l.lock();
+    vhp::Submit2(n, s);
     return d->QueueSubmit2KHR(q, n, s, f);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueueBindSparse(VkQueue q, uint32_t n, const VkBindSparseInfo *s, VkFence f)
@@ -7902,6 +7911,16 @@ static PFN_vkVoidFunction DeviceHook(const char *name, DeviceData *d)
     H(GetDeviceQueue2, Bfi_GetDeviceQueue2)
     H(SetLatencySleepModeNV, Bfi_SetLatencySleepModeNV)
     H(LatencySleepNV, Bfi_LatencySleepNV)
+    // 1.0.60: the HUD probe (vulkan/bfi_hudprobe_vk.h) -- straight through while none runs
+    H(CreateImage, vhp::CreateImage) H(DestroyImage, vhp::DestroyImage) H(CreateImageView, vhp::CreateImageView)
+    H(DestroyImageView, vhp::DestroyImageView) H(CreateFramebuffer, vhp::CreateFramebuffer) H(DestroyFramebuffer, vhp::DestroyFramebuffer)
+    H(BeginCommandBuffer, vhp::BeginCommandBuffer) H(CmdBeginRenderPass, vhp::CmdBeginRenderPass)
+    H(CmdBeginRenderPass2, vhp::CmdBeginRenderPass2) H(CmdBeginRenderPass2KHR, vhp::CmdBeginRenderPass2KHR)
+    H(CmdBeginRendering, vhp::CmdBeginRendering) H(CmdBeginRenderingKHR, vhp::CmdBeginRenderingKHR)
+    H(CmdDraw, vhp::CmdDraw) H(CmdDrawIndexed, vhp::CmdDrawIndexed) H(CmdDrawIndirect, vhp::CmdDrawIndirect)
+    H(CmdDrawIndexedIndirect, vhp::CmdDrawIndexedIndirect) H(CmdCopyImage, vhp::CmdCopyImage) H(CmdCopyImage2, vhp::CmdCopyImage2)
+    H(CmdCopyImage2KHR, vhp::CmdCopyImage2KHR) H(CmdBlitImage, vhp::CmdBlitImage) H(CmdBlitImage2, vhp::CmdBlitImage2)
+    H(CmdBlitImage2KHR, vhp::CmdBlitImage2KHR) H(CmdClearColorImage, vhp::CmdClearColorImage) H(CmdDispatch, vhp::CmdDispatch)
 #undef H
     return nullptr;
 }
@@ -9171,6 +9190,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::EndDisabled();
             }
             ImGui::SeparatorText("Both ways");
+            {
+                // 1.0.60 test: the HUD probe (vulkan/bfi_hudprobe_vk.h)
+                if (vhp::Running()) ImGui::TextDisabled("Logging how the game draws its HUD ...");
+                else if (ImGui::Button("Log how the game draws its HUD (test)")) vhp::Start();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.60 test. Writes to the log what the game's command buffers of 3 frames, a second\n"
+                                                              "apart, do with its swap chain images and images their size: rendering begun, draws,\n"
+                                                              "clears, copies and blits. For finding where the game draws its HUD over the finished\n"
+                                                              "scene. Press it in play, with the HUD on screen. Nothing on the screen changes.");
+                if (!vhp::Running() && vhp::Done() > 0) { ImGui::SameLine(); ImGui::TextDisabled("(logged)"); }
+            }
             {
                 bool sp = s.warpStillPre != 0;
                 if (ImGui::Checkbox("Find the HUD before ReShade's effects", &sp)) s.warpStillPre = sp ? 1 : 0;
