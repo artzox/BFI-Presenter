@@ -2907,7 +2907,7 @@ struct Constants
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
-namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); }
+namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
 namespace hc { static void AtPresent(); }   // HUD capture (1.0.60 test), dx/bfi_hudcap.h   // HUD capture probe (1.0.60 test), dx/bfi_hudprobe.h
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
@@ -9176,6 +9176,14 @@ static void NoteGameThread11()
 
 static HRESULT Present11Paced(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
+#ifdef _WIN64
+    if (hp::Running())                                   // 1.0.60: the HUD probe on DX11 -- the back buffer this frame
+    {
+        ID3D11Resource *bb = nullptr;
+        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Resource), (void **)&bb)) && bb) { hp::SetBB11((uint64_t)(uintptr_t)bb); bb->Release(); }
+        hp::AtPresent();
+    }
+#endif
     NoteGameThread11();
     ReflexServe11();
     const HRESULT hr = SubmitGameFrame11(sc, sync, flags);

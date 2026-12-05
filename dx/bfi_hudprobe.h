@@ -1,5 +1,5 @@
 // ============================================================================
-// BFI Presenter -- HUD capture probe (1.0.60 test, DX12 64-bit): "Log how the game draws its HUD" in the settings window
+// BFI Presenter -- HUD capture probe (1.0.60 test, DX12 and DX11, 64-bit): "Log how the game draws its HUD" in the settings window
 //
 // Copyright (C) 2026 artzox -- https://github.com/artzox/BFI-Presenter
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -32,7 +32,9 @@ struct Ev { uint8_t kind; uint32_t a, b; int tgt; };
 // kind: 1 render targets bound (a count, tgt the first), 2 draw (a vertices, b instances), 3 indexed draw (a indices,
 // b instances), 4 indirect (a count), 5 clear (tgt), 6 copy (a source tgt, tgt destination), 7 viewport (a w, b h),
 // 8 region copy (a source tgt, tgt destination), 9 dispatch
-struct Res { ID3D12Resource *r; UINT w, h; int fmt; };
+struct Res { uint64_t r; UINT w, h; int fmt; };
+static device *dev = nullptr;                      // DX11: the game's device (descriptions, views)
+static std::atomic<uint64_t> bb11{0};              // DX11: the game's back buffer this frame
 struct ListRec { std::vector<Ev> ev; int cur = -1; };
 static std::unordered_map<uint64_t, ID3D12Resource *> rtvs;   // render-target views -> their resource
 static std::unordered_map<command_list *, ListRec> lists;
@@ -40,21 +42,38 @@ static std::vector<std::pair<int, std::vector<Ev>>> frame;     // the lists exec
 static std::vector<Res> table;                                 // resources seen (other than the back buffers)
 static int executed = 0;
 
-// -1 none; 100 + i the back buffer i; else an index into table
-static int Tgt(ID3D12Resource *r)
+// -1 none; 100 + i the back buffer i; else an index into table. DX12: the resource's ID3D12Resource; DX11 (1.0.60): any
+// resource handle, described through ReShade's device
+static int Tgt(uint64_t r)
 {
     if (!r) return -1;
-    for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) return 100 + (int)i;
+    if (g_dx11.load()) { if (r == bb11.load()) return 100; }
+    else for (UINT i = 0; i < g_bufCount; i++) if ((uint64_t)(uintptr_t)g_virt[i] == r) return 100 + (int)i;
     for (size_t i = 0; i < table.size(); i++) if (table[i].r == r) return (int)i;
-    const D3D12_RESOURCE_DESC d = r->GetDesc();
-    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return -2;
-    table.push_back({ r, (UINT)d.Width, d.Height, (int)d.Format });
+    if (g_dx11.load())
+    {
+        if (!dev) return -2;
+        const resource_desc d = dev->get_resource_desc(resource{ r });
+        if (d.type != resource_type::texture_2d) return -2;
+        table.push_back({ r, d.texture.width, d.texture.height, (int)d.texture.format });
+    }
+    else
+    {
+        const D3D12_RESOURCE_DESC d = ((ID3D12Resource *)(uintptr_t)r)->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return -2;
+        table.push_back({ r, (UINT)d.Width, d.Height, (int)d.Format });
+    }
     return (int)table.size() - 1;
 }
 static int TgtView(uint64_t view)
 {
+    if (g_dx11.load())
+    {
+        if (!dev || !view) return -3;
+        return Tgt(dev->get_resource_from_view(resource_view{ view }).handle);
+    }
     auto it = rtvs.find(view);
-    return it == rtvs.end() ? -3 : Tgt(it->second);
+    return it == rtvs.end() ? -3 : Tgt((uint64_t)(uintptr_t)it->second);
 }
 static void Push(command_list *cl, const Ev &e)
 {
@@ -69,7 +88,7 @@ static void on_init_view(device *, resource res, resource_usage usage, const res
     if (rtvs.size() > 200000) rtvs.clear();
     rtvs[view.handle] = (ID3D12Resource *)(uintptr_t)res.handle;
 }
-static inline bool On() { return armed.load(std::memory_order_relaxed) != 0 && !g_dx11.load(); }
+static inline bool On() { return armed.load(std::memory_order_relaxed) != 0; }
 // the resource of a render-target view (the HUD capture too)
 static ID3D12Resource *ViewRes(uint64_t view)
 {
@@ -81,6 +100,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 {
     if (!On()) return;
     std::lock_guard<std::mutex> l(lk);
+    if (g_dx11.load() && !dev) dev = cl->get_device();
     const int t = (count && rv) ? TgtView(rv[0].handle) : -1;
     lists[cl].cur = t;
     Push(cl, { 1, count, 0, t });
@@ -116,6 +136,7 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
+    if (g_dx11.load() && !dev) dev = cl->get_device();
     Push(cl, { 5, 0, 0, TgtView(rtv.handle) });
     return false;
 }
@@ -123,14 +144,16 @@ static bool on_copy(command_list *cl, resource src, resource dst)
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
-    Push(cl, { 6, (uint32_t)Tgt((ID3D12Resource *)(uintptr_t)src.handle), 0, Tgt((ID3D12Resource *)(uintptr_t)dst.handle) });
+    if (g_dx11.load() && !dev) dev = cl->get_device();
+    Push(cl, { 6, (uint32_t)Tgt(src.handle), 0, Tgt(dst.handle) });
     return false;
 }
 static bool on_copy_region(command_list *cl, resource src, uint32_t, const subresource_box *, resource dst, uint32_t, const subresource_box *, filter_mode)
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
-    Push(cl, { 8, (uint32_t)Tgt((ID3D12Resource *)(uintptr_t)src.handle), 0, Tgt((ID3D12Resource *)(uintptr_t)dst.handle) });
+    if (g_dx11.load() && !dev) dev = cl->get_device();
+    Push(cl, { 8, (uint32_t)Tgt(src.handle), 0, Tgt(dst.handle) });
     return false;
 }
 static void on_reset(command_list *cl)
@@ -143,7 +166,7 @@ static void on_reset(command_list *cl)
 static void on_execute(command_queue *, command_list *cl)
 {
     const int a = armed.load();
-    if (!a || g_dx11.load()) return;
+    if (!a) return;
     std::lock_guard<std::mutex> l(lk);
     auto it = lists.find(cl);
     executed++;
@@ -162,7 +185,8 @@ static void TgtName(int t, char *b, size_t n)
 static bool Full(int t)
 {
     if (t >= 100) return true;
-    return t >= 0 && t < (int)table.size() && table[t].w == (UINT)g_desc.Width && table[t].h == g_desc.Height;
+    const UINT w = g_dx11.load() && g_srcW ? g_srcW : (UINT)g_desc.Width, h = g_dx11.load() && g_srcH ? g_srcH : g_desc.Height;
+    return t >= 0 && t < (int)table.size() && table[t].w == w && table[t].h == h;
 }
 
 // The frame collected: each list that touches the back buffer or a texture its size, in execution order; runs of draws
@@ -221,7 +245,7 @@ static void Dump(double at)
 // At the game's Present (the game's thread).
 static void AtPresent()
 {
-    if (!enabled.load() || g_dx11.load() || left.load() <= 0) return;
+    if (!enabled.load() || left.load() <= 0) return;
     const double t = Now();
     const int a = armed.load();
     if (a == 0)
@@ -233,9 +257,23 @@ static void AtPresent()
         armed = 1;
         return;
     }
-    if (a == 1) { std::lock_guard<std::mutex> l(lk); frame.clear(); executed = 0; armed = 2; return; }
+    if (a == 1)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        frame.clear(); executed = 0;
+        if (g_dx11.load()) for (auto &kv : lists) { kv.second.ev.clear(); kv.second.cur = -1; }   // DX11: from this Present on
+        armed = 2;
+        return;
+    }
     armed = 0;
     std::lock_guard<std::mutex> l(lk);
+    if (g_dx11.load())
+    {
+        // DX11: the immediate context's work is never "executed" as a list -- what it recorded this frame, after the
+        // deferred lists it ran (their place among its own work isn't known)
+        for (auto &kv : lists)
+            if (!kv.second.ev.empty()) { executed++; frame.push_back({ executed, std::move(kv.second.ev) }); }
+    }
     Dump(t - t0);
     frame.clear(); table.clear(); executed = 0;
     for (auto &kv : lists) { kv.second.ev.clear(); kv.second.cur = -1; }
@@ -267,6 +305,7 @@ static void Start()
 #endif
 }
 static bool Running() { return left.load() > 0; }
+static void SetBB11(uint64_t r) { bb11 = r; }
 static int Done() { return done.load(); }
 
 static void Register(bool on)
