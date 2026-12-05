@@ -89,6 +89,7 @@ static int  HudNow();
 static void HudBad(double pct);
 static int  HudModeNow();                        // the HUD mask's way of comparing in use (-1 none; 1.0.59: kept per game)
 static int  LayerNow();                          // the HUD layer drawn lately (its kind, -1 none; 1.0.59)
+static bool CapPaused();                         // the HUD capture paused itself for the session (1.0.60)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 }
@@ -120,6 +121,7 @@ static inline int  HudNow() { return 0; }
 static inline void HudBad(double) {}
 static inline int HudModeNow() { return -1; }
 static inline int LayerNow() { return -1; }
+static inline bool CapPaused() { return false; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
 }
@@ -256,6 +258,8 @@ struct Settings
     int   hudLayer = 1;       // FrameWarpHudLayer (1.0.59 test, ini only): where the game hands Streamline its HUD (colour and
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
+    int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
+                              // (frame generation off) -- for the HUD mask and the HUD layer. DirectX 12, 64-bit
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
     int   warpEase = 1;       // FrameWarpGameMotionEase (test, ini only): with the game's motion and frame generation, the
                               // part of a move past the rendered frame eases off as the game's motion slows (1 = on)
@@ -453,6 +457,7 @@ static void LoadSettings(Settings &s)
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
     s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
+    s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
@@ -716,6 +721,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpGameMotion", s.warpGame);
     IniWriteInt("FrameWarpGameHud", s.warpGameHud);
     IniWriteInt("FrameWarpHudLayer", s.hudLayer);
+    IniWriteInt("HudCapture", s.hudCapture);
     IniWriteInt("FrameWarpGameMotionWithFG", s.warpGameFg);
     IniWriteFloat("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
@@ -10592,6 +10598,21 @@ static void CopyHud(const Tag &t, void *cmd)
 // HUD capture (1.0.60 test, HudCapture=1, dx/bfi_hudcap.h): the game's own frame-sized render target, copied on the game's
 // list right before the first draw after its last full-screen pass -- the HUD's first draw, where a game draws its HUD over
 // the finished scene. Used as the HUD-less picture (the HUD mask, the HUD layer); not while the game tags one itself.
+// 1.0.60 safety: the copies made anew (another size or format) more than 6 times in 10 s -- the capture keeps taking textures
+// that aren't the HUD's: paused for the session (a texture remade every frame filled video memory, Directive 8020 t15)
+static bool capPaused = false;
+static bool CapPaused() { return capPaused; }
+static bool CapRemade()                                   // lk held; true = paused now
+{
+    static double t0 = -100.0; static int n = 0;
+    if (Now() - t0 > 10.0) { t0 = Now(); n = 0; }
+    if (++n > 6 && !capPaused)
+    {
+        capPaused = true;
+        LOGW("BFI Presenter: HUD capture paused for this session: the textures it copies keep changing size or format (not the game's HUD)");
+    }
+    return capPaused;
+}
 // t20 (fromCopy): the game's own copy of its scene right before it blends its HUD textures over it (Unreal Engine) -- the
 // source is in COPY_SOURCE already, and stays there
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy)
@@ -10600,7 +10621,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
     // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
     // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
     std::unique_lock<std::mutex> l(lk, std::try_to_lock);
-    if (!l.owns_lock()) return false;
+    if (!l.owns_lock() || capPaused) return false;
     if (Now() - hudTagT < 1.0 && hudTagSame) return false;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
@@ -10608,6 +10629,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
         static double madeT = -10.0;                      // t16: made anew at most once a second
         if (hudCopy && Now() - madeT < 1.0) return false;
         madeT = Now();
+        if (hudCopy && CapRemade()) return false;
         if (hudCopy) retired.push_back({ hudCopy, Now() });
         hudCopy = MakeCopy(hd, L"BFI frame warp: the frame before its HUD (captured)");
         hudW = (UINT)hd.Width; hudH = hd.Height; hudFmt = hd.Format;
@@ -10640,7 +10662,7 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
     // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
     std::unique_lock<std::mutex> l(lk, std::try_to_lock);
-    if (!l.owns_lock()) return false;
+    if (!l.owns_lock() || capPaused) return false;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (hudFinal)
     {
@@ -10650,6 +10672,7 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
             static double madeT = -10.0;                  // t16: made anew at most once a second
             if (Now() - madeT < 1.0) return false;
             madeT = Now();
+            if (CapRemade()) return false;
             retired.push_back({ hudFinal, Now() }); hudFinal = nullptr;
         }
     }
@@ -10691,7 +10714,7 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
     // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
     // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
     std::unique_lock<std::mutex> l(lk, std::try_to_lock);
-    if (!l.owns_lock()) return false;
+    if (!l.owns_lock() || capPaused) return false;
     // (t15: also while the game tags a HUD-less picture -- Directive 8020 with frame generation tags one that matches its frame
     // only by structure, and a HUD colour and transparency with no texture; its own HUD texture's alpha is better than both.
     // A real HUD colour and transparency from the game still comes first, see AtPresent)
@@ -10704,6 +10727,7 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
             static double madeT = -10.0;                  // t16: made anew at most once a second
             if (Now() - madeT < 1.0) return false;
             madeT = Now();
+            if (CapRemade()) return false;
             retired.push_back({ uiCap[slot], Now() }); uiCap[slot] = nullptr;
         }
     }
@@ -17069,6 +17093,20 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "where things overlap the nearer one stays in front -- instead of the motion it measures\n"
                                                           "from the finished picture, which can only follow the camera. Other games keep the\n"
                                                           "measured motion. The line below says which one is in use.");
+            if (s.warpGame)
+            {
+                // 1.0.60: here rather than under Moving the last frame (greyed out there while interpolation fills the
+                // frames, though it decides the motion -- and the HUD buffers -- for both)
+                ImGui::Indent(16.0f);
+                bool gf = s.warpGameFg != 0;
+                if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"
+                                                              "adds in between, so on those the edges of moving things double up (outlines around\n"
+                                                              "characters, e.g. 007 First Light, Directive 8020). Off by default: with frame generation\n"
+                                                              "on, frame warp uses the motion measured from the picture. Needed for the game's HUD\n"
+                                                              "buffers under frame generation (Lay the HUD back on top, below).");
+                ImGui::Unindent(16.0f);
+            }
             {
                 const bool fgOff = st.fgActive && !s.warpGameFg;   // the game's motion isn't used with frame generation
                 const int src = st.warpCycles ? st.warpSrc : (s.warpGame && !fgOff && st.warpGameState > 0 ? st.warpGameState : 0);
@@ -17167,15 +17205,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "don't break up where parts of the picture move by different amounts. 0 = off.");
                 if ((s.warpSnapX > 0.0f || s.warpSnapY > 0.0f) && s.crtHandoff && crt::StateNow() == 2)
                     ImGui::TextDisabled("Snap isn't used while CRT-Standalone is applied after frame warp: its scanlines no longer move.");
-                if (s.warpGame)
+                if (s.warpGame && s.warpGameFg)
                 {
-                    bool gf = s.warpGameFg != 0;
-                    if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"
-                                                                  "adds in between, so on those the edges of moving things double up (outlines around\n"
-                                                                  "characters, e.g. 007 First Light, Directive 8020). Off by default: with frame generation\n"
-                                                                  "on, frame warp uses the motion measured from the picture.");
-                    if (s.warpGameFg)
                     {
                         ImGui::SliderFloat("Furthest ahead with frame generation", &s.warpMaxGameFg, 0.1f, 1.5f, "%.2f");
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion and frame generation on, a frame is never shown\n"
@@ -17212,9 +17243,36 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         ImGui::TextDisabled(lk == 1 ? "HUD layer: in use (the game's HUD colour and transparency)" :
                                             lk == 2 ? "HUD layer: in use (the game's HUD transparency and HUD-less picture)" :
                                             lk == 0 ? "HUD layer: in use (the game's HUD-less picture, transparency estimated)" :
+                                            lk == 3 ? "HUD layer: in use (captured: the frame before and after its HUD)" :
+                                            lk == 4 || lk == 5 ? "HUD layer: in use (captured: the game's own HUD texture)" :
+                                            lk == 6 ? "HUD layer: in use (captured: the game's HUD texture and its scene before it)" :
                                             (g_status.fgActive && !s.warpGameFg) ? "HUD layer: not in use (frame generation is on: turn on Also with frame generation)" :
-                                                      "HUD layer: not in use (the game hands over no HUD buffer it can use)");
+                                            s.hudCapture ? "HUD layer: not in use (no HUD found in the game's drawing yet)" :
+                                                      "HUD layer: not in use (the game hands over no HUD buffer it can use: try Capture the HUD)");
                     }
+#ifdef _WIN64
+                    // 1.0.60: the HUD capture (dx/bfi_hudcap.h) -- the game's own drawing, where it hands over no HUD buffers
+                    if (s.hudLayer)
+                    {
+                        ImGui::Indent(16.0f);
+                        ImGui::BeginDisabled(g_dx11.load());
+                        bool hc = s.hudCapture != 0;
+                        if (ImGui::Checkbox("Capture the HUD from the game's drawing (test)", &hc)) s.hudCapture = hc ? 1 : 0;
+                        ImGui::EndDisabled();
+                        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                            ImGui::SetTooltip("1.0.60 test. Where the game hands over no HUD buffers (most games with frame generation off),\n"
+                                              "the presenter finds the HUD in the game's own drawing: a texture the game draws its HUD\n"
+                                              "into (Unreal Engine and others: Directive 8020, Oblivion Remastered, Onimusha, Witcher 3), or\n"
+                                              "the frame copied right before and after its HUD (God of War Ragnarok, 007 First Light).\n"
+                                              "Steps aside where the game hands over its own HUD buffers. A few full-screen copies a frame\n"
+                                              "on the GPU; no added latency. Pauses itself if what it copies keeps changing. Remembered per\n"
+                                              "game. Turn it off in a game where the HUD looks worse or the game misbehaves with it.\n"
+                                              "DirectX 12, 64-bit.");
+                        if (g_dx11.load()) { ImGui::SameLine(); ImGui::TextDisabled("(DirectX 12 only)"); }
+                        else if (s.hudCapture && gmo::CapPaused()) { ImGui::SameLine(); ImGui::TextDisabled("(paused for this session: see the log)"); }
+                        ImGui::Unindent(16.0f);
+                    }
+#endif
 #ifdef _WIN64
                     // 1.0.60 test: what the game's command lists do with the back buffer, for finding where its HUD is drawn
                     if (!g_dx11.load())

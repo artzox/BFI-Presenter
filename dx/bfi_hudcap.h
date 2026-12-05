@@ -235,8 +235,10 @@ static bool on_indirect(command_list *cl, indirect_command type, resource, uint6
 }
 
 // At the game's Present: a new frame; once in 10 s, how often it was captured.
+static void Sync();
 static void AtPresent()
 {
+    Sync();
     if (!enabled) return;
     // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
@@ -259,15 +261,14 @@ static void AtPresent()
     }
 }
 
-static void Register(bool on)
+// The events are registered once the capture is first wanted (the ini at start, or the settings window later) and kept
+// until the add-on unloads; turned off, they return at once (On()).
+static bool regd = false;
+static void Events(bool on)
 {
-#ifndef _WIN64
-    return;
-#else
-    static bool read = false;
-    if (on && !read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
-                       if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1, test): the frame before its HUD is taken from the game's own drawing"); }
-    if (!enabled) return;
+#ifdef _WIN64
+    if (on == regd) return;
+    regd = on;
     if (on)
     {
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
@@ -290,6 +291,35 @@ static void Register(bool on)
         reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
     }
+#else
+    (void)on;
+#endif
+}
+// At each Present: the settings window's choice (HudCapture) taken over
+static void Sync()
+{
+#ifdef _WIN64
+    const bool want = g_shared.hudCapture != 0;
+    if (want == enabled) return;
+    if (want) Events(true);
+    enabled = want;
+    LOGI("BFI Presenter: HUD capture %s", want ? "on (the HUD taken from the game's own drawing where it hands over none)" : "off");
+#endif
+}
+static void Register(bool on)
+{
+#ifndef _WIN64
+    (void)on;
+    return;
+#else
+    if (on)
+    {
+        static bool read = false;
+        if (!read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
+                     if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1, test): the frame before its HUD is taken from the game's own drawing"); }
+        if (enabled) Events(true);
+    }
+    else Events(false);
 #endif
 }
 } // namespace hc
