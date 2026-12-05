@@ -10597,7 +10597,10 @@ static void CopyHud(const Tag &t, void *cmd)
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy)
 {
     if (!cl || !src || !g_device || !g_shared.warpGameHud || FgUnused()) return false;
-    std::lock_guard<std::mutex> l(lk);
+    // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
+    // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return false;
     if (Now() - hudTagT < 1.0 && hudTagSame) return false;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
@@ -10634,7 +10637,10 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
 {
     if (!cl || !src || !g_device || !g_shared.warpGameHud || FgUnused()) return false;
-    std::lock_guard<std::mutex> l(lk);
+    // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
+    // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return false;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (hudFinal)
     {
@@ -10677,12 +10683,15 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     hudFinalFresh = true;
     return true;
 }
-static void UiEmpty() { std::lock_guard<std::mutex> l(lk); hudRealT = Now(); }
+static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot)
 {
     if (slot < 0 || slot > 1) return false;
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
-    std::lock_guard<std::mutex> l(lk);
+    // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
+    // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return false;
     // (t15: also while the game tags a HUD-less picture -- Directive 8020 with frame generation tags one that matches its frame
     // only by structure, and a HUD colour and transparency with no texture; its own HUD texture's alpha is better than both.
     // A real HUD colour and transparency from the game still comes first, see AtPresent)
