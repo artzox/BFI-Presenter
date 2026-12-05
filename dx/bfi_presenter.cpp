@@ -11342,6 +11342,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // 1.0.48) -- a CRT shader's mask, grain and glow differ from the HUD-less picture everywhere -- else the finished frame.
     ID3D12Resource *hFrame = pfx::Peek12();
     if (!hFrame) hFrame = g_stage[s];
+    DXGI_FORMAT hFrameFmt = StageFormat();                 // t27: its view's format (the HUD capture's copy may differ, t26)
     // t7: the HUD capture with both copies of this frame -- the HUD is found between them (both before the game's last
     // pass), and the layer takes only its transparency from them (kind 3; its colour from the frame shown)
     bool capPair = false;
@@ -11350,8 +11351,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         // t26: the two copies in one encoding, not necessarily the frame's -- the HUD's transparency is found between them,
         // its colour taken from the frame (007 First Light: both linear float, the frame HDR10)
         capPair = hudFromCap && capFresh && finFresh && hudFinal && hl && !hudFromOut &&
-                  ColorView(hudFinal->GetDesc().Format) == ColorView(hlFmt);
-        if (capPair) hFrame = hudFinal;
+                  ColorView(hudFinal->GetDesc().Format) == ColorView(hlFmt) && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN;
+        if (capPair) { hFrame = hudFinal; hFrameFmt = ColorView(hudFinal->GetDesc().Format); }
     }
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
     D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -11369,7 +11370,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         g_device->CreateShaderResourceView(e.hasDepth ? e.depth : nullptr, &sv, at(1));
         sv.Format = DXGI_FORMAT_R8_UNORM;
         g_device->CreateShaderResourceView(hudMask, &sv, at(2));
-        sv.Format = StageFormat();
+        sv.Format = hFrameFmt;     // t27: a view in the frame's format of a copy in another (007's linear float) lost the device
         g_device->CreateShaderResourceView(hFrame, &sv, at(3));
         sv.Format = hl ? ColorView(hlFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
         g_device->CreateShaderResourceView(hl, &sv, at(4));
@@ -11512,7 +11513,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (uiA) uiA->AddRef();
         if (uiB) uiB->AddRef();
     }
-    ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = StageFormat();
+    ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = hFrameFmt;
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
     bool capLess = false;
     { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
