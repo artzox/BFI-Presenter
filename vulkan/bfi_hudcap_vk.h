@@ -106,10 +106,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2KHR(VkDevice d, const VkR
 
 // A target worth following: a colour target at least half the swap chain's size each way (a game drawing at its own
 // resolution under a larger swap chain), not larger than twice it.
+// t6: a picture -- three or four channels (DriveClub also draws one full-screen pass, then more, into one- and two-channel
+// targets of its render size: copied as well, they took the place of its HUD target in some frames)
+static bool Picture(VkFormat f)
+{
+    const int v = (int)f;
+    if ((v >= 9 && v <= 22) || (v >= 70 && v <= 83) || (v >= 98 && v <= 103)) return false;   // R8, RG8, R16, RG16, R32, RG32
+    return (v >= 23 && v <= 109) || v == 122;         // 8-bit to 32-bit colour formats (packed 10-bit and 11-11-10 float included)
+}
+static uint64_t bestArea = 0; static double bestT = 0.0;   // t6: the largest target the HUD was found in lately
+static uint64_t frameArea = 0;                             // and in this frame so far
 static bool Eligible(const ImgInfo &ii)
 {
-    if (!scrW || !scrH) return false;
-    return ii.w * 2 >= scrW && ii.h * 2 >= scrH && ii.w <= scrW * 2 && ii.h <= scrH * 2;
+    if (!scrW || !scrH || !Picture(ii.fmt)) return false;
+    if (!(ii.w * 2 >= scrW && ii.h * 2 >= scrH && ii.w <= scrW * 2 && ii.h <= scrH * 2)) return false;
+    // smaller than the target the HUD was found in lately: not followed (fewer copies, and never in its place)
+    if ((uint64_t)ii.w * ii.h < bestArea && Now() - bestT < 2.0) return false;
+    return true;
 }
 static int PairFor(DeviceData *d, const ImgInfo &ii)
 {
@@ -241,7 +254,10 @@ static void End(VkCommandBuffer cb)
             {
                 CopyInto(d, cb, st.tgt, st.sub, st.endL, pairs[cur].a);
                 afters++; secAfter++;
-                lastPair = cur; fresh = true;
+                // t6: the largest target with the HUD wins this frame (a smaller one after it is left alone)
+                const uint64_t area = (uint64_t)pairs[cur].w * pairs[cur].h;
+                if (!fresh || area >= frameArea) { lastPair = cur; fresh = true; frameArea = area; }
+                if (area >= bestArea || Now() - bestT >= 2.0) { bestArea = area; bestT = Now(); }
             }
         }
     }
@@ -271,7 +287,7 @@ static void AtPresent(VkExtent2D ext)
     if (!Want()) return;
     std::lock_guard<std::mutex> l(lk);
     scrW = ext.width; scrH = ext.height;
-    fresh = false; open = false;
+    fresh = false; open = false; frameArea = 0;
     if (!g_shared.hudCapture) return;
     secFrames++;
     const double t = Now();
