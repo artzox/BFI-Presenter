@@ -61,6 +61,8 @@
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
+// 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
+namespace hcv { static bool Views(VkImageView *after, VkImageView *before); static void AtPresent(VkExtent2D ext); }
 
 #define BFI_VERSION "1.0.60"
 #include <atomic>
@@ -293,6 +295,9 @@ struct Settings
                               // the presenter after frame warp (bfi_crt_vk.h); read when the presenter starts
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
+    int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
+                              // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
+    int   warpLayerDebug = 0; // FrameWarpHudLayerDebug (1.0.60 test, as DX): what the HUD capture holds still, tinted green
     int   warpInterp = 0;     // FrameWarpInterpolate (as DX, 1.0.51): 0 off (move the last frame), 1 only the missing frames, 2 even pacing, 3 automatic
     int   warpEven = 0;       // FrameWarpEvenPacing (as DX): with the game's motion, every strobe cycle moved to where its motion is
     int   warpFgLag = 1;      // FrameWarpGameMotionFGLag (ini only, as DX): with frame generation, the vectors read where each point
@@ -438,6 +443,8 @@ static void LoadSettings(Settings &s)
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
+    s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
+    s.warpLayerDebug = KvInt(kv, "FrameWarpHudLayerDebug", 0) ? 1 : 0;
     s.warpFgLag = Clamp(KvInt(kv, "FrameWarpGameMotionFGLag", 1), -1, 1);
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = KvInt(kv, "FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
@@ -529,7 +536,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -663,7 +670,8 @@ struct InstanceData
  X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
     X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) X(CmdBeginRendering) X(CmdBeginRenderingKHR) X(CmdDrawIndexed) \
     X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdBlitImage2) \
-    X(CmdBlitImage2KHR) X(CmdClearColorImage)
+    X(CmdBlitImage2KHR) X(CmdClearColorImage) \
+    X(CmdEndRenderPass2) X(CmdEndRenderPass2KHR) X(CmdEndRendering) X(CmdEndRenderingKHR) X(CreateRenderPass2) X(CreateRenderPass2KHR)
 
 struct Swapchain;
 struct DeviceData
@@ -3191,6 +3199,7 @@ static void PresenterThread(Swapchain *sc)
             ipDrawn = true;
             c.warp = -(float)(std::floor((1.0 - (double)ipF) * 256.0 + 0.5) / 256.0);
             c.warpPrevN = 1.0f; c.warpSrc = sc->gSlotDepth[pick] ? 1u : 2u; c.warpLag = 0.0f;
+            if (s.warpLayerDebug && s.hudCapture) c.flags |= 4194304u;   // 1.0.60: what the HUD capture holds, tinted
             c.warpSnapX = 0.0f; c.warpSnapY = 0.0f;
             c.flags |= 65536u;
             const uint64_t cut = sc->gCutId;
@@ -3212,6 +3221,7 @@ static void PresenterThread(Swapchain *sc)
                 c.warpPrevN = (float)(pickId - warpOld);
                 c.warpSrc = sc->gSlotDepth[pick] ? 1u : 2u;
                 c.warpLag = fgF > 1 ? sc->gSlotLag[pick] : 0.0f;
+                if (s.warpLayerDebug && s.hudCapture) c.flags |= 4194304u;   // 1.0.60: what the HUD capture holds, tinted (FrameWarpHudLayerDebug)
                 if (s.warpEase && (fgF > 1 || s.warpEaseNoFg) && s.warpEaseStr > 0.001f)
                     c.flags |= 2048u | ((uint32_t)std::min(255.0f, s.warpEaseStr * 64.0f + 0.5f) << 24);   // moves past the rendered frame ease off (without frame generation: FrameWarpGameMotionEaseNoFG)
             }
@@ -5623,6 +5633,7 @@ static bool gpuFailed = false;
 static std::atomic<int> state{0};                      // 0 none seen, 1 vectors and depth, 2 vectors only (the panel)
 struct GPush { float outTexel[2], mvScale[2], mvMap[4], dMap[4]; uint32_t flags; float mvInvalid, perRendered, prevOk, dilAhead, pad0; };
 static VkImageView setPv[kRing][kStage] = {};
+static VkImageView setHa[kRing][kStage] = {}, setHb[kRing][kStage] = {};   // 1.0.60: the HUD capture's copies (bindings 4, 5)
 // Letterboxed cutscenes (as DX, ep3): DLSS's output smaller than the screen, wider than tall against it. Only a letterbox
 // that follows full-screen output in this session counts, and one that lasts over 10 minutes is play.
 static std::atomic<uint32_t> screenW{0}, screenH{0};
@@ -5827,8 +5838,8 @@ static bool EnsureGpu(DeviceData *d)
     smi.magFilter = smi.minFilter = VK_FILTER_NEAREST;
     smi.addressModeU = smi.addressModeV = smi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     bool ok = d->CreateSampler(dv, &smi, nullptr, &nearest) == VK_SUCCESS;
-    VkDescriptorSetLayoutBinding b[4] = {};
-    for (int i = 0; i < 4; i++)
+    VkDescriptorSetLayoutBinding b[6] = {};
+    for (int i = 0; i < 6; i++)
     {
         b[i].binding = (uint32_t)i;
         b[i].descriptorType = i != 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
@@ -5836,7 +5847,7 @@ static bool EnsureGpu(DeviceData *d)
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dli.bindingCount = 4; dli.pBindings = b;
+    dli.bindingCount = 6; dli.pBindings = b;   // 4, 5 (1.0.60): the HUD capture's copies after and before the HUD
     ok = ok && d->CreateDescriptorSetLayout(dv, &dli, nullptr, &dsl) == VK_SUCCESS;
     VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GPush) };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -5847,7 +5858,7 @@ static bool EnsureGpu(DeviceData *d)
     ok = p != VK_NULL_HANDLE;
     if (ok)
     {
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRing * kStage } };
+        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRing * kStage } };
         VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dpi.maxSets = kRing * kStage; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
         ok = d->CreateDescriptorPool(dv, &dpi, nullptr, &pool) == VK_SUCCESS;
@@ -5914,22 +5925,30 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     // the set for this ring entry and slot: rewritten when its images were made anew (only this slot's command buffer
     // uses it, and its previous use is done: its fence was waited for before recording)
     const VkImageView dv = e.hasDepth ? e.dp.view : e.mv.view;
-    if (setMv[k][slot] != e.mv.view || setDp[k][slot] != dv || setOut[k][slot] != sc->gFlowView[slot] || setPv[k][slot] != pv)
+    // 1.0.60: the HUD capture's copies of this frame, after and before its HUD (the vectors as stand-ins without them)
+    VkImageView ha = VK_NULL_HANDLE, hb = VK_NULL_HANDLE;
+    const bool hud = hcv::Views(&ha, &hb);
+    if (!hud) { ha = e.mv.view; hb = e.mv.view; }
+    if (setMv[k][slot] != e.mv.view || setDp[k][slot] != dv || setOut[k][slot] != sc->gFlowView[slot] || setPv[k][slot] != pv ||
+        setHa[k][slot] != ha || setHb[k][slot] != hb)
     {
-        VkDescriptorImageInfo ii[4] = { { nearest, e.mv.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+        VkDescriptorImageInfo ii[6] = { { nearest, e.mv.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { nearest, dv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { VK_NULL_HANDLE, sc->gFlowView[slot], VK_IMAGE_LAYOUT_GENERAL },
-                                        { nearest, pv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
-        VkWriteDescriptorSet wr[4] = {};
-        for (int i = 0; i < 4; i++)
+                                        { nearest, pv, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { nearest, ha, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { nearest, hb, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } };
+        VkWriteDescriptorSet wr[6] = {};
+        for (int i = 0; i < 6; i++)
         {
             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             wr[i].dstSet = sets[k][slot]; wr[i].dstBinding = (uint32_t)i; wr[i].descriptorCount = 1;
             wr[i].descriptorType = i != 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             wr[i].pImageInfo = &ii[i];
         }
-        d->UpdateDescriptorSets(d->device, 4, wr, 0, nullptr);
+        d->UpdateDescriptorSets(d->device, 6, wr, 0, nullptr);
         setMv[k][slot] = e.mv.view; setDp[k][slot] = dv; setOut[k][slot] = sc->gFlowView[slot]; setPv[k][slot] = pv;
+        setHa[k][slot] = ha; setHb[k][slot] = hb;
     }
     VkImageMemoryBarrier b = ImgBarrier(sc->gFlow[slot], sc->gFlowInit[slot] ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
                                         VK_IMAGE_LAYOUT_GENERAL, 0, VK_ACCESS_SHADER_WRITE_BIT);
@@ -5939,7 +5958,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.mvScale[0] = e.mvScale[0] * scale; gp.mvScale[1] = e.mvScale[1] * scale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 4)
-             | (g_shared.warpDilAuto ? 256u : 0u);
+             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
@@ -6317,6 +6336,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
         sc->preOk[slot] = preOk;
     }
     gvk::AtPresent(d, sc, (uint32_t)slot, cb);       // frame warp: the game's own motion for this frame
+    hcv::AtPresent(sc->extent);                       // the HUD capture: a new frame
     crtvk::CopyAtPresent(d, sc, cb, (uint32_t)slot);  // CRT hand-off: this frame's halation and glow
     d->EndCommandBuffer(cb);
 
@@ -7118,6 +7138,7 @@ static void CheckCaller(void *ret)
 #endif
 
 #include "bfi_hudprobe_vk.h"   // HUD probe (1.0.60 test): "Log how the game draws its HUD"
+#include "bfi_hudcap_vk.h"     // HUD capture (1.0.60 test): the frame before and after the game's HUD
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
 {
     DeviceData *d = GetDev(Key(queue));
@@ -7921,6 +7942,10 @@ static PFN_vkVoidFunction DeviceHook(const char *name, DeviceData *d)
     H(CmdDrawIndexedIndirect, vhp::CmdDrawIndexedIndirect) H(CmdCopyImage, vhp::CmdCopyImage) H(CmdCopyImage2, vhp::CmdCopyImage2)
     H(CmdCopyImage2KHR, vhp::CmdCopyImage2KHR) H(CmdBlitImage, vhp::CmdBlitImage) H(CmdBlitImage2, vhp::CmdBlitImage2)
     H(CmdBlitImage2KHR, vhp::CmdBlitImage2KHR) H(CmdClearColorImage, vhp::CmdClearColorImage) H(CmdDispatch, vhp::CmdDispatch)
+    // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the end of the game's render passes, and their layouts
+    H(CmdEndRenderPass, hcv::CmdEndRenderPass) H(CmdEndRenderPass2, hcv::CmdEndRenderPass2) H(CmdEndRenderPass2KHR, hcv::CmdEndRenderPass2KHR)
+    H(CmdEndRendering, hcv::CmdEndRendering) H(CmdEndRenderingKHR, hcv::CmdEndRenderingKHR)
+    H(CreateRenderPass, hcv::CreateRenderPass) H(CreateRenderPass2, hcv::CreateRenderPass2) H(CreateRenderPass2KHR, hcv::CreateRenderPass2KHR)
 #undef H
     return nullptr;
 }
@@ -9179,6 +9204,18 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion and frame generation on, a frame is never shown\n"
                                                                       "further ahead than this (shown frames). Further out it overshoots and snaps back.");
                     }
+                }
+                {
+                    // 1.0.60 test: the HUD capture (vulkan/bfi_hudcap_vk.h)
+                    bool hc = s.hudCapture != 0;
+                    ImGui::BeginDisabled(!s.warpGame);
+                    if (ImGui::Checkbox("Keep the HUD still (HUD capture, test)", &hc)) s.hudCapture = hc ? 1 : 0;
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("1.0.60 test. With the game's own motion: the game's frame is copied right before and after it\n"
+                                          "draws its HUD, and where the two differ frame warp holds the picture still -- the HUD isn't\n"
+                                          "moved with the scene. For games that draw the HUD over the finished picture in passes of their\n"
+                                          "own (Uncharted, DriveClub). Turning it on takes effect when the game is started again.");
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader, set it\n"

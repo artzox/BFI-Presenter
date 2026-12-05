@@ -13,6 +13,17 @@
 #pragma once
 #include <unordered_map>
 
+// 1.0.60: the HUD capture (bfi_hudcap_vk.h) follows the same entry points
+namespace hcv
+{
+static bool Want();
+static void OnImage(VkImage im, const VkImageCreateInfo *ci);
+static void OnView(VkImageView v, const VkImageViewCreateInfo *ci);
+static void RpBegin(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi);
+static void RBegin(VkCommandBuffer cb, const VkRenderingInfo *ri);
+static void Draw(VkCommandBuffer cb, uint32_t n, bool indexed);
+}
+
 namespace vhp
 {
 static std::atomic<int> armed{0};                  // 0 off, 1 buffers recorded (discarded), 2 collected
@@ -57,7 +68,14 @@ static void Push(VkCommandBuffer cb, const Ev &e) { CbRec &r = cbs[cb]; if (r.ev
 static VKAPI_ATTR VkResult VKAPI_CALL CreateImage(VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out)
 {
     DeviceData *dd = GetDev(Key(d));
+    // 1.0.60 HUD capture: the game's colour targets can be copied from (the frame before and after its HUD); not the
+    // transient ones (only attachment uses are allowed with that)
+    VkImageCreateInfo c2;
+    if (hcv::Want() && ci && ci->imageType == VK_IMAGE_TYPE_2D && (ci->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+        !(ci->usage & (VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) && ci->samples == VK_SAMPLE_COUNT_1_BIT)
+    { c2 = *ci; c2.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT; ci = &c2; }
     const VkResult r = dd->CreateImage(d, ci, a, out);
+    if (r == VK_SUCCESS && ci && out) hcv::OnImage(*out, ci);
     if (r == VK_SUCCESS && ci && out && ci->imageType == VK_IMAGE_TYPE_2D)
     {
         std::lock_guard<std::mutex> l(lk);
@@ -74,6 +92,7 @@ static VKAPI_ATTR void VKAPI_CALL DestroyImage(VkDevice d, VkImage im, const VkA
 static VKAPI_ATTR VkResult VKAPI_CALL CreateImageView(VkDevice d, const VkImageViewCreateInfo *ci, const VkAllocationCallbacks *a, VkImageView *out)
 {
     const VkResult r = GetDev(Key(d))->CreateImageView(d, ci, a, out);
+    if (r == VK_SUCCESS && ci && out) hcv::OnView(*out, ci);
     if (r == VK_SUCCESS && ci && out)
     {
         std::lock_guard<std::mutex> l(lk);
@@ -129,11 +148,11 @@ static void RpBegin(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi)
     Push(cb, { 1, n, 0, t });
 }
 static VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents c)
-{ RpBegin(cb, bi); D(cb)->CmdBeginRenderPass(cb, bi, c); }
+{ RpBegin(cb, bi); hcv::RpBegin(cb, bi); D(cb)->CmdBeginRenderPass(cb, bi, c); }
 static VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass2(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, const VkSubpassBeginInfo *sb)
-{ RpBegin(cb, bi); D(cb)->CmdBeginRenderPass2(cb, bi, sb); }
+{ RpBegin(cb, bi); hcv::RpBegin(cb, bi); D(cb)->CmdBeginRenderPass2(cb, bi, sb); }
 static VKAPI_ATTR void VKAPI_CALL CmdBeginRenderPass2KHR(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, const VkSubpassBeginInfo *sb)
-{ RpBegin(cb, bi); D(cb)->CmdBeginRenderPass2KHR(cb, bi, sb); }
+{ RpBegin(cb, bi); hcv::RpBegin(cb, bi); D(cb)->CmdBeginRenderPass2KHR(cb, bi, sb); }
 static void RBegin(VkCommandBuffer cb, const VkRenderingInfo *ri)
 {
     if (!On() || !ri) return;
@@ -145,9 +164,9 @@ static void RBegin(VkCommandBuffer cb, const VkRenderingInfo *ri)
         Push(cb, { 5, 0, 0, t });
 }
 static VKAPI_ATTR void VKAPI_CALL CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo *ri)
-{ RBegin(cb, ri); D(cb)->CmdBeginRendering(cb, ri); }
+{ RBegin(cb, ri); hcv::RBegin(cb, ri); D(cb)->CmdBeginRendering(cb, ri); }
 static VKAPI_ATTR void VKAPI_CALL CmdBeginRenderingKHR(VkCommandBuffer cb, const VkRenderingInfo *ri)
-{ RBegin(cb, ri); D(cb)->CmdBeginRenderingKHR(cb, ri); }
+{ RBegin(cb, ri); hcv::RBegin(cb, ri); D(cb)->CmdBeginRenderingKHR(cb, ri); }
 static void Draw(VkCommandBuffer cb, uint8_t k, uint32_t a, uint32_t b)
 {
     if (!On()) return;
@@ -156,13 +175,13 @@ static void Draw(VkCommandBuffer cb, uint8_t k, uint32_t a, uint32_t b)
     if (r.ev.size() < 6000) r.ev.push_back({ k, a, b, r.cur });
 }
 static VKAPI_ATTR void VKAPI_CALL CmdDraw(VkCommandBuffer cb, uint32_t v, uint32_t n, uint32_t fv, uint32_t fi)
-{ Draw(cb, 2, v, n); D(cb)->CmdDraw(cb, v, n, fv, fi); }
+{ Draw(cb, 2, v, n); hcv::Draw(cb, v, false); D(cb)->CmdDraw(cb, v, n, fv, fi); }
 static VKAPI_ATTR void VKAPI_CALL CmdDrawIndexed(VkCommandBuffer cb, uint32_t i, uint32_t n, uint32_t fi, int32_t vo, uint32_t fin)
-{ Draw(cb, 3, i, n); D(cb)->CmdDrawIndexed(cb, i, n, fi, vo, fin); }
+{ Draw(cb, 3, i, n); hcv::Draw(cb, i, true); D(cb)->CmdDrawIndexed(cb, i, n, fi, vo, fin); }
 static VKAPI_ATTR void VKAPI_CALL CmdDrawIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t c, uint32_t s)
-{ Draw(cb, 4, c, 0); D(cb)->CmdDrawIndirect(cb, b, o, c, s); }
+{ Draw(cb, 4, c, 0); hcv::Draw(cb, 1000, false); D(cb)->CmdDrawIndirect(cb, b, o, c, s); }
 static VKAPI_ATTR void VKAPI_CALL CmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, uint32_t c, uint32_t s)
-{ Draw(cb, 4, c, 0); D(cb)->CmdDrawIndexedIndirect(cb, b, o, c, s); }
+{ Draw(cb, 4, c, 0); hcv::Draw(cb, 1000, true); D(cb)->CmdDrawIndexedIndirect(cb, b, o, c, s); }
 static void Copy(VkCommandBuffer cb, uint8_t k, VkImage s, VkImage d)
 {
     if (!On()) return;

@@ -35,7 +35,7 @@ void main()
             return;
         }
     }
-    vec3 c = Fetch(fc);
+    vec3 c = FetchT(fc);
     imageStore(outW, p, vec4(c, 1.0));
     imageStore(outS, p, uvec4(packHalf2x16(gSrcPos - fc)));
 }
