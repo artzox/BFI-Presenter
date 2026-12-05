@@ -297,6 +297,8 @@ struct Settings
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
                               // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
+    float warpGameScale = 1.0f;   // FrameWarpGameMotionScale (1.0.60 test, ini only): the game's vectors times this (a game whose
+                                  // vectors claim more or less motion than the picture shows: in-between frames shrink and grow)
     int   hudCapTargets = 1;  // HudCaptureTargets (1.0.60 t4, ini only): the game's colour targets made copyable at every start,
                               // so HudCapture can be turned on while it runs (0: only when HudCapture is on at the start)
     int   warpLayerDebug = 0; // FrameWarpHudLayerDebug (1.0.60 test, as DX): what the HUD capture holds still, tinted green
@@ -447,6 +449,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
+    s.warpGameScale = Clamp(KvFloat(kv, "FrameWarpGameMotionScale", 1.0f), -2.0f, 2.0f);
     s.warpLayerDebug = KvInt(kv, "FrameWarpHudLayerDebug", 0) ? 1 : 0;
     s.warpFgLag = Clamp(KvInt(kv, "FrameWarpGameMotionFGLag", 1), -1, 1);
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
@@ -5821,6 +5824,21 @@ static void OnEval(VkCommandBuffer cmd, const void *h, const void *params)
     if (state.exchange(st) != st)
         LOGI("BFI Presenter: frame warp, the game's own motion: the game's motion vectors (%ux%u)%s from DLSS (Vulkan) are used", mv->w, mv->h,
              e.hasDepth ? " and depth" : ", without depth");
+    // 1.0.60 t5: whenever the render size, the vectors' place or scale, or the output size change (a game rendering at a
+    // varying resolution reads its vectors from a part of the texture)
+    {
+        static unsigned last[10] = {}; static int changes = 0;
+        unsigned ow = f.ow, oh = f.oh;
+        if (!ow || !oh) { GetU(params, "OutWidth", ow); GetU(params, "OutHeight", oh); }
+        const unsigned cur[10] = { rw, rh, mvX, mvY, ow, oh, mv->w, mv->h, (unsigned)(sx * 1000.0f), (unsigned)(sy * 1000.0f) };
+        if (memcmp(cur, last, sizeof(cur)) != 0)
+        {
+            memcpy(last, cur, sizeof(cur));
+            if (changes++ < 40)
+                LOGI("BFI Presenter: DLSS (Vulkan) call: render %ux%u at %u,%u in vectors %ux%u, output %ux%u, scale %.3g x %.3g, screen %ux%u",
+                     rw, rh, mvX, mvY, mv->w, mv->h, ow, oh, sx, sy, screenW.load(), screenH.load());
+        }
+    }
     static int logged = 0;
     if (logged < 4)
     {
@@ -5958,7 +5976,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     GPush gp = {};
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
-    gp.mvScale[0] = e.mvScale[0] * scale; gp.mvScale[1] = e.mvScale[1] * scale;
+    gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 4)
              | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u);
