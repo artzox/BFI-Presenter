@@ -492,8 +492,24 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
             const int2 cq = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1);
             const float2 cb = gMvPrev.Load(int3(cq, 0));
             const float cc = max(hPrev.Load(int3(cq, 0)), max(cb.x, cb.y));
-            const float a2 = saturate((cc - 0.02) / 0.3);
-            if (a2 > r.a) r = float4(max(f * a2, 0.0), a2);
+            if (kind == 2)
+            {
+                // t34: with the game's HUD-less picture, the captured texture's own transparency and the HUD as it was
+                // blended (frame - (1 - a) x HUD-less): see-through parts let the scene move under them
+                const float a2 = saturate(cc);
+                if (a2 > r.a + 0.004)
+                {
+                    uint lw, lh;
+                    hLess.GetDimensions(lw, lh);
+                    const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+                    r = float4(max(f - (1.0 - a2) * h, 0.0), a2);
+                }
+            }
+            else
+            {
+                const float a2 = saturate((cc - 0.02) / 0.3);
+                if (a2 > r.a) r = float4(max(f * a2, 0.0), a2);
+            }
         }
         return r;
     }
