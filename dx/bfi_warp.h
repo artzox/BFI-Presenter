@@ -428,8 +428,18 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         uint lw, lh, uw, uh;
         hLess.GetDimensions(lw, lh);
         hUi.GetDimensions(uw, uh);
-        float ua = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).a;
-        if (kind == 5) ua = max(ua, hFinal.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).a);   // t18: a second HUD texture
+        const float4 u0 = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0));
+        float ua = u0.a;
+        // t32: HUD drawn into the texture with colour but (almost) no alpha -- added light (Mortal Shell's stamina bar under its
+        // health bar, glows): its brightness counts as cover, else that part was taken as scene and moved
+        float uc = max(max(u0.r, u0.g), u0.b);
+        if (kind == 5)                                       // t18: a second HUD texture
+        {
+            const float4 u1 = hFinal.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0));
+            ua = max(ua, u1.a);
+            uc = max(uc, max(max(u1.r, u1.g), u1.b));
+        }
+        ua = max(ua, saturate(uc));
         if (ua <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         const float a = saturate((ua - 0.02) / 0.3);
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
