@@ -458,10 +458,30 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         // HUD (God of War Ragnarok's compass band) carried the scene under it unmoved into the moved one -- held as rendered
         // now, while only a faint wash over the screen (a small difference) still lets the scene move under it
         const float t0 = gHudThr * 0.25, t1 = gHudThr;
-        if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);
-        const float a = saturate((d - t0) / (t1 - t0));
         uint uw, uh;
         hUi.GetDimensions(uw, uh);
+        if (d <= t0)
+        {
+            // t46: beside the HUD, where the frame shown is in another encoding -- held with it (see below)
+            const float3 s0 = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+            const float3 e0 = abs(s0 - f);
+            float d0 = max(max(e0.r, e0.g), e0.b);
+            if ((gFlags & 8) != 0) d0 /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+            if (d0 <= gHudThr * 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+            float dn = 0.0;
+            [unroll] for (int y = -1; y <= 1; y++)
+                [unroll] for (int x = -1; x <= 1; x++)
+                {
+                    const int2 nq = clamp(q + int2(x, y), int2(0, 0), int2(fw, fh) - 1);
+                    const float3 en = abs(hFinal.Load(int3(nq, 0)).rgb - hLess.Load(int3(nq, 0)).rgb);
+                    float m = max(max(en.r, en.g), en.b);
+                    if ((gFlags & 8) != 0) m /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+                    dn = max(dn, m);
+                }
+            if (dn <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+            return float4(max(s0, 0.0), 1.0);
+        }
+        const float a = saturate((d - t0) / (t1 - t0));
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
         // t44: where the frame shown is the captured picture itself (the game's last pass left it as it was: God of War 2018),
         // the scene under see-through HUD is known -- the HUD as blended, shown - (1 - a) x the picture before it, which the
@@ -470,7 +490,11 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         float ds = max(max(es.r, es.g), es.b);
         if ((gFlags & 8) != 0) ds /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
         if (ds <= gHudThr * 0.5) return float4(max(shown - (1.0 - a) * h, 0.0), a);
-        return float4(max(shown * a, 0.0), a);
+        // t46: the frame shown in another encoding (God of War 2018 in HDR: its last pass turns the picture into PQ) -- the
+        // scene under see-through HUD isn't known, and shown x a for a part-transparent pixel left that part of the HUD in
+        // the scene, moved with it (doubled outlines and edges). All or nothing here instead, and the pixels beside the HUD
+        // (its faint fringe) held with it: shown x 1 is the HUD and scene exactly, which the presenter takes out wholly
+        return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 1 || kind == 2)
     {

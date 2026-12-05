@@ -17909,7 +17909,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         {
             char mod[MAX_PATH];
             GetModuleFileNameA(hModule, mod, MAX_PATH);
-            LOGI("BFI Presenter: v" BFI_ADDON_VERSION " (test build t45) loaded from %s", mod);
+            LOGI("BFI Presenter: v" BFI_ADDON_VERSION " (test build t46) loaded from %s", mod);
         }
         strncat(g_logPath, "BFIPresenter_log.csv", MAX_PATH - strlen(g_logPath) - 1);
         strncat(g_dredPath, "BFIPresenter_dred.txt", MAX_PATH - strlen(g_dredPath) - 1);
