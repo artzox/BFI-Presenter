@@ -90,6 +90,7 @@ static void HudBad(double pct);
 static int  HudModeNow();                        // the HUD mask's way of comparing in use (-1 none; 1.0.59: kept per game)
 static int  LayerNow();                          // the HUD layer drawn lately (its kind, -1 none; 1.0.59)
 static bool CapPaused();                         // the HUD capture paused itself for the session (1.0.60)
+static bool SceneBad();                          // its scene copy (t20) found not to match the frame (1.0.60)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 }
@@ -122,6 +123,7 @@ static inline void HudBad(double) {}
 static inline int HudModeNow() { return -1; }
 static inline int LayerNow() { return -1; }
 static inline bool CapPaused() { return false; }
+static inline bool SceneBad() { return true; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
 }
@@ -10602,6 +10604,10 @@ static void CopyHud(const Tag &t, void *cmd)
 // that aren't the HUD's: paused for the session (a texture remade every frame filled video memory, Directive 8020 t15)
 static bool capPaused = false;
 static bool CapPaused() { return capPaused; }
+// t36: the scene copy taken for the HUD (t20) found not to match the frame -- the mask compared with it covered most of the
+// picture again and again (Returnal: 90-100%; the copy isn't the scene its HUD is blended over): no longer taken this session
+static std::atomic<bool> sceneBad{false};
+static bool SceneBad() { return sceneBad.load(); }
 static bool CapRemade()                                   // lk held; true = paused now
 {
     static double t0 = -100.0; static int n = 0;
@@ -11550,7 +11556,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
     bool capLess = false;
     { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
-    if (kind < 0 && uiA && g_shared.hudLayer && !ul && hl && capLess && ColorView(hlFmt) == ColorView(StageFormat()))
+    if (kind < 0 && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
     {
         // t20: the game's HUD textures' alpha (the larger of the two) and its own scene copied right before it blends them over
         // it (t9 the HUD-less picture, in the frame's encoding) -- the HUD as it was blended: frame - (1 - a) x scene, as with
@@ -11797,6 +11803,18 @@ static void HudBad(double pct)
         if (logged++ < 5)
             LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask covers %.0f%% of the frame -- with the HUD capture that is "
                  "what the game drew over it with its HUD (kept as it is)", pct);
+        if (hudCapScene && pct > 80.0 && !sceneBad.load())
+        {
+            // t36: a fade or a menu does this now and then; 5 times in a minute is a scene copy that doesn't match
+            static double t0 = -100.0; static int strikes = 0;
+            if (Now() - t0 > 60.0) { t0 = Now(); strikes = 0; }
+            if (++strikes >= 5)
+            {
+                sceneBad = true;
+                LOGW("BFI Presenter: HUD capture: the game's scene copy doesn't match the frame shown (the HUD mask covered most of the picture "
+                     "5 times in a minute) -- not used this session; the HUD texture's transparency with colour from the frame instead");
+            }
+        }
         return;
     }
     if (hudFromOut)

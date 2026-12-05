@@ -203,7 +203,8 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 // COPY_SOURCE already; ReShade calls this before the game's copy is recorded)
 static void Copy(command_list *cl, resource src, resource dst)
 {
-    if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;   // t25: only in a game that draws into its HUD texture
+    if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;
+    if (gmo::SceneBad()) return;                                     // t36: found not to match the frame   // t25: only in a game that draws into its HUD texture
     ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
     if (!FrameSized(s) || !FrameSized(d)) return;
     for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == s || g_virt[i] == d) return;
