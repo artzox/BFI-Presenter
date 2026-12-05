@@ -79,8 +79,59 @@ static bool FrameSized(ID3D12Resource *r)
 }
 static inline bool On() { return enabled && g_active.load(std::memory_order_relaxed) && !g_dx11.load(std::memory_order_relaxed); }
 
+// ---- DX11 (1.0.60): the frame before and after its HUD only (God of War 2018: a full-screen pass into a frame-sized
+// target, the HUD drawn into it, then a pass that reads it into the back buffer). DX11 has no barriers: the copy after
+// the HUD is made when the game binds another target, if anything was drawn into it since (the last one stays).
+static inline bool On11() { return enabled && g_active.load(std::memory_order_relaxed) && g_dx11.load(std::memory_order_relaxed); }
+static std::atomic<uint64_t> bb11{0};                           // the game's back buffer (its Present)
+static std::atomic<uint64_t> cap11{0}, lastFull11{0};
+static std::atomic<uint32_t> cap11Draws{0}, lastFull11At{0};
+struct TL11 { command_list *cl = nullptr; uint64_t rt = 0; bool full = false; };
+static thread_local TL11 tl11;
+static bool FrameSized11(uint64_t h)
+{
+    if (!h || h == bb11.load()) return false;
+    ID3D11Texture2D *t = nullptr;
+    if (FAILED(((IUnknown *)(uintptr_t)h)->QueryInterface(IID_PPV_ARGS(&t))) || !t) return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d); t->Release();
+    return d.Width == g_srcW && d.Height == g_srcH && d.MipLevels == 1 && d.ArraySize == 1 && d.SampleDesc.Count == 1 && ColorFmt(d.Format);
+}
+static void Bind11(command_list *cl, uint32_t count, const resource_view *rv)
+{
+    const uint64_t r = (count && rv && rv[0].handle) ? (uint64_t)(uintptr_t)hp::ViewRes(rv[0].handle) : 0;
+    // the target the HUD went into left: copied again, if it was drawn into since
+    const uint64_t c = cap11.load();
+    if (c && tl11.cl == cl && tl11.rt == c && r != c && cap11Draws.exchange(0) > 0)
+    {
+        if (presents.load() - capAt.load() > 1 || capFinalsN.load() >= 4) cap11 = 0;
+        else if (gmo::CaptureHudFinal11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), (ID3D11Resource *)(uintptr_t)c)) { secFinals++; capFinalsN++; }
+    }
+    tl11.cl = cl; tl11.rt = r; tl11.full = FrameSized11(r);
+}
+static void Draw11(command_list *cl, bool fullScreen)
+{
+    if (tl11.cl != cl || !tl11.rt) return;
+    if (tl11.rt == bb11.load()) { if (fullScreen) lastFull11 = 0; return; }
+    if (!tl11.full) return;
+    if (cap11.load() == tl11.rt)
+    {
+        if (fullScreen) cap11 = 0;                              // the next frame's scene
+        else { cap11Draws++; return; }
+    }
+    if (drawnFrames.load() < 300) return;
+    if (fullScreen) { lastFull11 = tl11.rt; lastFull11At = presents.load(); return; }
+    uint64_t expect = tl11.rt;
+    if (!lastFull11.compare_exchange_strong(expect, 0)) return;
+    if (presents.load() - lastFull11At.load() > 1 || frameCaps.load() >= 4) return;
+    if (gmo::CaptureHudLess11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), (ID3D11Resource *)(uintptr_t)tl11.rt))
+    { frameCaps++; secCaps++; cap11 = tl11.rt; cap11Draws = 1; capAt = presents.load(); capFinalsN = 0; }
+}
+static void SetBB11(uint64_t r) { bb11 = r; }
+
 static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
 {
+    if (On11()) { Bind11(cl, count, rv); return; }
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
@@ -227,11 +278,19 @@ static bool on_copy_region(command_list *cl, resource src, uint32_t ss, const su
     if (ss == 0 && ds == 0 && !sb && !db) Copy(cl, src, dst);
     return false;
 }
-static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t) { Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false; }
-static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) { Draw(cl, false); return false; }
+static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t)
+{
+    if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
+    Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
+}
+static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+{
+    if (On11()) { Draw11(cl, false); return false; }
+    Draw(cl, false); return false;
+}
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
-    if (type != indirect_command::dispatch) Draw(cl, false);
+    if (type != indirect_command::dispatch) { if (On11()) Draw11(cl, false); else Draw(cl, false); }
     return false;
 }
 

@@ -93,6 +93,8 @@ static bool CapPaused();                         // the HUD capture paused itsel
 static bool SceneBad();                          // its scene copy (t20) found not to match the frame (1.0.60)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
+static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
+static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
 }
 #else
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
@@ -126,6 +128,8 @@ static inline bool CapPaused() { return false; }
 static inline bool SceneBad() { return true; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
+static inline bool CaptureHudLess11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
+static inline bool CaptureHudFinal11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
 }
 #endif
 #include "bfi_crt_gen.h"    // CRT-Standalone's pattern stage, copied from the shader (tools/crt-handoff)
@@ -2908,7 +2912,9 @@ struct Constants
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
-namespace hc { static void AtPresent(); }   // HUD capture (1.0.60 test), dx/bfi_hudcap.h   // HUD capture probe (1.0.60 test), dx/bfi_hudprobe.h
+namespace hc { static void AtPresent(); static void SetBB11(uint64_t); }
+static ID3D11Texture2D *Stage11(UINT s);   // DX11: the staging frame on the game's device (1.0.60, the HUD layer)
+// (hc: HUD capture, 1.0.60 test, dx/bfi_hudcap.h; hp: its probe, dx/bfi_hudprobe.h)
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
 // ABL guard: the screen average of the brightest refresh in the cycle when
@@ -9177,11 +9183,13 @@ static void NoteGameThread11()
 static HRESULT Present11Paced(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
 #ifdef _WIN64
-    if (hp::Running())                                   // 1.0.60: the HUD probe on DX11 -- the back buffer this frame
     {
+        // 1.0.60: the HUD probe and the HUD capture on DX11 -- the back buffer this frame
         ID3D11Resource *bb = nullptr;
-        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Resource), (void **)&bb)) && bb) { hp::SetBB11((uint64_t)(uintptr_t)bb); bb->Release(); }
-        hp::AtPresent();
+        if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Resource), (void **)&bb)) && bb)
+        { hp::SetBB11((uint64_t)(uintptr_t)bb); hc::SetBB11((uint64_t)(uintptr_t)bb); bb->Release(); }
+        if (hp::Running()) hp::AtPresent();
+        hc::AtPresent();
     }
 #endif
     NoteGameThread11();
@@ -10328,6 +10336,8 @@ static const int kLayerN = 3;
 static ID3D12Resource *layerTex[kLayerN] = {};           // COMMON between uses
 static DXGI_FORMAT layerFmt = DXGI_FORMAT_UNKNOWN;
 static UINT  layerW = 0, layerH = 0, layerNext = 0;
+static ID3D11Texture2D *layer11[8] = {};                  // DX11 (1.0.60): the layer textures opened on the game's device
+static ID3D11RenderTargetView *layerRtv11[8] = {};
 static ID3D12PipelineState *psoLayer = nullptr; static DXGI_FORMAT psoLayerFmt = DXGI_FORMAT_UNKNOWN;
 static int   slotLayer[kStage];                          // the layer drawn for the frame in this slot (-1 none)
 static UINT  slotLayerGen[kStage] = {}, layerGen[kLayerN] = {};
@@ -11163,8 +11173,10 @@ static bool EnsureLayer()
     rd.Format = fmt; rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     ID3D12Resource *nt[kLayerN] = {};
+    // 1.0.60: DX11 -- drawn on the game's DX11 context (the HUD capture there), shared as the staging frames are
+    const bool dx11 = g_dx11.load() && g_dev11;
     for (int i = 0; i < kLayerN; i++)
-        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nt[i]))))
+        if (FAILED(g_device->CreateCommittedResource(&hp, dx11 ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nt[i]))))
         {
             for (int j = 0; j < kLayerN; j++) SafeRelease(nt[j]);
             layerFailed = true;
@@ -11178,6 +11190,23 @@ static bool EnsureLayer()
         rh.ptr += (SIZE_T)(kStage + 3 + i) * rtvStride;
         g_device->CreateRenderTargetView(nt[i], nullptr, rh);
     }
+    for (int i = 0; i < kLayerN; i++) { SafeRelease(layerRtv11[i]); SafeRelease(layer11[i]); }
+    if (dx11)
+        for (int i = 0; i < kLayerN; i++)
+        {
+            HANDLE h = nullptr;
+            HRESULT hr = g_device->CreateSharedHandle(nt[i], nullptr, GENERIC_ALL, nullptr, &h);
+            if (SUCCEEDED(hr)) hr = g_dev11->OpenSharedResource1(h, IID_PPV_ARGS(&layer11[i]));
+            if (h) CloseHandle(h);
+            if (SUCCEEDED(hr)) hr = g_dev11->CreateRenderTargetView(layer11[i], nullptr, &layerRtv11[i]);
+            if (FAILED(hr))
+            {
+                for (int j = 0; j < kLayerN; j++) { SafeRelease(layerRtv11[j]); SafeRelease(layer11[j]); SafeRelease(nt[j]); }
+                layerFailed = true;
+                LOGW("BFI Presenter: frame warp (DX11): the HUD layer's textures could not be shared (0x%08lX) -- not used", (unsigned long)hr);
+                return false;
+            }
+        }
     {
         std::lock_guard<std::mutex> l(flowLk);
         for (int i = 0; i < kLayerN; i++) layerTex[i] = nt[i];
@@ -11864,9 +11893,74 @@ static ID3D11RasterizerState *rs11 = nullptr;
 static ID3DDeviceContextState *st11 = nullptr;
 static bool gpu11Failed = false;
 static void ReleaseEntry11(Entry &e) { SafeRelease(e.mvSrv11); SafeRelease(e.dpSrv11); SafeRelease(e.mv11); SafeRelease(e.dp11); }
+// ---- the HUD capture on DX11 (1.0.60): the game's target copied right before its HUD and again after it (as on DX12,
+// dx/bfi_hudcap.h -- God of War 2018 draws its HUD as Ragnarok does), on the game's context; the HUD layer is drawn from
+// them there at the Present, into the shared layer textures the presenter reads
+static std::mutex cap11Lk;
+static ID3D11Texture2D *hl11 = nullptr, *hf11 = nullptr;           // before and after the HUD
+static ID3D11ShaderResourceView *hlSrv11 = nullptr, *hfSrv11 = nullptr;
+static D3D11_TEXTURE2D_DESC cap11Desc = {};
+static bool hl11Fresh = false, hf11Fresh = false;
+static double cap11MadeT = -10.0;
+static ID3D11PixelShader *psLayer11 = nullptr;
+static ID3D11Texture2D *stageSrc11 = nullptr; static ID3D11ShaderResourceView *stageSrv11 = nullptr;   // the frame shown
+static void Release11Cap()
+{
+    std::lock_guard<std::mutex> l(cap11Lk);
+    SafeRelease(hlSrv11); SafeRelease(hfSrv11); SafeRelease(hl11); SafeRelease(hf11); hl11Fresh = hf11Fresh = false;
+    SafeRelease(stageSrv11); stageSrc11 = nullptr;
+    SafeRelease(psLayer11);
+}
+// cap11Lk held
+static bool EnsureCap11(ID3D11Resource *src)
+{
+    ID3D11Texture2D *t = nullptr;
+    if (!g_dev11 || FAILED(src->QueryInterface(IID_PPV_ARGS(&t))) || !t) return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d); t->Release();
+    if (hl11 && d.Width == cap11Desc.Width && d.Height == cap11Desc.Height && d.Format == cap11Desc.Format) return true;
+    if (Now() - cap11MadeT < 1.0 || CapRemade()) return false;   // as on DX12 (t16): at most once a second, paused if it keeps changing
+    cap11MadeT = Now();
+    SafeRelease(hlSrv11); SafeRelease(hfSrv11); SafeRelease(hl11); SafeRelease(hf11);
+    D3D11_TEXTURE2D_DESC n = d;
+    n.MipLevels = 1; n.ArraySize = 1; n.SampleDesc.Count = 1; n.SampleDesc.Quality = 0;
+    n.Usage = D3D11_USAGE_DEFAULT; n.BindFlags = D3D11_BIND_SHADER_RESOURCE; n.CPUAccessFlags = 0; n.MiscFlags = 0;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = ColorView(d.Format) != DXGI_FORMAT_UNKNOWN ? ColorView(d.Format) : d.Format;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+    const bool ok = SUCCEEDED(g_dev11->CreateTexture2D(&n, nullptr, &hl11)) && SUCCEEDED(g_dev11->CreateTexture2D(&n, nullptr, &hf11)) &&
+                    SUCCEEDED(g_dev11->CreateShaderResourceView(hl11, &sv, &hlSrv11)) && SUCCEEDED(g_dev11->CreateShaderResourceView(hf11, &sv, &hfSrv11));
+    if (!ok) { SafeRelease(hlSrv11); SafeRelease(hfSrv11); SafeRelease(hl11); SafeRelease(hf11); return false; }
+    cap11Desc = d;
+    LOGI("BFI Presenter: HUD capture (DX11): copies made (%ux%u, format %d)", d.Width, d.Height, (int)d.Format);
+    return true;
+}
+static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src)
+{
+    if (FgUnused() || !g_shared.warpGameHud || !g_shared.hudLayer) return false;
+    std::unique_lock<std::mutex> l(cap11Lk, std::try_to_lock);
+    if (!l.owns_lock() || capPaused || !EnsureCap11(src)) return false;
+    ctx->CopyResource(hl11, src);
+    hl11Fresh = true; hf11Fresh = false;
+    return true;
+}
+static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src)
+{
+    std::unique_lock<std::mutex> l(cap11Lk, std::try_to_lock);
+    if (!l.owns_lock() || capPaused || !hl11 || !hl11Fresh) return false;
+    ID3D11Texture2D *t = nullptr;
+    if (FAILED(src->QueryInterface(IID_PPV_ARGS(&t))) || !t) return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d); t->Release();
+    if (d.Width != cap11Desc.Width || d.Height != cap11Desc.Height || d.Format != cap11Desc.Format) return false;
+    ctx->CopyResource(hf11, src);
+    hf11Fresh = true;
+    return true;
+}
 static void Release11Gpu()
 {
     SafeRelease(vs11); SafeRelease(ps11); SafeRelease(cb11); SafeRelease(rs11); SafeRelease(st11);
+    Release11Cap();
     gpu11Failed = false;
 }
 static bool EnsureGpu11()
@@ -12027,6 +12121,7 @@ static void AtPresent11(UINT s)
 {
     if (s >= kStage) return;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
+    { std::lock_guard<std::mutex> l(flowLk); slotLayerGen[s] = 0; }   // 1.0.60: no HUD layer for it unless drawn below
     if (!On() || !g_ctx11 || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
     float scale = 1.0f, lag = 0.0f;
@@ -12065,11 +12160,64 @@ static void AtPresent11(UINT s)
     c1->Draw(3, 0);
     ID3D11ShaderResourceView *none[7] = {};
     c1->PSSetShaderResources(5, 7, none);
+    // 1.0.60: the HUD layer from the HUD capture (the frame before and after its HUD, this frame's) -- as kind 3 on DX12
+    int layerR = -1;
+    {
+        std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock);
+        if (cl.owns_lock() && hl11Fresh && hf11Fresh && hlSrv11 && hfSrv11 && g_shared.hudLayer && g_shared.hudCapture && !FgUnused() &&
+            Stage11(s) && EnsureLayer() && layerRtv11[0])
+        {
+            if (!psLayer11 && g_shBlob[kShWarpHudLayer])
+                g_dev11->CreatePixelShader(g_shBlob[kShWarpHudLayer]->GetBufferPointer(), g_shBlob[kShWarpHudLayer]->GetBufferSize(), nullptr, &psLayer11);
+            if (stageSrc11 != Stage11(s))
+            {
+                SafeRelease(stageSrv11); stageSrc11 = nullptr;
+                D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+                sv.Format = ColorView(StageFormat()) != DXGI_FORMAT_UNKNOWN ? ColorView(StageFormat()) : StageFormat();
+                sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+                if (SUCCEEDED(g_dev11->CreateShaderResourceView(Stage11(s), &sv, &stageSrv11))) stageSrc11 = Stage11(s);
+            }
+            if (psLayer11 && stageSrv11)
+            {
+                const int r = (int)(layerNext++ % (UINT)kLayerN);
+                GConsts lc = gc;
+                lc.layerKind = 3.0f;
+                const DXGI_FORMAT cv = ColorView(cap11Desc.Format);
+                const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
+                lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
+                lc.hudThr = lin ? 0.08f : 0.04f;
+                c1->UpdateSubresource(cb11, 0, nullptr, &lc, 0, 0);
+                c1->PSSetShader(psLayer11, nullptr, 0);
+                ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, nullptr, stageSrv11 };   // t8 after, t9 before, t12 the frame
+                c1->PSSetShaderResources(8, 5, lv);
+                D3D11_VIEWPORT lvp = { 0.0f, 0.0f, (float)layerW, (float)layerH, 0.0f, 1.0f };
+                c1->RSSetViewports(1, &lvp);
+                c1->OMSetRenderTargets(1, &layerRtv11[r], nullptr);
+                c1->Draw(3, 0);
+                ID3D11ShaderResourceView *ln[5] = {};
+                c1->PSSetShaderResources(8, 5, ln);
+                layerR = r;
+            }
+            hl11Fresh = hf11Fresh = false;
+        }
+    }
     c1->OMSetRenderTargets(0, nullptr, nullptr);
     c1->SwapDeviceContextState(prev, nullptr);               // and given back
     SafeRelease(prev);
     c1->Release();
     slotPend[s] = true; slotOk[s] = !e.reset; slotDepth[s] = e.hasDepth; slotCut[s] = e.reset; slotLag[s] = lag;
+    if (layerR >= 0)
+    {
+        {
+            std::lock_guard<std::mutex> l(flowLk);
+            layerGen[layerR]++;
+            slotLayer[s] = layerR; slotLayerGen[s] = layerGen[layerR];
+        }
+        layerDrawnT = Now();
+        if (layerKindSeen.exchange(3) != 3)
+            LOGI("BFI Presenter: frame warp (DX11): the HUD is laid back on top of the moved scene (HUD layer, test) -- from the frame captured before and after its HUD (%ux%u, format %d)",
+                 cap11Desc.Width, cap11Desc.Height, (int)cap11Desc.Format);
+    }
     static bool logged = false;
     if (!logged) { logged = true; LOGI("BFI Presenter: frame warp, the game's own motion (DX11): motion texture %ux%u drawn on the game's context", flowW, flowH); }
 }
@@ -12096,6 +12244,7 @@ static void Release()
     SafeRelease(psoLayer); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
     for (UINT i = 0; i < kStage; i++) { SafeRelease(flowRtv11[i]); SafeRelease(flow11[i]); }
+    for (int i = 0; i < kLayerN; i++) { SafeRelease(layerRtv11[i]); SafeRelease(layer11[i]); }
     Release11Gpu();
 }
 } // namespace gmo
@@ -13863,6 +14012,7 @@ static IUnknown *ReflexOwnDevice()
 }
 static ID3D11Fence          *g_gameFence11 = nullptr, *g_presFence11 = nullptr;
 static ID3D11Texture2D      *g_stage11[kStage] = {};
+static ID3D11Texture2D *Stage11(UINT s) { return s < kStage ? g_stage11[s] : nullptr; }
 static ID3D11Texture2D      *g_pre11[kStage] = {};         // FrameWarpStillBeforeEffects: g_pre[s] opened on the game's DX11 device
 static ID3D12Device         *g_dev12own = nullptr;     // the add-on's D3D12 device (kept across swap chains)
 static LUID                  g_dev12Luid = {};
@@ -17296,10 +17446,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (s.hudLayer)
                     {
                         ImGui::Indent(16.0f);
-                        ImGui::BeginDisabled(g_dx11.load());
                         bool hc = s.hudCapture != 0;
                         if (ImGui::Checkbox("Capture the HUD from the game's drawing (test)", &hc)) s.hudCapture = hc ? 1 : 0;
-                        ImGui::EndDisabled();
                         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                             ImGui::SetTooltip("1.0.60 test. Where the game hands over no HUD buffers (most games with frame generation off),\n"
                                               "the presenter finds the HUD in the game's own drawing: a texture the game draws its HUD\n"
@@ -17308,9 +17456,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                               "Steps aside where the game hands over its own HUD buffers. A few full-screen copies a frame\n"
                                               "on the GPU; no added latency. Pauses itself if what it copies keeps changing. Remembered per\n"
                                               "game. Turn it off in a game where the HUD looks worse or the game misbehaves with it.\n"
-                                              "DirectX 12, 64-bit.");
-                        if (g_dx11.load()) { ImGui::SameLine(); ImGui::TextDisabled("(DirectX 12 only)"); }
-                        else if (s.hudCapture && gmo::CapPaused()) { ImGui::SameLine(); ImGui::TextDisabled("(paused for this session: see the log)"); }
+                                              "DirectX 12 and 11 (God of War 2018: the frame before and after its HUD), 64-bit.");
+                        if (s.hudCapture && gmo::CapPaused()) { ImGui::SameLine(); ImGui::TextDisabled("(paused for this session: see the log)"); }
                         ImGui::Unindent(16.0f);
                     }
 #endif
