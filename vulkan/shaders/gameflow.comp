@@ -46,6 +46,13 @@ void main()
         for (int y = a.y; y <= b.y && !hud; y++)
             for (int x = a.x; x <= b.x; x++)
             {
+                // t8 (flags & 1024): the game's own HUD layer -- colour or alpha is HUD
+                if ((g.flags & 1024u) != 0u)
+                {
+                    vec4 u = texelFetch(hudAfter, ivec2(x, y), 0);
+                    if (max(max(u.r, u.g), max(u.b, u.a)) > 0.004) { hud = true; break; }
+                    continue;
+                }
                 vec3 f = texelFetch(hudAfter, ivec2(x, y), 0).rgb, h = texelFetch(hudBefore, ivec2(x, y), 0).rgb;
                 vec3 e = abs(f - h);
                 // the two copies are of one frame: outside the HUD the same to the bit

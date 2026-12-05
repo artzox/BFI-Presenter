@@ -43,7 +43,19 @@ static int cur = -1;                                 // the pair of the target b
 static VkImage capTgt = VK_NULL_HANDLE; static bool open = false; static int afters = 0;
 static int lastPair = -1; static bool fresh = false; // this frame: the pair with a copy before and after the HUD
 static uint32_t scrW = 0, scrH = 0;
-static uint32_t secFrames = 0, secBefore = 0, secAfter = 0, secUsed = 0, secNoSrc = 0;
+static uint32_t secFrames = 0, secBefore = 0, secAfter = 0, secUsed = 0, secNoSrc = 0, secUi = 0, secUiUsed = 0;
+static double capT = -10.0;                          // t8: when the HUD was last found by the two copies
+// t8: a HUD layer of the game's own (Indiana Jones and the Great Circle: the HUD drawn as quads into a transparent target the
+// size of the screen, blended over the finished picture at the end) -- a target that gets only small draws in a frame and
+// is never drawn whole: copied once after its last pass on a command buffer (when the next pass there begins), and where
+// it has colour or alpha is HUD. Used where the two copies above found nothing.
+struct TgtFrame { uint32_t draws = 0, most = 0; bool full = false; };
+static std::unordered_map<uint64_t, TgtFrame> tf;   // this frame, by target
+struct UiPend { bool on = false; VkCommandBuffer cb = VK_NULL_HANDLE; VkImage img = VK_NULL_HANDLE; ViewInfo sub = {}; VkImageLayout L = VK_IMAGE_LAYOUT_UNDEFINED; ImgInfo ii = {}; };
+static UiPend uiPend;
+static Pair uiPairs[2];
+static int uiLast = -1; static bool uiFresh = false; static double uiT = -10.0; static uint64_t uiArea = 0;
+static bool loggedUi = false;
 static double logT = 0.0; static int logs = 0;
 static bool loggedMade = false, loggedSrc = false;
 
@@ -164,6 +176,37 @@ static void CopyInto(DeviceData *d, VkCommandBuffer cb, VkImage src, const ViewI
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
 }
 
+static int UiFor(DeviceData *d, const ImgInfo &ii)
+{
+    for (int i = 0; i < 2; i++) if (uiPairs[i].a.img && uiPairs[i].w == ii.w && uiPairs[i].h == ii.h && uiPairs[i].fmt == ii.fmt) { uiPairs[i].used = Now(); return i; }
+    int k = -1;
+    for (int i = 0; i < 2 && k < 0; i++) if (!uiPairs[i].a.img) k = i;
+    for (int i = 0; i < 2 && k < 0; i++) if (Now() - uiPairs[i].used > 5.0) k = i;
+    if (k < 0) return -1;
+    Pair p; p.w = ii.w; p.h = ii.h; p.fmt = ii.fmt; p.used = Now();
+    if (!gvk::MakeImg(d, p.a, ii.fmt, ii.w, ii.h)) return -1;
+    uiPairs[k] = p;
+    return k;
+}
+// The HUD layer waiting on cb copied, unless the pass beginning there is on it again (under lk).
+static void UiFlush(VkCommandBuffer cb, VkImage next)
+{
+    if (!uiPend.on || uiPend.cb != cb || uiPend.img == next) return;
+    uiPend.on = false;
+    auto t = tf.find((uint64_t)uiPend.img);
+    if (t == tf.end() || t->second.full || t->second.draws < 3 || !(uiPend.ii.use & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) return;
+    const uint64_t area = (uint64_t)uiPend.ii.w * uiPend.ii.h;
+    if (uiFresh && area < uiArea) return;            // a larger one this frame already
+    DeviceData *d = vhp::D(cb);
+    if (!d || !d->CmdCopyImage) return;
+    const int k = UiFor(d, uiPend.ii);
+    if (k < 0) return;
+    CopyInto(d, cb, uiPend.img, uiPend.sub, uiPend.L, uiPairs[k].a);
+    uiLast = k; uiFresh = true; uiArea = area; uiT = Now();
+    secUi++;
+    if (!loggedUi) { loggedUi = true; LOGI("BFI Presenter: HUD capture: the game's own HUD layer found (%ux%u, format %d) -- copied after its last pass", uiPend.ii.w, uiPend.ii.h, (int)uiPend.ii.fmt); }
+}
+
 // A render pass begins on cb with view v as its colour target, in layout L (its contents kept: load).
 static void Begin(VkCommandBuffer cb, uint64_t v, VkImageLayout L, VkImageLayout endL, bool keep, bool dyn)
 {
@@ -171,6 +214,7 @@ static void Begin(VkCommandBuffer cb, uint64_t v, VkImageLayout L, VkImageLayout
     CbState &st = cbs[cb];
     st.in = false; st.tgt = VK_NULL_HANDLE;
     auto vi = views.find(v);
+    UiFlush(cb, vi == views.end() ? VK_NULL_HANDLE : vi->second.img);
     if (vi == views.end()) return;
     auto ii = imgs.find((uint64_t)vi->second.img);
     if (ii == imgs.end() || !Eligible(ii->second)) return;
@@ -199,7 +243,7 @@ static void RpBegin(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi)
     {
         std::lock_guard<std::mutex> l(lk);
         auto it = rps.find((uint64_t)bi->renderPass);
-        if (it == rps.end() || it->second.att < 0) { cbs[cb].in = false; cbs[cb].prevFull = false; return; }
+        if (it == rps.end() || it->second.att < 0) { UiFlush(cb, VK_NULL_HANDLE); cbs[cb].in = false; cbs[cb].prevFull = false; return; }
         rp = it->second;
         const VkRenderPassAttachmentBeginInfo *ab = nullptr;
         for (const VkBaseInStructure *p = (const VkBaseInStructure *)bi->pNext; p; p = p->pNext)
@@ -217,7 +261,8 @@ static void RpBegin(VkCommandBuffer cb, const VkRenderPassBeginInfo *bi)
 static void RBegin(VkCommandBuffer cb, const VkRenderingInfo *ri)
 {
     if (!On() || !ri) return;
-    if ((ri->flags & VK_RENDERING_RESUMING_BIT) || !ri->colorAttachmentCount || !ri->pColorAttachments) { std::lock_guard<std::mutex> l(lk); cbs[cb].prevFull = false; return; }
+    if ((ri->flags & VK_RENDERING_RESUMING_BIT) || !ri->colorAttachmentCount || !ri->pColorAttachments)
+    { std::lock_guard<std::mutex> l(lk); if (!(ri->flags & VK_RENDERING_RESUMING_BIT)) UiFlush(cb, VK_NULL_HANDLE); cbs[cb].prevFull = false; return; }
     const VkRenderingAttachmentInfo &a = ri->pColorAttachments[0];
     Begin(cb, (uint64_t)a.imageView, a.imageLayout, a.imageLayout, a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD, true);
 }
@@ -256,9 +301,20 @@ static void End(VkCommandBuffer cb)
                 afters++; secAfter++;
                 // t6: the largest target with the HUD wins this frame (a smaller one after it is left alone)
                 const uint64_t area = (uint64_t)pairs[cur].w * pairs[cur].h;
-                if (!fresh || area >= frameArea) { lastPair = cur; fresh = true; frameArea = area; }
+                if (!fresh || area >= frameArea) { lastPair = cur; fresh = true; frameArea = area; capT = Now(); }
                 if (area >= bestArea || Now() - bestT >= 2.0) { bestArea = area; bestT = Now(); }
             }
+        }
+    }
+    // t8: the HUD layer -- this target's passes this frame, and the last one waiting to be copied
+    {
+        TgtFrame &t = tf[(uint64_t)st.tgt];
+        t.draws += st.draws; t.most = std::max(t.most, st.most);
+        if (full || st.most > 300) t.full = true;     // drawn whole, or more than quads and text: not a HUD layer
+        if (!t.full && st.draws > 0 && st.endL != VK_IMAGE_LAYOUT_UNDEFINED && st.tgt != capTgt)
+        {
+            auto ii = imgs.find((uint64_t)st.tgt);
+            if (ii != imgs.end()) { uiPend.on = true; uiPend.cb = cb; uiPend.img = st.tgt; uiPend.sub = st.sub; uiPend.L = st.endL; uiPend.ii = ii->second; }
         }
     }
     st.prevFull = full; st.prevTgt = st.tgt;
@@ -272,14 +328,27 @@ static VKAPI_ATTR void VKAPI_CALL CmdEndRenderingKHR(VkCommandBuffer cb) { vhp::
 
 // For the game's motion pass at its present (gvk::AtPresent, before AtPresent below): this frame's copies after and
 // before its HUD, if both were made.
-static bool Views(VkImageView *after, VkImageView *before)
+// t8: or the game's HUD layer (*layer = true: one copy, its colour and alpha are the HUD). A present with neither of this
+// frame's (frame generation: the generated frames' presents) uses the last within 0.1 s -- the HUD rarely moves.
+static bool Views(VkImageView *after, VkImageView *before, bool *layer)
 {
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
-    if (!fresh || lastPair < 0 || !pairs[lastPair].a.view || !pairs[lastPair].b.view) return false;
-    *after = pairs[lastPair].a.view; *before = pairs[lastPair].b.view;
-    secUsed++;
-    return true;
+    const double t = Now();
+    *layer = false;
+    if ((fresh || t - capT < 0.1) && lastPair >= 0 && pairs[lastPair].a.view && pairs[lastPair].b.view)
+    {
+        *after = pairs[lastPair].a.view; *before = pairs[lastPair].b.view;
+        secUsed++;
+        return true;
+    }
+    if ((uiFresh || t - uiT < 0.1) && uiLast >= 0 && uiPairs[uiLast].a.view)
+    {
+        *after = *before = uiPairs[uiLast].a.view; *layer = true;
+        secUiUsed++;
+        return true;
+    }
+    return false;
 }
 // At the game's present: a new frame; once in 10 s, how often the HUD was found.
 static void AtPresent(VkExtent2D ext)
@@ -288,6 +357,7 @@ static void AtPresent(VkExtent2D ext)
     std::lock_guard<std::mutex> l(lk);
     scrW = ext.width; scrH = ext.height;
     fresh = false; open = false; frameArea = 0;
+    uiFresh = false; uiArea = 0; uiPend.on = false; tf.clear();
     if (!g_shared.hudCapture) return;
     secFrames++;
     const double t = Now();
@@ -297,10 +367,11 @@ static void AtPresent(VkExtent2D ext)
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u frames held with them%s",
-                 t - logT, secFrames, secBefore, secAfter, secUsed, secNoSrc ? " (the target can't be copied: restart the game)" : "");
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u presents held with them; "
+                 "%u copies of the game's HUD layer, %u presents held with it%s",
+                 t - logT, secFrames, secBefore, secAfter, secUsed, secUi, secUiUsed, secNoSrc ? " (the target can't be copied: restart the game)" : "");
         }
-        secFrames = secBefore = secAfter = secUsed = secNoSrc = 0; logT = t;
+        secFrames = secBefore = secAfter = secUsed = secNoSrc = secUi = secUiUsed = 0; logT = t;
     }
 }
 #else
@@ -311,7 +382,7 @@ static void OnView(VkImageView, const VkImageViewCreateInfo *) {}
 static void RpBegin(VkCommandBuffer, const VkRenderPassBeginInfo *) {}
 static void RBegin(VkCommandBuffer, const VkRenderingInfo *) {}
 static void Draw(VkCommandBuffer, uint32_t, bool) {}
-static bool Views(VkImageView *, VkImageView *) { return false; }
+static bool Views(VkImageView *, VkImageView *, bool *) { return false; }
 static void AtPresent(VkExtent2D) {}
 static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out)
 { return GetDev(Key(d))->CreateRenderPass(d, ci, a, out); }

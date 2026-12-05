@@ -62,7 +62,7 @@
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
-namespace hcv { static bool Views(VkImageView *after, VkImageView *before); static void AtPresent(VkExtent2D ext); }
+namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
 #define BFI_VERSION "1.0.60"
 #include <atomic>
@@ -5948,7 +5948,8 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     const VkImageView dv = e.hasDepth ? e.dp.view : e.mv.view;
     // 1.0.60: the HUD capture's copies of this frame, after and before its HUD (the vectors as stand-ins without them)
     VkImageView ha = VK_NULL_HANDLE, hb = VK_NULL_HANDLE;
-    const bool hud = hcv::Views(&ha, &hb);
+    bool hudLayer = false;
+    const bool hud = hcv::Views(&ha, &hb, &hudLayer);
     if (!hud) { ha = e.mv.view; hb = e.mv.view; }
     if (setMv[k][slot] != e.mv.view || setDp[k][slot] != dv || setOut[k][slot] != sc->gFlowView[slot] || setPv[k][slot] != pv ||
         setHa[k][slot] != ha || setHb[k][slot] != hb)
@@ -5979,7 +5980,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 4)
-             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u);
+             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
