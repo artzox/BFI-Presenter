@@ -82,6 +82,7 @@ static UINT FlowGenNow();
 static UINT LayerViewsNow();                          // the HUD layers (1.0.59 test)
 static UINT WriteLayerSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
 static ID3D12Resource *LayerFor(int s, UINT64 id, UINT views, int *r);
+static void LayerGate(bool warped, bool on);          // t45: refreshes the HUD layer wasn't asked for, for the log
 static int  StateNow(char *why, size_t n);
 static int  StateFast();
 static int  ViaNow();
@@ -117,6 +118,7 @@ static inline UINT FlowGenNow() { return 0; }
 static inline UINT LayerViewsNow() { return 0; }
 static inline UINT WriteLayerSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) { return 0; }
 static inline ID3D12Resource *LayerFor(int, UINT64, UINT, int *) { return nullptr; }
+static inline void LayerGate(bool, bool) {}
 static inline int  StateNow(char *why, size_t n) { if (n) why[0] = 0; return 0; }
 static inline int  StateFast() { return 0; }
 static inline int  ViaNow() { return 0; }
@@ -2350,15 +2352,6 @@ bool FetchWarped(float2 pos, out float3 c)
 
 // The game's frame at output pixel pos. Same size: the pixel itself. Larger (a 5K frame in a 4K window): four bilinear
 // taps across the output pixel's footprint, an area filter for up to 2x.
-float3 FetchIn(float2 pos);
-// FrameWarpHudLayerDebug (flags & 4194304, 1.0.60 t44): green as strong as the HUD layer here -- none at all: no layer used
-float3 Fetch(float2 pos)
-{
-    float3 r = FetchIn(pos);
-    if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
-        r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
-    return r;
-}
 float3 FetchIn(float2 pos)
 {
     gSrcPos = pos * srcPerOut;
@@ -2390,6 +2383,15 @@ float3 FetchIn(float2 pos)
                    src.SampleLevel(linClamp, (cp + float2( o.x, -o.y)) * inv, 0).rgb +
                    src.SampleLevel(linClamp, (cp + float2(-o.x,  o.y)) * inv, 0).rgb +
                    src.SampleLevel(linClamp, (cp + float2( o.x,  o.y)) * inv, 0).rgb);
+}
+
+// FrameWarpHudLayerDebug (flags & 4194304, 1.0.60 t44): green as strong as the HUD layer here -- none at all: no layer used
+float3 Fetch(float2 pos)
+{
+    float3 r = FetchIn(pos);
+    if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
+        r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
+    return r;
 }
 
 // The same for the newest game frame (split comparison, side without BFI).
@@ -5673,6 +5675,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (hudLay) c.flags |= 2097152u;
             if (hudLay && s.warpLayerDebug) c.flags |= 4194304u;   // t44: tinted where it holds the HUD (FrameWarpHudLayerDebug)
         }
+        else if (cycleStart) gmo::LayerGate(c.warp != 0.0f, s.hudLayer && s.warpGameHud);
         if (cycleStart && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame[c.warpSrc <= 2 ? c.warpSrc : 0]++; }
         if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
 
@@ -10359,7 +10362,7 @@ static std::atomic<double> layerDrawnT{-10.0};           // when one was last dr
 // t44 (DX11): the layer drawn last, for a refresh whose own frame has none (DX11 has no HUD mask to hold the HUD then:
 // it moved with the scene for that refresh -- God of War 2018's HUD doubled); and how often each was used, for the log
 static int   lastLayer = -1; static UINT lastLayerGen = 0;
-static std::atomic<UINT> secLayOwn{0}, secLayNear{0}, secLayNone{0}, secLay11Drawn{0}, secLay11Skip{0};
+static std::atomic<UINT> secLayOwn{0}, secLayNear{0}, secLayNone{0}, secLay11Drawn{0}, secLay11Skip{0}, secLayStill{0}, secLayOff{0};
 static double layStatT = 0.0; static int layStatLogs = 0;
 static bool  layerFailed = false;
 static Consts consts = {}; static bool haveConsts = false;
@@ -11827,17 +11830,24 @@ static void LayerStats()
     const double t = Now();
     if (layStatT == 0.0) layStatT = t;
     if (t - layStatT < 10.0) return;
-    if (layStatLogs < 30 && secLayOwn + secLayNear + secLayNone > 0)
+    if (layStatLogs < 30 && secLayOwn + secLayNear + secLayNone + secLayStill + secLayOff > 0)
     {
         layStatLogs++;
         if (g_dx11.load())
-            LOGI("BFI Presenter: HUD layer: last %.0f s: %u moved refreshes with their frame's own layer, %u with the one drawn last, %u without; %u layers drawn, %u frames without one",
-                 t - layStatT, secLayOwn.load(), secLayNear.load(), secLayNone.load(), secLay11Drawn.load(), secLay11Skip.load());
+            LOGI("BFI Presenter: HUD layer: last %.0f s: %u moved refreshes with their frame's own layer, %u with the one drawn last, %u without; %u not moved, %u with the layer's settings off; %u layers drawn, %u frames without one",
+                 t - layStatT, secLayOwn.load(), secLayNear.load(), secLayNone.load(), secLayStill.load(), secLayOff.load(), secLay11Drawn.load(), secLay11Skip.load());
         else
             LOGI("BFI Presenter: HUD layer: last %.0f s: %u moved refreshes with their frame's own layer, %u without",
                  t - layStatT, secLayOwn.load(), secLayNone.load());
     }
-    secLayOwn = 0; secLayNear = 0; secLayNone = 0; secLay11Drawn = 0; secLay11Skip = 0; layStatT = t;
+    secLayOwn = 0; secLayNear = 0; secLayNone = 0; secLay11Drawn = 0; secLay11Skip = 0; secLayStill = 0; secLayOff = 0; layStatT = t;
+}
+static void LayerGate(bool warped, bool on)
+{
+    std::lock_guard<std::mutex> l(flowLk);
+    LayerStats();
+    if (!warped) secLayStill++;
+    else if (!on) secLayOff++;
 }
 static ID3D12Resource *LayerFor(int s, UINT64 id, UINT views, int *r)
 {
@@ -17899,7 +17909,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         {
             char mod[MAX_PATH];
             GetModuleFileNameA(hModule, mod, MAX_PATH);
-            LOGI("BFI Presenter: v" BFI_ADDON_VERSION " loaded from %s", mod);
+            LOGI("BFI Presenter: v" BFI_ADDON_VERSION " (test build t45) loaded from %s", mod);
         }
         strncat(g_logPath, "BFIPresenter_log.csv", MAX_PATH - strlen(g_logPath) - 1);
         strncat(g_dredPath, "BFIPresenter_dred.txt", MAX_PATH - strlen(g_dredPath) - 1);
