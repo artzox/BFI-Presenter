@@ -192,6 +192,7 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 * At about 100 fps, Smooth used to cost 20–30 fps against Lowest latency (it handed frame slots back only at the 60 lit picks); fixed in v0.79. Lowest latency + Refresh feels smoother at these frame rates; Half refresh + just-in-time is the even option.
 * Occasional flashes with DLSS 5 were \~30 ms GPU stalls the presenter's draw waited behind. Running Steam as administrator (realtime presenter queue, v0.81) removed them: 0 long holds in 126 s against 6 in 176 s.
 - **v1.0.22 without frame generation: Line Reflex's frame limit up with the flash (`ReflexAlign=1`).** With the automatic frame cap on Reflex's limit, frames waited 1–14 ms before their flash depending on the launch (31–44 ms from release to flash); lined up they wait about 2 ms, about 31 ms every launch, with a repeated frame about once a minute or less.
+- **v1.0.59 with DLSS frame generation: the HUD stays perfectly steady.** The game hands Streamline its HUD colour and transparency (and a HUD-less picture) only with frame generation on; frame warp moves the scene under the HUD and lays the HUD back on top (**Lay the HUD back on top**, with **Also with frame generation** on). Without frame generation it hands over nothing, and the HUD mask is used.
 
 ### Riven (2023)
 

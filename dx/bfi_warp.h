@@ -208,7 +208,9 @@ cbuffer G : register(b1)
                           // 1 the frame is HDR10 (PQ, BT.2020) and the picture linear scRGB (BT.709); 2 the frame is
                           // sRGB-encoded and the picture linear
     float  gDilAhead;     // automatic dilation (1.0.58): the most a frame was moved lately, in rendered frames' motion
-    float  gPad2;
+    float  gLayerKind;    // the HUD layer pass (1.0.59): 0 from the HUD-less picture alone, 1 the game's HUD colour and transparency,
+                          // 2 its HUD transparency with the HUD-less picture
+    float4 gUMap;         // screen uv -> the game's HUD buffer's texel (1.0.59)
 };
 Texture2D<float2> gMv    : register(t5);
 Texture2D<float>  gDepth : register(t6);
@@ -217,6 +219,7 @@ Texture2D<float4> hFinal : register(t8);   // HUD mask pass: the game's finished
 Texture2D<float4> hLess  : register(t9);   // and its HUD-less picture
 Texture2D<float>  hPrev  : register(t10);  // and the raw difference found at the Present before
 Texture2D<float2> gMvPrev : register(t11); // the vectors of the rendered frame before (same size and format)
+Texture2D<float4> hUi    : register(t12);  // the HUD layer pass (1.0.59): the game's HUD colour and transparency, or its transparency alone (r)
 
 float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
 {
@@ -374,9 +377,49 @@ HudOut PSWarpHud(float4 pos : SV_Position)
     o.hud = (o.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
     return o;
 }
+
+// The HUD layer (1.0.59 test), at the frame's size: the HUD's colour (premultiplied by its transparency) and its
+// transparency, in the frame's encoding, so the presenter can move the scene under it and lay the HUD back on top where
+// it was: shown = HUD + (1 - a) x scene (Streamline's own definition of the two buffers). From the game's HUD colour and
+// transparency as they are (1); from its transparency alone and the HUD-less picture (2): HUD = frame - (1 - a) x HUD-less;
+// from the HUD-less picture alone (0): the transparency estimated from how much the frame differs from it -- a small
+// difference is scene (nothing kept), a large one solid HUD.
+float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
+{
+    uint fw, fh;
+    hFinal.GetDimensions(fw, fh);
+    const int2 q = int2(pos.xy);
+    const float2 uv = pos.xy / float2(fw, fh);
+    const float3 f = hFinal.Load(int3(q, 0)).rgb;
+    const int kind = (int)(gLayerKind + 0.5);
+    if (kind == 1 || kind == 2)
+    {
+        uint uw, uh;
+        hUi.GetDimensions(uw, uh);
+        const float4 u = hUi.Load(int3(clamp(int2(uv * gUMap.xy + gUMap.zw), int2(0, 0), int2(uw, uh) - 1), 0));
+        if (kind == 1) return float4(max(u.rgb, 0.0), saturate(u.a));
+        const float a = saturate(u.r);
+        if (a <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+        uint lw, lh;
+        hLess.GetDimensions(lw, lh);
+        const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+        return float4(max(f - (1.0 - a) * h, 0.0), a);
+    }
+    uint lw, lh;
+    hLess.GetDimensions(lw, lh);
+    const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+    const float3 e = abs(f - h);
+    float d = max(max(e.r, e.g), e.b);
+    if ((gFlags & 8) != 0) d /= 0.2 + max(max(max(abs(f.r), abs(f.g)), abs(f.b)), max(max(abs(h.r), abs(h.g)), abs(h.b)));   // linear: relative
+    const float t0 = gHudThr * 0.5, t1 = gHudThr * 4.0;
+    if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+    const float a = saturate((d - t0) / (t1 - t0));
+    return float4(max(f - (1.0 - a) * h, 0.0), a);
+}
 )HLSL";
 
 static const char *const kWarpEntry[] = { "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud" };
+// PSWarpHudLayer (1.0.59) is compiled with them but used only by the game's-motion pass (kShWarpHudLayer)
 static const int kWarpShN = 6;
 
 struct WarpConstants

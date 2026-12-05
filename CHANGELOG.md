@@ -7,6 +7,16 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.59] — 2026-12-05
+
+**Frame warp lays the game's own HUD back on top of the moved scene where the game hands it over (God of War Ragnarök with frame generation: the HUD perfectly steady), and the HUD mask remembers how it matches each game.**
+
+- **[DX] Lay the HUD back on top (HUD layer).** Where a DX12 game hands Streamline its HUD -- its colour and transparency (God of War Ragnarök), its transparency with a HUD-less picture, or a HUD-less picture alone in the frame's own format -- a layer of the HUD's colour and transparency is drawn at the game's Present, and the presenter moves the scene under the HUD and lays the HUD back on top where it was, see-through parts included. Before, the HUD mask's pixels were shown as rendered: the scene under and around the HUD stayed behind, and the HUD shook and broke up on filled flashes. Most games hand these over only with DLSS frame generation on; with frame generation, the layer is used on the rendered frames (with **Also with frame generation** on). A HUD buffer that stays valid until the Present is read there, not when it is tagged (early in the frame it can hold the HUD before). `FrameWarpHudLayer`, **Lay the HUD back on top** in the settings window (default on), with what the layer is made from. About 95 MB of video memory at 4K for an 8- or 10-bit frame. Elsewhere the HUD mask is used as before.
+- **[DX] The HUD mask's way of comparing is kept per game** (with **Remember per game**). Where the game's HUD-less picture matches the frame only by structure (007 First Light), each session first went through the other ways for about a minute with the mask over 99% of the picture -- nearly nothing was moved; the next session starts with the one that settled (`HudMaskCompare` in `BFIPresenter_learned.ini`).
+- **[DX]** The Streamline probe names the HUD buffers (types 23 and 69).
+- **[Vulkan]** No changes.
+- **[Docs]** Settings guide and example ini: the HUD layer, the HUD mask kept per game; tested games: God of War Ragnarök's HUD with frame generation.
+
 ## [1.0.58] — 2026-12-04
 
 **Frame warp uses the game's own motion in DX11 games with DLSS, the CRT hand-off works in HDR games, and edge dilation can set its own reach (test).**
