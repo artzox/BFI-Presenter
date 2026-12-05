@@ -35,6 +35,11 @@ struct CbState
     VkImage prevTgt = VK_NULL_HANDLE; bool prevFull = false;
 };
 static std::unordered_map<VkCommandBuffer, CbState> cbs;
+// t11: the command buffer this thread last began a followed pass on, and its state (elements of an unordered_map keep their
+// address; none is ever erased) -- draws are counted without the lock (a command buffer is recorded by one thread at a
+// time; id Tech records on many threads at once, thousands of draws a frame, and the lock on each slowed it down)
+static thread_local VkCommandBuffer tlCb = VK_NULL_HANDLE;
+static thread_local CbState *tlSt = nullptr;
 // the copies, one pair per size and format of target (the last pair used in a frame is the one read)
 struct Pair { uint32_t w = 0, h = 0; VkFormat fmt = VK_FORMAT_UNDEFINED; gvk::Img a, b; double used = 0.0; };
 static const int kPairs = 3;
@@ -218,6 +223,7 @@ static void Begin(VkCommandBuffer cb, uint64_t v, VkImageLayout L, VkImageLayout
     if (vi == views.end()) return;
     auto ii = imgs.find((uint64_t)vi->second.img);
     if (ii == imgs.end() || !Eligible(ii->second)) return;
+    tlCb = cb; tlSt = &st;
     st.in = true; st.dyn = dyn; st.tgt = vi->second.img; st.sub = vi->second; st.endL = endL; st.draws = 0; st.first = 0; st.most = 0; st.firstIdx = false;
     // the pass right before this one on this command buffer drew the whole target once: the frame before its HUD
     if (!(st.prevFull && st.prevTgt == st.tgt && keep && L != VK_IMAGE_LAYOUT_UNDEFINED)) return;
@@ -268,11 +274,8 @@ static void RBegin(VkCommandBuffer cb, const VkRenderingInfo *ri)
 }
 static void Draw(VkCommandBuffer cb, uint32_t n, bool indexed)
 {
-    if (!On()) return;
-    std::lock_guard<std::mutex> l(lk);
-    auto it = cbs.find(cb);
-    if (it == cbs.end() || !it->second.in) return;
-    CbState &st = it->second;
+    if (cb != tlCb || !tlSt || !tlSt->in) return;     // not a followed pass recorded on this thread: nothing to count
+    CbState &st = *tlSt;
     if (st.draws++ == 0) { st.first = n; st.firstIdx = indexed; }
     st.most = std::max(st.most, n);
 }
