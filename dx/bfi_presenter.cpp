@@ -17220,6 +17220,10 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::EndDisabled();
             }
             ImGui::SeparatorText("Both ways");
+            // 1.0.60: the HUD options together, in the order they build on each other
+            ImGui::TextUnformatted("HUD");
+            ImGui::SameLine();
+            ImGui::TextDisabled("(each builds on the one above; the one above is used where the one below has nothing)");
             if (s.warpGame)
             {
                 bool hud = s.warpGameHud != 0;
@@ -17228,8 +17232,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "whatever differs from it is HUD and is never moved. Switches itself off if the\n"
                                                               "two don't match (effects drawn after it, ReShade's included).");
                 if (s.warpGameHud)
-                    ImGui::TextDisabled(st.warpHud > 0 ? "HUD mask: in use" : st.warpHud < 0 ? "HUD mask: off (the HUD-less picture doesn't match the frame)"
+                {
+                    // 1.0.60: while the HUD layer does the work, the mask stands by for the frames it has nothing for
+                    const bool layerOn = s.hudLayer && gmo::LayerNow() >= 0;
+                    ImGui::TextDisabled(layerOn && st.warpHud >= 0 ? "HUD mask: standby (used on frames the HUD layer has nothing for)" :
+                                        st.warpHud > 0 ? "HUD mask: in use" : st.warpHud < 0 ? "HUD mask: off (the HUD-less picture doesn't match the frame)"
                                                        : "HUD mask: the game gives no HUD-less picture");
+                }
                 if (s.warpGameHud)
                 {
                     bool lay = s.hudLayer != 0;
@@ -17299,6 +17308,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "it moved (it broke up on filled flashes). Only while an effect is on: one more copy of\n"
                                                               "each frame. DirectX 12 and 11.");
             }
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Edges and cutscenes");
             if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, 5.0f, s.warpDilate > 0.0f ? "%.1f" : "off"))
                 s.warpDilate = std::round(s.warpDilate * 2.0f) * 0.5f;   // half steps
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: each point takes the motion of the nearest thing within this many of\n"
