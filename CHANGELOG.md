@@ -7,7 +7,7 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
-## [1.0.59] — 2026-12-04
+## [1.0.59] — 2026-12-05
 
 **Frame warp lays the game's own HUD back on top of the moved scene where the game hands it over (God of War Ragnarök with frame generation: the HUD perfectly steady), and the HUD mask remembers how it matches each game.**
 
