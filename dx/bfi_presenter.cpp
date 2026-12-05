@@ -280,6 +280,8 @@ struct Settings
     int   dlssHooks = 1;      // DlssHooks (test, ini only): 0 = DLSS called directly (NGX) is not hooked
     int   dlssInState = 64;   // DlssInputState (test, ini only): the state DLSS's inputs are in at its call (64 = non-pixel
                               // shader resource, as DLSS asks; 192 = all shader resource)
+    float warpGameScale = 1.0f; // FrameWarpGameMotionScale (1.0.60, settings window): the game's vectors times this (a game whose
+                                // vectors claim more or less motion than the picture shows: moved frames shrink and grow)
     int   warpGameSign = 1;   // FrameWarpGameMotionSign (test, ini only): -1 turns the game's vectors round, in case a game's
                               // scale has the other sign
     int   osd = 0;            // Osd: the in-game on-screen display (common/bfi_osd.h), Ctrl+Shift+F
@@ -454,6 +456,7 @@ static void LoadSettings(Settings &s)
     s.warpMinRate = std::max(40, std::min(95, IniInt("FrameWarpMinRate", 75)));
     s.warpGame = IniInt("FrameWarpGameMotion", 1) != 0 ? 1 : 0;
     s.warpGameSign = IniInt("FrameWarpGameMotionSign", 1) < 0 ? -1 : 1;
+    s.warpGameScale = std::max(0.25f, std::min(2.0f, IniFloat("FrameWarpGameMotionScale", 1.0f)));
     s.slHooks = IniInt("StreamlineHooks", 1) != 0 ? 1 : 0;
     s.dlssHooks = IniInt("DlssHooks", 1) != 0 ? 1 : 0;
     s.dlssInState = IniInt("DlssInputState", 64);
@@ -737,6 +740,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
     IniWriteInt("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
     IniWriteFloat("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
+    IniWriteFloat("FrameWarpGameMotionScale", s.warpGameScale);
     IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
     IniWriteInt("FrameWarpGameDilateAuto", s.warpDilAuto);
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
@@ -11490,7 +11494,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     list->RSSetScissorRects(1, &sc);
     GConsts gc = {};
     gc.outTexel[0] = 1.0f / (float)flowW; gc.outTexel[1] = 1.0f / (float)flowH;
-    gc.mvScale[0] = e.mvScale[0] * (float)g_shared.warpGameSign * scale; gc.mvScale[1] = e.mvScale[1] * (float)g_shared.warpGameSign * scale;
+    gc.mvScale[0] = e.mvScale[0] * (float)g_shared.warpGameSign * g_shared.warpGameScale * scale; gc.mvScale[1] = e.mvScale[1] * (float)g_shared.warpGameSign * g_shared.warpGameScale * scale;
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
@@ -12186,7 +12190,7 @@ static void AtPresent11(UINT s)
     const bool prevOk = ep.mv11 && ep.mv11 != e.mv11 && ep.mvW == e.mvW && ep.mvH == e.mvH && ep.mvFmt == e.mvFmt && !e.reset;
     GConsts gc = {};
     gc.outTexel[0] = 1.0f / (float)flowW; gc.outTexel[1] = 1.0f / (float)flowH;
-    gc.mvScale[0] = e.mvScale[0] * (float)g_shared.warpGameSign * scale; gc.mvScale[1] = e.mvScale[1] * (float)g_shared.warpGameSign * scale;
+    gc.mvScale[0] = e.mvScale[0] * (float)g_shared.warpGameSign * g_shared.warpGameScale * scale; gc.mvScale[1] = e.mvScale[1] * (float)g_shared.warpGameSign * g_shared.warpGameScale * scale;
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
@@ -17341,6 +17345,11 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 // 1.0.60: here rather than under Moving the last frame (greyed out there while interpolation fills the
                 // frames, though it decides the motion -- and the HUD buffers -- for both)
                 ImGui::Indent(16.0f);
+                ImGui::SliderFloat("Motion vector scale", &s.warpGameScale, 0.25f, 2.0f, "%.3f");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's own motion vectors times this. 1 = as the game hands them over. A game whose\n"
+                                                              "vectors claim more or less motion than the picture shows (DriveClub-PC on Vulkan: 0.667)\n"
+                                                              "makes moved frames shrink and grow, or lag behind, as you drive or turn: lower it if they\n"
+                                                              "overshoot, raise it if they fall short. Ctrl+click to type a value.");
                 bool gf = s.warpGameFg != 0;
                 if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"

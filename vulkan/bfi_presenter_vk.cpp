@@ -297,7 +297,7 @@ struct Settings
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
                               // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
-    float warpGameScale = 1.0f;   // FrameWarpGameMotionScale (1.0.60 test, ini only): the game's vectors times this (a game whose
+    float warpGameScale = 1.0f;   // FrameWarpGameMotionScale (1.0.60, settings window): the game's vectors times this (a game whose
                                   // vectors claim more or less motion than the picture shows: in-between frames shrink and grow)
     int   hudCapTargets = 1;  // HudCaptureTargets (1.0.60 t4, ini only): the game's colour targets made copyable at every start,
                               // so HudCapture can be turned on while it runs (0: only when HudCapture is on at the start)
@@ -449,7 +449,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
-    s.warpGameScale = Clamp(KvFloat(kv, "FrameWarpGameMotionScale", 1.0f), -2.0f, 2.0f);
+    s.warpGameScale = Clamp(KvFloat(kv, "FrameWarpGameMotionScale", 1.0f), 0.25f, 2.0f);
     s.warpLayerDebug = KvInt(kv, "FrameWarpHudLayerDebug", 0) ? 1 : 0;
     s.warpFgLag = Clamp(KvInt(kv, "FrameWarpGameMotionFGLag", 1), -1, 1);
     s.warpEase = KvInt(kv, "FrameWarpGameMotionEase", 1) ? 1 : 0;
@@ -542,7 +542,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -9148,6 +9148,26 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (s.warpGame && st.warpGameState == 0 && ImGui::IsItemHovered())
                     ImGui::SetTooltip("This game hasn't handed DLSS (Vulkan) any motion data (no DLSS call seen).");
             }
+            // 1.0.60: here, not under Moving the last frame (greyed out there while interpolation fills the frames, though
+            // both decide the motion for interpolation too)
+            if (s.warpGame)
+            {
+                ImGui::Indent(16.0f);
+                ImGui::SliderFloat("Motion vector scale", &s.warpGameScale, 0.25f, 2.0f, "%.3f");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's own motion vectors times this. 1 = as the game hands them over. A game whose\n"
+                                                              "vectors claim more or less motion than the picture shows (DriveClub-PC: 0.667) makes moved\n"
+                                                              "frames shrink and grow, or lag behind, as you drive or turn: lower it if they overshoot,\n"
+                                                              "raise it if they fall short. Ctrl+click to type a value.");
+                // 1.0.60 test: the HUD capture (vulkan/bfi_hudcap_vk.h)
+                bool hc = s.hudCapture != 0;
+                if (ImGui::Checkbox("Keep the HUD still (HUD capture, test)", &hc)) s.hudCapture = hc ? 1 : 0;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("1.0.60 test. With the game's own motion: the game's frame is copied right before and after it\n"
+                                      "draws its HUD, and where the two differ frame warp holds the picture still -- the HUD isn't\n"
+                                      "moved with the scene. For games that draw the HUD over the finished picture in passes of their\n"
+                                      "own (Uncharted, DriveClub). It can be turned on and off while the game runs.");
+                ImGui::Unindent(16.0f);
+            }
             // Frame interpolation (as DX 1.0.51): the one choice of how a missing frame is filled; the list shows Automatic second
             {
                 static const int toIni[4] = { 0, 3, 1, 2 }, toUi[4] = { 0, 2, 3, 1 };
@@ -9225,18 +9245,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion and frame generation on, a frame is never shown\n"
                                                                       "further ahead than this (shown frames). Further out it overshoots and snaps back.");
                     }
-                }
-                {
-                    // 1.0.60 test: the HUD capture (vulkan/bfi_hudcap_vk.h)
-                    bool hc = s.hudCapture != 0;
-                    ImGui::BeginDisabled(!s.warpGame);
-                    if (ImGui::Checkbox("Keep the HUD still (HUD capture, test)", &hc)) s.hudCapture = hc ? 1 : 0;
-                    ImGui::EndDisabled();
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("1.0.60 test. With the game's own motion: the game's frame is copied right before and after it\n"
-                                          "draws its HUD, and where the two differ frame warp holds the picture still -- the HUD isn't\n"
-                                          "moved with the scene. For games that draw the HUD over the finished picture in passes of their\n"
-                                          "own (Uncharted, DriveClub). It can be turned on and off while the game runs.");
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader, set it\n"
