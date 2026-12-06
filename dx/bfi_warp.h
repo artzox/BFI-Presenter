@@ -410,6 +410,19 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         // frame brighter than the scene under it: kept as HUD laid over the moved scene (a = 0), not moved with it
         // t24: only where the HUD textures themselves have colour (t8 the first, t11 the second's green and red) -- t23 took
         // any place brighter than the scene copy, and bright edges of the scene (lamps) were held as HUD
+        // 1.0.61 t6: beside the HUD (a pixel or two, its soft edge and what the effects after it spread into the frame) -- held
+        // as shown, else that fringe moved with the scene as a faint second outline (Townfall's button prompts)
+        if (ua <= 0.004)
+        {
+            float an = 0.0;
+            [unroll] for (int y = -1; y <= 1; y++)
+                [unroll] for (int x = -1; x <= 1; x++)
+                {
+                    const int2 nq = clamp(q + int2(x, y) * 2, int2(0, 0), int2(fw, fh) - 1);
+                    an = max(an, hFinal.Load(int3(nq, 0)).a);
+                }
+            if (an > 0.1) return float4(max(shown, 0.0), 1.0);
+        }
         if (ua <= 0.004)
         {
             const float3 ca = hFinal.Load(int3(q, 0)).rgb;
@@ -440,10 +453,23 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
             uc = max(uc, max(max(u1.r, u1.g), u1.b));
         }
         ua = max(ua, saturate(uc));
-        if (ua <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
-        const float a = saturate((ua - 0.02) / 0.3);
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
-        return float4(max(shown * a, 0.0), a);
+        // 1.0.61 t6: all or nothing, and a pixel or two beside it held too (as kind 3 since t46). The scene under see-through
+        // HUD isn't known here: shown x a for a part-transparent pixel took out only that share of the HUD, the rest stayed in
+        // the scene and moved with it -- text doubled with a shifted copy of its soft edges and shadow (Townfall's prompts)
+        if (ua <= 0.02)
+        {
+            float an = 0.0;
+            [unroll] for (int y = -1; y <= 1; y++)
+                [unroll] for (int x = -1; x <= 1; x++)
+                {
+                    const int2 nq = clamp(int2(uv * float2(lw, lh)) + int2(x, y) * 2, int2(0, 0), int2(lw, lh) - 1);
+                    const float4 un = hLess.Load(int3(nq, 0));
+                    an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
+                }
+            if (an <= 0.1) return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)
     {
