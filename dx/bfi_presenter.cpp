@@ -202,7 +202,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61-t6"
+#define BFI_ADDON_VERSION "1.0.61-t7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11705,6 +11705,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         const int r = (int)(layerNext++ % (UINT)kLayerN);
         GConsts lc = gc;
         lc.layerKind = (float)kind;
+        // 1.0.61 t7: from the HUD capture's scene copy (kinds 0 and 6), all or nothing with a fringe -- the copy and the frame shown
+        // aren't the same picture apart from the HUD where the game or ReShade changes the frame after it, and frame - (1 - a) x
+        // scene then left part of the HUD in the scene, moving with it (Townfall: a faint see-through layer of its prompts)
+        if ((kind == 0 && hudFromCap) || kind == 6) lc.flags |= 16777216u;
         if (kind == 3)                                     // t26: the copies' encoding, not the frame's
         {
             const DXGI_FORMAT cv = ColorView(hlFmt);

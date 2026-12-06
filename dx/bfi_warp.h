@@ -423,6 +423,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an > 0.1) return float4(max(shown, 0.0), 1.0);
         }
+        if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         if (ua <= 0.004)
         {
             const float3 ca = hFinal.Load(int3(q, 0)).rgb;
@@ -577,6 +578,24 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     float d = max(max(e.r, e.g), e.b);
     if ((gFlags & 8) != 0) d /= 0.2 + max(max(max(abs(f.r), abs(f.g)), abs(f.b)), max(max(abs(h.r), abs(h.g)), abs(h.b)));   // linear: relative
     const float t0 = gHudThr * 0.5, t1 = gHudThr * 4.0;
+    if ((gFlags & 16777216u) != 0)
+    {
+        // 1.0.61 t7: the HUD capture's scene copy -- all or nothing, and a pixel or two beside it held too
+        float dn = d;
+        [unroll] for (int y = -1; y <= 1; y++)
+            [unroll] for (int x = -1; x <= 1; x++)
+            {
+                const int2 nq = clamp(q + int2(x, y) * 2, int2(0, 0), int2(fw, fh) - 1);
+                const float2 nuv = (float2(nq) + 0.5) / float2(fw, fh);
+                const float3 en = abs(hFinal.Load(int3(nq, 0)).rgb -
+                                      hLess.Load(int3(clamp(int2(nuv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb);
+                float m = max(max(en.r, en.g), en.b);
+                if ((gFlags & 8) != 0) m /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+                dn = max(dn, m);
+            }
+        if (dn <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+        return float4(max(f, 0.0), 1.0);
+    }
     if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);
     const float a = saturate((d - t0) / (t1 - t0));
     return float4(max(f - (1.0 - a) * h, 0.0), a);
