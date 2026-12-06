@@ -51,6 +51,7 @@ static std::atomic<int> uiLogLeft{24};                         // t17: the first
 // 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
 // first seconds, and the GPU hung in that copy
 static std::atomic<bool> uiPattern{false};
+static std::atomic<double> uiDrawnT{0.0};     // 1.0.61: when the HUD texture last had something drawn into it
 static std::atomic<uint32_t> drawnFrames{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
@@ -189,6 +190,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
                 // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
                 // capture its HUD needs off for the session (its HUD broken again since t14)
+                uiDrawnT = Now();
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) secUi++;
                 break;
@@ -308,6 +310,17 @@ static void AtPresent()
     if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();
+    // 1.0.61: the HUD texture empty for 3 s -- the game's HUD isn't drawn there (Townfall draws into such a texture only in a
+    // menu now and then, its HUD straight into the frame): back to the copies before and after the HUD, which were held off
+    // while the pattern was on (its HUD moved with the scene from then on). Drawn into again, the pattern is back that frame.
+    if (uiPattern.load() && t - uiDrawnT.load() > 3.0)
+    {
+        uiPattern = false;
+        static int fbLogs = 0;
+        if (fbLogs++ < 10)
+            LOGI("BFI Presenter: HUD capture: the game's HUD texture has stayed empty for 3 s -- the frame before and after its HUD is "
+                 "captured again");
+    }
     if (logT == 0.0) logT = t;
     if (t - logT >= 10.0)
     {
