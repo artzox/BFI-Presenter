@@ -62,6 +62,7 @@
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
+static const char *OptiScalerFound(char *buf, size_t n);                             // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
 {
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
@@ -201,7 +202,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61-t4"
+#define BFI_ADDON_VERSION "1.0.61-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10898,6 +10899,21 @@ static void CopyUi(const Tag &t, void *cmd)
 static void CopyOut(void *cmd, ID3D12Resource *src)
 {
     if (!g_shared.hudFromDlss || !g_shared.warpGameHud || hudState.load() < 0 || !g_device || !cmd || !src) return;
+    // 1.0.61: not with OptiScaler -- it stands between the game and DLSS, and the output DLSS writes (and its state after the
+    // call) is OptiScaler's: the copy on that list hung the GPU now and then in the first seconds (Townfall with OptiScaler's
+    // XeSS frame generation: the game's list stuck inside this CopyResource, gone with FrameWarpHudFromDlss=0)
+    {
+        static int opti = -1;
+        if (opti < 0)
+        {
+            char why[160];
+            const char *o = ::OptiScalerFound(why, sizeof(why));
+            opti = o ? 1 : 0;
+            if (o) LOGI("BFI Presenter: frame warp, the game's own motion: OptiScaler found (%s) -- DLSS's output is not used for the "
+                        "HUD mask (its copy hung the GPU with it); the HUD capture keeps the HUD still instead", o);
+        }
+        if (opti) return;
+    }
     std::lock_guard<std::mutex> l(lk);
     if (Now() - hudRealT < 1.0) return;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
