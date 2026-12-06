@@ -201,7 +201,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61-t1"
+#define BFI_ADDON_VERSION "1.0.61-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5861,7 +5861,7 @@ static DWORD WINAPI PresenterThread(void *)
         {
             chkPending = false;
             double sum[2][2] = {}, wsum[2] = {}, mag[2] = {};
-            int nAll[2] = {}, nOk[2] = {}, nHud = 0; HRESULT mapHr[2] = { E_FAIL, E_FAIL };
+            int nAll[2] = {}, nOk[2] = {}, nHud = 0, nMid = 0, nMidHud = 0; HRESULT mapHr[2] = { E_FAIL, E_FAIL };
             const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
             const double W = (double)fd.Width, H = (double)fd.Height;
             static int hudBigN = 0, hudOkN = 0;
@@ -5885,6 +5885,10 @@ static DWORD WINAPI PresenterThread(void *)
                         const float wgt = q == 0 ? (fz > 0.5f ? 1.0f : 0.0f) : (fw > 0.5f ? fz : 0.0f);
                         nAll[q]++;
                         if (q == 0 && fw < -0.5f) nHud++;
+                        // 1.0.61: the middle of the picture (a quarter in from each side, 30% from top and bottom), where a HUD
+                        // covers little -- crosshair, a prompt
+                        if (q == 0 && x * 4 >= chkW[0] && x * 4 < 3 * chkW[0] && y * 10 >= 3 * chkH[0] && y * 10 < 7 * chkH[0])
+                        { nMid++; if (fw < -0.5f) nMidHud++; }
                         if (wgt <= 0.0f || !std::isfinite(fx) || !std::isfinite(fy)) continue;
                         nOk[q]++;
                         sum[q][0] += fx * wgt; sum[q][1] += fy * wgt; wsum[q] += wgt;
@@ -5896,13 +5900,28 @@ static DWORD WINAPI PresenterThread(void *)
             }
             // the HUD mask: how much of the picture it covers (much more than any HUD: it doesn't match -- switched off)
             const double hudPct = nAll[0] ? 100.0 * nHud / nAll[0] : 0.0;
+            const double midPct = nMid ? 100.0 * nMidHud / nMid : 0.0;
             if (gmo::HudNow() > 0)
             {
                 static int hudLogs = 0;
-                if (s.warpGameCheck && hudLogs++ < 30) LOGI("BFI Presenter: frame warp check: the HUD mask covers %.1f%% of the picture", hudPct);
+                if (s.warpGameCheck && hudLogs++ < 30)
+                    LOGI("BFI Presenter: frame warp check: the HUD mask covers %.1f%% of the picture (%.1f%% of its middle)", hudPct, midPct);
                 // 3 checks in a row over 35% (1.0.48): a single one at a camera cut or a fade switched it off for the session
                 // (Directive 8020: 1-13% for 30 s, then one reading of 70% in a cutscene)
-                if (hudPct > 35.0) { if (++hudBigN >= 3) { gmo::HudBad(hudPct); hudBigN = 0; } hudOkN = 0; }
+                // 1.0.61: or over 10% of the picture's middle, where a HUD has little -- the mask there is the scene (Townfall,
+                // DLSS's output compared by structure: 13-16% of the picture held still in patches, the warp looking broken)
+                const bool midBad = hudPct > 5.0 && midPct > 10.0;
+                if (hudPct > 35.0 || midBad)
+                {
+                    if (++hudBigN >= (midBad && hudPct <= 35.0 ? 5 : 3))
+                    {
+                        if (midBad && hudPct <= 35.0)
+                            LOGI("BFI Presenter: frame warp check: the HUD mask covers %.0f%% of the picture's middle (where a HUD has little) "
+                                 "5 checks in a row", midPct);
+                        gmo::HudBad(hudPct); hudBigN = 0;
+                    }
+                    hudOkN = 0;
+                }
                 else
                 {
                     hudBigN = 0;
