@@ -7127,6 +7127,9 @@ static DWORD WINAPI PresenterThread(void *)
                          "now and then: missed refreshes, frame generation drops frames, BFI pauses. Lower the game's texture or "
                          "memory settings%s.", vu, vbud, (double)g_bytesFrames.load() / 1048576.0 + crtNow, crtNow,
                          crtNow >= 64.0 ? ", or turn the CRT hand-off off for this game" : "");
+                    if (g_shared.presBuffers == 4 && g_status.presBufs >= 4)
+                        LOGW("BFI Presenter: the presenter runs 4 buffers; 3 (PresenterBuffers=3) free one full-size image, from "
+                             "the game's next resize or restart");
                 }
                 else if (on && underSecs >= 10)
                 {
@@ -16722,6 +16725,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                st.vramUse, st.vramBudget);
         if (st.vramOver && st.crtMB >= 64.0)
             ImGui::TextColored(kRed, "Of that, %.0f MB are the CRT hand-off's: turning it off for this game frees them.", st.crtMB);
+        // 1.0.60: 4 presenter buffers while over the budget (Returnal): offer 3 back, one full-size image less.
+        if (st.vramOver && s.presBuffers == 4 && st.presBufs >= 4)
+        {
+            ImGui::TextColored(kRed, "The presenter runs 4 buffers: 3 free one full-size image (about 33 MB at 4K, 66 MB in HDR).");
+            if (ImGui::SmallButton("Use 3 presenter buffers")) { s.presBuffers = 3; IniWriteInt("PresenterBuffers", 3); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Applies at the game's next resize: change the resolution or display mode once\n(and back), or restart the game.");
+        }
+        else if (st.vramOver && s.presBuffers == 3 && st.presBufs >= 4)
+            ImGui::TextColored(kRed, "3 presenter buffers apply at the game's next resize: change the resolution or display mode once (and back), or restart the game.");
         {
             // System check: power plan, GPUs, displays (the displays note only while refreshes are missed).
             std::string always, withFlashes;

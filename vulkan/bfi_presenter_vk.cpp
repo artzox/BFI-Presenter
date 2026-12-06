@@ -4607,6 +4607,9 @@ static void PresenterThread(Swapchain *sc)
                                  "is moved to system memory and the GPU stalls now and then: presentation slows, frame generation "
                                  "drops frames, BFI pauses. Lower the game's texture or memory settings (e.g. texture pool size).",
                                  vu, vbud);
+                            if (g_shared.presBuffers == 4 && g_status.realImages >= 4)
+                                LOGW("BFI Presenter: the presenter runs 4 buffers; 3 (PresenterBuffers=3) free one full-size image, "
+                                     "from the next swap chain");
                         }
                         else if (on && underSecs >= 10)
                         {
@@ -8616,6 +8619,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
             ImGui::TextColored(kRed, "The game uses more video memory than Windows gives it (%.0f of %.0f MB): the GPU stalls,\n"
                                "presentation slows, frame generation drops frames. Lower its texture or memory settings.",
                                st.vramUse, st.vramBudget);
+        // 1.0.60: 4 presenter buffers while over the budget (Returnal): offer 3 back, one full-size image less.
+        if (st.vramOver && s.presBuffers == 4 && st.realImages >= 4)
+        {
+            ImGui::TextColored(kRed, "The presenter runs 4 buffers: 3 free one full-size image (about 33 MB at 4K, 66 MB in HDR).");
+            if (ImGui::SmallButton("Use 3 presenter buffers")) { s.presBuffers = 3; WriteIni({ { "PresenterBuffers", "3" } }, false); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Applies when the swap chain is next created: change the resolution or display mode\nonce (and back), or restart the game.");
+        }
         if (st.limitSuspect)
             ImGui::TextColored(kRed, "Something holds the presenter below the display's refresh rate: a frame limiter, VRR (G-SYNC)\n"
                                "or Windows' dynamic refresh rate. Turn off the RTSS limit and NVIDIA's Max Frame Rate (global and for\n"
