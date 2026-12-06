@@ -201,7 +201,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61-t3"
+#define BFI_ADDON_VERSION "1.0.61-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1740,15 +1740,11 @@ static DWORD WINAPI EnableDredThread(void *)
     {
         // D3D12 debug layer: names the exact invalid call behind a "device
         // removed, invalid call" (0x887A0001). Slow; for diagnosis only.
-        ID3D12Debug *dbg = nullptr;
-        if (getDebug && SUCCEEDED(getDebug(__uuidof(ID3D12Debug), (void **)&dbg)) && dbg)
-        {
-            dbg->EnableDebugLayer();
-            dbg->Release();
-            LOGI("BFI Presenter: D3D12 debug layer enabled (Diagnostics=2) -- errors go to BFIPresenter_debug.txt");
-        }
-        else
-            LOGW("BFI Presenter: D3D12 debug layer not available -- install the Windows optional feature \"Graphics Tools\"");
+        // 1.0.61: not switched on from here any more -- the add-on loads while the game creates its device, and the debug layer
+        // switched on after that removes the device (Townfall: a crash in dxgi 3 ms later). Windows' DirectX Control Panel
+        // (dxcpl.exe, with Graphics Tools) forces it on for the game before it starts; its messages are written from then on.
+        LOGI("BFI Presenter: Diagnostics=2 -- the D3D12 debug layer is switched on in the DirectX Control Panel (dxcpl.exe, Direct3D 12 "
+             "tab: the game's exe in Edit List, Debug Layer: Force On); its errors then go to BFIPresenter_debug.txt");
     }
     return 0;
 }
@@ -16385,7 +16381,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     }
 
     g_device = reinterpret_cast<ID3D12Device *>(swapchain->get_device()->get_native());
-    if (g_diagnostics >= 2 && !g_infoQueue &&
+    if (g_diagnostics >= 1 && !g_infoQueue &&
         SUCCEEDED(g_device->QueryInterface(__uuidof(ID3D12InfoQueue), (void **)&g_infoQueue)) && g_infoQueue)
     {
         g_infoQueue->SetMessageCountLimit(4096);
