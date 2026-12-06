@@ -62,7 +62,7 @@
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
-static const char *OptiScalerFound(char *buf, size_t n);                             // 1.0.61: for the HUD mask from DLSS's output
+static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
 {
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
@@ -191,6 +191,12 @@ static void Log(reshade::log::level lvl, const char *fmt, ...)
 static SysCheck g_sysCheck;      // power plan, GPUs, displays (checked on the watchdog thread)
 static GpuLoad  g_gpuLoad;       // how busy the GPU is (1.0.57; read on the watchdog thread)
 #define LOGE(...) Log(reshade::log::level::error, __VA_ARGS__)
+#ifdef _MSC_VER
+#include <intrin.h>
+#define BFI_RETADDR() _ReturnAddress()
+#else
+#define BFI_RETADDR() __builtin_return_address(0)
+#endif
 
 static double g_qpcFreq = 1.0;
 static double Now()
@@ -202,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61-t8"
+#define BFI_ADDON_VERSION "1.0.61-t9"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10896,23 +10902,23 @@ static void CopyUi(const Tag &t, void *cmd)
 
 // DLSS's output as the stand-in for a HUD-less picture (FrameWarpHudFromDlss): copied on the game's list right after the
 // DLSS call recorded on it (ngx::hk_Eval). Not while the game tags a real HUD-less picture.
-static void CopyOut(void *cmd, ID3D12Resource *src)
+static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
 {
     if (!g_shared.hudFromDlss || !g_shared.warpGameHud || hudState.load() < 0 || !g_device || !cmd || !src) return;
-    // 1.0.61: not with OptiScaler -- it stands between the game and DLSS, and the output DLSS writes (and its state after the
-    // call) is OptiScaler's: the copy on that list hung the GPU now and then in the first seconds (Townfall with OptiScaler's
-    // XeSS frame generation: the game's list stuck inside this CopyResource, gone with FrameWarpHudFromDlss=0)
+    // 1.0.61: not when OptiScaler makes this DLSS call (its own upscaler feature in place of the game's) -- the output DLSS
+    // writes, and its state after the call, are OptiScaler's: the copy on that list hung the GPU now and then in the first
+    // seconds (Townfall: the game's list stuck inside this CopyResource, gone with FrameWarpHudFromDlss=0). Where OptiScaler
+    // is in the game but the game calls DLSS itself, the copy is made as before.
+    if (::CalledFromOptiScaler(caller))
     {
-        static int opti = -1;
-        if (opti < 0)
+        static bool logged = false;
+        if (!logged)
         {
-            char why[160];
-            const char *o = ::OptiScalerFound(why, sizeof(why));
-            opti = o ? 1 : 0;
-            if (o) LOGI("BFI Presenter: frame warp, the game's own motion: OptiScaler found (%s) -- DLSS's output is not used for the "
-                        "HUD mask (its copy hung the GPU with it); the HUD capture keeps the HUD still instead", o);
+            logged = true;
+            LOGI("BFI Presenter: frame warp, the game's own motion: DLSS is called by OptiScaler here -- its output is not used for the "
+                 "HUD mask (its copy hung the GPU with it); the HUD capture keeps the HUD still instead");
         }
-        if (opti) return;
+        return;
     }
     std::lock_guard<std::mutex> l(lk);
     if (Now() - hudRealT < 1.0) return;
@@ -12682,14 +12688,14 @@ template <int I> static int hk_Create(void *cl, int feature, void *params, Handl
     return r;
 }
 // DLSS's output, for the HUD mask without a HUD-less picture: after the call, so the copy is of what DLSS wrote.
-static void AfterEval(void *cmd, const void *params)
+static void AfterEval(void *cmd, const void *params, void *caller)
 {
     if (!usedNow || !g_shared.hudFromDlss) return;
     usedNow = false;
     void *out = GetRes(params, "Output", nullptr);
     ID3D12Resource *r = nullptr;
     if (!out || !Plaus(out) || FAILED(((IUnknown *)out)->QueryInterface(__uuidof(ID3D12Resource), (void **)&r)) || !r) return;
-    gmo::CopyOut(cmd, r);
+    gmo::CopyOut(cmd, r, caller);
     r->Release();
 }
 template <int I> static int hk_Eval(void *cl, const Handle *h, const void *params, void *cb)
@@ -12698,7 +12704,7 @@ template <int I> static int hk_Eval(void *cl, const Handle *h, const void *param
     inside++;
     const int r = o_Eval[I](cl, h, params, cb);
     inside--;
-    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params);
+    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params, BFI_RETADDR());
     return r;
 }
 template <int I> static int hk_EvalC(void *cl, const Handle *h, const void *params, void *cb)
@@ -12707,7 +12713,7 @@ template <int I> static int hk_EvalC(void *cl, const Handle *h, const void *para
     inside++;
     const int r = o_EvalC[I](cl, h, params, cb);
     inside--;
-    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params);
+    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params, BFI_RETADDR());
     return r;
 }
 
@@ -13783,6 +13789,59 @@ static void *GameDxgiImport(const char *fn)
 // OptiScaler in this game: its ini next to the game's exe, a module named OptiScaler, or a module whose version
 // information says OptiScaler (it usually loads as dxgi.dll, winmm.dll, version.dll ... next to the exe). Returns what
 // was found, or nullptr.
+// 1.0.61: the module a call came from is OptiScaler's -- by its file name, or its version information (as OptiScalerFound).
+// Kept for the last caller module, so the check runs once per module.
+static bool ModuleIsOpti(const wchar_t *path)
+{
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    if (_wcsnicmp(base, L"optiscaler", 10) == 0) return true;
+    typedef DWORD (WINAPI *PFN_GFVIS)(LPCWSTR, LPDWORD);
+    typedef BOOL (WINAPI *PFN_GFVI)(LPCWSTR, DWORD, DWORD, LPVOID);
+    typedef BOOL (WINAPI *PFN_VQV)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
+    HMODULE ver = LoadLibraryA("version.dll");
+    PFN_GFVIS gs = ver ? (PFN_GFVIS)(void *)GetProcAddress(ver, "GetFileVersionInfoSizeW") : nullptr;
+    PFN_GFVI  gi = ver ? (PFN_GFVI)(void *)GetProcAddress(ver, "GetFileVersionInfoW") : nullptr;
+    PFN_VQV   vq = ver ? (PFN_VQV)(void *)GetProcAddress(ver, "VerQueryValueW") : nullptr;
+    if (!gs || !gi || !vq) return false;
+    DWORD h = 0, sz = gs(path, &h);
+    if (!sz || sz > 1 << 20) return false;
+    std::vector<BYTE> vi(sz);
+    if (!gi(path, 0, sz, vi.data())) return false;
+    struct LangCp { WORD lang, cp; } *tr = nullptr;
+    UINT tl = 0;
+    if (!vq(vi.data(), L"\\VarFileInfo\\Translation", (LPVOID *)&tr, &tl) || tl < sizeof(LangCp)) return false;
+    static const wchar_t *const keys[] = { L"ProductName", L"FileDescription", L"InternalName", L"OriginalFilename" };
+    for (const wchar_t *k : keys)
+    {
+        wchar_t q[96];
+        _snwprintf(q, 96, L"\\StringFileInfo\\%04x%04x\\%ls", tr->lang, tr->cp, k);
+        wchar_t *v = nullptr; UINT vl = 0;
+        if (vq(vi.data(), q, (LPVOID *)&v, &vl) && v && vl)
+        {
+            std::wstring s(v);
+            for (auto &c : s) c = (wchar_t)towlower(c);
+            if (s.find(L"optiscaler") != std::wstring::npos) return true;
+        }
+    }
+    return false;
+}
+static bool CalledFromOptiScaler(void *ret)
+{
+    static HMODULE lastMod = nullptr;
+    static bool lastOpti = false;
+    HMODULE m = nullptr;
+    if (!ret || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)ret, &m) || !m)
+        return false;
+    if (m == lastMod) return lastOpti;
+    wchar_t path[MAX_PATH];
+    const bool opti = GetModuleFileNameW(m, path, MAX_PATH) ? ModuleIsOpti(path) : false;
+    static int logs = 0;
+    if (logs++ < 4) LOGI("BFI Presenter: DLSS (NGX): called from %ls%s", GetModuleFileNameW(m, path, MAX_PATH) ? path : L"?", opti ? " (OptiScaler)" : "");
+    lastMod = m; lastOpti = opti;
+    return opti;
+}
+
 static const char *OptiScalerFound(char *buf, size_t n)
 {
     wchar_t exe[MAX_PATH];
