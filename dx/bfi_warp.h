@@ -415,13 +415,14 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         if (ua <= 0.004)
         {
             float an = 0.0;
-            [unroll] for (int y = -1; y <= 1; y++)
-                [unroll] for (int x = -1; x <= 1; x++)
+            // t8: 4 px around (soft shadows wider than 2 px moved as a faint grey copy), and from a lower alpha on
+            [unroll] for (int y = -2; y <= 2; y++)
+                [unroll] for (int x = -2; x <= 2; x++)
                 {
                     const int2 nq = clamp(q + int2(x, y) * 2, int2(0, 0), int2(fw, fh) - 1);
                     an = max(an, hFinal.Load(int3(nq, 0)).a);
                 }
-            if (an > 0.1) return float4(max(shown, 0.0), 1.0);
+            if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         if (ua <= 0.004)
@@ -458,17 +459,19 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         // 1.0.61 t6: all or nothing, and a pixel or two beside it held too (as kind 3 since t46). The scene under see-through
         // HUD isn't known here: shown x a for a part-transparent pixel took out only that share of the HUD, the rest stayed in
         // the scene and moved with it -- text doubled with a shifted copy of its soft edges and shadow (Townfall's prompts)
-        if (ua <= 0.02)
+        // t8: held from a lower alpha (0.004), and 4 px around -- a soft shadow under Townfall's prompt icons, faint and wider
+        // than 2 px, still moved with the scene as a grey copy beside them
+        if (ua <= 0.004)
         {
             float an = 0.0;
-            [unroll] for (int y = -1; y <= 1; y++)
-                [unroll] for (int x = -1; x <= 1; x++)
+            [unroll] for (int y = -2; y <= 2; y++)
+                [unroll] for (int x = -2; x <= 2; x++)
                 {
                     const int2 nq = clamp(int2(uv * float2(lw, lh)) + int2(x, y) * 2, int2(0, 0), int2(lw, lh) - 1);
                     const float4 un = hLess.Load(int3(nq, 0));
                     an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
                 }
-            if (an <= 0.1) return float4(0.0, 0.0, 0.0, 0.0);
+            if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
         return float4(max(shown, 0.0), 1.0);
     }
