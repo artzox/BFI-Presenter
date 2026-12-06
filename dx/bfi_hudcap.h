@@ -1,0 +1,385 @@
+// ============================================================================
+// BFI Presenter -- HUD capture (1.0.60 test, HudCapture=1, ini only, DX12 64-bit)
+//
+// Copyright (C) 2026 artzox -- https://github.com/artzox/BFI-Presenter
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The frame without its HUD, taken by the presenter itself where the game hands none over (DLSS frame generation off).
+// The HUD capture probe (God of War Ragnarok) showed the pattern: the finished scene is drawn into a texture the frame's
+// size with one full-screen pass, the HUD is drawn into the same texture after it (indexed quads), and one more
+// full-screen pass puts it into the back buffer. So: the render target bound on each command list is followed (per
+// recording thread -- a list is recorded on one thread at a time); a full-screen pass (3 vertices, one instance) into a
+// frame-sized target marks it; the next draw into that target that is not a full-screen pass is taken as the HUD's
+// first, and right before it the target is copied on the game's list (gmo::CaptureHudLess). The last copy before the
+// Present is the frame's HUD-less picture. Not while the game tags a HUD-less picture itself.
+// ============================================================================
+#pragma once
+#include <unordered_map>
+
+namespace hc
+{
+using namespace reshade::api;
+
+static bool enabled = false;
+static std::mutex lk;
+struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; };
+static thread_local TL tl;
+static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
+static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
+static std::atomic<uint32_t> presents{0};
+static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
+static std::atomic<uint32_t> secFinals{0};
+static std::atomic<uint32_t> capDraws{0};                         // t28: draws into it between the two copies (the log)
+static std::atomic<int> capLogLeft{8};
+static std::atomic<uint32_t> capAt{0};                            // t29: the Present count at the copy before the HUD
+static std::atomic<int> capFinalsN{0};                            // and copies after it since
+// t11: Unreal Engine's HUD texture -- a frame-sized target cleared, drawn into (not a full-screen pass), then switched from
+// render target: copied right before that switch
+// t18: up to two a frame (Directive 8020 draws its HUD into one and one more element into a second; both are blended)
+static std::atomic<ID3D12Resource *> uiCand[2] = { {nullptr}, {nullptr} };
+static std::atomic<bool> uiDrawn[2] = { {false}, {false} };
+static std::atomic<int> uiCandN{0};                            // candidates this frame
+// t20: a HUD texture was cleared, and the game's next copy of a frame-sized target not 8-bit is its scene, copied right
+// before the HUD textures are blended over it (Directive 8020: the scene -> a copy, then one pass back into the scene)
+static std::atomic<bool> uiSceneNext{false};
+static std::atomic<uint32_t> secUiScene{0};
+static std::atomic<int> sceneLogLeft{6};
+static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
+static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
+static std::atomic<int> uiLogLeft{24};                         // t17: the first candidates and copies, logged
+// t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
+// 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
+// first seconds, and the GPU hung in that copy
+static std::atomic<bool> uiPattern{false};
+static std::atomic<uint32_t> drawnFrames{0};
+static std::atomic<uint32_t> secCaps{0}, secFrames{0};
+static std::atomic<uint32_t> frameCaps{0};
+static double logT = 0.0; static int logs = 0;
+
+static bool ColorFmt(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R11G11B10_FLOAT:
+        return true;
+    default: return false;
+    }
+}
+static bool FrameSized(ID3D12Resource *r)
+{
+    if (!r) return false;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    // t10: one mip, one layer, a colour format -- CopyResource into the single-mip copy was invalid for a target with a mip
+    // chain or layers (a GPU hang in the copy, God of War Ragnarok); copies are of subresource 0 now as well
+    return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width == g_desc.Width && d.Height == g_desc.Height && d.SampleDesc.Count == 1 &&
+           d.MipLevels == 1 && d.DepthOrArraySize == 1 && ColorFmt(d.Format);
+}
+static inline bool On() { return enabled && g_active.load(std::memory_order_relaxed) && !g_dx11.load(std::memory_order_relaxed); }
+
+// ---- DX11 (1.0.60): the frame before and after its HUD only (God of War 2018: a full-screen pass into a frame-sized
+// target, the HUD drawn into it, then a pass that reads it into the back buffer). DX11 has no barriers: the copy after
+// the HUD is made when the game binds another target, if anything was drawn into it since (the last one stays).
+static inline bool On11() { return enabled && g_active.load(std::memory_order_relaxed) && g_dx11.load(std::memory_order_relaxed); }
+static std::atomic<uint64_t> bb11{0};                           // the game's back buffer (its Present)
+static std::atomic<uint64_t> cap11{0}, lastFull11{0};
+static std::atomic<uint32_t> cap11Draws{0}, lastFull11At{0};
+struct TL11 { command_list *cl = nullptr; uint64_t rt = 0; bool full = false; };
+static thread_local TL11 tl11;
+static bool FrameSized11(uint64_t h)
+{
+    if (!h || h == bb11.load()) return false;
+    ID3D11Texture2D *t = nullptr;
+    if (FAILED(((IUnknown *)(uintptr_t)h)->QueryInterface(IID_PPV_ARGS(&t))) || !t) return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d); t->Release();
+    return d.Width == g_srcW && d.Height == g_srcH && d.MipLevels == 1 && d.ArraySize == 1 && d.SampleDesc.Count == 1 && ColorFmt(d.Format);
+}
+static void Bind11(command_list *cl, uint32_t count, const resource_view *rv)
+{
+    const uint64_t r = (count && rv && rv[0].handle) ? (uint64_t)(uintptr_t)hp::ViewRes(rv[0].handle) : 0;
+    // the target the HUD went into left: copied again, if it was drawn into since
+    const uint64_t c = cap11.load();
+    if (c && tl11.cl == cl && tl11.rt == c && r != c && cap11Draws.exchange(0) > 0)
+    {
+        if (presents.load() - capAt.load() > 1 || capFinalsN.load() >= 4) cap11 = 0;
+        else if (gmo::CaptureHudFinal11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), (ID3D11Resource *)(uintptr_t)c)) { secFinals++; capFinalsN++; }
+    }
+    tl11.cl = cl; tl11.rt = r; tl11.full = FrameSized11(r);
+}
+static void Draw11(command_list *cl, bool fullScreen)
+{
+    if (tl11.cl != cl || !tl11.rt) return;
+    if (tl11.rt == bb11.load()) { if (fullScreen) lastFull11 = 0; return; }
+    if (!tl11.full) return;
+    if (cap11.load() == tl11.rt)
+    {
+        if (fullScreen) cap11 = 0;                              // the next frame's scene
+        else { cap11Draws++; return; }
+    }
+    if (drawnFrames.load() < 300) return;
+    if (fullScreen) { lastFull11 = tl11.rt; lastFull11At = presents.load(); return; }
+    uint64_t expect = tl11.rt;
+    if (!lastFull11.compare_exchange_strong(expect, 0)) return;
+    if (presents.load() - lastFull11At.load() > 1 || frameCaps.load() >= 4) return;
+    if (gmo::CaptureHudLess11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), (ID3D11Resource *)(uintptr_t)tl11.rt))
+    { frameCaps++; secCaps++; cap11 = tl11.rt; cap11Draws = 1; capAt = presents.load(); capFinalsN = 0; }
+}
+static void SetBB11(uint64_t r) { bb11 = r; }
+
+static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
+{
+    if (On11()) { Bind11(cl, count, rv); return; }
+    if (!On()) return;
+    ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
+    tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+}
+// a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
+static void Draw(command_list *cl, bool fullScreen)
+{
+    if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
+    // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
+    // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
+    for (UINT i = 0; i < g_bufCount; i++)
+        if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
+    for (int i = 0; i < 2; i++) if (uiCand[i].load() == tl.rt) { uiDrawn[i] = true; uiDraws++; return; }
+    if (capRes.load() == tl.rt)
+    {
+        // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
+        if (fullScreen) capRes = nullptr;
+        else capDraws++;
+    }
+    if (uiPattern.load() || drawnFrames.load() < 300) return;
+    if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
+    ID3D12Resource *expect = tl.rt;
+    if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
+    // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
+    // copy could land long after the pass that marked it (God of War Ragnarok hung once with it)
+    if (presents.load() - lastFullAt.load() > 1) return;
+    if (frameCaps.load() >= 4) return;                            // a few a frame at most
+    ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
+}
+// t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
+// again right before that switch (ReShade calls this before the barrier is recorded), still a render target
+static void on_barrier(command_list *cl, uint32_t count, const resource *res, const resource_usage *from, const resource_usage *to)
+{
+    if (!On() || !res || !from || !to) return;
+    for (int k = 0; k < 2; k++)
+    {
+    ID3D12Resource *u = uiCand[k].load();
+    if (u)
+        for (uint32_t i = 0; i < count; i++)
+            if ((ID3D12Resource *)(uintptr_t)res[i].handle == u && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
+                (to[i] & resource_usage::render_target) != resource_usage::render_target)
+            {
+                ID3D12Resource *expect = u;
+                if (!uiCand[k].compare_exchange_strong(expect, nullptr)) break;
+                // t13: cleared and nothing drawn into it -- no HUD on the screen this frame (Oblivion hides it out of combat):
+                // nothing to copy, and no stand-in mask either
+                if (uiLogLeft.load() > 0 && g_running.load())
+                {
+                    uiLogLeft--;
+                    LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) switched from render target after %u draws -- %s", presents.load(), k,
+                         (void *)u, uiDraws.load(), uiDrawn[k].load() ? "copied" : "empty");
+                }
+                if (!uiDrawn[k].exchange(false)) { if (k == 0 && uiPattern.load()) { gmo::UiEmpty(); secUiEmpty++; } break; }
+                // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
+                // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
+                // capture its HUD needs off for the session (its HUD broken again since t14)
+                if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
+                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) secUi++;
+                break;
+            }
+    }
+    ID3D12Resource *c = capRes.load();
+    if (!c) return;
+    for (uint32_t i = 0; i < count; i++)
+        if ((ID3D12Resource *)(uintptr_t)res[i].handle == c && (from[i] & resource_usage::render_target) == resource_usage::render_target &&
+            (to[i] & resource_usage::render_target) != resource_usage::render_target)
+        {
+            // t29: copied again at each switch with HUD drawn into it since (the last copy is the one used) -- 007 First Light
+            // switches it after the HUD's first 23 draws and draws the rest (its text, 69 more) after switching it back
+            const uint32_t nd = capDraws.exchange(0);
+            if (nd == 0) return;
+            if (presents.load() - capAt.load() > 1 || capFinalsN.load() >= 4) { capRes = nullptr; return; }
+            capFinalsN++;
+            if (capLogLeft.load() > 0 && g_running.load())
+            {
+                capLogLeft--;
+                const D3D12_RESOURCE_DESC d = c->GetDesc();
+                LOGI("BFI Presenter: HUD capture: frame %u: target %p (%llux%u, format %d) copied again after %u more draws (copy %d), switched from usage 0x%x to 0x%x",
+                     presents.load(), (void *)c, (unsigned long long)d.Width, d.Height, (int)d.Format, nd, capFinalsN.load(), (unsigned)from[i], (unsigned)to[i]);
+            }
+            ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+            if (gmo::CaptureHudFinal(n, c)) secFinals++;
+            return;
+        }
+}
+static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_t, const rect *)
+{
+    if (!On()) return false;
+    ID3D12Resource *r = hp::ViewRes(rtv.handle);
+    bool ours = false;
+    for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) ours = true;
+    // t16: an 8-bit RGBA / BGRA target only -- a HUD texture with its own alpha. Directive 8020 also clears a frame-sized
+    // R10G10B10A2 target each frame: taken as the HUD texture too, the copy was made anew at every switch between the two
+    // formats, and the replaced ones (kept 5 s) filled video memory
+    if (r && !ours && FrameSized(r))
+    {
+        const DXGI_FORMAT f = r->GetDesc().Format;
+        const bool rgba8 = f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                           f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        if (rgba8)
+        {
+            if (uiLogLeft.load() > 0 && g_running.load())
+            {
+                uiLogLeft--;
+                LOGI("BFI Presenter: HUD capture: frame %u: HUD texture candidate %p cleared (%d this frame so far)", presents.load(),
+                     (void *)r, uiCandN.load());
+            }
+            // the same texture cleared again: its place; else the next of two this frame
+            int k = -1;
+            for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) k = i;
+            if (k < 0) { k = uiCandN.load(); if (k > 1) return false; uiCandN = k + 1; }
+            uiCand[k] = r; uiDrawn[k] = false; uiDraws = 0;
+            uiSceneNext = true;
+        }
+    }
+    return false;
+}
+// t20: the game's copy of its scene before the HUD textures are blended over it -- copied as well (the source is in
+// COPY_SOURCE already; ReShade calls this before the game's copy is recorded)
+static void Copy(command_list *cl, resource src, resource dst)
+{
+    if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;
+    if (gmo::SceneBad()) return;                                     // t36: found not to match the frame   // t25: only in a game that draws into its HUD texture
+    ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
+    if (!FrameSized(s) || !FrameSized(d)) return;
+    for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == s || g_virt[i] == d) return;
+    const DXGI_FORMAT f = s->GetDesc().Format;
+    if (f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+        f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return;
+    if (!uiSceneNext.exchange(false)) return;
+    const bool ok = gmo::CaptureHudLess((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), s, true);
+    if (ok) secUiScene++;
+    if (sceneLogLeft.load() > 0 && g_running.load())
+    {
+        sceneLogLeft--;
+        LOGI("BFI Presenter: HUD capture: frame %u: the game's scene copied before its HUD textures are blended over it (%p, format %d) -- %s",
+             presents.load(), (void *)s, (int)f, ok ? "copied" : "not copied");
+    }
+}
+static bool on_copy(command_list *cl, resource src, resource dst) { Copy(cl, src, dst); return false; }
+static bool on_copy_region(command_list *cl, resource src, uint32_t ss, const subresource_box *sb, resource dst, uint32_t ds, const subresource_box *db, filter_mode)
+{
+    if (ss == 0 && ds == 0 && !sb && !db) Copy(cl, src, dst);
+    return false;
+}
+static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t)
+{
+    if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
+    Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
+}
+static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+{
+    if (On11()) { Draw11(cl, false); return false; }
+    Draw(cl, false); return false;
+}
+static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
+{
+    if (type != indirect_command::dispatch) { if (On11()) Draw11(cl, false); else Draw(cl, false); }
+    return false;
+}
+
+// At the game's Present: a new frame; once in 10 s, how often it was captured.
+static void Sync();
+static void AtPresent()
+{
+    Sync();
+    if (!enabled) return;
+    // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
+    // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
+    secFrames++;
+    presents++;
+    uiCandN = 0;
+    if (g_running.load()) drawnFrames++;
+    frameCaps = 0;
+    const double t = Now();
+    if (logT == 0.0) logT = t;
+    if (t - logT >= 10.0)
+    {
+        if (logs < 30)
+        {
+            logs++;
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty), %u of its scene before that layer",
+                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiScene.load());
+        }
+        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiScene = 0; logT = t;
+    }
+}
+
+// The events are registered once the capture is first wanted (the ini at start, or the settings window later) and kept
+// until the add-on unloads; turned off, they return at once (On()).
+static bool regd = false;
+static void Events(bool on)
+{
+#ifdef _WIN64
+    if (on == regd) return;
+    regd = on;
+    if (on)
+    {
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
+        reshade::register_event<reshade::addon_event::draw>(on_draw);
+        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+        reshade::register_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
+        reshade::register_event<reshade::addon_event::copy_resource>(on_copy);
+        reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_region);
+    }
+    else
+    {
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
+        reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
+        reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
+        reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
+        reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
+    }
+#else
+    (void)on;
+#endif
+}
+// At each Present: the settings window's choice (HudCapture) taken over
+static void Sync()
+{
+#ifdef _WIN64
+    const bool want = g_shared.hudCapture != 0;
+    if (want == enabled) return;
+    if (want) Events(true);
+    enabled = want;
+    LOGI("BFI Presenter: HUD capture %s", want ? "on (the HUD taken from the game's own drawing where it hands over none)" : "off");
+#endif
+}
+static void Register(bool on)
+{
+#ifndef _WIN64
+    (void)on;
+    return;
+#else
+    if (on)
+    {
+        static bool read = false;
+        if (!read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
+                     if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1): the frame before its HUD is taken from the game's own drawing"); }
+        if (enabled) Events(true);
+    }
+    else Events(false);
+#endif
+}
+} // namespace hc

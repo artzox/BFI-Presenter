@@ -169,6 +169,26 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 - Resident Evil 4 (2023) with REFramework: crash at start in v1.0.37 ([@JOnceTV](https://github.com/JOnceTV), [#68](https://github.com/artzox/BFI-Presenter/discussions/68#discussioncomment-19601252)); fixed for the next release, being tested.
 - Watch Dogs: doesn't start with BFI on ([@JOnceTV](https://github.com/JOnceTV), [#68](https://github.com/artzox/BFI-Presenter/discussions/68#discussioncomment-19580826)); no logs yet.
 
+## HUD capture (v1.0.60)
+
+How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (HUD capture)** (Vulkan) keep the HUD still on filled and in-between flashes without frame generation (`HudCapture=1`, off by default; with the game's own motion). `FrameWarpHudLayerDebug=1` tints green what is held still.
+
+| Game | Result | How the HUD is found |
+| --- | --- | --- |
+| The Witcher 3: Wild Hunt (DX12) | HUD perfectly steady | The game's HUD texture |
+| God of War Ragnarök | Works; see-through parts better than with the 1.0.59 layer | The frame before and after the HUD |
+| The Elder Scrolls IV: Oblivion Remastered | Works | The game's HUD texture |
+| Onimusha: Way of the Sword | Works: the HUD doesn't move on in-between flashes | The game's HUD texture |
+| Mortal Shell | As good as can be expected | The game's HUD texture |
+| The Dark Pictures Anthology: Directive 8020 | Better; a faint glow along some HUD lines stays | The game's HUD texture |
+| Control | Better (its crosshair added to the game's own HUD buffers) | The game's HUD texture |
+| 007 First Light | Improved; grainy outlines around characters | The frame before and after the HUD |
+| Ratchet & Clank: Rift Apart | Partly (the HUD is blended in the game's last tonemapping pass) | — |
+| Returnal | Not usable: turn it off (its HUD doubled) | — |
+| God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
+| Indiana Jones and the Great Circle (Vulkan) | Works, with and without frame generation | The game's transparent HUD target |
+| DriveClub-PC (Vulkan) | Only the speedometer and route arrow (the rest of its HUD is blended into the picture before the capture sees it) | The frame before and after the HUD passes |
+
 ## Per-game notes
 
 ### Shadow of the Tomb Raider
@@ -470,6 +490,7 @@ Also confirmed by users: Pragmata with 3× frame generation at 240 Hz ([@NereusH
 
 ### DriveClub-PC
 
+- **Motion vector scale 0.667 (v1.0.60).** Its motion vectors are in screen pixels while it tells DLSS they are at its render size (2560×1440), 1.5 times too much: with the game's own motion, moved and in-between frames shrank and grew as the car drove forward, the car and HUD bouncing toward the screen's edges. Set **Motion vector scale** (`FrameWarpGameMotionScale=0.667`) in its `BFIPresenter.ini`. With **Keep the HUD still (HUD capture)** only the speedometer and route arrow are held still.
 - **Game frame cap Off (1.0.55).** With the presenter's frame cap on, the game fell to 30 fps after a while and stayed there: with the automatic frame cap, with the Refresh rate cap on top of the game's own 60 fps limit, and with the game unlocked (it then slowed down and broke). With the cap off and the game's own 60 fps limit it runs with no dropped frames or slowdowns, frame warp on. Only this game has shown it so far.
 
 ### Mortal Shell

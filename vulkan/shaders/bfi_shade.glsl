@@ -207,6 +207,9 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.flags & 4096u) != 0u) p = EdgeMirror(p, size);
     if (InOsd(p)) return false;                           // and nothing moved is taken from it
     p = clamp(p, vec2(0.5), size - 0.5);
+    // 1.0.60, the HUD capture (as DX's HUD mask): the game's motion marks its HUD (w = -1) -- a HUD pixel is never moved,
+    // and no moved pixel is taken from the HUD
+    if (pc.warpSrc != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
     if (Still(ivec2(p), size)) return false;
     gSrcPos = p;
     if (gFromPrev)   // interpolation: from the frame before
@@ -249,6 +252,14 @@ vec3 Fetch(vec2 fc)
     }
     gSrcPos = fc;
     return texelFetch(src, ivec2(fc), 0).rgb;
+}
+// FrameWarpHudLayerDebug (1.0.60 test, flags & 4194304): what the HUD capture holds still, tinted green
+vec3 FetchT(vec2 fc)
+{
+    vec3 r = Fetch(fc);
+    if ((pc.flags & 4194304u) != 0u && pc.warp != 0.0 && pc.warpSrc != 0u && GameFlow(fc / vec2(textureSize(src, 0))).w < -0.5)
+        r = mix(r, vec3(0.0, 1.0, 0.0), 0.5);
+    return r;
 }
 
 // BFI highlight roll-off: hue-preserving shoulder toward the ceiling P.
@@ -365,7 +376,7 @@ float DecayShare(uint s, float phi, float T, float n)
 // The BFI picture for one pixel (fc: its centre, in pixels).
 vec4 BfiShade(vec2 fc)
 {
-    vec3 c = Fetch(fc);
+    vec3 c = FetchT(fc);
     if (pc.method == 2u) return vec4(pc.outType >= 4u ? Encode(Decode(c)) : c, 1.0);
     vec3 lin = Decode(c);
     float litGain = LitGain();

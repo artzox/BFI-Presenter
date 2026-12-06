@@ -392,18 +392,157 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     const float2 uv = pos.xy / float2(fw, fh);
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
     const int kind = (int)(gLayerKind + 0.5);
+    if (kind == 6)
+    {
+        // 1.0.60 t20: the game's HUD textures' alpha (t8, and t10 read as the alpha of the second, or the first again), its
+        // scene copied right before it blends them over it (t9, the frame's encoding) and the frame shown (t12): the HUD as
+        // it was blended, frame - (1 - a) x scene -- as the game's own HUD colour and transparency (kind 1)
+        uint lw, lh, uw, uh, pw, ph;
+        hLess.GetDimensions(lw, lh);
+        hUi.GetDimensions(uw, uh);
+        hPrev.GetDimensions(pw, ph);
+        float ua = hFinal.Load(int3(q, 0)).a;
+        ua = saturate(max(ua, hPrev.Load(int3(clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1), 0))));
+        const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+        const float3 h = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+        const float3 hud = max(shown - (1.0 - ua) * h, 0.0);
+        // t23: HUD drawn added on with no alpha of its own (Directive 8020's glowing frame lines around its prompts) -- the
+        // frame brighter than the scene under it: kept as HUD laid over the moved scene (a = 0), not moved with it
+        // t24: only where the HUD textures themselves have colour (t8 the first, t11 the second's green and red) -- t23 took
+        // any place brighter than the scene copy, and bright edges of the scene (lamps) were held as HUD
+        if (ua <= 0.004)
+        {
+            const float3 ca = hFinal.Load(int3(q, 0)).rgb;
+            uint mw, mh;
+            gMvPrev.GetDimensions(mw, mh);
+            const float2 cb = gMvPrev.Load(int3(clamp(int2(uv * float2(mw, mh)), int2(0, 0), int2(mw, mh) - 1), 0));
+            const float ui = max(max(max(ca.r, ca.g), ca.b), max(cb.x, cb.y));
+            if (ui < 0.01 || max(max(hud.r, hud.g), hud.b) < 0.004) return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        return float4(hud, ua);
+    }
+    if (kind == 4 || kind == 5)
+    {
+        // 1.0.60 t11: the game's own HUD layer (Unreal Engine: a texture the frame's size the HUD is drawn into and blended over
+        // the scene with) -- its alpha is the HUD's transparency; solid sooner, as for kind 3; its colour from the frame shown
+        uint lw, lh, uw, uh;
+        hLess.GetDimensions(lw, lh);
+        hUi.GetDimensions(uw, uh);
+        const float4 u0 = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0));
+        float ua = u0.a;
+        // t32: HUD drawn into the texture with colour but (almost) no alpha -- added light (Mortal Shell's stamina bar under its
+        // health bar, glows): its brightness counts as cover, else that part was taken as scene and moved
+        float uc = max(max(u0.r, u0.g), u0.b);
+        if (kind == 5)                                       // t18: a second HUD texture
+        {
+            const float4 u1 = hFinal.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0));
+            ua = max(ua, u1.a);
+            uc = max(uc, max(max(u1.r, u1.g), u1.b));
+        }
+        ua = max(ua, saturate(uc));
+        if (ua <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
+        const float a = saturate((ua - 0.02) / 0.3);
+        const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+        return float4(max(shown * a, 0.0), a);
+    }
+    if (kind == 3)
+    {
+        // 1.0.60 HUD capture: hFinal is the game's target with its HUD, hLess the same before it -- both before the game's last
+        // pass, so they differ only by the HUD. Its transparency is estimated from that difference; its colour is the frame
+        // shown (hUi) times it -- solid HUD shown as rendered, see-through HUD faded toward the moved scene.
+        const float3 h = hLess.Load(int3(q, 0)).rgb;
+        const float3 e = abs(f - h);
+        float d = max(max(e.r, e.g), e.b);
+        if ((gFlags & 8) != 0) d /= 0.2 + max(max(max(abs(f.r), abs(f.g)), abs(f.b)), max(max(abs(h.r), abs(h.g)), abs(h.b)));
+        // t9: solid sooner (t1 3x -> 1x the threshold): the colour comes from the frame shown, so a see-through part of the
+        // HUD (God of War Ragnarok's compass band) carried the scene under it unmoved into the moved one -- held as rendered
+        // now, while only a faint wash over the screen (a small difference) still lets the scene move under it
+        const float t0 = gHudThr * 0.25, t1 = gHudThr;
+        uint uw, uh;
+        hUi.GetDimensions(uw, uh);
+        if (d <= t0)
+        {
+            // t46: beside the HUD, where the frame shown is in another encoding -- held with it (see below)
+            const float3 s0 = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+            const float3 e0 = abs(s0 - f);
+            float d0 = max(max(e0.r, e0.g), e0.b);
+            if ((gFlags & 8) != 0) d0 /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+            if (d0 <= gHudThr * 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+            float dn = 0.0;
+            [unroll] for (int y = -1; y <= 1; y++)
+                [unroll] for (int x = -1; x <= 1; x++)
+                {
+                    const int2 nq = clamp(q + int2(x, y), int2(0, 0), int2(fw, fh) - 1);
+                    const float3 en = abs(hFinal.Load(int3(nq, 0)).rgb - hLess.Load(int3(nq, 0)).rgb);
+                    float m = max(max(en.r, en.g), en.b);
+                    if ((gFlags & 8) != 0) m /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+                    dn = max(dn, m);
+                }
+            if (dn <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+            return float4(max(s0, 0.0), 1.0);
+        }
+        const float a = saturate((d - t0) / (t1 - t0));
+        const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+        // t44: where the frame shown is the captured picture itself (the game's last pass left it as it was: God of War 2018),
+        // the scene under see-through HUD is known -- the HUD as blended, shown - (1 - a) x the picture before it, which the
+        // presenter takes out wholly (shown x a left the HUD's soft parts in the scene, and they moved with it)
+        const float3 es = abs(shown - f);
+        float ds = max(max(es.r, es.g), es.b);
+        if ((gFlags & 8) != 0) ds /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
+        if (ds <= gHudThr * 0.5) return float4(max(shown - (1.0 - a) * h, 0.0), a);
+        // t46: the frame shown in another encoding (God of War 2018 in HDR: its last pass turns the picture into PQ) -- the
+        // scene under see-through HUD isn't known, and shown x a for a part-transparent pixel left that part of the HUD in
+        // the scene, moved with it (doubled outlines and edges). All or nothing here instead, and the pixels beside the HUD
+        // (its faint fringe) held with it: shown x 1 is the HUD and scene exactly, which the presenter takes out wholly
+        return float4(max(shown, 0.0), 1.0);
+    }
     if (kind == 1 || kind == 2)
     {
         uint uw, uh;
         hUi.GetDimensions(uw, uh);
         const float4 u = hUi.Load(int3(clamp(int2(uv * gUMap.xy + gUMap.zw), int2(0, 0), int2(uw, uh) - 1), 0));
-        if (kind == 1) return float4(max(u.rgb, 0.0), saturate(u.a));
-        const float a = saturate(u.r);
-        if (a <= 0.0) return float4(0.0, 0.0, 0.0, 0.0);
-        uint lw, lh;
-        hLess.GetDimensions(lw, lh);
-        const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
-        return float4(max(f - (1.0 - a) * h, 0.0), a);
+        float4 r = float4(0.0, 0.0, 0.0, 0.0);
+        if (kind == 1) r = float4(max(u.rgb, 0.0), saturate(u.a));
+        else
+        {
+            const float a = saturate(u.r);
+            if (a > 0.0)
+            {
+                uint lw, lh;
+                hLess.GetDimensions(lw, lh);
+                const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+                r = float4(max(f - (1.0 - a) * h, 0.0), a);
+            }
+        }
+        // 1.0.60 t33: with the HUD capture, a HUD texture of the game's own the HUD buffers it hands over leave out (Control's
+        // crosshair): t10 its alpha, t11 its green and red (unbound: 0) -- held where it covers more, its colour from the frame
+        uint pw, ph;
+        hPrev.GetDimensions(pw, ph);
+        if (pw > 1)
+        {
+            const int2 cq = clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1);
+            const float2 cb = gMvPrev.Load(int3(cq, 0));
+            const float cc = max(hPrev.Load(int3(cq, 0)), max(cb.x, cb.y));
+            if (kind == 2)
+            {
+                // t34: with the game's HUD-less picture, the captured texture's own transparency and the HUD as it was
+                // blended (frame - (1 - a) x HUD-less): see-through parts let the scene move under them
+                const float a2 = saturate(cc);
+                if (a2 > r.a + 0.004)
+                {
+                    uint lw, lh;
+                    hLess.GetDimensions(lw, lh);
+                    const float3 h = hLess.Load(int3(clamp(int2(uv * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+                    r = float4(max(f - (1.0 - a2) * h, 0.0), a2);
+                }
+            }
+            else
+            {
+                const float a2 = saturate((cc - 0.02) / 0.3);
+                if (a2 > r.a) r = float4(max(f * a2, 0.0), a2);
+            }
+        }
+        return r;
     }
     uint lw, lh;
     hLess.GetDimensions(lw, lh);
