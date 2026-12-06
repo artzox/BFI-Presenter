@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61-t9"
+#define BFI_ADDON_VERSION "1.0.61-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -474,7 +474,7 @@ static void LoadSettings(Settings &s)
     s.warpEase = IniInt("FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
-    s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
+    s.hudFromDlss = std::max(0, std::min(2, IniInt("FrameWarpHudFromDlss", 1)));   // 2 (1.0.61): also when OptiScaler makes the DLSS call
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
@@ -10909,14 +10909,14 @@ static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
     // writes, and its state after the call, are OptiScaler's: the copy on that list hung the GPU now and then in the first
     // seconds (Townfall: the game's list stuck inside this CopyResource, gone with FrameWarpHudFromDlss=0). Where OptiScaler
     // is in the game but the game calls DLSS itself, the copy is made as before.
-    if (::CalledFromOptiScaler(caller))
+    if (g_shared.hudFromDlss < 2 && ::CalledFromOptiScaler(caller))
     {
         static bool logged = false;
         if (!logged)
         {
             logged = true;
             LOGI("BFI Presenter: frame warp, the game's own motion: DLSS is called by OptiScaler here -- its output is not used for the "
-                 "HUD mask (its copy hung the GPU with it); the HUD capture keeps the HUD still instead");
+                 "HUD mask (its copy hung the GPU with it; FrameWarpHudFromDlss=2 uses it anyway); the HUD capture keeps the HUD still instead");
         }
         return;
     }
