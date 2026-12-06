@@ -27,7 +27,7 @@ Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply 
 - **[DX] [Vulkan] Settings window:** the HUD options grouped under **HUD**; **Also with frame generation** moved up under the game's own motion (it decides the motion for frame interpolation too); the HUD mask shown as standing by while the HUD layer works.
 - **[Docs]** Settings guide and example ini: the HUD capture, the motion vector scale, the HUD probe; tested games: the HUD capture per game, DriveClub-PC's motion vector scale.
 
-## [1.0.59] — 2026-12-04
+## [1.0.59] — 2026-12-05
 
 **Frame warp lays the game's own HUD back on top of the moved scene where the game hands it over (God of War Ragnarök with frame generation: the HUD perfectly steady), and the HUD mask remembers how it matches each game.**
 
