@@ -201,7 +201,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.60"
+#define BFI_ADDON_VERSION "1.0.61-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4726,6 +4726,8 @@ static DWORD WINAPI PresenterThread(void *)
     bool   reflexCap = false;     // the game frame cap applied with Reflex's frame limit (CapWithReflex)
     double rcOnT = -100.0, fpsAtRc = 0.0;
     double rfxChkT = -100.0;      // start of the collapse check after a step-down with Reflex's limit (moved on by stalls)
+    double rfxDownT = -100.0;     // when the cap stepped down with Reflex's limit (not moved by stalls)
+    double rcStartT = -100.0;     // when the game frame cap with Reflex's limit went on (not moved by stalls)
     int    rcBadSecs = 0;
     int    rfxBadSecs = 0, gameLimBadSecs = 0;   // seconds collapsed under our Reflex limit / the game's own
     double fpsGoodT = -100.0;     // last second the game held at least half the strobe rate
@@ -7352,9 +7354,13 @@ static DWORD WINAPI PresenterThread(void *)
                 // its 2x per rendered frame, so the game runs at half the cap for those seconds (Returnal with frame
                 // generation turned off in the options: "fell to 30 fps", Reflex's limit gone for the session).
                 const bool fgChanging = fgVotes > 0;
+                // 1.0.61: only right after the limit went on (within 20 s, stalls included), and only a real collapse (under
+                // 30 % of one frame per strobe cycle; Returnal ~7 fps, Pragmata ~8). A hitch long after restarted the check, and
+                // a game GPU-bound at 30 fps for a while after it (Returnal, 2 s at 30 after a hitch, 50-60 before) was read as a
+                // collapse: Reflex's limit (and the game's own) gone for the session, the game still at 30 with it off.
                 if (stallSec) { rfxChkT = t; rcOnT = t; }
                 if (autoCapDown && capByReflex && !rfxLimitBad && !stallSec && !fgChanging && t - rfxChkT >= 1.5 && t - rfxChkT < 6.0 &&
-                    fpsAtDown > 0.8 * hzA / s.frames && fpsA < 0.5 * hzA / s.frames)
+                    t - rfxDownT < 20.0 && fpsAtDown > 0.8 * hzA / s.frames && fpsA < 0.3 * hzA / s.frames)
                 {
                     if (++rfxBadSecs >= 2)
                     {
@@ -7419,7 +7425,7 @@ static DWORD WINAPI PresenterThread(void *)
                     const int rcPer = CapPeriod(userCap, s.frames, s.capDivisor);
                     if (want && !reflexCap)
                     {
-                        rcOnT = t; fpsAtRc = fpsA; rcBadSecs = 0;
+                        rcOnT = t; rcStartT = t; fpsAtRc = fpsA; rcBadSecs = 0;
                         LOGI("BFI Presenter: game frame cap with Reflex's frame limit: %.1f fps (%.0f us)", hzA / rcPer, 1e6 * rcPer / hzA);
                     }
                     else if (!want && reflexCap && !autoDown)
@@ -7429,7 +7435,8 @@ static DWORD WINAPI PresenterThread(void *)
                     if (reflexCap)
                     {
                         const double capFps = hzA / rcPer;
-                        if (!stallSec && !fgChanging && t - rcOnT >= 1.5 && t - rcOnT < 6.0 && fpsAtRc > 0.8 * capFps && fpsA < 0.5 * capFps)
+                        if (!stallSec && !fgChanging && t - rcOnT >= 1.5 && t - rcOnT < 6.0 && t - rcStartT < 20.0 && fpsAtRc > 0.8 * capFps &&
+                            fpsA < 0.3 * capFps)
                         {
                             if (++rcBadSecs >= 2)
                             {
@@ -7520,7 +7527,7 @@ static DWORD WINAPI PresenterThread(void *)
                             learnSavedDown = learnRead.down;
                             if (learnRead.down == 1 && !autoCapDown && !capProbe)
                             {
-                                autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; fpsAtDown = fpsA;
+                                autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; rfxDownT = t; fpsAtDown = fpsA;
                                 probeWait = 60.0;
                                 LOGI("BFI Presenter: automatic frame cap: one game frame per strobe cycle (%.0f fps, %s) -- learned for this "
                                      "game in an earlier session", hzA / s.frames, capByReflex ? "Reflex frame limit" : "the presenter's cap");
@@ -7609,7 +7616,7 @@ static DWORD WINAPI PresenterThread(void *)
                             const bool atStrobe = fabs(fpsA - hzA / s.frames) < 0.02 * hzA / s.frames;
                             if (atStrobe) probeWait = exactProbes >= 2 ? 300.0 : 30.0;
                             else if (fpsA < 0.8 * hzA && probeWait < 60.0) probeWait = 60.0;
-                            autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; fpsAtDown = fpsA;
+                            autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; rfxDownT = t; fpsAtDown = fpsA;
                             LOGI("BFI Presenter: automatic frame cap: one game frame per strobe cycle (%.0f fps, %s) -- the game held "
                                  "%.0f fps of %.0f, so frames were dropped unevenly", hzA / s.frames,
                                  capByReflex ? "Reflex frame limit" : "the presenter's cap", fpsA, hzA);
