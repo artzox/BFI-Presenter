@@ -7,6 +7,18 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.61] — 2026-12-07
+
+**Fixes from Returnal, Townfall and other games: Reflex's frame limit is no longer dropped after a hitch, the HUD mask and HUD capture behave better, and a GPU hang with OptiScaler is avoided.**
+
+- **[DX] [Vulkan] Reflex's frame limit kept after a hitch.** The check that drops Reflex's frame limit for the session when a game collapses under it (Returnal: 60 fps to 7.5 the moment it went on) started over at every hitch, so a game GPU-bound at 30 fps for a few seconds after one (Returnal, 54 fps before) was read as a collapse: Reflex's limit and the game's own were gone for the session, and the game stayed at 30 with them off. Now it counts only within 20 s of the limit going on (DX), and only a real collapse, under 30% of one frame per strobe cycle.
+- **[DX] Frame warp: no GPU hang with OptiScaler.** In games without a HUD-less picture, DLSS's output is copied right after the DLSS call for the HUD mask. Where OptiScaler makes that call in the game's place, the output and its state are OptiScaler's, and the copy hung the GPU now and then in the first seconds (Townfall with OptiScaler's XeSS frame generation). It isn't made there now (the log names the module that calls DLSS); `FrameWarpHudFromDlss=2` (ini only) makes it anyway, and the HUD capture keeps the HUD still instead. Where the game calls DLSS itself, nothing changes.
+- **[DX] HUD mask: off where it covers the middle of the picture.** Compared by structure with DLSS's output, Townfall's mask held 13-16% of the picture still in patches, and frame warp and interpolation looked broken. Besides covering more than 35% of the picture, more than 10% of its middle (where a HUD has little) for 5 checks in a row now switches it off for the session. The frame warp check logs both.
+- **[DX] HUD capture: the copies around the HUD again when the game's HUD texture stays empty.** Once a game had drawn into a HUD texture of its own (Unreal Engine's way), the copies of the frame before and after the HUD stopped for the session, also where the game's HUD isn't drawn there: Townfall's HUD then moved with the scene. After 3 s with that texture empty, the frame is copied before and after the HUD again, until something is drawn into it.
+- **[DX] HUD layer from the game's HUD texture: all or nothing.** See-through parts of the HUD were taken out of the scene only in part, and the rest moved with it: Townfall's button prompts doubled with a shifted copy of their soft edges and shadow. What the game's HUD texture has anything in (from an alpha of 0.004) is now held as rendered, with 4 pixels around it; the same for the layer from the HUD capture's scene copy. The scene behind see-through HUD parts no longer moves.
+- **[DX] Diagnostics:** `Diagnostics=2` no longer switches on the D3D12 debug layer (switched on after the game's device exists, it removed the device: Townfall crashed at once). Switched on in Windows' DirectX Control Panel instead, its messages are written to `BFIPresenter_debug.txt` with `Diagnostics` 1 or 2.
+- **[Docs]** Settings guide and example ini: the HUD mask's new rule and `FrameWarpHudFromDlss=2`, the HUD capture's fallback and all-or-nothing layer, the debug layer through the DirectX Control Panel.
+
 ## [1.0.60] — 2026-12-06
 
 **Frame warp keeps the HUD still without frame generation: the HUD is found in the game's own drawing in DX12, DX11 and Vulkan games, and the game's motion vectors can be scaled for a game whose vectors are off.**

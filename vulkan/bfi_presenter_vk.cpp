@@ -64,7 +64,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.60"
+#define BFI_VERSION "1.0.61"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4349,8 +4349,9 @@ static void PresenterThread(Swapchain *sc)
                     }
                     else if (want > 0 && was != want)
                         LOGI("BFI Presenter: frame limit at the game's Reflex sleep: %d us per rendered frame (frame generation %dx)", want, f);
-                    // Collapse check: under the limit the game should present one frame per strobe cycle.
-                    if (want > 0 && !hitchPaused && t - onT >= 1.5 && t - onT < 6.0 && fpsOn > 0.8 * hzA / s.frames && fpsA < 0.5 * hzA / s.frames)
+                    // Collapse check: under the limit the game should present one frame per strobe cycle. 1.0.61: a real collapse
+                    // only (under 30 % of it), not a game GPU-bound at half the cap for a moment (as the D3D presenter).
+                    if (want > 0 && !hitchPaused && t - onT >= 1.5 && t - onT < 6.0 && fpsOn > 0.8 * hzA / s.frames && fpsA < 0.3 * hzA / s.frames)
                     {
                         if (++badSecs >= 2)
                         {

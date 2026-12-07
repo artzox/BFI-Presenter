@@ -188,6 +188,8 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 | God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
 | Indiana Jones and the Great Circle (Vulkan) | Works, with and without frame generation | The game's transparent HUD target |
 | DriveClub-PC (Vulkan) | Only the speedometer and route arrow (the rest of its HUD is blended into the picture before the capture sees it) | The frame before and after the HUD passes |
+| Silent Hill: Townfall (v1.0.61) | Much better: its button prompts steady, a faint trace now and then. With OptiScaler, DLSS's output isn't used for the HUD mask (its copy hung the GPU) | The game's HUD texture, and the frame before and after the HUD while that is empty |
+| The Callisto Protocol (v1.0.61) | Works where it has a HUD (prompts, messages; its health is on the character) | The game's HUD texture |
 
 ## Per-game notes
 

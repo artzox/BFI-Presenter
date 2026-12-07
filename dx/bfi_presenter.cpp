@@ -62,6 +62,7 @@
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
+static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
 {
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
@@ -190,6 +191,12 @@ static void Log(reshade::log::level lvl, const char *fmt, ...)
 static SysCheck g_sysCheck;      // power plan, GPUs, displays (checked on the watchdog thread)
 static GpuLoad  g_gpuLoad;       // how busy the GPU is (1.0.57; read on the watchdog thread)
 #define LOGE(...) Log(reshade::log::level::error, __VA_ARGS__)
+#ifdef _MSC_VER
+#include <intrin.h>
+#define BFI_RETADDR() _ReturnAddress()
+#else
+#define BFI_RETADDR() __builtin_return_address(0)
+#endif
 
 static double g_qpcFreq = 1.0;
 static double Now()
@@ -201,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.60"
+#define BFI_ADDON_VERSION "1.0.61"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -467,7 +474,7 @@ static void LoadSettings(Settings &s)
     s.warpEase = IniInt("FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
-    s.hudFromDlss = IniInt("FrameWarpHudFromDlss", 1) ? 1 : 0;
+    s.hudFromDlss = std::max(0, std::min(2, IniInt("FrameWarpHudFromDlss", 1)));   // 2 (1.0.61): also when OptiScaler makes the DLSS call
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
@@ -1740,15 +1747,11 @@ static DWORD WINAPI EnableDredThread(void *)
     {
         // D3D12 debug layer: names the exact invalid call behind a "device
         // removed, invalid call" (0x887A0001). Slow; for diagnosis only.
-        ID3D12Debug *dbg = nullptr;
-        if (getDebug && SUCCEEDED(getDebug(__uuidof(ID3D12Debug), (void **)&dbg)) && dbg)
-        {
-            dbg->EnableDebugLayer();
-            dbg->Release();
-            LOGI("BFI Presenter: D3D12 debug layer enabled (Diagnostics=2) -- errors go to BFIPresenter_debug.txt");
-        }
-        else
-            LOGW("BFI Presenter: D3D12 debug layer not available -- install the Windows optional feature \"Graphics Tools\"");
+        // 1.0.61: not switched on from here any more -- the add-on loads while the game creates its device, and the debug layer
+        // switched on after that removes the device (Townfall: a crash in dxgi 3 ms later). Windows' DirectX Control Panel
+        // (dxcpl.exe, with Graphics Tools) forces it on for the game before it starts; its messages are written from then on.
+        LOGI("BFI Presenter: Diagnostics=2 -- the D3D12 debug layer is switched on in the DirectX Control Panel (dxcpl.exe, Direct3D 12 "
+             "tab: the game's exe in Edit List, Debug Layer: Force On); its errors then go to BFIPresenter_debug.txt");
     }
     return 0;
 }
@@ -4726,6 +4729,8 @@ static DWORD WINAPI PresenterThread(void *)
     bool   reflexCap = false;     // the game frame cap applied with Reflex's frame limit (CapWithReflex)
     double rcOnT = -100.0, fpsAtRc = 0.0;
     double rfxChkT = -100.0;      // start of the collapse check after a step-down with Reflex's limit (moved on by stalls)
+    double rfxDownT = -100.0;     // when the cap stepped down with Reflex's limit (not moved by stalls)
+    double rcStartT = -100.0;     // when the game frame cap with Reflex's limit went on (not moved by stalls)
     int    rcBadSecs = 0;
     int    rfxBadSecs = 0, gameLimBadSecs = 0;   // seconds collapsed under our Reflex limit / the game's own
     double fpsGoodT = -100.0;     // last second the game held at least half the strobe rate
@@ -5859,7 +5864,7 @@ static DWORD WINAPI PresenterThread(void *)
         {
             chkPending = false;
             double sum[2][2] = {}, wsum[2] = {}, mag[2] = {};
-            int nAll[2] = {}, nOk[2] = {}, nHud = 0; HRESULT mapHr[2] = { E_FAIL, E_FAIL };
+            int nAll[2] = {}, nOk[2] = {}, nHud = 0, nMid = 0, nMidHud = 0; HRESULT mapHr[2] = { E_FAIL, E_FAIL };
             const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
             const double W = (double)fd.Width, H = (double)fd.Height;
             static int hudBigN = 0, hudOkN = 0;
@@ -5883,6 +5888,10 @@ static DWORD WINAPI PresenterThread(void *)
                         const float wgt = q == 0 ? (fz > 0.5f ? 1.0f : 0.0f) : (fw > 0.5f ? fz : 0.0f);
                         nAll[q]++;
                         if (q == 0 && fw < -0.5f) nHud++;
+                        // 1.0.61: the middle of the picture (a quarter in from each side, 30% from top and bottom), where a HUD
+                        // covers little -- crosshair, a prompt
+                        if (q == 0 && x * 4 >= chkW[0] && x * 4 < 3 * chkW[0] && y * 10 >= 3 * chkH[0] && y * 10 < 7 * chkH[0])
+                        { nMid++; if (fw < -0.5f) nMidHud++; }
                         if (wgt <= 0.0f || !std::isfinite(fx) || !std::isfinite(fy)) continue;
                         nOk[q]++;
                         sum[q][0] += fx * wgt; sum[q][1] += fy * wgt; wsum[q] += wgt;
@@ -5894,13 +5903,28 @@ static DWORD WINAPI PresenterThread(void *)
             }
             // the HUD mask: how much of the picture it covers (much more than any HUD: it doesn't match -- switched off)
             const double hudPct = nAll[0] ? 100.0 * nHud / nAll[0] : 0.0;
+            const double midPct = nMid ? 100.0 * nMidHud / nMid : 0.0;
             if (gmo::HudNow() > 0)
             {
                 static int hudLogs = 0;
-                if (s.warpGameCheck && hudLogs++ < 30) LOGI("BFI Presenter: frame warp check: the HUD mask covers %.1f%% of the picture", hudPct);
+                if (s.warpGameCheck && hudLogs++ < 30)
+                    LOGI("BFI Presenter: frame warp check: the HUD mask covers %.1f%% of the picture (%.1f%% of its middle)", hudPct, midPct);
                 // 3 checks in a row over 35% (1.0.48): a single one at a camera cut or a fade switched it off for the session
                 // (Directive 8020: 1-13% for 30 s, then one reading of 70% in a cutscene)
-                if (hudPct > 35.0) { if (++hudBigN >= 3) { gmo::HudBad(hudPct); hudBigN = 0; } hudOkN = 0; }
+                // 1.0.61: or over 10% of the picture's middle, where a HUD has little -- the mask there is the scene (Townfall,
+                // DLSS's output compared by structure: 13-16% of the picture held still in patches, the warp looking broken)
+                const bool midBad = hudPct > 5.0 && midPct > 10.0;
+                if (hudPct > 35.0 || midBad)
+                {
+                    if (++hudBigN >= (midBad && hudPct <= 35.0 ? 5 : 3))
+                    {
+                        if (midBad && hudPct <= 35.0)
+                            LOGI("BFI Presenter: frame warp check: the HUD mask covers %.0f%% of the picture's middle (where a HUD has little) "
+                                 "5 checks in a row", midPct);
+                        gmo::HudBad(hudPct); hudBigN = 0;
+                    }
+                    hudOkN = 0;
+                }
                 else
                 {
                     hudBigN = 0;
@@ -7352,9 +7376,13 @@ static DWORD WINAPI PresenterThread(void *)
                 // its 2x per rendered frame, so the game runs at half the cap for those seconds (Returnal with frame
                 // generation turned off in the options: "fell to 30 fps", Reflex's limit gone for the session).
                 const bool fgChanging = fgVotes > 0;
+                // 1.0.61: only right after the limit went on (within 20 s, stalls included), and only a real collapse (under
+                // 30 % of one frame per strobe cycle; Returnal ~7 fps, Pragmata ~8). A hitch long after restarted the check, and
+                // a game GPU-bound at 30 fps for a while after it (Returnal, 2 s at 30 after a hitch, 50-60 before) was read as a
+                // collapse: Reflex's limit (and the game's own) gone for the session, the game still at 30 with it off.
                 if (stallSec) { rfxChkT = t; rcOnT = t; }
                 if (autoCapDown && capByReflex && !rfxLimitBad && !stallSec && !fgChanging && t - rfxChkT >= 1.5 && t - rfxChkT < 6.0 &&
-                    fpsAtDown > 0.8 * hzA / s.frames && fpsA < 0.5 * hzA / s.frames)
+                    t - rfxDownT < 20.0 && fpsAtDown > 0.8 * hzA / s.frames && fpsA < 0.3 * hzA / s.frames)
                 {
                     if (++rfxBadSecs >= 2)
                     {
@@ -7419,7 +7447,7 @@ static DWORD WINAPI PresenterThread(void *)
                     const int rcPer = CapPeriod(userCap, s.frames, s.capDivisor);
                     if (want && !reflexCap)
                     {
-                        rcOnT = t; fpsAtRc = fpsA; rcBadSecs = 0;
+                        rcOnT = t; rcStartT = t; fpsAtRc = fpsA; rcBadSecs = 0;
                         LOGI("BFI Presenter: game frame cap with Reflex's frame limit: %.1f fps (%.0f us)", hzA / rcPer, 1e6 * rcPer / hzA);
                     }
                     else if (!want && reflexCap && !autoDown)
@@ -7429,7 +7457,8 @@ static DWORD WINAPI PresenterThread(void *)
                     if (reflexCap)
                     {
                         const double capFps = hzA / rcPer;
-                        if (!stallSec && !fgChanging && t - rcOnT >= 1.5 && t - rcOnT < 6.0 && fpsAtRc > 0.8 * capFps && fpsA < 0.5 * capFps)
+                        if (!stallSec && !fgChanging && t - rcOnT >= 1.5 && t - rcOnT < 6.0 && t - rcStartT < 20.0 && fpsAtRc > 0.8 * capFps &&
+                            fpsA < 0.3 * capFps)
                         {
                             if (++rcBadSecs >= 2)
                             {
@@ -7520,7 +7549,7 @@ static DWORD WINAPI PresenterThread(void *)
                             learnSavedDown = learnRead.down;
                             if (learnRead.down == 1 && !autoCapDown && !capProbe)
                             {
-                                autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; fpsAtDown = fpsA;
+                                autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; rfxDownT = t; fpsAtDown = fpsA;
                                 probeWait = 60.0;
                                 LOGI("BFI Presenter: automatic frame cap: one game frame per strobe cycle (%.0f fps, %s) -- learned for this "
                                      "game in an earlier session", hzA / s.frames, capByReflex ? "Reflex frame limit" : "the presenter's cap");
@@ -7609,7 +7638,7 @@ static DWORD WINAPI PresenterThread(void *)
                             const bool atStrobe = fabs(fpsA - hzA / s.frames) < 0.02 * hzA / s.frames;
                             if (atStrobe) probeWait = exactProbes >= 2 ? 300.0 : 30.0;
                             else if (fpsA < 0.8 * hzA && probeWait < 60.0) probeWait = 60.0;
-                            autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; fpsAtDown = fpsA;
+                            autoCapDown = true; capDownSecs = capUpSecs = 0; capSwitchT = t; rfxChkT = t; rfxDownT = t; fpsAtDown = fpsA;
                             LOGI("BFI Presenter: automatic frame cap: one game frame per strobe cycle (%.0f fps, %s) -- the game held "
                                  "%.0f fps of %.0f, so frames were dropped unevenly", hzA / s.frames,
                                  capByReflex ? "Reflex frame limit" : "the presenter's cap", fpsA, hzA);
@@ -10873,9 +10902,24 @@ static void CopyUi(const Tag &t, void *cmd)
 
 // DLSS's output as the stand-in for a HUD-less picture (FrameWarpHudFromDlss): copied on the game's list right after the
 // DLSS call recorded on it (ngx::hk_Eval). Not while the game tags a real HUD-less picture.
-static void CopyOut(void *cmd, ID3D12Resource *src)
+static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
 {
     if (!g_shared.hudFromDlss || !g_shared.warpGameHud || hudState.load() < 0 || !g_device || !cmd || !src) return;
+    // 1.0.61: not when OptiScaler makes this DLSS call (its own upscaler feature in place of the game's) -- the output DLSS
+    // writes, and its state after the call, are OptiScaler's: the copy on that list hung the GPU now and then in the first
+    // seconds (Townfall: the game's list stuck inside this CopyResource, gone with FrameWarpHudFromDlss=0). Where OptiScaler
+    // is in the game but the game calls DLSS itself, the copy is made as before.
+    if (g_shared.hudFromDlss < 2 && ::CalledFromOptiScaler(caller))
+    {
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            LOGI("BFI Presenter: frame warp, the game's own motion: DLSS is called by OptiScaler here -- its output is not used for the "
+                 "HUD mask (its copy hung the GPU with it; FrameWarpHudFromDlss=2 uses it anyway); the HUD capture keeps the HUD still instead");
+        }
+        return;
+    }
     std::lock_guard<std::mutex> l(lk);
     if (Now() - hudRealT < 1.0) return;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
@@ -11667,6 +11711,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         const int r = (int)(layerNext++ % (UINT)kLayerN);
         GConsts lc = gc;
         lc.layerKind = (float)kind;
+        // 1.0.61 t7: from the HUD capture's scene copy (kinds 0 and 6), all or nothing with a fringe -- the copy and the frame shown
+        // aren't the same picture apart from the HUD where the game or ReShade changes the frame after it, and frame - (1 - a) x
+        // scene then left part of the HUD in the scene, moving with it (Townfall: a faint see-through layer of its prompts)
+        if ((kind == 0 && hudFromCap) || kind == 6) lc.flags |= 16777216u;
         if (kind == 3)                                     // t26: the copies' encoding, not the frame's
         {
             const DXGI_FORMAT cv = ColorView(hlFmt);
@@ -12640,14 +12688,14 @@ template <int I> static int hk_Create(void *cl, int feature, void *params, Handl
     return r;
 }
 // DLSS's output, for the HUD mask without a HUD-less picture: after the call, so the copy is of what DLSS wrote.
-static void AfterEval(void *cmd, const void *params)
+static void AfterEval(void *cmd, const void *params, void *caller)
 {
     if (!usedNow || !g_shared.hudFromDlss) return;
     usedNow = false;
     void *out = GetRes(params, "Output", nullptr);
     ID3D12Resource *r = nullptr;
     if (!out || !Plaus(out) || FAILED(((IUnknown *)out)->QueryInterface(__uuidof(ID3D12Resource), (void **)&r)) || !r) return;
-    gmo::CopyOut(cmd, r);
+    gmo::CopyOut(cmd, r, caller);
     r->Release();
 }
 template <int I> static int hk_Eval(void *cl, const Handle *h, const void *params, void *cb)
@@ -12656,7 +12704,7 @@ template <int I> static int hk_Eval(void *cl, const Handle *h, const void *param
     inside++;
     const int r = o_Eval[I](cl, h, params, cb);
     inside--;
-    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params);
+    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params, BFI_RETADDR());
     return r;
 }
 template <int I> static int hk_EvalC(void *cl, const Handle *h, const void *params, void *cb)
@@ -12665,7 +12713,7 @@ template <int I> static int hk_EvalC(void *cl, const Handle *h, const void *para
     inside++;
     const int r = o_EvalC[I](cl, h, params, cb);
     inside--;
-    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params);
+    if (I < 2 && inside == 0 && r == kSuccess) AfterEval(cl, params, BFI_RETADDR());
     return r;
 }
 
@@ -13741,6 +13789,59 @@ static void *GameDxgiImport(const char *fn)
 // OptiScaler in this game: its ini next to the game's exe, a module named OptiScaler, or a module whose version
 // information says OptiScaler (it usually loads as dxgi.dll, winmm.dll, version.dll ... next to the exe). Returns what
 // was found, or nullptr.
+// 1.0.61: the module a call came from is OptiScaler's -- by its file name, or its version information (as OptiScalerFound).
+// Kept for the last caller module, so the check runs once per module.
+static bool ModuleIsOpti(const wchar_t *path)
+{
+    const wchar_t *base = wcsrchr(path, L'\\');
+    base = base ? base + 1 : path;
+    if (_wcsnicmp(base, L"optiscaler", 10) == 0) return true;
+    typedef DWORD (WINAPI *PFN_GFVIS)(LPCWSTR, LPDWORD);
+    typedef BOOL (WINAPI *PFN_GFVI)(LPCWSTR, DWORD, DWORD, LPVOID);
+    typedef BOOL (WINAPI *PFN_VQV)(LPCVOID, LPCWSTR, LPVOID *, PUINT);
+    HMODULE ver = LoadLibraryA("version.dll");
+    PFN_GFVIS gs = ver ? (PFN_GFVIS)(void *)GetProcAddress(ver, "GetFileVersionInfoSizeW") : nullptr;
+    PFN_GFVI  gi = ver ? (PFN_GFVI)(void *)GetProcAddress(ver, "GetFileVersionInfoW") : nullptr;
+    PFN_VQV   vq = ver ? (PFN_VQV)(void *)GetProcAddress(ver, "VerQueryValueW") : nullptr;
+    if (!gs || !gi || !vq) return false;
+    DWORD h = 0, sz = gs(path, &h);
+    if (!sz || sz > 1 << 20) return false;
+    std::vector<BYTE> vi(sz);
+    if (!gi(path, 0, sz, vi.data())) return false;
+    struct LangCp { WORD lang, cp; } *tr = nullptr;
+    UINT tl = 0;
+    if (!vq(vi.data(), L"\\VarFileInfo\\Translation", (LPVOID *)&tr, &tl) || tl < sizeof(LangCp)) return false;
+    static const wchar_t *const keys[] = { L"ProductName", L"FileDescription", L"InternalName", L"OriginalFilename" };
+    for (const wchar_t *k : keys)
+    {
+        wchar_t q[96];
+        _snwprintf(q, 96, L"\\StringFileInfo\\%04x%04x\\%ls", tr->lang, tr->cp, k);
+        wchar_t *v = nullptr; UINT vl = 0;
+        if (vq(vi.data(), q, (LPVOID *)&v, &vl) && v && vl)
+        {
+            std::wstring s(v);
+            for (auto &c : s) c = (wchar_t)towlower(c);
+            if (s.find(L"optiscaler") != std::wstring::npos) return true;
+        }
+    }
+    return false;
+}
+static bool CalledFromOptiScaler(void *ret)
+{
+    static HMODULE lastMod = nullptr;
+    static bool lastOpti = false;
+    HMODULE m = nullptr;
+    if (!ret || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)ret, &m) || !m)
+        return false;
+    if (m == lastMod) return lastOpti;
+    wchar_t path[MAX_PATH];
+    const bool opti = GetModuleFileNameW(m, path, MAX_PATH) ? ModuleIsOpti(path) : false;
+    static int logs = 0;
+    if (logs++ < 4) LOGI("BFI Presenter: DLSS (NGX): called from %ls%s", GetModuleFileNameW(m, path, MAX_PATH) ? path : L"?", opti ? " (OptiScaler)" : "");
+    lastMod = m; lastOpti = opti;
+    return opti;
+}
+
 static const char *OptiScalerFound(char *buf, size_t n)
 {
     wchar_t exe[MAX_PATH];
@@ -16359,7 +16460,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     }
 
     g_device = reinterpret_cast<ID3D12Device *>(swapchain->get_device()->get_native());
-    if (g_diagnostics >= 2 && !g_infoQueue &&
+    if (g_diagnostics >= 1 && !g_infoQueue &&
         SUCCEEDED(g_device->QueryInterface(__uuidof(ID3D12InfoQueue), (void **)&g_infoQueue)) && g_infoQueue)
     {
         g_infoQueue->SetMessageCountLimit(4096);
