@@ -555,6 +555,7 @@ static uint64_t CacheKey(const std::string &full)
     mix(full.data(), full.size());
     const UINT fl[2] = { D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_OPTIMIZATION_LEVEL1 };
     mix(fl, sizeof(fl));
+    mix("tail-pipe", 9);   // 1.0.62: builds from before the tail was always made for PIPELINE 1/2 aren't used
     for (int e = 0; e < kBlobN; e++) { const char *en = e == 0 ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry; mix(en, strlen(en)); }
     return h;
 }
@@ -704,6 +705,10 @@ static DWORD WINAPI CompileThread(void *)
                         if (defs.find(sw) != std::string::npos) any = true;
                         a = b + 1;
                     }
+                    // 1.0.62: the tail always with PIPELINE 1/2 -- it does the shader's SoopAfter, back into HDR. With
+                    // grain, noise floor, gamut and the corners all switched off it wasn't built, and the picture stayed in
+                    // the shader's SDR sandwich, shown as PQ / scRGB (dark shadows, bright highlights).
+                    if (!strcmp(entry, "PSCrtTail") && defs.find("#define PIPELINE 0\n") == std::string::npos) any = true;
                     if (!any) continue;
                 }
                 ID3DBlob *b = nullptr, *err = nullptr;
