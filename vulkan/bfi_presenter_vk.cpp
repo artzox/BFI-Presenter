@@ -64,7 +64,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.61"
+#define BFI_VERSION "1.0.62-t2"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -8370,15 +8370,20 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
     for (int i = 0; i < kDefN; i++) vals[i] = DefValue(rt, kDefs[i]);
     int st = (!on || DefAt(vals, "BFI_PRESENTER_HANDOFF") != 1) ? 1 : 2;
     // 1.0.58: PIPELINE 1/2 for HDR games; the shader's PIPELINE must be the one for this game's frames
+    // 1.0.62: or 0 -- its SDR code on the HDR frame, as the shader itself draws it then (less accurate, cheaper)
     const int wantPipe = CrtPipeFor(sc);
+    const int shPipe = DefAt(vals, "PIPELINE");
     if (st == 2 && DefAt(vals, "ENABLE_SCANLINE_SS") != 0) st = -1;
-    else if (st == 2 && DefAt(vals, "PIPELINE") != wantPipe) st = -3;
+    else if (st == 2 && shPipe != wantPipe && shPipe != 0) st = -3;
+    shaderPipe = shPipe;
     if (st == 2 && sc->crtCurFailed) st = -2;
     static int lastState = -9;
     if (st != lastState)
     {
         lastState = st;
-        if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp");
+        if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp%s",
+                          wantPipe >= 1 && shPipe == 0 ? wantPipe == 2 ? " (HDR10 frames, PIPELINE 0: PIPELINE 2 is more accurate, at some GPU time)"
+                                                                       : " (scRGB frames, PIPELINE 0: PIPELINE 1 is more accurate, at some GPU time)" : "");
         else if (st == 1) LOGI("BFI Presenter: CRT hand-off on, but CRT-Standalone %s", on ? "doesn't hand off (BFI_PRESENTER_HANDOFF=1 in its preprocessor definitions)" : "isn't on");
         else if (st == -1) LOGW("BFI Presenter: CRT hand-off: not with CRT-Standalone's ENABLE_SCANLINE_SS=1 yet -- the shader's own pass is needed");
         else if (st == -3) LOGW("BFI Presenter: CRT hand-off: CRT-Standalone's PIPELINE is %d, but this game's frames are %s (PIPELINE %d) -- "
@@ -9125,7 +9130,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
                                                           "settings stay in its own window. Not with its ENABLE_SCANLINE_SS=1, nor without the\n"
-                                                          "realtime compute queue (64-bit only) yet. HDR games (1.0.58): with CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB). Turned on while the game runs, the swap\n"
+                                                          "realtime compute queue (64-bit only) yet. HDR games: CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB) draws the pattern\n"
+                                                          "more accurately than PIPELINE 0, at the cost of some GPU time (lower fps). Turned on while the game runs, the swap\n"
                                                           "chain is rebuilt once for it (a short pause). Costs GPU time (the CRT picture for every flash with a new picture) and about 230 MB\n"
                                                           "of video memory at 4K: only turn it on in a game where the moire is visible.");
             if (s.crtHandoff)

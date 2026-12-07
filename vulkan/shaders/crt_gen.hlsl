@@ -88,6 +88,7 @@
 #define BUFFER_WIDTH (gCrtP[84].x)
 #define BUFFER_HEIGHT (gCrtP[84].y)
 #define CRT_OVERLAY_CHECK (gCrtP[84].z > 0.5)
+#define CRT_PATTERN_LAST (gCrtP[84].w > 0.5)
 static const float4x4 kCubicBezier = float4x4(
      1.0f,  0.0f,  0.0f,  0.0f,
     -3.0f,  3.0f,  0.0f,  0.0f,

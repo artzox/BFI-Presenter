@@ -62,7 +62,9 @@ void CSPattern(uint3 id : SV_DispatchThreadID)
     const uint sh = srcShift.Load(int3(id.xy, 0));
     if (sh == 0xFFFFFFFFu) { outPic[id.xy] = float4(c, 1.0); return; }   // ReShade's window (crtwarp.comp): as it is
     const float2 from = fc + float2(f16tof32(sh & 0xFFFFu), f16tof32(sh >> 16));
-    outPic[id.xy] = float4(CrtPattern(CrtSoopIn(c), fc, from * CrtPixelSize), 1.0);
+    float3 o = CrtPattern(CrtSoopIn(c), fc, from * CrtPixelSize);
+    if (CRT_PATTERN_LAST) o = CrtSoopOut(o);   // 1.0.62: nothing after the pattern -- it writes F, back into HDR itself
+    outPic[id.xy] = float4(o, 1.0);
 }
 [numthreads(8, 8, 1)]
 void CSSharpen(uint3 id : SV_DispatchThreadID) { if (InFrame(id.xy)) outPic[id.xy] = PSCrtSharpen(float4(float2(id.xy) + 0.5, 0.0, 1.0)); }

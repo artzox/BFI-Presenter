@@ -179,6 +179,7 @@ static const char kCrtHlsl[] =
 "#define BUFFER_WIDTH (gCrtP[84].x)\n"
 "#define BUFFER_HEIGHT (gCrtP[84].y)\n"
 "#define CRT_OVERLAY_CHECK (gCrtP[84].z > 0.5)\n"
+"#define CRT_PATTERN_LAST (gCrtP[84].w > 0.5)\n"
 "static const float4x4 kCubicBezier = float4x4(\n"
 "     1.0f,  0.0f,  0.0f,  0.0f,\n"
 "    -3.0f,  3.0f,  0.0f,  0.0f,\n"

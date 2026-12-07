@@ -244,13 +244,15 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
     // 1.0.58: PIPELINE 1/2 for HDR games -- the shader's PIPELINE must be the one for this game's frames
     const int wantPipe = PipeForFrames();
     if (st == 2 && vals[11] != 0) st = -1;                       // ENABLE_SCANLINE_SS: not yet
-    else if (st == 2 && vals[1] != wantPipe) st = -3;
+    else if (st == 2 && vals[1] != wantPipe && vals[1] != 0) st = -3;   // 1.0.62: 0 too (its SDR code on the HDR frame, as the shader draws it)
     pipeNow = vals[1];
     if (st != lastState)
     {
         lastState = st;
         if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp%s",
-                          wantPipe == 2 ? " (HDR10, PIPELINE 2)" : wantPipe == 1 ? " (scRGB, PIPELINE 1)" : "");
+                          wantPipe == 0 ? "" : vals[1] == wantPipe ? (wantPipe == 2 ? " (HDR10, PIPELINE 2)" : " (scRGB, PIPELINE 1)")
+                          : wantPipe == 2 ? " (HDR10 frames, PIPELINE 0: PIPELINE 2 is more accurate, at some GPU time)"
+                                          : " (scRGB frames, PIPELINE 0: PIPELINE 1 is more accurate, at some GPU time)");
         else if (st == 1) LOGI("BFI Presenter: CRT hand-off on, but CRT-Standalone %s", on ? "doesn't hand off (BFI_PRESENTER_HANDOFF=1 in its preprocessor definitions)" : "isn't on");
         else if (st == -3) LOGW("BFI Presenter: CRT hand-off: CRT-Standalone's PIPELINE is %d, but this game's frames are %s (PIPELINE %d) -- "
                                 "the pattern isn't drawn by the presenter; set PIPELINE to %d", vals[1],
@@ -489,7 +491,10 @@ static const char kCrtApply[] =
     "float4 PSCrtPattern(float4 pos : SV_Position) : SV_Target\n"
     "{\n"
     "    const float3 c = Fetch(pos.xy / srcPerOut);\n"
-    "    return float4(CrtApply(c, pos.xy), 1.0);\n"
+    "    if (CrtOverlay(pos.xy)) return float4(c, 1.0);\n"
+    "    float3 o = CrtPattern(CrtSoopIn(c), pos.xy, gSrcPos * CrtPixelSize);\n"
+    "    if (CRT_PATTERN_LAST) o = CrtSoopOut(o);\n"   // 1.0.62: nothing after the pattern -- back into HDR here, no tail pass
+    "    return float4(o, 1.0);\n"
     "}\n"
     // Grain's second half, the noise floor, gamut and the corners in one pass (1.0.50): all but grain read only their
     // own pixel of the pass before, so each takes the one before's result as it is -- three full-screen passes fewer
@@ -763,7 +768,7 @@ static float ParamOf(const float *cp, const char *name)
     for (int i = 0; i < kCrtParamN; i++) if (!strcmp(kCrtParams[i].name, name)) return cp[i * 4];
     return 1.0f;                                         // not read: assume on
 }
-static bool PostOn(int k, const float *cp)
+static bool PostOwn(int k, const float *cp)
 {
     const char *e = kCrtPost[k].entry;
     if (!strcmp(e, "PSCrtSharpen"))    return ParamOf(cp, "crt_sharpen_strength") >= 0.001f;
@@ -773,11 +778,24 @@ static bool PostOn(int k, const float *cp)
     if (!strcmp(e, "PSCrtGamut"))      return ParamOf(cp, "crt_gamut_expand_strength") >= 0.001f;
     if (!strcmp(e, "PSCrtCorner"))     return ParamOf(cp, "crt_corner_size") >= 0.001f || ParamOf(cp, "crt_corner_border") >= 0.001f;
     if (!strcmp(e, "PSCrtTail"))       // the folded passes: drawn when any of them changes the picture
-        return pipeNow.load() >= 1 ||  // (1.0.58: always for PIPELINE 1/2 -- it turns the picture back into HDR)
-               ParamOf(cp, "crt_grain_intensity") > 0.001f || ParamOf(cp, "crt_noise_floor") > 0.001f ||
+        return ParamOf(cp, "crt_grain_intensity") > 0.001f || ParamOf(cp, "crt_noise_floor") > 0.001f ||
                ParamOf(cp, "crt_gamut_expand_strength") >= 0.001f ||
                ParamOf(cp, "crt_corner_size") >= 0.001f || ParamOf(cp, "crt_corner_border") >= 0.001f;
     return true;
+}
+// 1.0.62: nothing drawn after the pattern (each pass compiled out or at its off value): the pattern pass goes back into
+// HDR itself for PIPELINE 1/2 (CRT_PATTERN_LAST) and the tail isn't drawn just for that -- one full-screen pass fewer
+static bool PatternLast(const float *cp)
+{
+    std::lock_guard<std::mutex> l(blobLk);
+    for (int k = 0; k < kCrtPostN; k++) if (blobs[2 + k] && PostOwn(k, cp)) return false;
+    return true;
+}
+static bool PostOn(int k, const float *cp)
+{
+    if (PostOwn(k, cp)) return true;
+    // PIPELINE 1/2 (1.0.58): the tail turns the picture back into HDR -- drawn whenever another pass comes after the pattern
+    return pipeNow.load() >= 1 && !strcmp(kCrtPost[k].entry, "PSCrtTail") && !PatternLast(cp);
 }
 // The presenter: this frame's settings, with the frame size (w, h).
 static void ParamsFor(float *out, float w, float h)
@@ -787,6 +805,7 @@ static void ParamsFor(float *out, float w, float h)
     out[kCrtParamN * 4 + 0] = w;
     out[kCrtParamN * 4 + 1] = h;
     out[kCrtParamN * 4 + 2] = pfx::OverlayOpen() ? 1.0f : 0.0f;   // what is drawn after the effects: only with ReShade's window open
+    out[kCrtParamN * 4 + 3] = PatternLast(out) ? 1.0f : 0.0f;     // 1.0.62: CRT_PATTERN_LAST
 }
 
 static int StateNow() { return state.load(); }

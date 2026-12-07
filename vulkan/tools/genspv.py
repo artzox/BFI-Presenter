@@ -11,6 +11,10 @@ for name,f in [('kVertSpv','fullscreen.vert.spv'),('kBfiSpv','bfi.frag.spv'),('k
                 ('kCrtSoftenP1Spv','crtSoften_p1.spv'),('kCrtGrainRawP1Spv','crtGrainRaw_p1.spv'),('kCrtTailP1Spv','crtTail_p1.spv'),
                 ('kCrtPattern0P2Spv','crtPattern0_p2.spv'),('kCrtPattern1P2Spv','crtPattern1_p2.spv'),('kCrtSharpenP2Spv','crtSharpen_p2.spv'),
                 ('kCrtSoftenP2Spv','crtSoften_p2.spv'),('kCrtGrainRawP2Spv','crtGrainRaw_p2.spv'),('kCrtTailP2Spv','crtTail_p2.spv'),
+                ('kCrtPattern0P0H1Spv','crtPattern0_p0h1.spv'),('kCrtPattern1P0H1Spv','crtPattern1_p0h1.spv'),('kCrtSharpenP0H1Spv','crtSharpen_p0h1.spv'),
+                ('kCrtSoftenP0H1Spv','crtSoften_p0h1.spv'),('kCrtGrainRawP0H1Spv','crtGrainRaw_p0h1.spv'),('kCrtTailP0H1Spv','crtTail_p0h1.spv'),
+                ('kCrtPattern0P0H2Spv','crtPattern0_p0h2.spv'),('kCrtPattern1P0H2Spv','crtPattern1_p0h2.spv'),('kCrtSharpenP0H2Spv','crtSharpen_p0h2.spv'),
+                ('kCrtSoftenP0H2Spv','crtSoften_p0h2.spv'),('kCrtGrainRawP0H2Spv','crtGrainRaw_p0h2.spv'),('kCrtTailP0H2Spv','crtTail_p0h2.spv'),
                 ('kIpSplat0Spv','ipsplat0.comp.spv'),('kIpSplat1Spv','ipsplat1.comp.spv'),('kIpSplat2Spv','ipsplat2.comp.spv'),('kIpSplat3Spv','ipsplat3.comp.spv')]:
     b=open(os.path.join(d,f),'rb').read(); w=struct.unpack('<%dI'%(len(b)//4),b)
     L.append('static const uint32_t %s[] = {'%name)

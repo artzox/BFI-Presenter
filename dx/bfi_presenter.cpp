@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.62-t1"
+#define BFI_ADDON_VERSION "1.0.62-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -17423,8 +17423,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "scanline soften, grain, noise floor, gamut expand, corner round -- are drawn by the presenter\n"
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
-                                                          "settings stay in its own window. DirectX 12; not with its ENABLE_SCANLINE_SS=1 yet. HDR games (1.0.58):\n"
-                                                          "with CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB).\n"
+                                                          "settings stay in its own window. DirectX 12; not with its ENABLE_SCANLINE_SS=1 yet. HDR games: CRT-Standalone's\n"
+                                                          "PIPELINE 2 (HDR10) or 1 (scRGB) draws the pattern more accurately than PIPELINE 0, at the cost of some GPU time (lower fps).\n"
                                                           "Costs GPU time (the CRT picture once per frame, and again on every flash frame warp moves) and\n"
                                                           "video memory: only turn it on in a game where the moire is visible, and leave it off elsewhere.");
             if (s.crtHandoff)

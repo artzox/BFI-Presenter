@@ -38,6 +38,7 @@ static float params[kCrtSlots * 4] = {};        // one float4 per setting (kCrtP
 static int   beam = 1;                          // ENABLE_BEAM_MODULATION
 static int   refH = 0;                          // SCANLINE_REFERENCE_HEIGHT
 static std::atomic<int> state{0};               // 0 off, 1 the shader isn't handing off, 2 handing off, -1 not supported
+static std::atomic<int> shaderPipe{0};          // 1.0.62: CRT-Standalone's PIPELINE (0 in an HDR game: its SDR code on the HDR frame)
 
 static int ParamIndex(const char *name)
 {
@@ -70,6 +71,14 @@ static void ParamsFor(float *out, float w, float h, int *beamOut)
 static bool SharpenOn(const float *cp) { return ParamOf(cp, "crt_sharpen_strength") >= 0.001f; }
 static bool SoftenOn(const float *cp)  { return ParamOf(cp, "crt_soften_strength") >= 0.001f; }
 static bool GrainOn(const float *cp)   { return ParamOf(cp, "crt_grain_intensity") > 0.001f; }
+// 1.0.62: the tail's own passes (noise floor, gamut, the corners; grain counted above)
+static bool TailOwnOn(const float *cp)
+{
+    return ParamOf(cp, "crt_noise_floor") > 0.001f || ParamOf(cp, "crt_gamut_expand_strength") >= 0.001f ||
+           ParamOf(cp, "crt_corner_size") >= 0.001f || ParamOf(cp, "crt_corner_border") >= 0.001f;
+}
+// 1.0.62: nothing after the pattern -- it writes the final texture itself (and back into HDR for PIPELINE 1/2): one pass fewer
+static bool PatternLast(const float *cp) { return !SharpenOn(cp) && !SoftenOn(cp) && !GrainOn(cp) && !TailOwnOn(cp); }
 
 // ---- Game's thread, at its present: this frame's halation and glow copies into the staging slot ----
 static void DestroyBase(DeviceData *d, Swapchain *sc);
@@ -242,11 +251,14 @@ struct CrtGpu
     static const int kPat0 = 0, kPat1 = 1, kSharpen = 2, kSoften = 3, kGrain = 4, kTail = 5, kPassN = 6;
     VkShaderModule        cs[kPassN] = {};
     VkPipeline            pso[kPassN] = {};
+    VkShaderModule        cs0[kPassN] = {};                // 1.0.62, HDR games: the PIPELINE 0 passes on this frame's textures
+    VkPipeline            pso0[kPassN] = {};
     VkDescriptorPool      dp = VK_NULL_HANDLE;
     VkDescriptorSet       dsCW[2][kStage] = {};        // W, S out; the slot's frame before ReShade's window (two banks: h4)
     int                   cwBank = 0;
     uint32_t              baseGenSeen = ~0u;
     VkDescriptorSet       dsPat[kStage] = {};             // W, S, the slot's halation and glow -> A
+    VkDescriptorSet       dsPatF[kStage] = {};            // 1.0.62: the same -> F (nothing after the pattern)
     VkDescriptorSet       dsSharpen = VK_NULL_HANDLE;      // A -> B
     VkDescriptorSet       dsSoften[2] = {};                // [0] A -> B, [1] B -> A
     VkDescriptorSet       dsGrain[2] = {};                 // A / B -> G
@@ -380,6 +392,20 @@ struct CrtGpu
                 p = pso[i] != VK_NULL_HANDLE;
                 if (!p) LOGW("BFI Presenter: CRT hand-off: its pass %d (pattern, pattern, sharpen, soften, grain, tail) could not be made", i);
             }
+            // 1.0.62: an HDR game with CRT-Standalone at PIPELINE 0 -- its SDR code on the HDR frame, as the shader itself draws it
+            const uint32_t *codeH1[kPassN] = { kCrtPattern0P0H1Spv, kCrtPattern1P0H1Spv, kCrtSharpenP0H1Spv, kCrtSoftenP0H1Spv, kCrtGrainRawP0H1Spv, kCrtTailP0H1Spv };
+            const size_t bytesH1[kPassN] = { sizeof(kCrtPattern0P0H1Spv), sizeof(kCrtPattern1P0H1Spv), sizeof(kCrtSharpenP0H1Spv), sizeof(kCrtSoftenP0H1Spv),
+                                             sizeof(kCrtGrainRawP0H1Spv), sizeof(kCrtTailP0H1Spv) };
+            const uint32_t *codeH2[kPassN] = { kCrtPattern0P0H2Spv, kCrtPattern1P0H2Spv, kCrtSharpenP0H2Spv, kCrtSoftenP0H2Spv, kCrtGrainRawP0H2Spv, kCrtTailP0H2Spv };
+            const size_t bytesH2[kPassN] = { sizeof(kCrtPattern0P0H2Spv), sizeof(kCrtPattern1P0H2Spv), sizeof(kCrtSharpenP0H2Spv), sizeof(kCrtSoftenP0H2Spv),
+                                             sizeof(kCrtGrainRawP0H2Spv), sizeof(kCrtTailP0H2Spv) };
+            for (int i = 0; p && pipe >= 1 && i < kPassN; i++)
+            {
+                cs0[i] = MakeShader(d, pipe == 2 ? codeH2[i] : codeH1[i], pipe == 2 ? bytesH2[i] : bytesH1[i]);
+                pso0[i] = cs0[i] ? MakeComputePipeline(d, plP, cs0[i]) : VK_NULL_HANDLE;
+                p = pso0[i] != VK_NULL_HANDLE;
+                if (!p) LOGW("BFI Presenter: CRT hand-off: its PIPELINE 0 pass %d (pattern, pattern, sharpen, soften, grain, tail) could not be made", i);
+            }
         }
         if (p)
         {
@@ -404,7 +430,7 @@ struct CrtGpu
         }
         if (p)
         {
-            const uint32_t nCW = 2 * kStage, nSets = nCW + kStage + 1 + 2 + 2 + 2;
+            const uint32_t nCW = 2 * kStage, nSets = nCW + 2 * kStage + 1 + 2 + 2 + 2;
             VkDescriptorPoolSize ps[5] = { { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * nCW + nSets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7 * nSets },
                                            { VK_DESCRIPTOR_TYPE_SAMPLER, nSets }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nSets },
                                            { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, nCW } };
@@ -422,6 +448,7 @@ struct CrtGpu
                 uint32_t k = 0;
                 for (int bk = 0; bk < 2; bk++) for (uint32_t s = 0; s < kStage; s++) dsCW[bk][s] = sets[k++];
                 for (uint32_t s = 0; s < kStage; s++) dsPat[s] = sets[k++];
+                for (uint32_t s = 0; s < kStage; s++) dsPatF[s] = sets[k++];
                 dsSharpen = sets[k++];
                 dsSoften[0] = sets[k++]; dsSoften[1] = sets[k++];
                 dsGrain[0] = sets[k++]; dsGrain[1] = sets[k++];
@@ -429,6 +456,7 @@ struct CrtGpu
                 for (int bk = 0; bk < 2; bk++) WriteCW(d, bk, nullptr);
                 cwBank = 0;
                 for (uint32_t s = 0; s < kStage; s++) WriteP(d, dsPat[s], view[kW], VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, view[kA]);
+                for (uint32_t s = 0; s < kStage; s++) WriteP(d, dsPatF[s], view[kW], VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, view[kF]);
                 WriteP(d, dsSharpen, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, view[kA], VK_NULL_HANDLE, view[kB]);
                 WriteP(d, dsSoften[0], VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, view[kA], VK_NULL_HANDLE, view[kB]);
                 WriteP(d, dsSoften[1], VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, view[kB], VK_NULL_HANDLE, view[kA]);
@@ -479,7 +507,10 @@ struct CrtGpu
         if (g == slotGenSeen) return;
         slotGenSeen = g;
         for (uint32_t s = 0; s < kStage; s++)
+        {
             WriteP(d, dsPat[s], view[kW], sc->crtSlotView[0][s], sc->crtSlotView[1][s], sc->crtSlotView[2][s], VK_NULL_HANDLE, VK_NULL_HANDLE, view[kA]);
+            WriteP(d, dsPatF[s], view[kW], sc->crtSlotView[0][s], sc->crtSlotView[1][s], sc->crtSlotView[2][s], VK_NULL_HANDLE, VK_NULL_HANDLE, view[kF]);
+        }
     }
 
     // 1.0.57: each pass's GPU time (with the timing log, as DX): set by the caller before Record -- a timestamp before the
@@ -502,7 +533,7 @@ struct CrtGpu
     }
     void Pass(DeviceData *d, VkCommandBuffer cb, int which, VkDescriptorSet set, uint32_t uboOff)
     {
-        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso[which]);
+        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe >= 1 && crtvk::shaderPipe.load() == 0 && pso0[which] ? pso0[which] : pso[which]);
         d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, plP, 0, 1, &set, 1, &uboOff);
         d->CmdDispatch(cb, (w + 7) / 8, (h + 7) / 8, 1);
         Barrier(d, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
@@ -548,6 +579,17 @@ struct CrtGpu
         int bm = 1;
         crtvk::ParamsFor(cp, (float)w, (float)h, &bm);
         const uint32_t off = ring * uboStride;
+        // 1.0.62: nothing after the pattern -- it draws straight into F (and back into HDR for PIPELINE 1/2): no tail pass
+        const bool last = crtvk::PatternLast(cp);
+        cp[kCrtParamN * 4 + 3] = last ? 1.0f : 0.0f;
+        if (last)
+        {
+            Pass(d, cb, bm ? kPat1 : kPat0, dsPatF[pick], off);
+            Stamp(d, cb, 2);
+            Barrier(d, cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            keyId = pickId; keyWarp = c.warp; keySrc = c.warpSrc; keyFlags = keyF; keyPrev = prev; keyPick = (int)pick;
+            return true;
+        }
         // the pattern, then the passes after it that are on
         Pass(d, cb, bm ? kPat1 : kPat0, dsPat[pick], off);
         Stamp(d, cb, 2);
@@ -570,6 +612,9 @@ struct CrtGpu
             if (pso[i]) d->DestroyPipeline(dev, pso[i], nullptr);
             if (cs[i]) d->DestroyShaderModule(dev, cs[i], nullptr);
             pso[i] = VK_NULL_HANDLE; cs[i] = VK_NULL_HANDLE;
+            if (pso0[i]) d->DestroyPipeline(dev, pso0[i], nullptr);
+            if (cs0[i]) d->DestroyShaderModule(dev, cs0[i], nullptr);
+            pso0[i] = VK_NULL_HANDLE; cs0[i] = VK_NULL_HANDLE;
         }
         if (psoCW) d->DestroyPipeline(dev, psoCW, nullptr);
         if (csCW) d->DestroyShaderModule(dev, csCW, nullptr);
