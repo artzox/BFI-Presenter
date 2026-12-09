@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.61"
+#define BFI_ADDON_VERSION "1.0.62"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -246,6 +246,8 @@ struct Settings
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpLayerDebug = 0;      // FrameWarpHudLayerDebug (1.0.60 t44): the HUD layer tinted green where it is used
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
+    int   warpMatch = 1;      // FrameWarpPictureMatch (1.0.62 test): motion measured from the picture -- 1 each patch compared
+                              // without its own brightness and the last pair's motion tried first, 0 as before
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
@@ -347,6 +349,7 @@ struct Settings
     int   showOverlays = 0;   // 1 = the presenter's presents go through overlay hooks (RTSS OSD, Steam overlay
                               // draw on the strobed frames); read once, at the presenter's first present
     int   ablGuard = 1;       // lower the boost while a lit refresh would be too bright overall (panel ABL)
+    int   ablColor = 1;       // AblGuardColor (1.0.62): each area counted by its brightest channel (saturated colours weigh more)
     int   ablNits = 700;      // lit-refresh ceiling (nits) while the guard is engaged
     int   ablTrigNits = 400;  // (v0.51 area mode, kept for the ini only)
     int   ablBudget = 250;    // panel budget: average brightness (nits) of a lit refresh after capping
@@ -490,6 +493,7 @@ static void LoadSettings(Settings &s)
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
+    s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
     s.warpLayerDebug = IniInt("FrameWarpHudLayerDebug", 0) ? 1 : 0;
@@ -565,6 +569,7 @@ static void LoadSettings(Settings &s)
     s.reportTyped = IniInt("TypedBackBufferDesc", 1) ? 1 : 0;
     s.hitchGuard = IniInt("HitchGuard", 1) ? 1 : 0;
     s.ablGuard = IniInt("AblGuard", 1) ? 1 : 0;
+    s.ablColor = IniInt("AblGuardColor", 1) ? 1 : 0;
     s.ablNits = IniInt("AblGuardCapNits", 700);
     if (s.ablNits < 200) s.ablNits = 200;
     if (s.ablNits > 2000) s.ablNits = 2000;
@@ -825,6 +830,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("TypedBackBufferDesc", s.reportTyped);
     IniWriteInt("HitchGuard", s.hitchGuard);
     IniWriteInt("AblGuard", s.ablGuard);
+    IniWriteInt("AblGuardColor", s.ablColor);
     IniWriteInt("AblGuardCapNits", s.ablNits);
     IniWriteInt("AblGuardArea", s.ablArea);
     IniWriteInt("AblGuardBudgetNits", s.ablBudget);
@@ -1125,6 +1131,13 @@ static std::atomic<int> g_rsCs{-1};
 static void ReadRsColorSpace() { if (g_rsSwapchain) g_rsCs.store((int)g_rsSwapchain->get_color_space()); }
 static std::atomic<bool>      g_active{false};   // hooks redirect for g_sc
 static ID3D12Device          *g_device = nullptr;
+// 1.0.62: the game's device as ReShade sees it -- the HUD capture and probe follow command lists of this device only
+// (Riven: Media Foundation's own D3D11 device copied a video frame, taken for a D3D12 resource -- a crash)
+static std::atomic<reshade::api::device *> g_gameRsDev{nullptr};
+static inline bool GameCmdList(reshade::api::command_list *cl)
+{
+    return cl && cl->get_device() && cl->get_device() == g_gameRsDev.load(std::memory_order_relaxed);
+}
 static ID3D12CommandQueue    *g_gameQueue = nullptr;
 
 static DXGI_SWAP_CHAIN_DESC1  g_desc = {};
@@ -2760,7 +2773,11 @@ float PSMeasure(float4 pos : SV_Position) : SV_Target
         float m = max(max(lin.r, lin.g), lin.b);
         float S = (m > 1e-6) ? max(ceilLin / m, 1.0) : 1e6;
         // Luminance weights of the output's primaries: BT.2020 for HDR10, BT.709 for SDR and scRGB.
-        sum += dot(lin, outType == 2 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722)) * min(litGain, S);
+        float y = dot(lin, outType == 2 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722));
+        // AblGuardColor (1.0.62): a saturated colour costs an OLED more power per nit than white -- counted by its
+        // brightest channel (never less than its luminance), so a large red or blue area lowers the ceiling sooner
+        if ((flags & 8388608u) != 0) y = max(y, m);
+        sum += y * min(litGain, S);
     }
     return sum / 16.0;
 }
@@ -5539,7 +5556,8 @@ static DWORD WINAPI PresenterThread(void *)
         c.ceilLin = (c.outType == 0) ? 1.0f : (float)(floor(ceilNow / 10.0 + 0.5) * 10.0 / 80.0);
         c.flags   = (s.rolloff ? 1u : 0u) | (s.sine ? 2u : 0u) | (s.invert ? 4u : 0u) | (s.rolling ? 8u : 0u) |
                     (c.outType == 4 ? (s.sdrGamma == 1 ? 32u : s.sdrGamma == 2 ? 64u : 0u) | (s.sdrMethod == 1 ? 128u : 0u) | (s.sdrMethod == 2 ? 256u : 0u) |
-                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u);
+                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u) |
+                    (s.ablColor ? 8388608u : 0u);
         c.sdrScale = s.sdrWhite / 80.0f;
         {
             // knee given as signal level (what the game writes); the shader works in linear light
@@ -5970,13 +5988,13 @@ static DWORD WINAPI PresenterThread(void *)
                 warp.RecordLuma(list, srv, pickId, pickTime, StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT);
                 touched = true;
             }
-            if (c.warp != 0.0f && c.warpSrc == 0 && (warp.flowNew != pickId || warp.flowOld != warpOld)) { warp.RecordFlow(list); touched = true; }
+            if (c.warp != 0.0f && c.warpSrc == 0 && (warp.flowNew != pickId || warp.flowOld != warpOld)) { warp.RecordFlow(list, s.warpMatch != 0); touched = true; }
             // The check: the measured motion for this pair too, and both textures copied for reading back.
             // (1.0.47: also whenever the game's HUD mask is in use, for its coverage -- it switches itself off when it covers too
             // much, which the structure comparison with DLSS's output can do with effects drawn after the game's frame)
             if ((s.warpGameCheck || gmo::HudNow() > 0) && c.warpSrc != 0 && cycleStart && !chkPending && Now() - chkT >= 2.0 && gFlow)
             {
-                if (warp.flowNew != pickId || warp.flowOld != warpOld) { warp.RecordFlow(list); touched = true; }
+                if (warp.flowNew != pickId || warp.flowOld != warpOld) { warp.RecordFlow(list, s.warpMatch != 0); touched = true; }
                 ID3D12Resource *srcR[2] = { gFlow, warp.flowOut[WarpGpu::Out()] };
                 bool okRb = true;
                 for (int q = 0; q < 2 && okRb; q++)
@@ -14685,6 +14703,7 @@ static bool InitDx11(reshade::api::swapchain *swapchain)
          (void *)sc3, d.Width, d.Height, (unsigned)d.Format, d.BufferCount, (unsigned)d.SwapEffect, (unsigned)d.Flags);
 
     ID3D11Device *dev = reinterpret_cast<ID3D11Device *>(swapchain->get_device()->get_native());
+    g_gameRsDev = swapchain->get_device();
     ID3D11Device3 *dev3 = nullptr;
     ID3D11DeviceContext3 *ctx3 = nullptr;
     bool ok = dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&g_dev11)));
@@ -16450,6 +16469,13 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
         snprintf(g_scOwner, sizeof(g_scOwner), "%s (Present in %s)", objMod, presMod);
         LOGI("BFI Presenter: swap chain below ReShade is implemented by %s", g_scOwner);
         DetectFrameGen();
+        // 1.0.62 (issue #155, Elden Ring): a frame-generation layer below ReShade makes its frames after the presenter --
+        // only the rendered ones are strobed (half the fps with 2x)
+        if (g_fgSeen[0] && _stricmp(presMod, "dxgi.dll") != 0)
+            LOGW("BFI Presenter: the game's frames go on to %s below ReShade -- if that makes the generated frames, they are made "
+                 "after the presenter and not strobed (only the rendered frames are, e.g. 75 of 150 fps with 2x). With OptiScaler: "
+                 "let it load ReShade (OptiScaler.ini LoadReShade=true, ReShade's DLL named ReShade64.dll) so its generated frames "
+                 "come through ReShade", presMod);
     }
     LOGI("BFI Presenter: init 1/6 -- swap chain %p, %ux%u, format %u, %u buffers, flags 0x%X",
          (void *)sc3, d.Width, d.Height, (unsigned)d.Format, d.BufferCount, (unsigned)d.Flags);
@@ -16460,6 +16486,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     }
 
     g_device = reinterpret_cast<ID3D12Device *>(swapchain->get_device()->get_native());
+    g_gameRsDev = swapchain->get_device();
     if (g_diagnostics >= 1 && !g_infoQueue &&
         SUCCEEDED(g_device->QueryInterface(__uuidof(ID3D12InfoQueue), (void **)&g_infoQueue)) && g_infoQueue)
     {
@@ -17115,6 +17142,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                    "bright scenes get larger. Only if your panel really holds this little on a full white screen.");
                 ImGui::PopStyleColor();
             }
+            bool acol = s.ablColor != 0;
+            if (ImGui::Checkbox("Count colours by their brightest channel", &acol)) s.ablColor = acol ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A saturated red or blue costs an OLED more power per nit than white, so a large coloured area\n"
+                                                          "can trigger the panel's dimming sooner than its brightness suggests. On: each area counts by its\n"
+                                                          "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
+                                                          "scenes, never later. Off: by brightness only (before 1.0.62).");
             if (st.hotArea >= 0.0)
                 ImGui::Text("Scene asks for: %.0f nits average   After ceiling: %.0f   Ceiling in use: %.0f nits", st.rawAvg, st.hotArea, st.ceilInUse);
             ImGui::Unindent(16.0f);
@@ -17423,8 +17456,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "scanline soften, grain, noise floor, gamut expand, corner round -- are drawn by the presenter\n"
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
-                                                          "settings stay in its own window. DirectX 12; not with its ENABLE_SCANLINE_SS=1 yet. HDR games (1.0.58):\n"
-                                                          "with CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB).\n"
+                                                          "settings stay in its own window. DirectX 12; not with its ENABLE_SCANLINE_SS=1 yet. HDR games: CRT-Standalone's\n"
+                                                          "PIPELINE 2 (HDR10) or 1 (scRGB) draws the pattern more accurately than PIPELINE 0, at the cost of some GPU time (lower fps).\n"
                                                           "Costs GPU time (the CRT picture once per frame, and again on every flash frame warp moves) and\n"
                                                           "video memory: only turn it on in a game where the moire is visible, and leave it off elsewhere.");
             if (s.crtHandoff)

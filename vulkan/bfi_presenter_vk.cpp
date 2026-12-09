@@ -57,14 +57,15 @@
 #include <vector>
 
 #include "shaders_spv.h"
-#include "../common/bfi_warpclock.h"   // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
+#include "../common/bfi_warpclock.h"
+   // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.61"
+#define BFI_VERSION "1.0.62"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -289,6 +290,7 @@ struct Settings
     int   warpGameFg = 0;     // FrameWarpGameMotionWithFG: also while frame generation is on (edges double up on generated frames)
     float warpMaxGameFg = 0.10f;   // FrameWarpGameMotionMaxAheadFG: with the game's motion and frame generation, at most this many shown frames
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many pixels
+    int   warpMatch = 1;      // FrameWarpPictureMatch (as DX, 1.0.62 test)
     int   warpEdge = 0;       // FrameWarpEdge (as DX): the screen-edge strip of a moved flash: 0 faded, 1 mirrored, 2 repeated
     int   warpInterpTime = 1; // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   crtHandoff = 0;     // CrtStandaloneHandoff (1.0.54 test, as DX 1.0.49): CRT-Standalone's mask, scanlines and glow drawn by
@@ -355,6 +357,7 @@ struct Settings
     int   vkExclusive = 1;    // presenter's swap chain in exclusive fullscreen (VK_EXT_full_screen_exclusive); read at start
     int   vkAutoRecover = 1;  // presentation slowed for 3 s (a window covered the game, ReShade's menu): rebuild the swap chain
     int   ablGuard = 1;       // HDR: keep the lit refresh within the panel's full-screen budget
+    int   ablColor = 1;       // AblGuardColor (as DX, 1.0.62): each area counted by its brightest channel
     int   ablBudget = 250;    // panel budget: average nits of a lit refresh after capping
     char  ablCurve[128] = {}; // AblCurve: the panel's window curve (area %:nits, e.g. "10:1400,25:600,50:400,100:250"); empty = from DisplayPeakNits and the budget
     int   hitchGuard = 1;     // show every refresh lit while refreshes are missed or the game stalls
@@ -442,6 +445,7 @@ static void LoadSettings(Settings &s)
     s.warpSnapY = Clamp(KvFloat(kv, "FrameWarpSnapY", 0.0f), 0.0f, 16.0f);
     s.warpEven = KvInt(kv, "FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpEdge = Clamp(KvInt(kv, "FrameWarpEdge", 0), 0, 2);
+    s.warpMatch = KvInt(kv, "FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpInterp = Clamp(KvInt(kv, "FrameWarpInterpolate", 0), 0, 3);
     s.warpInterpTime = KvInt(kv, "FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
@@ -501,6 +505,7 @@ static void LoadSettings(Settings &s)
     s.vkExclusive = KvInt(kv, "VulkanExclusiveFullscreen", 1) ? 1 : 0;
     s.vkAutoRecover = KvInt(kv, "VulkanAutoRecover", 1) ? 1 : 0;
     s.ablGuard = KvInt(kv, "AblGuard", 1) ? 1 : 0;
+    s.ablColor = KvInt(kv, "AblGuardColor", 1) ? 1 : 0;
     s.ablBudget = Clamp(KvInt(kv, "AblGuardBudgetNits", 250), 50, 1500);
     {
         auto it = kv.find("ablcurve");
@@ -547,7 +552,7 @@ static void LoadSettings(Settings &s)
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
     I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
-    I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard);
+    I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard); I("AblGuardColor", s.ablColor);
     I("AblGuardBudgetNits", s.ablBudget); k.push_back({"AblCurve", s.ablCurve}); I("HitchGuard", s.hitchGuard); I("HitchGuardLoadingMs", s.hitchGapMs); I("FlashHints", s.flashHints);
     I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("Log", s.log); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
     I("SdrToHdr", s.sdrToHdr); F("SdrWhiteNits", s.sdrWhite); F("SdrHighlightNits", s.sdrHiNits);
@@ -3105,7 +3110,8 @@ static void PresenterThread(Swapchain *sc)
         c.ceilLin = (c.outType == 0 || c.outType == 3) ? 1.0f : (float)(std::floor(ceilNow / 10.0 + 0.5) * 10.0 / 80.0);
         c.flags   = (s.rolloff ? 1u : 0u) | (s.sine ? 2u : 0u) | (s.invert ? 4u : 0u) | (s.rolling ? 8u : 0u) |
                     (c.outType >= 4 ? (s.sdrGamma == 1 ? 32u : s.sdrGamma == 2 ? 64u : 0u) | (s.sdrMethod == 1 ? 128u : 0u) | (s.sdrMethod == 2 ? 256u : 0u) |
-                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u);
+                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u) |
+                    (s.ablColor ? 8388608u : 0u);
         if (GradualSaverOn(s))
         {
             c.flags |= 16u;
@@ -3391,7 +3397,7 @@ static void PresenterThread(Swapchain *sc)
                         R.warp.RecordLuma(d, cb, (uint32_t)pick, pickId, pickTime, (c.flags & 1024u) != 0);
                         warpTouched = true;
                     }
-                    if (c.warp != 0.0f && c.warpSrc == 0 && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld)) { R.warp.RecordFlow(d, cb); warpTouched = true; }
+                    if (c.warp != 0.0f && c.warpSrc == 0 && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld)) { R.warp.RecordFlow(d, cb, s.warpMatch != 0); warpTouched = true; }
                     // frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown
                     if ((c.flags & 65536u) && c.warp < 0.0f && s.warpInterpSplat && R.warp.ipOk && sc->gSlotDepth[pick])
                     {
@@ -8370,15 +8376,20 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
     for (int i = 0; i < kDefN; i++) vals[i] = DefValue(rt, kDefs[i]);
     int st = (!on || DefAt(vals, "BFI_PRESENTER_HANDOFF") != 1) ? 1 : 2;
     // 1.0.58: PIPELINE 1/2 for HDR games; the shader's PIPELINE must be the one for this game's frames
+    // 1.0.62: or 0 -- its SDR code on the HDR frame, as the shader itself draws it then (less accurate, cheaper)
     const int wantPipe = CrtPipeFor(sc);
+    const int shPipe = DefAt(vals, "PIPELINE");
     if (st == 2 && DefAt(vals, "ENABLE_SCANLINE_SS") != 0) st = -1;
-    else if (st == 2 && DefAt(vals, "PIPELINE") != wantPipe) st = -3;
+    else if (st == 2 && shPipe != wantPipe && shPipe != 0) st = -3;
+    shaderPipe = shPipe;
     if (st == 2 && sc->crtCurFailed) st = -2;
     static int lastState = -9;
     if (st != lastState)
     {
         lastState = st;
-        if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp");
+        if (st == 2) LOGI("BFI Presenter: CRT-Standalone hands its mask and scanlines to the presenter -- drawn after frame warp%s",
+                          wantPipe >= 1 && shPipe == 0 ? wantPipe == 2 ? " (HDR10 frames, PIPELINE 0: PIPELINE 2 is more accurate, at some GPU time)"
+                                                                       : " (scRGB frames, PIPELINE 0: PIPELINE 1 is more accurate, at some GPU time)" : "");
         else if (st == 1) LOGI("BFI Presenter: CRT hand-off on, but CRT-Standalone %s", on ? "doesn't hand off (BFI_PRESENTER_HANDOFF=1 in its preprocessor definitions)" : "isn't on");
         else if (st == -1) LOGW("BFI Presenter: CRT hand-off: not with CRT-Standalone's ENABLE_SCANLINE_SS=1 yet -- the shader's own pass is needed");
         else if (st == -3) LOGW("BFI Presenter: CRT hand-off: CRT-Standalone's PIPELINE is %d, but this game's frames are %s (PIPELINE %d) -- "
@@ -8898,6 +8909,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                    "bright scenes get larger. Only if your panel really holds this little on a full white screen.");
                 ImGui::PopStyleColor();
             }
+            bool acol = s.ablColor != 0;
+            if (ImGui::Checkbox("Count colours by their brightest channel", &acol)) s.ablColor = acol ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A saturated red or blue costs an OLED more power per nit than white, so a large coloured area\n"
+                                                          "can trigger the panel's dimming sooner than its brightness suggests. On: each area counts by its\n"
+                                                          "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
+                                                          "scenes, never later. Off: by brightness only (before 1.0.62).");
             if (st.litAvg >= 0.0)
                 ImGui::Text("Scene asks for: %.0f nits average   After ceiling: %.0f   Ceiling in use: %.0f nits", st.rawAvg, st.litAvg, st.ceilInUse);
             ImGui::Unindent(16.0f);
@@ -9125,7 +9142,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
                                                           "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
                                                           "settings stay in its own window. Not with its ENABLE_SCANLINE_SS=1, nor without the\n"
-                                                          "realtime compute queue (64-bit only) yet. HDR games (1.0.58): with CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB). Turned on while the game runs, the swap\n"
+                                                          "realtime compute queue (64-bit only) yet. HDR games: CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB) draws the pattern\n"
+                                                          "more accurately than PIPELINE 0, at the cost of some GPU time (lower fps). Turned on while the game runs, the swap\n"
                                                           "chain is rebuilt once for it (a short pause). Costs GPU time (the CRT picture for every flash with a new picture) and about 230 MB\n"
                                                           "of video memory at 4K: only turn it on in a game where the moire is visible.");
             if (s.crtHandoff)

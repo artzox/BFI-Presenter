@@ -29,7 +29,10 @@ float MeasureCell(vec2 fc)
         float S = (m > 1e-6) ? max(pc.ceilLin / m, 1.0) : 1e6;
         // HDR10 (2) is in BT.2020 primaries; SDR, scRGB and SDR shown as HDR10 (4, 5: measured before the
         // BT.709 -> BT.2020 conversion) in BT.709.
-        sum += dot(lin, pc.outType == 2u ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722)) * min(litGain, S);
+        float yl = dot(lin, pc.outType == 2u ? vec3(0.2627, 0.6780, 0.0593) : vec3(0.2126, 0.7152, 0.0722));
+        // AblGuardColor (1.0.62, as DX): saturated colours counted by their brightest channel
+        if ((pc.flags & 8388608u) != 0u) yl = max(yl, m);
+        sum += yl * min(litGain, S);
     }
     return sum / 16.0;
 }

@@ -42,6 +42,15 @@ if command -v glslangValidator >/dev/null 2>&1; then
             glslangValidator -V -D -S comp -e main --source-entrypoint CSPattern -DBEAM=$b -DPIPELINE=$p shaders/crt.hlsl -o "$tmp/crtPattern${b}_p$p.spv" >/dev/null
             python3 tools/spvfmt.py "$tmp/crtPattern${b}_p$p.spv" $f 2>/dev/null
         done
+        # 1.0.62: CRT-Standalone left at PIPELINE 0 in an HDR game -- its SDR code on the HDR frame, as the shader draws it then
+        for e in Sharpen Soften GrainRaw Tail; do
+            glslangValidator -V -D -S comp -e main --source-entrypoint CS$e -DBEAM=1 -DPIPELINE=0 shaders/crt.hlsl -o "$tmp/crt${e}_p0h$p.spv" >/dev/null
+            python3 tools/spvfmt.py "$tmp/crt${e}_p0h$p.spv" $f 2>/dev/null
+        done
+        for b in 0 1; do
+            glslangValidator -V -D -S comp -e main --source-entrypoint CSPattern -DBEAM=$b -DPIPELINE=0 shaders/crt.hlsl -o "$tmp/crtPattern${b}_p0h$p.spv" >/dev/null
+            python3 tools/spvfmt.py "$tmp/crtPattern${b}_p0h$p.spv" $f 2>/dev/null
+        done
     done
     # frame interpolation: the newer frame's motion pushed forward to the moment shown (clear, land, write, fill)
     for n in 0 1 2 3; do glslangValidator -V -DPASS=$n shaders/ipsplat.comp -o "$tmp/ipsplat$n.comp.spv" >/dev/null; done

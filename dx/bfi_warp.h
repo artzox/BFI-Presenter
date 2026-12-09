@@ -36,11 +36,13 @@ cbuffer W : register(b0)
     float2 texel2;   // brightness pass: 1 / size of the game frame; motion pass: 1 / size of the coarser level;
                      // evening-out pass for whole-picture motion: 1 / size of the level the vectors come from
     uint   wmode;    // brightness pass: 1 = the frame is linear (scRGB); motion pass: 1 = start from the coarser level,
-                     // +2 = the last level. Evening-out pass: 1 = whole-picture motion
+                     // +2 = the last level, +4 = t3 holds the motion of the pair before (it ended at this pair's older
+                     // frame), +8 = patches compared without their own brightness (1.0.62). Evening-out pass: 1 = whole-picture motion
 };
 Texture2D<float4> ta : register(t0);   // brightness: the game frame / the finer level. Motion: this level, newer frame
 Texture2D<float4> tb : register(t1);   // motion: this level, older frame
 Texture2D<float4> tc : register(t2);   // motion: the coarser level's vectors
+Texture2D<float4> td : register(t3);   // motion: the pair before's motion, evened out (1.0.62; wmode +4)
 SamplerState linClamp : register(s0);
 
 float WLuma(float3 c)
@@ -73,11 +75,25 @@ static const float2 kTap[9] = {
     float2(-1.5,  1.5), float2(0.0,  1.5), float2(1.5,  1.5) };
 
 // How badly the patch around uv in the newer frame matches the older frame f further back (f in uv).
-float PatchCost(float2 uv, float2 f, float cur[9])
+float PatchCostRaw(float2 uv, float2 f, float cur[9])
 {
     float c = 0.0;
     for (int i = 0; i < 9; i++) c += abs(cur[i] - tb.SampleLevel(linClamp, uv + kTap[i] * texel - f, 0).r);
     return c;
+}
+// 1.0.62 (wmode +8): each patch without its own mean brightness, so a light flickering, a fade or a flash over the
+// picture doesn't spoil the match; a quarter of the brightness difference still counts (a flat area of a different
+// brightness is not the same place). The same scale as the raw cost where the brightness is the same.
+float PatchCost(float2 uv, float2 f, float cur[9], float curMean)
+{
+    if ((wmode & 8) == 0) return PatchCostRaw(uv, f, cur);
+    float o[9];
+    float m = 0.0;
+    for (int i = 0; i < 9; i++) { o[i] = tb.SampleLevel(linClamp, uv + kTap[i] * texel - f, 0).r; m += o[i]; }
+    m *= (1.0 / 9.0);
+    float c = 0.0;
+    for (int k = 0; k < 9; k++) c += abs((cur[k] - curMean) - (o[k] - m));
+    return c + 2.25 * abs(curMean - m);
 }
 
 // Motion: xy = how far the picture at this point moved from the older frame to the newer one (uv), z = confidence.
@@ -85,15 +101,21 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
 {
     float2 uv = pos.xy * texel;
     float cur[9];
-    for (int i = 0; i < 9; i++) cur[i] = ta.SampleLevel(linClamp, uv + kTap[i] * texel, 0).r;
+    float curMean = 0.0;
+    for (int i = 0; i < 9; i++) { cur[i] = ta.SampleLevel(linClamp, uv + kTap[i] * texel, 0).r; curMean += cur[i]; }
+    curMean *= (1.0 / 9.0);
     float2 best = float2(0.0, 0.0);
     float2 lead = float2(0.0, 0.0);                      // what the level above found here
-    float bestC = PatchCost(uv, best, cur);              // standing still
     // The last level: where the picture is the same as in the frame before, nothing moved -- or nothing that can be
     // seen moving (a flat area). A HUD over a moving scene stays exactly where it is, fine text included, which the
-    // levels above can't tell from its background.
+    // levels above can't tell from its background. (Compared as it is, brightness included.)
     // (w = 0: no motion was measured here; whole-picture motion leaves these out of its average.)
-    if ((wmode & 2) != 0 && bestC < 0.03) return float4(0.0, 0.0, 1.0, 0.0);
+    if ((wmode & 2) != 0 && PatchCostRaw(uv, best, cur) < 0.03) return float4(0.0, 0.0, 1.0, 0.0);
+    float bestC = PatchCost(uv, best, cur, curMean);     // standing still
+    // 1.0.62 (wmode +4): the motion found for the pair before here -- motion mostly carries on, and a fast pan beyond
+    // the smallest level's reach is found from it. A little dearer than the level above's own vector.
+    const bool prior = (wmode & 4) != 0;
+    const float2 pf = prior ? td.SampleLevel(linClamp, uv, 0).xy : float2(0.0, 0.0);
     if ((wmode & 1) == 0)
     {
         // the smallest level: standing still unless an offset is clearly better
@@ -102,10 +124,16 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
             for (int x = -3; x <= 3; x++)
             {
                 float2 o = float2(x, y);
-                float c = PatchCost(uv, o * texel, cur) + 0.01 + 0.004 * length(o);
+                float c = PatchCost(uv, o * texel, cur, curMean) + 0.01 + 0.004 * length(o);
                 if (c < bestC) { bestC = c; best = o * texel; }
             }
         }
+        if (prior)
+        {
+            float c = PatchCost(uv, pf, cur, curMean) + 0.005;
+            if (c < bestC) { bestC = c; best = pf; }
+        }
+        lead = best;                                     // refined around what was found
     }
     else
     {
@@ -117,8 +145,13 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
         {
             float2 f = tc.SampleLevel(linClamp, uv + kN[k] * texel2, 0).xy;
             if (k == 0) lead = f;
-            float c = PatchCost(uv, f, cur) + (k == 0 ? 0.0 : 0.01);
+            float c = PatchCost(uv, f, cur, curMean) + (k == 0 ? 0.0 : 0.01);
             if (c < bestC) { bestC = c; best = f; }
+        }
+        if (prior)
+        {
+            float c = PatchCost(uv, pf, cur, curMean) + 0.01;
+            if (c < bestC) { bestC = c; best = pf; }
         }
     }
     static const float2 kR[8] = { float2(-1.0, -1.0), float2(0.0, -1.0), float2(1.0, -1.0), float2(-1.0, 0.0),
@@ -135,7 +168,7 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
             // Going more than half a pixel from what the level above found costs a little per pixel: in a repeating
             // pattern (stripes, a fence, tiles) many offsets match equally well, and the larger area's motion is
             // the right one. Within half a pixel the refinement is free.
-            float c = PatchCost(uv, f, cur) + 0.01 + 0.004 * stepPx + PULL * max(length((f - lead) / texel) - 0.5, 0.0);
+            float c = PatchCost(uv, f, cur, curMean) + 0.01 + 0.004 * stepPx + PULL * max(length((f - lead) / texel) - 0.5, 0.0);
             if (c < bestC) { bestC = c; best = f; }
         }
         stepPx *= 0.5;
@@ -633,6 +666,7 @@ struct WarpGpu
     UINT64 id[2] = {};                                  // the game frame in each pyramid (0 = none)
     double t[2] = {};                                   // and when the game presented it
     UINT64 flowNew = 0, flowOld = 0;                    // the pair of frames the motion texture was measured between
+    UINT64 outNew = 0;                                  // 1.0.62: the newer frame of the pair flowOut[Out()] holds
     bool  ok = false;
 
     static const UINT kSrvCount = 4 * kLevels;      // descriptors it takes in the presenter's SRV heap
@@ -740,7 +774,7 @@ struct WarpGpu
         }
         for (int l = 0; m && l < kLevels - 1; l++) m = MakeOut(l);
         if (!m) { Release(); return false; }
-        cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0;
+        cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; outNew = 0;
         ok = true;
         return true;
     }
@@ -788,7 +822,7 @@ struct WarpGpu
     }
 
     // Forget the frames seen (frame warp switched off and on again, a gap in the frames).
-    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; }
+    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; outNew = 0; }
 
     // The frame the motion of `frameId` would be measured from, if that frame were shown now: 0 = none usable.
     // (The frame before it must be the one shown just before, at most 4 game frames and a quarter second older.)
@@ -841,16 +875,20 @@ struct WarpGpu
     }
 
     // The motion from the frame before to the newest, coarse to fine. Only when a frame is shown moved, and once per
-    // pair of frames. Sets t0-t2; the caller sets its own again after.
-    void RecordFlow(ID3D12GraphicsCommandList *list)
+    // pair of frames. Sets t0-t3; the caller sets its own again after.
+    // match (1.0.62, FrameWarpPictureMatch): patches compared without their own brightness, and the pair before's motion
+    // tried too where that pair ended at this one's older frame.
+    void RecordFlow(ID3D12GraphicsCommandList *list, bool match)
     {
         const int top = kLevels - 1;
         const int stop = Last();
+        const bool prior = match && outNew != 0 && outNew == id[1 - cur];
+        if (prior) list->SetGraphicsRootDescriptorTable(4, FlowSrv());
         for (int l = top; l >= stop; l--)
         {
             WarpConstants wc = {};
             wc.texelX = 1.0f / (float)w[l]; wc.texelY = 1.0f / (float)h[l];
-            wc.mode = (l < top ? 1u : 0u) | (l == stop ? 2u : 0u);
+            wc.mode = (l < top ? 1u : 0u) | (l == stop ? 2u : 0u) | (prior ? 4u : 0u) | (match ? 8u : 0u);
             if (l < top) { wc.texel2X = 1.0f / (float)w[l + 1]; wc.texel2Y = 1.0f / (float)h[l + 1]; }
             list->SetGraphicsRootDescriptorTable(1, LumaSrv(cur, l));
             list->SetGraphicsRootDescriptorTable(2, LumaSrv(1 - cur, l));
@@ -864,8 +902,9 @@ struct WarpGpu
             wc.texel2X = 1.0f / (float)w[stop]; wc.texel2Y = 1.0f / (float)h[stop];
             wc.mode = 1u;
             list->SetGraphicsRootDescriptorTable(1, FlowSrvAt(stop));
+            if (prior) list->SetGraphicsRootDescriptorTable(4, FlowSrvAt(stop));   // not the texture being drawn
             Pass(list, psoSmooth, flowOut[o], (UINT)(3 * kLevels + o), w[o], h[o], wc);
         }
-        flowNew = id[cur]; flowOld = id[1 - cur];
+        flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
     }
 };
