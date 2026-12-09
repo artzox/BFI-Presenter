@@ -208,8 +208,14 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63-t1"
+#define BFI_ADDON_VERSION "1.0.63-t2"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
+// FrameCopyQueue (1.0.63 test, ini only): 1 = the game frame's copy runs on a queue of the presenter's own; the
+// queue the frame was presented on only signals when the frame is done, and waits for the short copy -- never for the
+// presenter's reads (Control Resonant: DLSS frame generation presents on its own pacing queue, and the frame copy with
+// its wait for the presenter went onto that queue). 0 = on the game's queue, as before.
+static int g_frameCopyQueue = 0;
+static ID3D12CommandQueue *g_copyQueue = nullptr;
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -550,6 +556,7 @@ static void LoadSettings(Settings &s)
     s.reflexAtSleep = IniInt("ReflexLimitAtSleep", 1) ? 1 : 0;
     s.fgLimitNoReflex = IniInt("FrameGenLimitWithoutReflex", 1) ? 1 : 0;
     g_gameWaitable = IniInt("GameWaitable", 1) ? 1 : 0;
+    g_frameCopyQueue = IniInt("FrameCopyQueue", 0) ? 1 : 0;
     s.autoCapFrameStart = IniInt("AutoCapAtFrameStart", 1) ? 1 : 0;
     s.learnPerGame = IniInt("LearnPerGame", 1) ? 1 : 0;
     s.learnReflex = IniInt("LearnReflexStart", 1) ? 1 : 0;
@@ -8911,10 +8918,33 @@ static HRESULT SubmitGameFrameLocked()
         }
     }
 
-    if (waitRead) g_gameQueue->Wait(g_presFence, waitRead);   // presenter done reading this slot
+    if (g_frameCopyQueue && !g_copyQueue && g_device)
+    {
+        D3D12_COMMAND_QUEUE_DESC qd = {};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (SUCCEEDED(g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_copyQueue))))
+        {
+            g_copyQueue->SetName(L"BFI frame copy queue");
+            LOGI("BFI Presenter: the frame copy runs on a queue of its own (FrameCopyQueue=1)");
+        }
+        else { g_copyQueue = nullptr; g_frameCopyQueue = 0; LOGW("BFI Presenter: FrameCopyQueue: its queue could not be made -- the game's queue is used"); }
+    }
     ID3D12CommandList *l[] = { g_copyList };
-    g_gameQueue->ExecuteCommandLists(1, l);
-    g_gameQueue->Signal(g_gameFence, ++g_gameFenceVal);
+    if (g_frameCopyQueue && g_copyQueue)
+    {
+        g_gameQueue->Signal(g_gameFence, ++g_gameFenceVal);          // the frame is done on the game's queue
+        g_copyQueue->Wait(g_gameFence, g_gameFenceVal);
+        if (waitRead) g_copyQueue->Wait(g_presFence, waitRead);      // presenter done reading this slot (here, not on the game's queue)
+        g_copyQueue->ExecuteCommandLists(1, l);
+        g_copyQueue->Signal(g_gameFence, ++g_gameFenceVal);
+        g_gameQueue->Wait(g_gameFence, g_gameFenceVal);              // the game's buffer is read before the game writes it again
+    }
+    else
+    {
+        if (waitRead) g_gameQueue->Wait(g_presFence, waitRead);   // presenter done reading this slot
+        g_gameQueue->ExecuteCommandLists(1, l);
+        g_gameQueue->Signal(g_gameFence, ++g_gameFenceVal);
+    }
     EnterCriticalSection(&g_lock);            // publish: selectable from here on
     g_stageFence[s] = g_gameFenceVal;
     g_stageId[s]    = ++g_frameId;
