@@ -10262,6 +10262,7 @@ namespace gmo
 static void NoteSetTags(const slp::Tag *tags, uint32_t n, void *cmd);
 static void NoteConsts(const slp::Consts &c);
 static void OnEvaluate(const slp::Base **in, uint32_t n, void *cmd);
+static void AfterEvaluate(const slp::Base **in, uint32_t n, void *cmd, void *caller);
 }
 namespace slp
 {
@@ -10301,6 +10302,7 @@ static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs,
     g_slDepth++;
     const int r = o_Evaluate(feature, frame, inputs, n, cmd);
     g_slDepth--;
+    if (r == 0 && (feature == 0 || feature == 1001)) gmo::AfterEvaluate(inputs, n, cmd, BFI_RETADDR());   // its output, for the HUD mask
     return r;
 }
 
@@ -11103,7 +11105,7 @@ static void CopyUi(const Tag &t, void *cmd)
 
 // DLSS's output as the stand-in for a HUD-less picture (FrameWarpHudFromDlss): copied on the game's list right after the
 // DLSS call recorded on it (ngx::hk_Eval). Not while the game tags a real HUD-less picture.
-static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
+static void CopyOut(void *cmd, ID3D12Resource *src, void *caller, int stateIn = -1)
 {
     if (!g_shared.hudFromDlss || !g_shared.warpGameHud || hudState.load() < 0 || !g_device || !cmd || !src) return;
     // 1.0.61: not when OptiScaler makes this DLSS call (its own upscaler feature in place of the game's) -- the output DLSS
@@ -11135,7 +11137,7 @@ static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
     }
     if (hudCopy)
     {
-        const D3D12_RESOURCE_STATES st = (D3D12_RESOURCE_STATES)g_shared.dlssOutState;
+        const D3D12_RESOURCE_STATES st = (D3D12_RESOURCE_STATES)(stateIn >= 0 ? stateIn : g_shared.dlssOutState);
         D3D12_RESOURCE_BARRIER b = Transition(src, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cl->ResourceBarrier(1, &b);
         cl->CopyResource(hudCopy, src);
@@ -11156,8 +11158,26 @@ static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
     cl->Release();
 }
 
-static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int from);
+// 1.0.63 (Control Resonant: no HUD-less picture, DLSS ray reconstruction through Streamline): the upscaler's output from
+// the slEvaluateFeature call's inputs, copied after the call on the game's list as the stand-in for a HUD-less picture,
+// as for a direct DLSS call. Only while the game's motion comes through Streamline (the direct call's own copy otherwise).
 static std::atomic<int> via{0};                          // where the game's motion comes from: 0 Streamline, 1 DLSS (NGX)
+static void AfterEvaluate(const Base **in, uint32_t n, void *cmd, void *caller)
+{
+    if (!On() || !g_device || !cmd || !g_shared.hudFromDlss || via.load() != 0 || state.load() <= 0) return;
+    const Tag *outTag = nullptr;
+    if (in && n && n <= 64 && Plaus(in))
+        for (uint32_t i = 0; i < n; i++)
+            for (const Base *b = in[i]; b && Plaus(b); b = (const Base *)b->next)
+                if (memcmp(b->type, slp::kTagGuid, 16) == 0 && ((const Tag *)b)->bufType == 4 && ((const Tag *)b)->res) outTag = (const Tag *)b;
+    if (!outTag || !Plaus(outTag->res) || !outTag->res->native || !Plaus(outTag->res->native)) return;
+    ID3D12Resource *r = nullptr;
+    if (FAILED(((IUnknown *)outTag->res->native)->QueryInterface(__uuidof(ID3D12Resource), (void **)&r)) || !r) return;
+    const uint32_t st = outTag->res->state;
+    CopyOut(cmd, r, caller, st == UINT_MAX ? -1 : (int)st);
+    r->Release();
+}
+static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int from);                          // where the game's motion comes from: 0 Streamline, 1 DLSS (NGX)
 
 // Step 1, from the slEvaluateFeature hook (DLSS), before the call goes on.
 static void OnEvaluate(const Base **in, uint32_t n, void *cmd)
