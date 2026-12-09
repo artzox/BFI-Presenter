@@ -57,14 +57,16 @@
 #include <vector>
 
 #include "shaders_spv.h"
-#include "../common/bfi_warpclock.h"   // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
+#include "../common/bfi_warpclock.h"
+#include "../common/bfi_ablcheck.h"   // ABL guard: the window curve checked by eye (1.0.62)
+   // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
 namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.62-t4"
+#define BFI_VERSION "1.0.62-t5"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -356,6 +358,7 @@ struct Settings
     int   vkExclusive = 1;    // presenter's swap chain in exclusive fullscreen (VK_EXT_full_screen_exclusive); read at start
     int   vkAutoRecover = 1;  // presentation slowed for 3 s (a window covered the game, ReShade's menu): rebuild the swap chain
     int   ablGuard = 1;       // HDR: keep the lit refresh within the panel's full-screen budget
+    int   ablColor = 1;       // AblGuardColor (as DX, 1.0.62): each area counted by its brightest channel
     int   ablBudget = 250;    // panel budget: average nits of a lit refresh after capping
     char  ablCurve[128] = {}; // AblCurve: the panel's window curve (area %:nits, e.g. "10:1400,25:600,50:400,100:250"); empty = from DisplayPeakNits and the budget
     int   hitchGuard = 1;     // show every refresh lit while refreshes are missed or the game stalls
@@ -503,6 +506,7 @@ static void LoadSettings(Settings &s)
     s.vkExclusive = KvInt(kv, "VulkanExclusiveFullscreen", 1) ? 1 : 0;
     s.vkAutoRecover = KvInt(kv, "VulkanAutoRecover", 1) ? 1 : 0;
     s.ablGuard = KvInt(kv, "AblGuard", 1) ? 1 : 0;
+    s.ablColor = KvInt(kv, "AblGuardColor", 1) ? 1 : 0;
     s.ablBudget = Clamp(KvInt(kv, "AblGuardBudgetNits", 250), 50, 1500);
     {
         auto it = kv.find("ablcurve");
@@ -549,7 +553,7 @@ static void LoadSettings(Settings &s)
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
     I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
-    I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard);
+    I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard); I("AblGuardColor", s.ablColor);
     I("AblGuardBudgetNits", s.ablBudget); k.push_back({"AblCurve", s.ablCurve}); I("HitchGuard", s.hitchGuard); I("HitchGuardLoadingMs", s.hitchGapMs); I("FlashHints", s.flashHints);
     I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("Log", s.log); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
     I("SdrToHdr", s.sdrToHdr); F("SdrWhiteNits", s.sdrWhite); F("SdrHighlightNits", s.sdrHiNits);
@@ -3089,10 +3093,14 @@ static void PresenterThread(Swapchain *sc)
         }
         const bool ablOn = s.ablGuard && R.psoMeas && s.enabled && c.outType != 0 && c.outType != 3;   // HDR outputs (1, 2, 4, 5)
         ceilTarget = (ablOn && ablSolve > 0.0) ? std::min(ablSolve, (double)s.peakNits) : (double)s.peakNits;
+        // ABL check (1.0.62): the window is shown at exactly the level being checked -- the guard (which measures the
+        // game's own picture) mustn't lower it; the window's levels are at most the peak
+        const bool ablChk = ablchk::on.load();
+        if (ablChk) ceilTarget = (double)s.peakNits;
         {
             const double nowT = Now(), dt = std::min(nowT - ablT, 0.1);
             ablT = nowT;
-            if (ceilNow < 0.0 || !ablOn) ceilNow = ceilTarget;
+            if (ceilNow < 0.0 || !ablOn || ablChk) ceilNow = ceilTarget;
             else if (ceilTarget < ceilNow - 5.0)
             {
                 ablLowT = nowT;
@@ -3107,7 +3115,16 @@ static void PresenterThread(Swapchain *sc)
         c.ceilLin = (c.outType == 0 || c.outType == 3) ? 1.0f : (float)(std::floor(ceilNow / 10.0 + 0.5) * 10.0 / 80.0);
         c.flags   = (s.rolloff ? 1u : 0u) | (s.sine ? 2u : 0u) | (s.invert ? 4u : 0u) | (s.rolling ? 8u : 0u) |
                     (c.outType >= 4 ? (s.sdrGamma == 1 ? 32u : s.sdrGamma == 2 ? 64u : 0u) | (s.sdrMethod == 1 ? 128u : 0u) | (s.sdrMethod == 2 ? 256u : 0u) |
-                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u);
+                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u) |
+                    (s.ablColor ? 8388608u : 0u);
+        if (ablchk::on.load() && c.outType != 0)
+        {
+            // ABL check (1.0.62, common/bfi_ablcheck.h): the white window in place of the game's picture
+            c.flags = (c.flags | 33554432u) & ~1u;     // no highlight roll-off: the window at exactly its level
+            c.splitMode = 0;
+            c.splitX = ablchk::areaNow.load();
+            c.splitSeam = ablchk::nitsNow.load() / 80.0f;
+        }
         if (GradualSaverOn(s))
         {
             c.flags |= 16u;
@@ -8904,6 +8921,58 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::TextWrapped("Below 100 nits: bright scenes are cut hard, so the brightness swings between dark and "
                                    "bright scenes get larger. Only if your panel really holds this little on a full white screen.");
                 ImGui::PopStyleColor();
+            }
+            bool acol = s.ablColor != 0;
+            if (ImGui::Checkbox("Count colours by their brightest channel", &acol)) s.ablColor = acol ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A saturated red or blue costs an OLED more power per nit than white, so a large coloured area\n"
+                                                          "can trigger the panel's dimming sooner than its brightness suggests. On: each area counts by its\n"
+                                                          "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
+                                                          "scenes, never later. Off: by brightness only (before 1.0.62).");
+            // ABL check (1.0.62): the curve checked by eye -- white windows at 10/25/50/100%%, only ever lowered
+            {
+                const double tNow = Now();
+                static char ablMsg[160] = "";
+                if (!ablchk::Tick(tNow)) snprintf(ablMsg, sizeof(ablMsg), "Check ended: no answer for 30 s -- the curve is unchanged.");
+                const bool hdrOut = st.outType != 0;
+                if (!ablchk::on.load())
+                {
+                    ImGui::BeginDisabled(!hdrOut || !s.enabled);
+                    if (ImGui::Button("Check the curve on this panel..."))
+                    {
+                        ablchk::Start(AblMakeCurve(s.ablCurve, (double)s.peakNits, (double)s.ablBudget), tNow);
+                        ablMsg[0] = '\0';
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("Shows a white window on black at 10, 25, 50 and 100%% of the screen, each at the brightness the guard\n"
+                                          "allows for that size. Watch each for a few seconds: if it gets darker after it appears, the panel's own\n"
+                                          "limiter cut in -- answer 'It dimmed' and that size is shown again 15%% lower. The check only ever lowers\n"
+                                          "the curve. HDR with BFI on; close-up white is bright, look slightly away if it is uncomfortable.");
+                    if (ablMsg[0]) ImGui::TextWrapped("%s", ablMsg);
+                }
+                else
+                {
+                    const int k = ablchk::step;
+                    if (ablchk::Resting(tNow)) ImGui::Text("Step %d of 4: black for a moment...", k + 1);
+                    else ImGui::Text("Step %d of 4: white on %d%% of the screen at %.0f nits. Does it get darker after it appears?",
+                                     k + 1, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::L[k]);
+                    ImGui::BeginDisabled(ablchk::Resting(tNow));
+                    bool done = false;
+                    if (ImGui::Button("It dimmed")) done = ablchk::Answer(true, tNow);
+                    ImGui::SameLine();
+                    if (ImGui::Button("It held")) done = ablchk::Answer(false, tNow);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Stop")) { ablchk::Stop(); snprintf(ablMsg, sizeof(ablMsg), "Check stopped -- the curve is unchanged."); }
+                    if (done)
+                    {
+                        char cv[128];
+                        ablchk::Result(cv, sizeof(cv));
+                        snprintf(s.ablCurve, sizeof(s.ablCurve), "%s", cv);
+                        s.ablBudget = std::min(s.ablBudget, (int)ablchk::L[ablchk::kSteps - 1]);
+                        snprintf(ablMsg, sizeof(ablMsg), "Curve set to %s (Save to BFIPresenter.ini to keep it).", cv);
+                    }
+                }
             }
             if (st.litAvg >= 0.0)
                 ImGui::Text("Scene asks for: %.0f nits average   After ceiling: %.0f   Ceiling in use: %.0f nits", st.rawAvg, st.litAvg, st.ceilInUse);

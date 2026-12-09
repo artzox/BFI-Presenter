@@ -59,6 +59,7 @@
 #include "../common/bfi_osd.h"
 #include "../common/bfi_clockdrift.h"
 #include "../common/bfi_warpclock.h"
+#include "../common/bfi_ablcheck.h"   // ABL guard: the window curve checked by eye (1.0.62)
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
@@ -208,7 +209,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.62-t4"
+#define BFI_ADDON_VERSION "1.0.62-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -349,6 +350,7 @@ struct Settings
     int   showOverlays = 0;   // 1 = the presenter's presents go through overlay hooks (RTSS OSD, Steam overlay
                               // draw on the strobed frames); read once, at the presenter's first present
     int   ablGuard = 1;       // lower the boost while a lit refresh would be too bright overall (panel ABL)
+    int   ablColor = 1;       // AblGuardColor (1.0.62): each area counted by its brightest channel (saturated colours weigh more)
     int   ablNits = 700;      // lit-refresh ceiling (nits) while the guard is engaged
     int   ablTrigNits = 400;  // (v0.51 area mode, kept for the ini only)
     int   ablBudget = 250;    // panel budget: average brightness (nits) of a lit refresh after capping
@@ -568,6 +570,7 @@ static void LoadSettings(Settings &s)
     s.reportTyped = IniInt("TypedBackBufferDesc", 1) ? 1 : 0;
     s.hitchGuard = IniInt("HitchGuard", 1) ? 1 : 0;
     s.ablGuard = IniInt("AblGuard", 1) ? 1 : 0;
+    s.ablColor = IniInt("AblGuardColor", 1) ? 1 : 0;
     s.ablNits = IniInt("AblGuardCapNits", 700);
     if (s.ablNits < 200) s.ablNits = 200;
     if (s.ablNits > 2000) s.ablNits = 2000;
@@ -828,6 +831,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("TypedBackBufferDesc", s.reportTyped);
     IniWriteInt("HitchGuard", s.hitchGuard);
     IniWriteInt("AblGuard", s.ablGuard);
+    IniWriteInt("AblGuardColor", s.ablColor);
     IniWriteInt("AblGuardCapNits", s.ablNits);
     IniWriteInt("AblGuardArea", s.ablArea);
     IniWriteInt("AblGuardBudgetNits", s.ablBudget);
@@ -2770,7 +2774,11 @@ float PSMeasure(float4 pos : SV_Position) : SV_Target
         float m = max(max(lin.r, lin.g), lin.b);
         float S = (m > 1e-6) ? max(ceilLin / m, 1.0) : 1e6;
         // Luminance weights of the output's primaries: BT.2020 for HDR10, BT.709 for SDR and scRGB.
-        sum += dot(lin, outType == 2 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722)) * min(litGain, S);
+        float y = dot(lin, outType == 2 ? float3(0.2627, 0.6780, 0.0593) : float3(0.2126, 0.7152, 0.0722));
+        // AblGuardColor (1.0.62): a saturated colour costs an OLED more power per nit than white -- counted by its
+        // brightest channel (never less than its luminance), so a large red or blue area lowers the ceiling sooner
+        if ((flags & 8388608u) != 0) y = max(y, m);
+        sum += y * min(litGain, S);
     }
     return sum / 16.0;
 }
@@ -2829,6 +2837,16 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
     if (method == 2) return float4(outType == 4 ? Encode(Decode(c)) : c, 1);
     float3 lin = Decode(c);
     float litGain = Inverted() ? float(frames) * gain / float(frames - 1) : float(frames) * gain;
+    if ((flags & 33554432u) != 0)
+    {
+        // ABL check (1.0.62): a white window on black, splitX of the screen's area, centred; its lit refresh at
+        // splitSeam (80-nit units) -- the strobe's gain taken back out, so the lit refresh shows that level
+        uint sw, sh;
+        src.GetDimensions(sw, sh);
+        const float2 q = abs(pos.xy * srcPerOut / float2(sw, sh) - 0.5);
+        const float hw = 0.5 * sqrt(saturate(splitX));
+        lin = (q.x <= hw && q.y <= hw) ? (splitSeam / max(litGain, 1e-3)).xxx : float3(0.0, 0.0, 0.0);
+    }
     float3 o;
     if (method == 3)
     {
@@ -5524,10 +5542,14 @@ static DWORD WINAPI PresenterThread(void *)
         // the full ceiling when the bright area is gone.
         const bool ablOn = s.ablGuard && psoMeas && s.enabled && ResolveOutput(s) != 0;
         ceilTarget = (ablOn && ablSolve > 0.0) ? std::min(ablSolve, (double)s.peakNits) : (double)s.peakNits;
+        // ABL check (1.0.62): the window is shown at exactly the level being checked -- the guard (which measures the
+        // game's own picture) mustn't lower it; the window's levels are at most the peak
+        const bool ablChk = ablchk::on.load();
+        if (ablChk) ceilTarget = (double)s.peakNits;
         {
             const double nowT = Now(), dt = std::min(nowT - ablT, 0.1);
             ablT = nowT;
-            if (ceilNow < 0.0 || !ablOn) ceilNow = ceilTarget;
+            if (ceilNow < 0.0 || !ablOn || ablChk) ceilNow = ceilTarget;
             else if (ceilTarget < ceilNow - 5.0)
             {
                 ablLowT = nowT;                                             // pulling down: fast
@@ -5549,7 +5571,16 @@ static DWORD WINAPI PresenterThread(void *)
         c.ceilLin = (c.outType == 0) ? 1.0f : (float)(floor(ceilNow / 10.0 + 0.5) * 10.0 / 80.0);
         c.flags   = (s.rolloff ? 1u : 0u) | (s.sine ? 2u : 0u) | (s.invert ? 4u : 0u) | (s.rolling ? 8u : 0u) |
                     (c.outType == 4 ? (s.sdrGamma == 1 ? 32u : s.sdrGamma == 2 ? 64u : 0u) | (s.sdrMethod == 1 ? 128u : 0u) | (s.sdrMethod == 2 ? 256u : 0u) |
-                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u);
+                                             (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u) |
+                    (s.ablColor ? 8388608u : 0u);
+        if (ablchk::on.load() && c.outType != 0)
+        {
+            // ABL check (1.0.62, common/bfi_ablcheck.h): the white window in place of the game's picture
+            c.flags = (c.flags | 33554432u) & ~1u;     // no highlight roll-off: the window at exactly its level
+            c.splitMode = 0;
+            c.splitX = ablchk::areaNow.load();
+            c.splitSeam = ablchk::nitsNow.load() / 80.0f;
+        }
         c.sdrScale = s.sdrWhite / 80.0f;
         {
             // knee given as signal level (what the game writes); the shader works in linear light
@@ -17133,6 +17164,58 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::TextWrapped("Below 100 nits: bright scenes are cut hard, so the brightness swings between dark and "
                                    "bright scenes get larger. Only if your panel really holds this little on a full white screen.");
                 ImGui::PopStyleColor();
+            }
+            bool acol = s.ablColor != 0;
+            if (ImGui::Checkbox("Count colours by their brightest channel", &acol)) s.ablColor = acol ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A saturated red or blue costs an OLED more power per nit than white, so a large coloured area\n"
+                                                          "can trigger the panel's dimming sooner than its brightness suggests. On: each area counts by its\n"
+                                                          "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
+                                                          "scenes, never later. Off: by brightness only (before 1.0.62).");
+            // ABL check (1.0.62): the curve checked by eye -- white windows at 10/25/50/100%%, only ever lowered
+            {
+                const double tNow = Now();
+                static char ablMsg[160] = "";
+                if (!ablchk::Tick(tNow)) snprintf(ablMsg, sizeof(ablMsg), "Check ended: no answer for 30 s -- the curve is unchanged.");
+                const bool hdrOut = ResolveOutput(s) != 0;
+                if (!ablchk::on.load())
+                {
+                    ImGui::BeginDisabled(!hdrOut || !s.enabled);
+                    if (ImGui::Button("Check the curve on this panel..."))
+                    {
+                        ablchk::Start(AblMakeCurve(s.ablCurve, (double)s.peakNits, (double)s.ablBudget), tNow);
+                        ablMsg[0] = '\0';
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip("Shows a white window on black at 10, 25, 50 and 100%% of the screen, each at the brightness the guard\n"
+                                          "allows for that size. Watch each for a few seconds: if it gets darker after it appears, the panel's own\n"
+                                          "limiter cut in -- answer 'It dimmed' and that size is shown again 15%% lower. The check only ever lowers\n"
+                                          "the curve. HDR with BFI on; close-up white is bright, look slightly away if it is uncomfortable.");
+                    if (ablMsg[0]) ImGui::TextWrapped("%s", ablMsg);
+                }
+                else
+                {
+                    const int k = ablchk::step;
+                    if (ablchk::Resting(tNow)) ImGui::Text("Step %d of 4: black for a moment...", k + 1);
+                    else ImGui::Text("Step %d of 4: white on %d%% of the screen at %.0f nits. Does it get darker after it appears?",
+                                     k + 1, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::L[k]);
+                    ImGui::BeginDisabled(ablchk::Resting(tNow));
+                    bool done = false;
+                    if (ImGui::Button("It dimmed")) done = ablchk::Answer(true, tNow);
+                    ImGui::SameLine();
+                    if (ImGui::Button("It held")) done = ablchk::Answer(false, tNow);
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                    if (ImGui::Button("Stop")) { ablchk::Stop(); snprintf(ablMsg, sizeof(ablMsg), "Check stopped -- the curve is unchanged."); }
+                    if (done)
+                    {
+                        char cv[128];
+                        ablchk::Result(cv, sizeof(cv));
+                        snprintf(s.ablCurve, sizeof(s.ablCurve), "%s", cv);
+                        s.ablBudget = std::min(s.ablBudget, (int)ablchk::L[ablchk::kSteps - 1]);
+                        snprintf(ablMsg, sizeof(ablMsg), "Curve set to %s (Save to BFIPresenter.ini to keep it).", cv);
+                    }
+                }
             }
             if (st.hotArea >= 0.0)
                 ImGui::Text("Scene asks for: %.0f nits average   After ceiling: %.0f   Ceiling in use: %.0f nits", st.rawAvg, st.hotArea, st.ceilInUse);
