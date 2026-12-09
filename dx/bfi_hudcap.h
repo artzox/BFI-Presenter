@@ -51,10 +51,9 @@ static std::atomic<int> uiLogLeft{24};                         // t17: the first
 // 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
 // first seconds, and the GPU hung in that copy
 static std::atomic<bool> uiPattern{false};
-// 1.0.63 t8 (HudCaptureFloat=1, ini only; Control Resonant): the HUD drawn into a frame-sized 16-bit float texture of its
+// 1.0.63 (HudCaptureFloat, off by default; Control Resonant): the HUD drawn into a frame-sized 16-bit float texture of its
 // own that is never cleared with a clear call -- taken as a HUD texture candidate when bound, dropped (for the session)
 // if a full-screen pass goes into it: the scene, not a HUD
-static int floatOn = -1;
 static std::atomic<bool> uiFloat[2] = { {false}, {false} };
 static ID3D12Resource *notHud[8] = {}; static int notHudN = 0;    // under lk
 static std::atomic<int> floatLogLeft{12};
@@ -145,8 +144,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
-    if (floatOn < 0) floatOn = GetPrivateProfileIntA("BFI", "HudCaptureFloat", 0, g_iniPath) != 0 ? 1 : 0;
-    if (floatOn == 1 && tl.full && FloatHudFmt(r->GetDesc().Format) && g_running.load())
+    if (g_shared.hudCaptureFloat && tl.full && FloatHudFmt(r->GetDesc().Format) && g_running.load())
     {
         for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) return;
         for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) return;     // already this frame's
