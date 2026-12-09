@@ -209,7 +209,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.62-t5"
+#define BFI_ADDON_VERSION "1.0.62-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5544,7 +5544,7 @@ static DWORD WINAPI PresenterThread(void *)
         ceilTarget = (ablOn && ablSolve > 0.0) ? std::min(ablSolve, (double)s.peakNits) : (double)s.peakNits;
         // ABL check (1.0.62): the window is shown at exactly the level being checked -- the guard (which measures the
         // game's own picture) mustn't lower it; the window's levels are at most the peak
-        const bool ablChk = ablchk::on.load();
+        const bool ablChk = ablchk::on.load() && ablchk::nitsNow.load() > 0.0f;   // only while the window is on screen
         if (ablChk) ceilTarget = (double)s.peakNits;
         {
             const double nowT = Now(), dt = std::min(nowT - ablT, 0.1);
@@ -5573,7 +5573,7 @@ static DWORD WINAPI PresenterThread(void *)
                     (c.outType == 4 ? (s.sdrGamma == 1 ? 32u : s.sdrGamma == 2 ? 64u : 0u) | (s.sdrMethod == 1 ? 128u : 0u) | (s.sdrMethod == 2 ? 256u : 0u) |
                                              (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u) |
                     (s.ablColor ? 8388608u : 0u);
-        if (ablchk::on.load() && c.outType != 0)
+        if (ablchk::Poll(Now(), pfx::OverlayOpen()) && c.outType != 0)
         {
             // ABL check (1.0.62, common/bfi_ablcheck.h): the white window in place of the game's picture
             c.flags = (c.flags | 33554432u) & ~1u;     // no highlight roll-off: the window at exactly its level
@@ -17172,49 +17172,49 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
                                                           "scenes, never later. Off: by brightness only (before 1.0.62).");
             // ABL check (1.0.62): the curve checked by eye -- white windows at 10/25/50/100%%, only ever lowered
+            // (common/bfi_ablcheck.h: run on the presenter's thread; shown while ReShade's window is closed)
             {
-                const double tNow = Now();
-                static char ablMsg[160] = "";
-                if (!ablchk::Tick(tNow)) snprintf(ablMsg, sizeof(ablMsg), "Check ended: no answer for 30 s -- the curve is unchanged.");
+                static char ablMsg[200] = "";
+                const int why = ablchk::ended.exchange(0);
+                if (why == 1)
+                {
+                    snprintf(s.ablCurve, sizeof(s.ablCurve), "%s", ablchk::result);
+                    s.ablBudget = std::min(s.ablBudget, (int)ablchk::L[ablchk::kSteps - 1]);
+                    snprintf(ablMsg, sizeof(ablMsg), "Curve set to %s -- press Save to BFIPresenter.ini to keep it.", ablchk::result);
+                }
+                else if (why == 2) snprintf(ablMsg, sizeof(ablMsg), "Check stopped -- the curve is unchanged.");
+                else if (why == 3) snprintf(ablMsg, sizeof(ablMsg), "Check ended: no answer for 30 s -- the curve is unchanged.");
                 const bool hdrOut = ResolveOutput(s) != 0;
                 if (!ablchk::on.load())
                 {
                     ImGui::BeginDisabled(!hdrOut || !s.enabled);
                     if (ImGui::Button("Check the curve on this panel..."))
                     {
-                        ablchk::Start(AblMakeCurve(s.ablCurve, (double)s.peakNits, (double)s.ablBudget), tNow);
+                        ablchk::Start(AblMakeCurve(s.ablCurve, (double)s.peakNits, (double)s.ablBudget), Now());
                         ablMsg[0] = '\0';
                     }
                     ImGui::EndDisabled();
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                         ImGui::SetTooltip("Shows a white window on black at 10, 25, 50 and 100%% of the screen, each at the brightness the guard\n"
-                                          "allows for that size. Watch each for a few seconds: if it gets darker after it appears, the panel's own\n"
-                                          "limiter cut in -- answer 'It dimmed' and that size is shown again 15%% lower. The check only ever lowers\n"
-                                          "the curve. HDR with BFI on; close-up white is bright, look slightly away if it is uncomfortable.");
+                                          "allows for that size. Close ReShade's window after starting it (the window is only shown while it is\n"
+                                          "closed), watch each for a few seconds, then press:\n"
+                                          "  Enter      it held (next size)\n"
+                                          "  Backspace  it dimmed (the same size again, 15%% lower)\n"
+                                          "  Esc        stop (nothing changed)\n"
+                                          "The check only ever lowers the curve. HDR with BFI on.");
                     if (ablMsg[0]) ImGui::TextWrapped("%s", ablMsg);
                 }
                 else
                 {
                     const int k = ablchk::step;
-                    if (ablchk::Resting(tNow)) ImGui::Text("Step %d of 4: black for a moment...", k + 1);
-                    else ImGui::Text("Step %d of 4: white on %d%% of the screen at %.0f nits. Does it get darker after it appears?",
-                                     k + 1, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::L[k]);
-                    ImGui::BeginDisabled(ablchk::Resting(tNow));
-                    bool done = false;
-                    if (ImGui::Button("It dimmed")) done = ablchk::Answer(true, tNow);
+                    ImGui::TextWrapped("Check running, step %d of 4: white on %d%% of the screen at %.0f nits. Close ReShade's window to "
+                                       "see it; then Enter = it held, Backspace = it dimmed, Esc = stop.",
+                                       k + 1, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::L[k]);
+                    if (ImGui::Button("It dimmed")) ablchk::cmd = 1;
                     ImGui::SameLine();
-                    if (ImGui::Button("It held")) done = ablchk::Answer(false, tNow);
-                    ImGui::EndDisabled();
+                    if (ImGui::Button("It held")) ablchk::cmd = 2;
                     ImGui::SameLine();
-                    if (ImGui::Button("Stop")) { ablchk::Stop(); snprintf(ablMsg, sizeof(ablMsg), "Check stopped -- the curve is unchanged."); }
-                    if (done)
-                    {
-                        char cv[128];
-                        ablchk::Result(cv, sizeof(cv));
-                        snprintf(s.ablCurve, sizeof(s.ablCurve), "%s", cv);
-                        s.ablBudget = std::min(s.ablBudget, (int)ablchk::L[ablchk::kSteps - 1]);
-                        snprintf(ablMsg, sizeof(ablMsg), "Curve set to %s (Save to BFIPresenter.ini to keep it).", cv);
-                    }
+                    if (ImGui::Button("Stop")) ablchk::cmd = 3;
                 }
             }
             if (st.hotArea >= 0.0)
