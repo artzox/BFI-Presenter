@@ -208,12 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-<<<<<<< HEAD
 #define BFI_ADDON_VERSION "1.0.63-t9"
-static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
-=======
-#define BFI_ADDON_VERSION "1.0.62"
->>>>>>> parent of efb94fa (GameWaitable (test): the game's frame-latency waitable always signalled with 0)
 
 // ---------------------------------------------------------------- settings
 struct Settings
