@@ -15,7 +15,8 @@ Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply 
 - **[DX] Frame warp: the HUD mask from DLSS's output through Streamline too.** In games without a HUD-less picture, DLSS's output stood in for one only where the game called DLSS directly; a game calling it through Streamline (Control Resonant, with ray reconstruction) had no HUD mask at all. Its output is now copied after the Streamline call as well.
 - **[DX] Frame statistics: each frame at the refresh it was first shown.** `GameFrameStatistics=2` (the new default; an ini with 1 is moved to 2 once): the newest frame shown is reported at the refresh it first appeared, until a newer one is shown, as a real swap chain reports it; before, it was reported at the latest refresh every time. Found with Control Resonant, whose DLSS frame generation reads these well over a thousand times a second.
 - **[DX] `FrameWarpHudLayerDebug`: the HUD mask tinted magenta** where no HUD layer is used (green still shows the HUD layer).
-- **[Docs]** Settings guide and example ini: `HudCaptureFloat`, `GameFrameStatistics=2`, the magenta HUD mask.
+- **Known issue: [DX] Control Resonant's DLSS frame generation.** On an RTX 5080 (driver 616.56) it drops to about 30 fps a few seconds after it starts, with G-SYNC off in the game's profile and also with v1.0.11, which ran it in [#26](https://github.com/artzox/BFI-Presenter/issues/26): its pacing waits on the graphics card, and without the presenter it runs normally. Play it without frame generation, with frame warp and **Also look for a 16-bit float HUD texture** on.
+- **[Docs]** Settings guide and example ini: `HudCaptureFloat`, `GameFrameStatistics=2`, the magenta HUD mask; the tested-games list: Control Resonant.
 
 ## [1.0.62] — 2026-12-09
 
