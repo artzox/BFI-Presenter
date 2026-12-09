@@ -66,7 +66,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.62-t6"
+#define BFI_VERSION "1.0.62-t7"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -8952,24 +8952,26 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     }
                     ImGui::EndDisabled();
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("Shows a white window on black at 10, 25, 50 and 100%% of the screen, each at the brightness the guard\n"
-                                          "allows for that size. Close ReShade's window after starting it (the window is only shown while it is\n"
-                                          "closed), watch each for a few seconds, then press:\n"
-                                          "  Enter      it held (next size)\n"
-                                          "  Backspace  it dimmed (the same size again, 15%% lower)\n"
+                        ImGui::SetTooltip("A white window on black switches every 2 s between 10%% of the screen and a larger size (25, 50, then\n"
+                                          "100%%), both at the brightness the guard allows for the larger one. Close ReShade's window after starting\n"
+                                          "it (the window is only shown while it is closed) and watch the centre:\n"
+                                          "  Enter      it stays steady (the panel holds this level at this size)\n"
+                                          "  Backspace  the centre darkens when the window grows (the panel's limiter cut in)\n"
                                           "  Esc        stop (nothing changed)\n"
-                                          "The check only ever lowers the curve. HDR with BFI on.");
+                                          "Each answer halves the range until the level is found (about 4 answers a size). The check only ever\n"
+                                          "lowers the curve. HDR with BFI on.");
                     if (ablMsg[0]) ImGui::TextWrapped("%s", ablMsg);
                 }
                 else
                 {
                     const int k = ablchk::step;
-                    ImGui::TextWrapped("Check running, step %d of 4: white on %d%% of the screen at %.0f nits. Close ReShade's window to "
-                                       "see it; then Enter = it held, Backspace = it dimmed, Esc = stop.",
-                                       k + 1, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::L[k]);
-                    if (ImGui::Button("It dimmed")) ablchk::cmd = 1;
+                    ImGui::TextWrapped("Check running, size %d of 3: the window switches every 2 s between 10%% and %d%% of the screen, both at "
+                                       "%.0f nits. Close ReShade's window to see it and watch the centre: Enter = it stays steady, "
+                                       "Backspace = the centre darkens when the window grows, Esc = stop.",
+                                       k, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::lvl);
+                    if (ImGui::Button("It darkens")) ablchk::cmd = 1;
                     ImGui::SameLine();
-                    if (ImGui::Button("It held")) ablchk::cmd = 2;
+                    if (ImGui::Button("It stays steady")) ablchk::cmd = 2;
                     ImGui::SameLine();
                     if (ImGui::Button("Stop")) ablchk::cmd = 3;
                 }
