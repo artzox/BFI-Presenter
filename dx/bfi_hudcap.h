@@ -132,6 +132,7 @@ static void SetBB11(uint64_t r) { bb11 = r; }
 
 static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
 {
+    if (!GameCmdList(cl)) return;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Bind11(cl, count, rv); return; }
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
@@ -167,6 +168,7 @@ static void Draw(command_list *cl, bool fullScreen)
 // again right before that switch (ReShade calls this before the barrier is recorded), still a render target
 static void on_barrier(command_list *cl, uint32_t count, const resource *res, const resource_usage *from, const resource_usage *to)
 {
+    if (!GameCmdList(cl)) return;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On() || !res || !from || !to) return;
     for (int k = 0; k < 2; k++)
     {
@@ -222,6 +224,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
 }
 static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_t, const rect *)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     ID3D12Resource *r = hp::ViewRes(rtv.handle);
     bool ours = false;
@@ -256,6 +259,7 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 // COPY_SOURCE already; ReShade calls this before the game's copy is recorded)
 static void Copy(command_list *cl, resource src, resource dst)
 {
+    if (!GameCmdList(cl)) return;                                    // 1.0.62: another device's list (Riven: a video player's D3D11 copy)
     if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;
     if (gmo::SceneBad()) return;                                     // t36: found not to match the frame   // t25: only in a game that draws into its HUD texture
     ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
@@ -282,16 +286,19 @@ static bool on_copy_region(command_list *cl, resource src, uint32_t ss, const su
 }
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
     Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
 }
 static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, false); return false; }
     Draw(cl, false); return false;
 }
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (type != indirect_command::dispatch) { if (On11()) Draw11(cl, false); else Draw(cl, false); }
     return false;
 }

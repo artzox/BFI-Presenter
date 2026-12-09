@@ -103,6 +103,7 @@ static ID3D12Resource *ViewRes(uint64_t view)
 }
 static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv, resource_view)
 {
+    if (!GameCmdList(cl)) return;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return;
     std::lock_guard<std::mutex> l(lk);
     const int t = (count && rv) ? TgtView(rv[0].handle) : -1;
@@ -111,12 +112,14 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 }
 static void on_viewports(command_list *cl, uint32_t first, uint32_t count, const viewport *vp)
 {
+    if (!GameCmdList(cl)) return;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On() || first != 0 || !count || !vp) return;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { 7, (uint32_t)vp[0].width, (uint32_t)vp[0].height, -1 });
 }
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { 2, v, n, lists[cl].cur });
@@ -124,6 +127,7 @@ static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t
 }
 static bool on_draw_idx(command_list *cl, uint32_t i, uint32_t n, uint32_t, int32_t, uint32_t)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { 3, i, n, lists[cl].cur });
@@ -131,6 +135,7 @@ static bool on_draw_idx(command_list *cl, uint32_t i, uint32_t n, uint32_t, int3
 }
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t count, uint32_t)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { type == indirect_command::dispatch ? (uint8_t)9 : (uint8_t)4, count, 0, lists[cl].cur });
@@ -138,6 +143,7 @@ static bool on_indirect(command_list *cl, indirect_command type, resource, uint6
 }
 static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_t, const rect *)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { 5, 0, 0, TgtView(rtv.handle) });
@@ -145,6 +151,7 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 }
 static bool on_copy(command_list *cl, resource src, resource dst)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { 6, (uint32_t)Tgt(src.handle), 0, Tgt(dst.handle) });
@@ -152,6 +159,7 @@ static bool on_copy(command_list *cl, resource src, resource dst)
 }
 static bool on_copy_region(command_list *cl, resource src, uint32_t, const subresource_box *, resource dst, uint32_t, const subresource_box *, filter_mode)
 {
+    if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     Push(cl, { 8, (uint32_t)Tgt(src.handle), 0, Tgt(dst.handle) });
@@ -159,6 +167,7 @@ static bool on_copy_region(command_list *cl, resource src, uint32_t, const subre
 }
 static void on_reset(command_list *cl)
 {
+    if (!GameCmdList(cl)) return;    // 1.0.62: another device's list (e.g. a video player's)
     if (!On()) return;
     std::lock_guard<std::mutex> l(lk);
     auto it = lists.find(cl);
@@ -166,6 +175,7 @@ static void on_reset(command_list *cl)
 }
 static void on_execute(command_queue *, command_list *cl)
 {
+    if (!GameCmdList(cl)) return;    // 1.0.62: another device's list (e.g. a video player's)
     const int a = armed.load();
     if (!a) return;
     std::lock_guard<std::mutex> l(lk);

@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.62-t2"
+#define BFI_ADDON_VERSION "1.0.62-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1125,6 +1125,13 @@ static std::atomic<int> g_rsCs{-1};
 static void ReadRsColorSpace() { if (g_rsSwapchain) g_rsCs.store((int)g_rsSwapchain->get_color_space()); }
 static std::atomic<bool>      g_active{false};   // hooks redirect for g_sc
 static ID3D12Device          *g_device = nullptr;
+// 1.0.62: the game's device as ReShade sees it -- the HUD capture and probe follow command lists of this device only
+// (Riven: Media Foundation's own D3D11 device copied a video frame, taken for a D3D12 resource -- a crash)
+static std::atomic<reshade::api::device *> g_gameRsDev{nullptr};
+static inline bool GameCmdList(reshade::api::command_list *cl)
+{
+    return cl && cl->get_device() && cl->get_device() == g_gameRsDev.load(std::memory_order_relaxed);
+}
 static ID3D12CommandQueue    *g_gameQueue = nullptr;
 
 static DXGI_SWAP_CHAIN_DESC1  g_desc = {};
@@ -14685,6 +14692,7 @@ static bool InitDx11(reshade::api::swapchain *swapchain)
          (void *)sc3, d.Width, d.Height, (unsigned)d.Format, d.BufferCount, (unsigned)d.SwapEffect, (unsigned)d.Flags);
 
     ID3D11Device *dev = reinterpret_cast<ID3D11Device *>(swapchain->get_device()->get_native());
+    g_gameRsDev = swapchain->get_device();
     ID3D11Device3 *dev3 = nullptr;
     ID3D11DeviceContext3 *ctx3 = nullptr;
     bool ok = dev && SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&g_dev11)));
@@ -16460,6 +16468,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     }
 
     g_device = reinterpret_cast<ID3D12Device *>(swapchain->get_device()->get_native());
+    g_gameRsDev = swapchain->get_device();
     if (g_diagnostics >= 1 && !g_infoQueue &&
         SUCCEEDED(g_device->QueryInterface(__uuidof(ID3D12InfoQueue), (void **)&g_infoQueue)) && g_infoQueue)
     {
