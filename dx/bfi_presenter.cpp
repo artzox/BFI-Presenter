@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.62-t3"
+#define BFI_ADDON_VERSION "1.0.62-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -246,6 +246,8 @@ struct Settings
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpLayerDebug = 0;      // FrameWarpHudLayerDebug (1.0.60 t44): the HUD layer tinted green where it is used
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
+    int   warpMatch = 1;      // FrameWarpPictureMatch (1.0.62 test): motion measured from the picture -- 1 each patch compared
+                              // without its own brightness and the last pair's motion tried first, 0 as before
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
@@ -490,6 +492,7 @@ static void LoadSettings(Settings &s)
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
+    s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
     s.warpLayerDebug = IniInt("FrameWarpHudLayerDebug", 0) ? 1 : 0;
@@ -5977,13 +5980,13 @@ static DWORD WINAPI PresenterThread(void *)
                 warp.RecordLuma(list, srv, pickId, pickTime, StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT);
                 touched = true;
             }
-            if (c.warp != 0.0f && c.warpSrc == 0 && (warp.flowNew != pickId || warp.flowOld != warpOld)) { warp.RecordFlow(list); touched = true; }
+            if (c.warp != 0.0f && c.warpSrc == 0 && (warp.flowNew != pickId || warp.flowOld != warpOld)) { warp.RecordFlow(list, s.warpMatch != 0); touched = true; }
             // The check: the measured motion for this pair too, and both textures copied for reading back.
             // (1.0.47: also whenever the game's HUD mask is in use, for its coverage -- it switches itself off when it covers too
             // much, which the structure comparison with DLSS's output can do with effects drawn after the game's frame)
             if ((s.warpGameCheck || gmo::HudNow() > 0) && c.warpSrc != 0 && cycleStart && !chkPending && Now() - chkT >= 2.0 && gFlow)
             {
-                if (warp.flowNew != pickId || warp.flowOld != warpOld) { warp.RecordFlow(list); touched = true; }
+                if (warp.flowNew != pickId || warp.flowOld != warpOld) { warp.RecordFlow(list, s.warpMatch != 0); touched = true; }
                 ID3D12Resource *srcR[2] = { gFlow, warp.flowOut[WarpGpu::Out()] };
                 bool okRb = true;
                 for (int q = 0; q < 2 && okRb; q++)
