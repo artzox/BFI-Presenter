@@ -16458,6 +16458,13 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
         snprintf(g_scOwner, sizeof(g_scOwner), "%s (Present in %s)", objMod, presMod);
         LOGI("BFI Presenter: swap chain below ReShade is implemented by %s", g_scOwner);
         DetectFrameGen();
+        // 1.0.62 (issue #155, Elden Ring): a frame-generation layer below ReShade makes its frames after the presenter --
+        // only the rendered ones are strobed (half the fps with 2x)
+        if (g_fgSeen[0] && _stricmp(presMod, "dxgi.dll") != 0)
+            LOGW("BFI Presenter: the game's frames go on to %s below ReShade -- if that makes the generated frames, they are made "
+                 "after the presenter and not strobed (only the rendered frames are, e.g. 75 of 150 fps with 2x). With OptiScaler: "
+                 "let it load ReShade (OptiScaler.ini LoadReShade=true, ReShade's DLL named ReShade64.dll) so its generated frames "
+                 "come through ReShade", presMod);
     }
     LOGI("BFI Presenter: init 1/6 -- swap chain %p, %ux%u, format %u, %u buffers, flags 0x%X",
          (void *)sc3, d.Width, d.Height, (unsigned)d.Format, d.BufferCount, (unsigned)d.Flags);
