@@ -58,7 +58,6 @@
 
 #include "shaders_spv.h"
 #include "../common/bfi_warpclock.h"
-#include "../common/bfi_ablcheck.h"   // ABL guard: the window curve checked by eye (1.0.62)
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
@@ -66,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.62-t7"
+#define BFI_VERSION "1.0.62-t8"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3093,14 +3092,10 @@ static void PresenterThread(Swapchain *sc)
         }
         const bool ablOn = s.ablGuard && R.psoMeas && s.enabled && c.outType != 0 && c.outType != 3;   // HDR outputs (1, 2, 4, 5)
         ceilTarget = (ablOn && ablSolve > 0.0) ? std::min(ablSolve, (double)s.peakNits) : (double)s.peakNits;
-        // ABL check (1.0.62): the window is shown at exactly the level being checked -- the guard (which measures the
-        // game's own picture) mustn't lower it; the window's levels are at most the peak
-        const bool ablChk = ablchk::on.load() && ablchk::nitsNow.load() > 0.0f;   // only while the window is on screen
-        if (ablChk) ceilTarget = (double)s.peakNits;
         {
             const double nowT = Now(), dt = std::min(nowT - ablT, 0.1);
             ablT = nowT;
-            if (ceilNow < 0.0 || !ablOn || ablChk) ceilNow = ceilTarget;
+            if (ceilNow < 0.0 || !ablOn) ceilNow = ceilTarget;
             else if (ceilTarget < ceilNow - 5.0)
             {
                 ablLowT = nowT;
@@ -3117,14 +3112,6 @@ static void PresenterThread(Swapchain *sc)
                     (c.outType >= 4 ? (s.sdrGamma == 1 ? 32u : s.sdrGamma == 2 ? 64u : 0u) | (s.sdrMethod == 1 ? 128u : 0u) | (s.sdrMethod == 2 ? 256u : 0u) |
                                              (s.sdrMethod == 2 && s.sdrBoostSpace ? 512u : 0u) : 0u) |
                     (s.ablColor ? 8388608u : 0u);
-        if (ablchk::Poll(Now(), g_rsOverlayOpen.load()) && c.outType != 0)
-        {
-            // ABL check (1.0.62, common/bfi_ablcheck.h): the white window in place of the game's picture
-            c.flags = (c.flags | 33554432u) & ~1u;     // no highlight roll-off: the window at exactly its level
-            c.splitMode = 0;
-            c.splitX = ablchk::areaNow.load();
-            c.splitSeam = ablchk::nitsNow.load() / 80.0f;
-        }
         if (GradualSaverOn(s))
         {
             c.flags |= 16u;
@@ -8928,54 +8915,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "can trigger the panel's dimming sooner than its brightness suggests. On: each area counts by its\n"
                                                           "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
                                                           "scenes, never later. Off: by brightness only (before 1.0.62).");
-            // ABL check (1.0.62): the curve checked by eye -- white windows at 10/25/50/100%%, only ever lowered
-            // (common/bfi_ablcheck.h: run on the presenter's thread; shown while ReShade's window is closed)
-            {
-                static char ablMsg[200] = "";
-                const int why = ablchk::ended.exchange(0);
-                if (why == 1)
-                {
-                    snprintf(s.ablCurve, sizeof(s.ablCurve), "%s", ablchk::result);
-                    s.ablBudget = std::min(s.ablBudget, (int)ablchk::L[ablchk::kSteps - 1]);
-                    snprintf(ablMsg, sizeof(ablMsg), "Curve set to %s -- press Save to BFIPresenter.ini to keep it.", ablchk::result);
-                }
-                else if (why == 2) snprintf(ablMsg, sizeof(ablMsg), "Check stopped -- the curve is unchanged.");
-                else if (why == 3) snprintf(ablMsg, sizeof(ablMsg), "Check ended: no answer for 30 s -- the curve is unchanged.");
-                const bool hdrOut = st.outType != 0;
-                if (!ablchk::on.load())
-                {
-                    ImGui::BeginDisabled(!hdrOut || !s.enabled);
-                    if (ImGui::Button("Check the curve on this panel..."))
-                    {
-                        ablchk::Start(AblMakeCurve(s.ablCurve, (double)s.peakNits, (double)s.ablBudget), Now());
-                        ablMsg[0] = '\0';
-                    }
-                    ImGui::EndDisabled();
-                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-                        ImGui::SetTooltip("A white window on black switches every 2 s between 10%% of the screen and a larger size (25, 50, then\n"
-                                          "100%%), both at the brightness the guard allows for the larger one. Close ReShade's window after starting\n"
-                                          "it (the window is only shown while it is closed) and watch the centre:\n"
-                                          "  Enter      it stays steady (the panel holds this level at this size)\n"
-                                          "  Backspace  the centre darkens when the window grows (the panel's limiter cut in)\n"
-                                          "  Esc        stop (nothing changed)\n"
-                                          "Each answer halves the range until the level is found (about 4 answers a size). The check only ever\n"
-                                          "lowers the curve. HDR with BFI on.");
-                    if (ablMsg[0]) ImGui::TextWrapped("%s", ablMsg);
-                }
-                else
-                {
-                    const int k = ablchk::step;
-                    ImGui::TextWrapped("Check running, size %d of 3: the window switches every 2 s between 10%% and %d%% of the screen, both at "
-                                       "%.0f nits. Close ReShade's window to see it and watch the centre: Enter = it stays steady, "
-                                       "Backspace = the centre darkens when the window grows, Esc = stop.",
-                                       k, (int)(ablchk::kArea[k] * 100.0 + 0.5), ablchk::lvl);
-                    if (ImGui::Button("It darkens")) ablchk::cmd = 1;
-                    ImGui::SameLine();
-                    if (ImGui::Button("It stays steady")) ablchk::cmd = 2;
-                    ImGui::SameLine();
-                    if (ImGui::Button("Stop")) ablchk::cmd = 3;
-                }
-            }
             if (st.litAvg >= 0.0)
                 ImGui::Text("Scene asks for: %.0f nits average   After ceiling: %.0f   Ceiling in use: %.0f nits", st.rawAvg, st.litAvg, st.ceilInUse);
             ImGui::Unindent(16.0f);

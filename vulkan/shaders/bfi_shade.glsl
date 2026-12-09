@@ -380,13 +380,6 @@ vec4 BfiShade(vec2 fc)
     if (pc.method == 2u) return vec4(pc.outType >= 4u ? Encode(Decode(c)) : c, 1.0);
     vec3 lin = Decode(c);
     float litGain = LitGain();
-    if ((pc.flags & 33554432u) != 0u)
-    {
-        // ABL check (1.0.62, as DX): a white window on black, splitX of the screen's area, its lit refresh at splitSeam
-        vec2 q = abs(fc / vec2(textureSize(src, 0)) - 0.5);
-        float hw = 0.5 * sqrt(clamp(pc.splitX, 0.0, 1.0));
-        lin = (q.x <= hw && q.y <= hw) ? vec3(pc.splitSeam / max(litGain, 1e-3)) : vec3(0.0);
-    }
     vec3 o;
     if (pc.method == 3u)
     {
