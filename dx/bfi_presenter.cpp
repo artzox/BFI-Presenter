@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63-t7"
+#define BFI_ADDON_VERSION "1.0.63-t8"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
 // FrameCopyQueue (1.0.63 test, ini only): 1 = the game frame's copy runs on a queue of the presenter's own; the
 // queue the frame was presented on only signals when the frame is done, and waits for the short copy -- never for the
