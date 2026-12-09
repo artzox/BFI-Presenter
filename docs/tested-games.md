@@ -183,7 +183,8 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 | The Dark Pictures Anthology: Directive 8020 | Better; a faint glow along some HUD lines stays | The game's HUD texture |
 | Control | Better (its crosshair added to the game's own HUD buffers) | The game's HUD texture |
 | 007 First Light | Improved; grainy outlines around characters | The frame before and after the HUD |
-| Ratchet & Clank: Rift Apart | Partly (the HUD is blended in the game's last tonemapping pass) | — |
+| Ratchet & Clank: Rift Apart | Steady with **Also look for a 16-bit float HUD texture** on (v1.0.63); before, only partly (the HUD is blended in the game's last tonemapping pass) | The game's 16-bit float HUD texture |
+| Control: Resonant (v1.0.63) | Mostly steady, with **Also look for a 16-bit float HUD texture** on | The game's 16-bit float HUD texture |
 | Returnal | Not usable: turn it off (its HUD doubled) | — |
 | God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
 | Indiana Jones and the Great Circle (Vulkan) | Works, with and without frame generation | The game's transparent HUD target |
