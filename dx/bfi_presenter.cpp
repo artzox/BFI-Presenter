@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63-t4"
+#define BFI_ADDON_VERSION "1.0.63-t5"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
 // FrameCopyQueue (1.0.63 test, ini only): 1 = the game frame's copy runs on a queue of the presenter's own; the
 // queue the frame was presented on only signals when the frame is done, and waits for the short copy -- never for the
@@ -566,7 +566,7 @@ static void LoadSettings(Settings &s)
     if (s.laterReleaseMs < 0.5f) s.laterReleaseMs = 0.5f;
     if (s.laterReleaseMs > 5.0f) s.laterReleaseMs = 5.0f;
     s.deferRecreated = IniInt("WaitForResizeOnRecreatedSwapChain", 1) ? 1 : 0;
-    s.virtualStats = IniInt("GameFrameStatistics", 1) ? 1 : 0;
+    s.virtualStats = std::max(0, std::min(2, IniInt("GameFrameStatistics", 2)));   // 2 (1.0.63 t5): the refresh each frame was first shown at
     s.reuseBuffers = IniInt("ReuseDrawnBuffers", 1) ? 1 : 0;
     s.fitWindow = IniInt("ScaleToWindow", 1) ? 1 : 0;
     s.flashHints = IniInt("FlashHints", 1) ? 1 : 0;
@@ -9306,6 +9306,27 @@ static HRESULT STDMETHODCALLTYPE hk_GetDesc1(IDXGISwapChain1 *sc, DXGI_SWAP_CHAI
     return hr;
 }
 
+// The game's frame statistics: its newest frame shown, and the refresh it was shown at. 1.0.63 t5 (GameFrameStatistics=2):
+// that refresh stays where the frame first appeared, as a real swap chain reports it, until a newer frame is shown. It used to
+// be the latest refresh every time (1): Control Resonant's DLSS frame generation reads these well over a thousand times a
+// second to pace its frames, and with each of its frames apparently shown on every refresh it fell to 30 presents a second.
+static void GameStats(DXGI_FRAME_STATISTICS *st)
+{
+    static std::atomic<UINT64> lastId{~0ull};
+    static std::atomic<UINT> atRefresh{0};
+    static std::atomic<LONGLONG> atQpc{0};
+    const UINT64 id = g_shownGameFrames.load();
+    if (g_virtualStats.load() >= 2)
+    {
+        if (lastId.exchange(id) != id) { atRefresh.store(st->SyncRefreshCount); atQpc.store(st->SyncQPCTime.QuadPart); }
+        st->PresentCount        = (UINT)id;
+        st->PresentRefreshCount = atRefresh.load();
+        return;
+    }
+    st->PresentCount        = (UINT)id;
+    st->PresentRefreshCount = st->SyncRefreshCount;
+}
+
 static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATISTICS *st)
 {
     if (!t_ownCall && !t_presenterThread && IsManaged(sc)) p4::Call(2, BFI_RETADDR());
@@ -9315,11 +9336,7 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
         // of the game's frames.
         HRESULT hr;
         hr = ScStats(st);
-        if (SUCCEEDED(hr) && g_virtualStats.load() && g_running.load())
-        {
-            st->PresentCount        = (UINT)g_shownGameFrames.load();
-            st->PresentRefreshCount = st->SyncRefreshCount;
-        }
+        if (SUCCEEDED(hr) && g_virtualStats.load() && g_running.load()) GameStats(st);
         return hr;
     }
     const HRESULT hr = o_GetFS(sc, st);
@@ -9327,12 +9344,7 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
     if (!g_statsReadLogged.exchange(true))
         LOGI("BFI Presenter: the game reads frame statistics (%s)",
              g_virtualStats.load() ? "reported in terms of its own frames" : "real values, GameFrameStatistics=0");
-    if (SUCCEEDED(hr) && st && g_virtualStats.load() && g_running.load())
-    {
-        // Its last shown frame appeared at the latest vblank.
-        st->PresentCount        = (UINT)g_shownGameFrames.load();
-        st->PresentRefreshCount = st->SyncRefreshCount;
-    }
+    if (SUCCEEDED(hr) && st && g_virtualStats.load() && g_running.load()) GameStats(st);
     return hr;
 }
 
