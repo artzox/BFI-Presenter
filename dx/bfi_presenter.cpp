@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63-t8"
+#define BFI_ADDON_VERSION "1.0.63-t9"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
 // FrameCopyQueue (1.0.63 test, ini only): 1 = the game frame's copy runs on a queue of the presenter's own; the
 // queue the frame was presented on only signals when the frame is done, and waits for the short copy -- never for the
@@ -3504,112 +3504,19 @@ static void LogThreadStack(DWORD tid, const char *who)
     reshade::log::message(reshade::log::level::warning, line);
 }
 
-// 1.0.63 t3/t4 (probe): a present thread's call stack, sampled 12 times 0.37 s apart after a delay
-// (low 32 bits: the thread; high 32 bits: the delay in ms, 3 s when 0)
+// 1.0.63 t3 (probe): a present thread's call stack, sampled 12 times 0.37 s apart after 3 s
 static DWORD WINAPI PresentThreadProbe(LPVOID a)
 {
-    const DWORD t = (DWORD)((uintptr_t)a & 0xFFFFFFFFu);
-    const DWORD d = (DWORD)(((uint64_t)(uintptr_t)a) >> 32);
-    Sleep(d ? d : 3000);
+    const DWORD t = (DWORD)(uintptr_t)a;
+    Sleep(3000);
     for (int i = 0; i < 12; i++)
     {
-        char who[80];
-        snprintf(who, sizeof(who), "probe %d/12 (after %.0f s), present thread %lu", i + 1, (d ? d : 3000) / 1000.0, (unsigned long)t);
+        char who[64];
+        snprintf(who, sizeof(who), "probe %d/12, present thread %lu", i + 1, (unsigned long)t);
         LogThreadStack(t, who);
         Sleep(370);
     }
     return 0;
-}
-
-// 1.0.63 t4 (probe, Control Resonant: DLSS-G presenting every 33 ms): who calls the swap chain's timing functions
-// (the first 4 calls of each function on each thread, with the calling module), and how long the frame copy takes to
-// finish on the game's queue after it is submitted there (shows whether that queue is backed up before it)
-namespace p4
-{
-static SRWLOCK lock = SRWLOCK_INIT;
-struct Seen { const char *fn; DWORD tid; int n; };
-static Seen seen[64];
-static int nSeen = 0;
-static std::atomic<long> calls[8];
-static const char *names[8] = { "Present", "Present1", "GetFrameStatistics", "GetLastPresentCount", "GetFrameLatencyWaitableObject",
-                                "SetMaximumFrameLatency", "GetCurrentBackBufferIndex", "GetBuffer" };
-static void Call(int fn, const void *ret, unsigned a = 0, unsigned b = 0)
-{
-    if (fn < 0 || fn >= 8) return;
-    calls[fn].fetch_add(1);
-    const DWORD tid = GetCurrentThreadId();
-    int n = -1;
-    AcquireSRWLockExclusive(&lock);
-    int i = 0;
-    for (; i < nSeen; i++) if (seen[i].fn == names[fn] && seen[i].tid == tid) break;
-    if (i == nSeen && nSeen < 64) { seen[nSeen++] = { names[fn], tid, 0 }; }
-    if (i < nSeen && seen[i].n < 4) n = ++seen[i].n;
-    ReleaseSRWLockExclusive(&lock);
-    if (n < 0) return;
-    char mod[64];
-    ModuleOf(ret, mod, sizeof(mod));
-    HMODULE m = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)ret, &m);
-    LOGI("BFI Presenter: probe: %s call %d from thread %lu, called from %s+0x%llX (%u, 0x%X)", names[fn], n, (unsigned long)tid,
-         mod, (unsigned long long)((uintptr_t)ret - (uintptr_t)m), a, b);
-}
-
-// the frame copy's fence values on the game's queue, with the time each was submitted
-static const int kRing = 64;
-static UINT64 val[kRing] = {};
-static double at[kRing] = {};
-static std::atomic<long> head{0};
-static std::atomic<bool> started{false};
-static ID3D12Fence *fence = nullptr;
-// waits for each value in turn; every 2 s (for 3 minutes) logs how long after submission the copies finished
-static DWORD WINAPI Waiter(LPVOID)
-{
-    HANDLE ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    long next = 0;
-    double sum = 0.0, mx = 0.0, t0 = Now(), start = t0;
-    int n = 0, skipped = 0;
-    while (Now() - start < 180.0)
-    {
-        const long h = head.load();
-        if (next >= h) { Sleep(1); continue; }
-        if (h - next > kRing / 2) { skipped += (int)(h - next - 1); next = h - 1; }
-        const UINT64 v = val[next % kRing];
-        const double ts = at[next % kRing];
-        next++;
-        if (fence->GetCompletedValue() < v)
-        {
-            fence->SetEventOnCompletion(v, ev);
-            if (WaitForSingleObject(ev, 2000) != WAIT_OBJECT_0) { LOGI("BFI Presenter: probe: a frame copy not finished on the game's queue after 2 s"); continue; }
-        }
-        const double d = (Now() - ts) * 1000.0;
-        sum += d; n++; if (d > mx) mx = d;
-        const double tn = Now();
-        if (tn - t0 >= 2.0)
-        {
-            long c[8];
-            for (int i = 0; i < 8; i++) c[i] = calls[i].exchange(0);
-            LOGI("BFI Presenter: probe: frame copies finished on the game's queue %.1f ms after submission on average (max %.1f, %d copies%s%d skipped); "
-                 "calls a second: Present %.0f, Present1 %.0f, GetFrameStatistics %.0f, GetLastPresentCount %.0f, SetMaximumFrameLatency %.0f, "
-                 "GetCurrentBackBufferIndex %.0f, GetBuffer %.0f", n ? sum / n : 0.0, mx, n, ", ", skipped,
-                 c[0] / (tn - t0), c[1] / (tn - t0), c[2] / (tn - t0), c[3] / (tn - t0), c[5] / (tn - t0), c[6] / (tn - t0), c[7] / (tn - t0));
-            sum = mx = 0.0; n = skipped = 0; t0 = tn;
-        }
-    }
-    CloseHandle(ev);
-    return 0;
-}
-static void Submitted(ID3D12Fence *f, UINT64 v, double t)
-{
-    const long h = head.load();
-    val[h % kRing] = v; at[h % kRing] = t;
-    head.store(h + 1);
-    if (!started.exchange(true))
-    {
-        fence = f; f->AddRef();
-        HANDLE th = CreateThread(nullptr, 0, Waiter, nullptr, 0, nullptr);
-        if (th) CloseHandle(th);
-    }
-}
 }
 
 // ---------------------------------------------------------------- crash logger
@@ -9054,14 +8961,12 @@ static HRESULT SubmitGameFrameLocked()
         g_copyQueue->ExecuteCommandLists(1, l);
         g_copyQueue->Signal(g_gameFence, ++g_gameFenceVal);
         g_gameQueue->Wait(g_gameFence, g_gameFenceVal);              // the game's buffer is read before the game writes it again
-        p4::Submitted(g_gameFence, g_gameFenceVal, Now());
     }
     else
     {
         if (waitRead) g_gameQueue->Wait(g_presFence, waitRead);   // presenter done reading this slot
         g_gameQueue->ExecuteCommandLists(1, l);
         g_gameQueue->Signal(g_gameFence, ++g_gameFenceVal);
-        p4::Submitted(g_gameFence, g_gameFenceVal, Now());
     }
     EnterCriticalSection(&g_lock);            // publish: selectable from here on
     g_stageFence[s] = g_gameFenceVal;
@@ -9266,15 +9171,6 @@ static HRESULT SubmitGameFrame()
                 const DWORD probeTid = tid;
                 HANDLE th = CreateThread(nullptr, 0, PresentThreadProbe, (LPVOID)(uintptr_t)probeTid, 0, nullptr);
                 if (th) CloseHandle(th);
-                // t4: the threads that presented before it, again 8 s later (the game's own thread once frame generation runs)
-                for (DWORD &e : g_presentThreads)
-                {
-                    if (&e == &t) break;
-                    if (!e) continue;
-                    const uint64_t arg = (uint64_t)e | ((uint64_t)8000 << 32);
-                    HANDLE t2 = CreateThread(nullptr, 0, PresentThreadProbe, (LPVOID)(uintptr_t)arg, 0, nullptr);
-                    if (t2) CloseHandle(t2);
-                }
             }
             break;
         }
@@ -9337,7 +9233,6 @@ static void GameStats(DXGI_FRAME_STATISTICS *st)
 
 static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATISTICS *st)
 {
-    if (!t_ownCall && !t_presenterThread && IsManaged(sc)) p4::Call(2, BFI_RETADDR());
     if (!t_ownCall && !t_presenterThread && IsGame11(sc) && g_sc && st)
     {
         // Its own swap chain never presents: report the presenter's, in terms
@@ -9358,7 +9253,6 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
 
 static HRESULT STDMETHODCALLTYPE hk_GetLPC(IDXGISwapChain *sc, UINT *n)
 {
-    if (!t_ownCall && !t_presenterThread && IsManaged(sc)) p4::Call(3, BFI_RETADDR());
     if (!t_ownCall && !t_presenterThread && IsGame11(sc) && n) { *n = (UINT)g_frameId; return S_OK; }
     const HRESULT hr = o_GetLPC(sc, n);
     if (t_presenterThread || t_ownCall || !IsManaged(sc)) return hr;
@@ -9371,7 +9265,6 @@ static HRESULT STDMETHODCALLTYPE hk_GetLPC(IDXGISwapChain *sc, UINT *n)
 
 static HANDLE STDMETHODCALLTYPE hk_GetFLWO(IDXGISwapChain2 *sc)
 {
-    if (IsManaged(sc)) p4::Call(4, BFI_RETADDR());
     if (!(IsManaged(sc) || IsGame11(sc)) || !g_waitSem) return o_GetFLWO(sc);
     HANDLE h = nullptr;          // a duplicate: the game closes the handle it gets
     if (g_gameWaitable == 0)
@@ -9388,7 +9281,6 @@ static HANDLE STDMETHODCALLTYPE hk_GetFLWO(IDXGISwapChain2 *sc)
 
 static HRESULT STDMETHODCALLTYPE hk_SetMFL(IDXGISwapChain2 *sc, UINT n)
 {
-    if (IsManaged(sc)) p4::Call(5, BFI_RETADDR(), n);
     if (!(IsManaged(sc) || IsGame11(sc)) || !g_waitSem) return o_SetMFL(sc, n);
     if (n < 1) n = 1;
     if (n > 16) n = 16;
@@ -9464,8 +9356,13 @@ static HRESULT Present11Paced(IDXGISwapChain *sc, UINT sync, UINT flags)
 static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
     {
-        // 1.0.63 t4 (probe): the first presents of each thread, with the caller, sync interval and flags
-        if (!t_ownCall && IsManaged(sc)) p4::Call(0, BFI_RETADDR(), sync, flags);
+        // 1.0.63 t3 (probe): the first presents of each thread, with their sync interval and flags
+        static std::atomic<int> logged{0};
+        if (!t_ownCall && IsManaged(sc) && logged.load() < 24)
+        {
+            logged++;
+            LOGI("BFI Presenter: probe: %s from thread %lu, sync interval %u, flags 0x%X", "Present", (unsigned long)GetCurrentThreadId(), sync, flags);
+        }
     }
     if (!t_ownCall && IsGame11(sc) && !(flags & DXGI_PRESENT_TEST)) return Present11Paced(sc, sync, flags);
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present(sc, sync, flags); ReleaseGameSlot(); return hr; }
@@ -9481,8 +9378,13 @@ static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT 
 static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *p)
 {
     {
-        // 1.0.63 t4 (probe): the first presents of each thread, with the caller, sync interval and flags
-        if (!t_ownCall && IsManaged(sc)) p4::Call(1, BFI_RETADDR(), sync, flags);
+        // 1.0.63 t3 (probe): the first presents of each thread, with their sync interval and flags
+        static std::atomic<int> logged{0};
+        if (!t_ownCall && IsManaged(sc) && logged.load() < 24)
+        {
+            logged++;
+            LOGI("BFI Presenter: probe: %s from thread %lu, sync interval %u, flags 0x%X", "Present1", (unsigned long)GetCurrentThreadId(), sync, flags);
+        }
     }
     if (!t_ownCall && IsGame11(sc) && !(flags & DXGI_PRESENT_TEST)) return Present11Paced(sc, sync, flags);
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present1(sc, sync, flags, p); ReleaseGameSlot(); return hr; }
@@ -9500,7 +9402,6 @@ static HRESULT STDMETHODCALLTYPE hk_GetBuffer(IDXGISwapChain *sc, UINT idx, REFI
     // Overlays that hook Present below this add-on (RTSS, Steam...) run on the
     // presenter thread and must see the real buffers.
     if (!IsManaged(sc) || t_presenterThread || t_ownCall) return o_GetBuffer(sc, idx, riid, pp);
-    p4::Call(7, BFI_RETADDR(), idx);
     if (idx >= g_bufCount || !g_virt[idx]) return DXGI_ERROR_INVALID_CALL;
     return g_virt[idx]->QueryInterface(riid, pp);
 }
@@ -9508,7 +9409,6 @@ static HRESULT STDMETHODCALLTYPE hk_GetBuffer(IDXGISwapChain *sc, UINT idx, REFI
 static UINT STDMETHODCALLTYPE hk_GetCBBI(IDXGISwapChain3 *sc)
 {
     if (!IsManaged(sc) || t_presenterThread || t_ownCall) return o_GetCBBI(sc);
-    p4::Call(6, BFI_RETADDR(), g_cur);
     return g_cur;
 }
 
