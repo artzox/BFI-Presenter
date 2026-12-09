@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63-t5"
+#define BFI_ADDON_VERSION "1.0.63-t6"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
 // FrameCopyQueue (1.0.63 test, ini only): 1 = the game frame's copy runs on a queue of the presenter's own; the
 // queue the frame was presented on only signals when the frame is done, and waits for the short copy -- never for the
@@ -2424,6 +2424,13 @@ float3 Fetch(float2 pos)
     float3 r = FetchIn(pos);
     if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
         r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
+    // 1.0.63 t6: without a HUD layer, the HUD mask (the game's motion: w = -1) tinted magenta
+    else if ((flags & 4194304) != 0 && warpSrc != 0)
+    {
+        uint w, h;
+        src.GetDimensions(w, h);
+        if (GameFlow(pos * srcPerOut / float2(w, h)).w < -0.5) r = lerp(r, float3(1.0, 0.0, 1.0), 0.5);
+    }
     return r;
 }
 
@@ -5823,6 +5830,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (hudLay) c.flags |= 2097152u;
             if (hudLay && s.warpLayerDebug) c.flags |= 4194304u;   // t44: tinted where it holds the HUD (FrameWarpHudLayerDebug)
         }
+        if (s.warpLayerDebug && c.warp != 0.0f) c.flags |= 4194304u;   // t6: without a layer, the HUD mask tinted
         else if (cycleStart) gmo::LayerGate(c.warp != 0.0f, s.hudLayer && s.warpGameHud);
         if (cycleStart && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame[c.warpSrc <= 2 ? c.warpSrc : 0]++; }
         if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
