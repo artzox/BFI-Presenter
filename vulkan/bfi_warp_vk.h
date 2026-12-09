@@ -54,6 +54,7 @@ struct WarpVk
     uint64_t id[2] = {};
     double   t[2] = {};
     uint64_t flowNew = 0, flowOld = 0;
+    uint64_t outNew = 0;                                // 1.0.62: the newer frame of the pair the evened-out motion holds
     // Frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown (shaders/ipsplat.comp),
     // at the game motion texture's size: two r32ui landing textures and the resolved motion (set 2 binding 6).
     VkImage        ipImg[3] = {};
@@ -343,7 +344,8 @@ struct WarpVk
                     for (int lv = 0; lv < kLevels; lv++)
                     {
                         setFlow[pp][lv] = sets[k++];
-                        const VkImageView coarser = lv + 1 < kLevels ? view[Flow(lv + 1)] : view[Luma(pp, lv)];
+                        // the top level: the pair before's evened-out motion (1.0.62, mode +4) in place of a coarser level
+                        const VkImageView coarser = lv + 1 < kLevels ? view[Flow(lv + 1)] : view[Out()];
                         WriteSet(d, setFlow[pp][lv], view[Luma(pp, lv)], G, view[Luma(1 - pp, lv)], G, coarser, G, view[Flow(lv)]);
                     }
                 setSmooth = sets[k++];
@@ -353,7 +355,7 @@ struct WarpVk
         ok = p;
         ipOk = ipImgOk && InitSplat(d, gameFlowView);
         ipLastId = 0; ipLastBack = -1.0f;
-        cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; inGeneral = false;
+        cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; outNew = 0; inGeneral = false;
         return true;
     }
 
@@ -402,7 +404,7 @@ struct WarpVk
         ready = ok = false;
     }
 
-    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; ipLastId = 0; }
+    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; outNew = 0; ipLastId = 0; }
 
     // The frame the motion of frameId would be measured from (as in DX): 0 = none usable.
     uint64_t PairFor(uint64_t frameId, double frameT) const
@@ -466,15 +468,18 @@ struct WarpVk
     }
 
     // The motion from the frame before to the newest, coarse to fine, then evened out. Once per pair of frames.
-    void RecordFlow(DeviceData *d, VkCommandBuffer cb)
+    // match (1.0.62, FrameWarpPictureMatch): patches compared without their own brightness (mode +8), and the pair
+    // before's motion tried at the top level (mode +4) where that pair ended at this one's older frame
+    void RecordFlow(DeviceData *d, VkCommandBuffer cb, bool match)
     {
         ToGeneral(d, cb);
         const int top = kLevels - 1;
+        const bool prior = match && outNew != 0 && outNew == id[1 - cur];
         for (int l = top; l >= kLast; l--)
         {
             WarpPush wp = {};
             wp.texelX = 1.0f / (float)w[l]; wp.texelY = 1.0f / (float)h[l];
-            wp.mode = (l < top ? 1u : 0u) | (l == kLast ? 2u : 0u);
+            wp.mode = (l < top ? 1u : 0u) | (l == kLast ? 2u : 0u) | (prior && l == top ? 4u : 0u) | (match ? 8u : 0u);
             if (l < top) { wp.texel2X = 1.0f / (float)w[l + 1]; wp.texel2Y = 1.0f / (float)h[l + 1]; }
             Pass(d, cb, 2, setFlow[cur][l], wp, w[l], h[l]);
         }
@@ -483,7 +488,7 @@ struct WarpVk
         wp.texel2X = 1.0f / (float)w[kLast]; wp.texel2Y = 1.0f / (float)h[kLast];
         wp.mode = 1u;
         Pass(d, cb, 3, setSmooth, wp, w[kOut], h[kOut]);
-        flowNew = id[cur]; flowOld = id[1 - cur];
+        flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
     }
 
     // Frame interpolation: the motion of the frame in `slot` pushed forward to the moment shown (back = 1 - f). Once per
