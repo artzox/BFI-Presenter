@@ -208,8 +208,12 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
+<<<<<<< HEAD
 #define BFI_ADDON_VERSION "1.0.63-t9"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
+=======
+#define BFI_ADDON_VERSION "1.0.62"
+>>>>>>> parent of efb94fa (GameWaitable (test): the game's frame-latency waitable always signalled with 0)
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -549,7 +553,6 @@ static void LoadSettings(Settings &s)
     s.sleepGrid = IniInt("SleepLimitGrid", 1) ? 1 : 0;
     s.reflexAtSleep = IniInt("ReflexLimitAtSleep", 1) ? 1 : 0;
     s.fgLimitNoReflex = IniInt("FrameGenLimitWithoutReflex", 1) ? 1 : 0;
-    g_gameWaitable = IniInt("GameWaitable", 1) ? 1 : 0;
     s.autoCapFrameStart = IniInt("AutoCapAtFrameStart", 1) ? 1 : 0;
     s.learnPerGame = IniInt("LearnPerGame", 1) ? 1 : 0;
     s.learnReflex = IniInt("LearnReflexStart", 1) ? 1 : 0;
@@ -1065,10 +1068,6 @@ static UINT               g_queuePriority = 0;   // priority the presenter queue
 // six frames a minute). The game gets this semaphore instead, released each
 // time the presenter takes a new game frame.
 static HANDLE            g_waitSem = nullptr;
-// GameWaitable (1.0.63 test, ini only): 1 the semaphore above (default); 0 the game gets an event that is always
-// signalled -- its frame-latency waitable never holds it (Control Resonant with DLSS frame generation: 30 presents
-// a second with the GPU mostly idle). Frames are paced by the Reflex limit or the frame cap then.
-static HANDLE            g_openEvent = nullptr;
 static std::atomic<UINT> g_maxLatency{1};
 static void ReleaseGameSlot() { if (g_waitSem) ReleaseSemaphore(g_waitSem, 1, nullptr); }
 // Slots are released once per game frame. Smooth pacing releases a frame's
@@ -9214,15 +9213,8 @@ static HRESULT STDMETHODCALLTYPE hk_GetLPC(IDXGISwapChain *sc, UINT *n)
 static HANDLE STDMETHODCALLTYPE hk_GetFLWO(IDXGISwapChain2 *sc)
 {
     if (!(IsManaged(sc) || IsGame11(sc)) || !g_waitSem) return o_GetFLWO(sc);
-    HANDLE h = nullptr;          // a duplicate: the game closes the handle it gets
-    if (g_gameWaitable == 0)
-    {
-        if (!g_openEvent) g_openEvent = CreateEventA(nullptr, TRUE, TRUE, nullptr);   // manual reset, signalled
-        LOGI("BFI Presenter: game requested the frame-latency waitable -- given one that is always signalled (GameWaitable=0)");
-        DuplicateHandle(GetCurrentProcess(), g_openEvent, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
-        return h;
-    }
     LOGI("BFI Presenter: game requested the frame-latency waitable");
+    HANDLE h = nullptr;          // a duplicate: the game closes the handle it gets
     DuplicateHandle(GetCurrentProcess(), g_waitSem, GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS);
     return h;
 }
