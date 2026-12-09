@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63-t2"
+#define BFI_ADDON_VERSION "1.0.63-t3"
 static int g_gameWaitable = 1;   // GameWaitable (1.0.63 test): see g_waitSem
 // FrameCopyQueue (1.0.63 test, ini only): 1 = the game frame's copy runs on a queue of the presenter's own; the
 // queue the frame was presented on only signals when the frame is done, and waits for the short copy -- never for the
@@ -3495,6 +3495,21 @@ static void LogThreadStack(DWORD tid, const char *who)
                         (unsigned long long)(frames[i] - (DWORD64)(uintptr_t)m));
     }
     reshade::log::message(reshade::log::level::warning, line);
+}
+
+// 1.0.63 t3 (probe): a present thread's call stack, sampled 12 times 0.37 s apart after 3 s
+static DWORD WINAPI PresentThreadProbe(LPVOID a)
+{
+    const DWORD t = (DWORD)(uintptr_t)a;
+    Sleep(3000);
+    for (int i = 0; i < 12; i++)
+    {
+        char who[64];
+        snprintf(who, sizeof(who), "probe %d/12, present thread %lu", i + 1, (unsigned long)t);
+        LogThreadStack(t, who);
+        Sleep(370);
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- crash logger
@@ -9142,6 +9157,13 @@ static HRESULT SubmitGameFrame()
         {
             t = tid;
             LOGI("BFI Presenter: game frames presented from thread %lu", (unsigned long)tid);
+            // 1.0.63 t3 (probe): where each present thread spends its time between presents -- its call stack sampled
+            // 12 times, 0.37 s apart, from a thread of its own (Control Resonant: frame generation presenting every 33 ms)
+            {
+                const DWORD probeTid = tid;
+                HANDLE th = CreateThread(nullptr, 0, PresentThreadProbe, (LPVOID)(uintptr_t)probeTid, 0, nullptr);
+                if (th) CloseHandle(th);
+            }
             break;
         }
     }
@@ -9313,6 +9335,15 @@ static HRESULT Present11Paced(IDXGISwapChain *sc, UINT sync, UINT flags)
 
 static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
+    {
+        // 1.0.63 t3 (probe): the first presents of each thread, with their sync interval and flags
+        static std::atomic<int> logged{0};
+        if (!t_ownCall && IsManaged(sc) && logged.load() < 24)
+        {
+            logged++;
+            LOGI("BFI Presenter: probe: %s from thread %lu, sync interval %u, flags 0x%X", "Present", (unsigned long)GetCurrentThreadId(), sync, flags);
+        }
+    }
     if (!t_ownCall && IsGame11(sc) && !(flags & DXGI_PRESENT_TEST)) return Present11Paced(sc, sync, flags);
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present(sc, sync, flags); ReleaseGameSlot(); return hr; }
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
@@ -9326,6 +9357,15 @@ static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT 
 
 static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *p)
 {
+    {
+        // 1.0.63 t3 (probe): the first presents of each thread, with their sync interval and flags
+        static std::atomic<int> logged{0};
+        if (!t_ownCall && IsManaged(sc) && logged.load() < 24)
+        {
+            logged++;
+            LOGI("BFI Presenter: probe: %s from thread %lu, sync interval %u, flags 0x%X", "Present1", (unsigned long)GetCurrentThreadId(), sync, flags);
+        }
+    }
     if (!t_ownCall && IsGame11(sc) && !(flags & DXGI_PRESENT_TEST)) return Present11Paced(sc, sync, flags);
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present1(sc, sync, flags, p); ReleaseGameSlot(); return hr; }
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
