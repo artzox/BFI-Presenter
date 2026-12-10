@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t2"
+#define BFI_ADDON_VERSION "1.0.64-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10063,6 +10063,36 @@ struct Fit { double sxx = 0, sxy = 0, syy = 0; int n = 0;
              void Add(double x, double y) { sxx += x * x; sxy += x * y; syy += y * y; n++; }
              double K() const { return sxx > 0 ? sxy / sxx : 0.0; }
              double R2() const { return syy > 0 && sxx > 0 ? 1.0 - (syy - sxy * sxy / sxx) / syy : 0.0; } };
+// t3: the camera's turn rate from its own last rate and the input (the game's smoothing, acceleration and a frame's delay):
+// r(t) = a r(t-1) + b u(t) + c u(t-1) + d u(t)|u(t)| -- least squares over four terms
+struct Fit4
+{
+    double A[4][4] = {}, B[4] = {}, yy = 0; int n = 0;
+    void Add(const double x[4], double y) { for (int i = 0; i < 4; i++) { for (int j = 0; j < 4; j++) A[i][j] += x[i] * x[j]; B[i] += x[i] * y; } yy += y * y; n++; }
+    bool Solve(double k[4]) const
+    {
+        double M[4][5];
+        for (int i = 0; i < 4; i++) { for (int j = 0; j < 4; j++) M[i][j] = A[i][j] + (i == j ? 1e-9 : 0.0); M[i][4] = B[i]; }
+        for (int c = 0; c < 4; c++)
+        {
+            int p = c; for (int r = c + 1; r < 4; r++) if (fabs(M[r][c]) > fabs(M[p][c])) p = r;
+            if (fabs(M[p][c]) < 1e-12) return false;
+            for (int j = 0; j < 5; j++) std::swap(M[c][j], M[p][j]);
+            for (int r = 0; r < 4; r++) if (r != c) { const double f = M[r][c] / M[c][c]; for (int j = c; j < 5; j++) M[r][j] -= f * M[c][j]; }
+        }
+        for (int i = 0; i < 4; i++) k[i] = M[i][4] / M[i][i];
+        return true;
+    }
+    double R2(const double k[4]) const
+    {
+        // residual = yy - 2 k.B + k.A.k
+        double kb = 0, kak = 0;
+        for (int i = 0; i < 4; i++) { kb += k[i] * B[i]; for (int j = 0; j < 4; j++) kak += k[i] * A[i][j] * k[j]; }
+        return yy > 0 ? 1.0 - (yy - 2 * kb + kak) / yy : 0.0;
+    }
+};
+static Fit4 g_mDyn, g_sDyn;                                     // mouse (per frame, degrees and counts), stick (degrees a second)
+static double g_prevYawM = 0, g_prevYawRate = 0, g_prevU = 0; static bool g_prevDyn = false;
 static std::mutex g_lk;
 static Fit g_yaw0, g_yaw1, g_pit0, g_pit1, g_syaw, g_spit;    // mouse, same frame / a frame earlier; stick
 static double g_prevMx = 0, g_prevMy = 0;                       // the frame before's mouse counts (for "a frame earlier")
@@ -10083,6 +10113,7 @@ static void Note(const float *fwd, const float *up, const float *right)
     const double sxMax = g_sxAbsMax.exchange(0.0);
     ReleaseSRWLockExclusive(&g_padLk);
     std::lock_guard<std::mutex> l(g_lk);
+    if (!(g_have && t - g_prevT < 0.2)) g_prevDyn = false;      // a gap (loading, a menu): the chain starts again
     if (g_have && t - g_prevT < 0.2)
     {
         // the new forward direction in the previous camera's axes
@@ -10106,6 +10137,14 @@ static void Note(const float *fwd, const float *up, const float *right)
             }
             if (sy != 0.0 || fabs(pitch) > 0.01) g_spit.Add(sy, pitch);
             if (mx == 0.0 && sx == 0.0 && fabs(yaw) < 0.01) g_still++;
+            const double dt = t - g_prevT;
+            const double rate = dt > 0.0 ? yaw / dt : 0.0, u = dt > 0.0 ? sx / dt : 0.0;
+            if (g_prevDyn && dt > 0.002)
+            {
+                if (mx != 0.0 || g_prevMx != 0.0 || fabs(yaw) > 0.01) { const double x[4] = { g_prevYawM, mx, g_prevMx, 0.0 }; g_mDyn.Add(x, yaw); }
+                if (u != 0.0 || g_prevU != 0.0 || fabs(rate) > 1.0) { const double x[4] = { g_prevYawRate, u, g_prevU, u * fabs(u) }; g_sDyn.Add(x, rate); }
+            }
+            g_prevYawM = yaw; g_prevYawRate = rate; g_prevU = u; g_prevDyn = true;
         }
     }
     g_prevMx = mx; g_prevMy = my;
@@ -10119,10 +10158,11 @@ static void Tick(double t)
     if (lastT == 0.0) { lastT = t; return; }
     if (t - lastT < 10.0 || logs >= 60) return;
     lastT = t; logs++;
-    Fit y0, y1, p0, p1, sy, sp; int frames, still; char curve[200] = "";
+    Fit y0, y1, p0, p1, sy, sp; int frames, still; char curve[200] = ""; Fit4 md, sd;
     {
         std::lock_guard<std::mutex> l(g_lk);
         y0 = g_yaw0; y1 = g_yaw1; p0 = g_pit0; p1 = g_pit1; sy = g_syaw; sp = g_spit; frames = g_frames; still = g_still;
+        md = g_mDyn; sd = g_sDyn; g_mDyn = g_sDyn = Fit4();
         g_yaw0 = g_yaw1 = g_pit0 = g_pit1 = g_syaw = g_spit = Fit(); g_frames = g_still = 0;
         for (int b = 0; b < 5; b++)
         {
@@ -10139,6 +10179,11 @@ static void Tick(double t)
          frames, still, g_mouseMsgs.exchange(0), g_srcRaw.load() ? "yes" : "no", g_srcBuf.load() ? "yes" : "no", g_srcPad.load() ? "used" : "not seen",
          y0.K(), y0.R2(), y1.R2(), y0.n, p0.K(), p0.R2(), p1.R2(), p0.n, sy.K(), sy.R2(), sy.n, sp.K(), sp.R2(), sp.n);
     LOGI("BFI Presenter: camera input probe: stick held steady, yaw by how far it is held: %s", curve);
+    double km[4] = {}, ks[4] = {};
+    const bool okm = md.n >= 30 && md.Solve(km), oks = sd.n >= 30 && sd.Solve(ks);
+    LOGI("BFI Presenter: camera input probe: with the game's own smoothing and delay -- mouse yaw: %s%.2f x last turn + %.5f x counts + %.5f x counts a frame earlier "
+         "(R2 %.2f, %d frames) | stick yaw, deg/s: %s%.2f x last rate + %.0f x stick + %.0f x stick a frame earlier + %.0f x stick x |stick| (R2 %.2f, %d frames)",
+         okm ? "" : "(too few) ", km[0], km[1], km[2], okm ? md.R2(km) : 0.0, md.n, oks ? "" : "(too few) ", ks[0], ks[1], ks[2], ks[3], oks ? sd.R2(ks) : 0.0, sd.n);
 }
 }   // namespace cin
 
