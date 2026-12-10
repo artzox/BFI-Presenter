@@ -7,6 +7,13 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.65] — 2026-12-10
+
+**Frame warp keeps Control Resonant's prompts and button hints still too.**
+
+- **[DX] HUD capture: a HUD texture drawn into again after its copy is copied again.** The game's HUD texture was copied the first time the game switched it from a render target; Control Resonant draws its HUD into the same texture in several passes, with its prompt boxes and button hints made in small textures of their own and added in the later ones, so those weren't in the copy and frame warp moved them with the scene (a doubled prompt box while turning the camera). Now a HUD texture bound again in the same frame is copied again when the game is done with it (at most 8 times a frame), and the last copy is the one used. The 10-s HUD capture log line counts these. Control Resonant: the prompt boxes, icons and button hints held still; a faint blue glow beside the button hints still moves (it isn't in the HUD texture, most likely added by the game's last pass).
+- **[Docs]** The settings guide and the tested-games list: Control Resonant's HUD.
+
 ## [1.0.64] — 2026-12-10
 
 **Frame warp can ease off the moment the controller and mouse let go, reading a DualSense directly, and the HUD capture no longer gives up on a game's HUD texture while its HUD is hidden.**
