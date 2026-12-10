@@ -61,6 +61,7 @@
 #include "../common/bfi_warpclock.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
+namespace cin { static void Install(); static float EaseFactor(float ms); }   // 1.0.64 tests: the controller and mouse, defined before slp
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
 static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
@@ -208,7 +209,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t4"
+#define BFI_ADDON_VERSION "1.0.64-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -250,6 +251,8 @@ struct Settings
                               // without its own brightness and the last pair's motion tried first, 0 as before
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
+    int   warpInputEase = 0;    // FrameWarpInputEase (1.0.64 test): the move eased off as soon as the sticks and the mouse go still
+    float warpInputEaseMs = 80.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
     int   warpWholePx = 0;      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
@@ -494,6 +497,8 @@ static void LoadSettings(Settings &s)
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
+    s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
+    s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 80.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
@@ -774,6 +779,8 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
     IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
+    IniWriteInt("FrameWarpInputEase", s.warpInputEase);
+    IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
     IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
     IniWriteFloat("FrameWarpSnapY", s.warpSnapY);
     IniWriteInt("FrameWarpEdge", s.warpEdge);
@@ -5694,6 +5701,9 @@ static DWORD WINAPI PresenterThread(void *)
             // Even pacing is for the game's motion only: a frame that arrived in time isn't moved by the measured motion.
             else if (s.warpEven && warpClock.repeats == 0) c.warp = 0.0f;
             else c.warp = (float)(floor(warpAhead / (double)(pickId - warpOld) * 256.0 + 0.5) / 256.0);
+#ifdef _WIN64
+            if (s.warpInputEase && c.warp > 0.0f) c.warp = (float)(floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
+#endif
             c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
@@ -6957,6 +6967,7 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.fgLimitUs = want;
             }
 #ifdef _WIN64
+            cin::Install();                                  // 1.0.64 tests: CameraInputProbe, FrameWarpInputEase
             slp::Tick(t);
             ngx::Tick(t);
 #endif
@@ -9976,6 +9987,8 @@ static void *InlineHook64(void *target, void *hook, char *why, size_t whyLen)
 namespace cin
 {
 static bool g_on = false, g_tried = false;
+static std::atomic<double> g_activeT{0.0};                      // the last time a stick was held or the mouse moved
+static std::atomic<int> g_anyInput{0};                           // 1 controller read, 2 mouse moved (bits)
 static std::atomic<long long> g_mx{0}, g_my{0};                 // mouse counts since the last camera constants
 static std::atomic<long long> g_mouseMsgs{0};
 static std::atomic<int> g_srcRaw{0}, g_srcBuf{0}, g_srcPad{0};
@@ -9989,6 +10002,7 @@ static void AddMouse(const RAWMOUSE &m)
     if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;
     if (m.lLastX == 0 && m.lLastY == 0) return;
     g_mx.fetch_add(m.lLastX); g_my.fetch_add(m.lLastY); g_mouseMsgs.fetch_add(1);
+    g_activeT.store(Now()); g_anyInput.fetch_or(2);
 }
 static bool FirstRead(HANDLE h)
 {
@@ -10033,7 +10047,10 @@ static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
     if (r == 0 && st && idx == 0)
     {
         const SHORT *th = (const SHORT *)((const BYTE *)st + 4 + 2 + 2 + 4);   // XINPUT_STATE: packet, buttons, triggers, LX LY RX RY
+        const SHORT *ls = th - 2;                                           // the left stick (moving the player)
         double x = th[0] / 32767.0, y = th[1] / 32767.0;
+        g_anyInput.fetch_or(1);
+        if (fabs(x) >= 0.15 || fabs(y) >= 0.15 || fabs(ls[0] / 32767.0) >= 0.15 || fabs(ls[1] / 32767.0) >= 0.15) g_activeT.store(Now());
         if (fabs(x) < 0.12) x = 0.0;                                       // a little past XInput's own dead zone
         if (fabs(y) < 0.12) y = 0.0;
         const double t = Now();
@@ -10050,9 +10067,11 @@ static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
 static void Install()
 {
     if (g_tried) return;
+    static int probe = -1;
+    if (probe < 0) probe = GetPrivateProfileIntA("BFI", "CameraInputProbe", 0, g_iniPath) != 0 ? 1 : 0;
+    g_on = probe == 1;
+    if (!g_on && !g_shared.warpInputEase) return;               // checked again until one of them is on
     g_tried = true;
-    g_on = GetPrivateProfileIntA("BFI", "CameraInputProbe", 0, g_iniPath) != 0;
-    if (!g_on) return;
     char list[300] = "";
     auto hook = [&](HMODULE m, const char *fn, void *h, void **o) {
         void *p = m ? (void *)GetProcAddress(m, fn) : nullptr;
@@ -10071,6 +10090,15 @@ static void Install()
     if (x) hook(x, "XInputGetState", (void *)&hk_XIGS, (void **)&o_XIGS);
     else strncat(list, "; XInput not loaded (no controller read)", sizeof(list) - strlen(list) - 1);
     LOGI("BFI Presenter: camera input probe (test): %s", list);
+}
+// FrameWarpInputEase: 1 while a stick is held or the mouse moves (and for 20 ms after), then falling off with the time
+// constant given -- the game's camera slows on its own after that, and moving a filled flash at the old speed overshoots
+static float EaseFactor(float ms)
+{
+    if (!g_anyInput.load()) return 1.0f;                        // no input read yet: nothing known
+    const double idle = Now() - g_activeT.load() - 0.020;
+    if (idle <= 0.0) return 1.0f;
+    return (float)exp(-idle / (ms / 1000.0));
 }
 // least-squares through the origin: y = k x
 struct Fit { double sxx = 0, sxy = 0, syy = 0; int n = 0;
@@ -10467,7 +10495,6 @@ static void Tick(double t)
         return;
     }
     if (!g_hooked) return;
-    cin::Install();                                    // 1.0.64 test: the camera input probe (CameraInputProbe=1)
     cin::Tick(t);
     g_deepDue = true;                                  // one sampled (fully checked) call a second
     if (g_reports >= 60 || t - g_winT < 10.0) return;
@@ -17915,6 +17942,25 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
                                                                   "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
                                                                   "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
+                }
+                {
+                    bool ie = s.warpInputEase != 0;
+                    if (ImGui::Checkbox("Ease off when the controller and mouse let go (test)", &ie)) s.warpInputEase = ie ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("As soon as both sticks are back in the middle and the mouse is still, a filled flash is\n"
+                                                                  "moved less and less, instead of waiting for the game's frames to show the camera slowing:\n"
+                                                                  "less overshoot and snap-back when you stop turning, most of all at lower frame rates.\n"
+                                                                  "The controller is read through XInput (a DualSense shown as an Xbox controller; not a\n"
+                                                                  "DualSense read natively). Something moving on its own while you hold still is filled\n"
+                                                                  "less too. FrameWarpInputEase, 1.0.64 test.");
+                    if (s.warpInputEase)
+                    {
+                        ImGui::Indent(16.0f);
+                        ImGui::SliderFloat("How quickly (ms)", &s.warpInputEaseMs, 20.0f, 300.0f, "%.0f");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long the move takes to fall to about a third after you let go. Shorter stops sooner\n"
+                                                                      "(less overshoot, but a camera the game still slows on its own is filled less); longer is\n"
+                                                                      "closer to warp without it. FrameWarpInputEaseMs, default 80.");
+                        ImGui::Unindent(16.0f);
+                    }
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
