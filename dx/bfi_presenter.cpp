@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t9"
+#define BFI_ADDON_VERSION "1.0.64-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -18113,22 +18113,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 }
                 }
                 {
-                    bool wp = s.warpWholePx != 0;
-                    if (ImGui::Checkbox("Whole pixels (test)", &wp)) s.warpWholePx = wp ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash takes each pixel whole from the game's frame instead of blending it from the\n"
-                                                                  "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
-                                                                  "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
-                                                                  "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
-                }
-                {
                     bool ie = s.warpInputEase != 0;
                     if (ImGui::Checkbox("Ease off when the controller and mouse let go (test)", &ie)) s.warpInputEase = ie ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("As soon as both sticks are back in the middle and the mouse is still, a filled flash is\n"
                                                                   "moved less and less, instead of waiting for the game's frames to show the camera slowing:\n"
                                                                   "less overshoot and snap-back when you stop turning, most of all at lower frame rates.\n"
-                                                                  "The controller is read through XInput (a DualSense shown as an Xbox controller; not a\n"
-                                                                  "DualSense read natively). Something moving on its own while you hold still is filled\n"
-                                                                  "less too. FrameWarpInputEase, 1.0.64 test.");
+                                                                  "The controller is read through XInput, and a DualSense (also Edge, DualShock 4) directly,\n"
+                                                                  "read only. Something moving on its own while you hold still is filled less too.\n"
+                                                                  "FrameWarpInputEase, 1.0.64 test.");
                     if (s.warpInputEase)
                     {
                         ImGui::Indent(16.0f);
@@ -18138,6 +18130,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                       "closer to warp without it. FrameWarpInputEaseMs, default 60.");
                         ImGui::Unindent(16.0f);
                     }
+                }
+                {
+                    bool wp = s.warpWholePx != 0;
+                    if (ImGui::Checkbox("Whole pixels (test)", &wp)) s.warpWholePx = wp ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash takes each pixel whole from the game's frame instead of blending it from the\n"
+                                                                  "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
+                                                                  "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
+                                                                  "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
