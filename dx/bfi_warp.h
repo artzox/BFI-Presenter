@@ -494,19 +494,17 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         // the scene and moved with it -- text doubled with a shifted copy of its soft edges and shadow (Townfall's prompts)
         // t8: held from a lower alpha (0.004), and 4 px around -- a soft shadow under Townfall's prompt icons, faint and wider
         // than 2 px, still moved with the scene as a grey copy beside them
-        // 1.0.65 t2: from an even lower alpha (0.001), and 6 px around from 0.008 -- Control Resonant's faint blue rings and
-        // glows around its button hints (a 16-bit float HUD texture) still moved with the scene as broken arcs beside them
-        if (ua <= 0.001)
+        if (ua <= 0.004)
         {
             float an = 0.0;
             [unroll] for (int y = -2; y <= 2; y++)
                 [unroll] for (int x = -2; x <= 2; x++)
                 {
-                    const int2 nq = clamp(int2(uv * float2(lw, lh)) + int2(x, y) * 3, int2(0, 0), int2(lw, lh) - 1);
+                    const int2 nq = clamp(int2(uv * float2(lw, lh)) + int2(x, y) * 2, int2(0, 0), int2(lw, lh) - 1);
                     const float4 un = hLess.Load(int3(nq, 0));
                     an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
                 }
-            if (an <= 0.008) return float4(0.0, 0.0, 0.0, 0.0);
+            if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
         return float4(max(shown, 0.0), 1.0);
     }
