@@ -209,7 +209,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t6"
+#define BFI_ADDON_VERSION "1.0.64-t7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -9990,6 +9990,8 @@ namespace cin
 static bool g_on = false, g_tried = false;
 static std::atomic<double> g_activeT{0.0};                      // the last time a stick was held or the mouse moved
 static std::atomic<int> g_anyInput{0};                           // 1 controller read, 2 mouse moved (bits)
+static std::atomic<double> g_reverseT{0.0};                      // t7: the last time the right stick was flicked the other way
+static std::atomic<long> g_reverses{0}, g_pullBacks{0};
 static std::atomic<long long> g_mx{0}, g_my{0};                 // mouse counts since the last camera constants
 static std::atomic<long long> g_mouseMsgs{0};
 static std::atomic<int> g_srcRaw{0}, g_srcBuf{0}, g_srcPad{0};
@@ -10057,7 +10059,28 @@ static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
         const SHORT *ls = th - 2;                                           // the left stick (moving the player)
         double x = th[0] / 32767.0, y = th[1] / 32767.0;
         g_anyInput.fetch_or(1);
-        if (fabs(x) >= 0.15 || fabs(y) >= 0.15 || fabs(ls[0] / 32767.0) >= 0.15 || fabs(ls[1] / 32767.0) >= 0.15) g_activeT.store(Now());
+        {
+            // t7: the right stick (the camera) counts as held only while it isn't being pulled back -- 0.25 below its highest
+            // in the last 100 ms is letting go, before it is back in the middle -- and flicking it the other way is a reversal
+            const double now = Now();
+            const double rx = th[0] / 32767.0, ry = th[1] / 32767.0, mr = std::max(fabs(rx), fabs(ry));
+            static double hT[16] = {}, hM[16] = {}; static int hI = 0;
+            static double heldSignT = 0.0; static int heldSign = 0;
+            hT[hI] = now; hM[hI] = mr; hI = (hI + 1) % 16;
+            double peak = 0.0;
+            for (int i = 0; i < 16; i++) if (now - hT[i] < 0.1 && hM[i] > peak) peak = hM[i];
+            const bool releasing = mr < peak - 0.25;
+            if (fabs(rx) >= 0.4)
+            {
+                const int sg = rx > 0 ? 1 : -1;
+                if (heldSign != 0 && sg != heldSign && now - heldSignT < 0.3) { g_reverseT.store(now); g_reverses.fetch_add(1); }
+                heldSign = sg; heldSignT = now;
+            }
+            if (releasing && mr >= 0.15) g_pullBacks.fetch_add(1);
+            const bool camHeld = mr >= 0.15 && !releasing;
+            const bool moveHeld = fabs(ls[0] / 32767.0) >= 0.15 || fabs(ls[1] / 32767.0) >= 0.15;
+            if (camHeld || moveHeld) g_activeT.store(now);
+        }
         if (fabs(x) < 0.12) x = 0.0;                                       // a little past XInput's own dead zone
         if (fabs(y) < 0.12) y = 0.0;
         const double t = Now();
@@ -10105,7 +10128,10 @@ static float EaseFactor(float ms)
 {
     g_easeN.fetch_add(1);
     if (!g_anyInput.load()) { g_easeNone.fetch_add(1); return 1.0f; }   // no input read yet: nothing known
-    const double idle = Now() - g_activeT.load() - 0.020;
+    const double now = Now();
+    // t7: the stick flicked the other way: no move past the frame for 100 ms (the old direction would overshoot hardest)
+    if (now - g_reverseT.load() < 0.1) { g_easeLess.fetch_add(1); return 0.0f; }
+    const double idle = now - g_activeT.load() - 0.020;
     const float f = idle <= 0.0 ? 1.0f : (float)exp(-idle / (ms / 1000.0));
     if (f < 0.99f) g_easeLess.fetch_add(1);
     g_easeSum.store(g_easeSum.load() + f);
@@ -10124,7 +10150,8 @@ static void EaseLog()
     if (n == 0 || logs >= 90) return;
     logs++;
     LOGI("BFI Presenter: frame warp, ease off on letting go (test): last 10 s: %ld moved flashes, %ld of them eased off (average move %.0f%% of the "
-         "usual)%s; input: controller %s, mouse %s", n, less, n ? 100.0 * (sum + none) / n : 100.0, none ? ", no input read yet for some" : "",
+         "usual)%s; stick flicked the other way %ld times, pulled back (reads) %ld; input: controller %s, mouse %s", n, less,
+         n ? 100.0 * (sum + none) / n : 100.0, none ? ", no input read yet for some" : "", g_reverses.exchange(0), g_pullBacks.exchange(0),
          (g_anyInput.load() & 1) ? "read" : "not read", (g_anyInput.load() & 2) ? "moved" : "not moved");
 }
 // least-squares through the origin: y = k x
