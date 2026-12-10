@@ -61,7 +61,7 @@
 #include "../common/bfi_warpclock.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
-namespace cin { static void Install(); static float EaseFactor(float ms); static void EaseLog(); }   // 1.0.64 tests: the controller and mouse, defined before slp
+namespace cin { static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // 1.0.64 tests: the controller and mouse, defined before slp
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
 static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
@@ -209,7 +209,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t7"
+#define BFI_ADDON_VERSION "1.0.64-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -6969,6 +6969,7 @@ static DWORD WINAPI PresenterThread(void *)
 #ifdef _WIN64
             cin::Install();                                  // 1.0.64 tests: CameraInputProbe, FrameWarpInputEase
             if (g_shared.warpInputEase) cin::EaseLog();
+            cin::Retry();
             slp::Tick(t);
             ngx::Tick(t);
 #endif
@@ -10050,9 +10051,14 @@ static std::atomic<double> g_stickX{0.0}, g_stickY{0.0}, g_stickT{0.0};
 static std::atomic<double> g_sx{0.0}, g_sy{0.0};               // stick x seconds since the last camera constants
 static std::atomic<double> g_sxAbsMax{0.0};                      // the largest stick deflection (x) read since then
 static SRWLOCK g_padLk = SRWLOCK_INIT;
-static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
+static void PadState(DWORD r, DWORD idx, void *st);
+static PFN_XIGS o_XIGSn[4] = {};
+static DWORD WINAPI hk_XIGS(DWORD idx, void *st) { const DWORD r = o_XIGS(idx, st); PadState(r, idx, st); return r; }
+static DWORD WINAPI hk_XIGS1(DWORD idx, void *st) { const DWORD r = o_XIGSn[1](idx, st); PadState(r, idx, st); return r; }
+static DWORD WINAPI hk_XIGS2(DWORD idx, void *st) { const DWORD r = o_XIGSn[2](idx, st); PadState(r, idx, st); return r; }
+static DWORD WINAPI hk_XIGS3(DWORD idx, void *st) { const DWORD r = o_XIGSn[3](idx, st); PadState(r, idx, st); return r; }
+static void PadState(DWORD r, DWORD idx, void *st)
 {
-    const DWORD r = o_XIGS(idx, st);
     if (r == 0 && st && idx == 0)
     {
         const SHORT *th = (const SHORT *)((const BYTE *)st + 4 + 2 + 2 + 4);   // XINPUT_STATE: packet, buttons, triggers, LX LY RX RY
@@ -10092,7 +10098,25 @@ static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
         ReleaseSRWLockExclusive(&g_padLk);
         if (x != 0.0 || y != 0.0) g_srcPad.store(1);
     }
-    return r;
+}
+// t8: every XInput DLL the game has loaded, also one loaded later (The Witcher 3: its controller wasn't read)
+static void HookPads()
+{
+    static bool done[4] = {};
+    static const char *dlls[4] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "xinputuap.dll" };
+    static void *hooks[4] = { (void *)&hk_XIGS, (void *)&hk_XIGS1, (void *)&hk_XIGS2, (void *)&hk_XIGS3 };
+    for (int i = 0; i < 4; i++)
+    {
+        if (done[i]) continue;
+        HMODULE m = GetModuleHandleA(dlls[i]);
+        if (!m) continue;
+        done[i] = true;
+        void *p = (void *)GetProcAddress(m, "XInputGetState");
+        char why[96] = "not exported";
+        void *orig = p ? InlineHook64(p, hooks[i], why, sizeof(why)) : nullptr;
+        if (orig) { if (i == 0) o_XIGS = (PFN_XIGS)orig; else o_XIGSn[i] = (PFN_XIGS)orig; }
+        LOGI("BFI Presenter: controller input (test): %s XInputGetState %s%s%s", dlls[i], orig ? "hooked" : "not hooked", orig ? "" : " -- ", orig ? "" : why);
+    }
 }
 static void Install()
 {
@@ -10114,16 +10138,12 @@ static void Install()
     HMODULE u = GetModuleHandleA("user32.dll");
     hook(u, "GetRawInputData", (void *)&hk_GRID, (void **)&o_GRID);
     hook(u, "GetRawInputBuffer", (void *)&hk_GRIB, (void **)&o_GRIB);
-    HMODULE x = GetModuleHandleA("xinput1_4.dll");
-    if (!x) x = GetModuleHandleA("xinput1_3.dll");
-    if (!x) x = GetModuleHandleA("xinput9_1_0.dll");
-    if (x) hook(x, "XInputGetState", (void *)&hk_XIGS, (void **)&o_XIGS);
-    else strncat(list, "; XInput not loaded (no controller read)", sizeof(list) - strlen(list) - 1);
+    HookPads();                                                  // XInput: each DLL, now and when loaded later (Tick)
     LOGI("BFI Presenter: camera input probe (test): %s", list);
 }
 // FrameWarpInputEase: 1 while a stick is held or the mouse moves (and for 20 ms after), then falling off with the time
 // constant given -- the game's camera slows on its own after that, and moving a filled flash at the old speed overshoots
-static std::atomic<long> g_easeN{0}, g_easeLess{0}, g_easeNone{0}; static std::atomic<double> g_easeSum{0.0};
+static std::atomic<long> g_easeN{0}, g_easeLess{0}, g_easeNone{0}, g_easeUnknown{0}; static std::atomic<double> g_easeSum{0.0};
 static float EaseFactor(float ms)
 {
     g_easeN.fetch_add(1);
@@ -10132,6 +10152,9 @@ static float EaseFactor(float ms)
     // t7: the stick flicked the other way: no move past the frame for 100 ms (the old direction would overshoot hardest)
     if (now - g_reverseT.load() < 0.1) { g_easeLess.fetch_add(1); return 0.0f; }
     const double idle = now - g_activeT.load() - 0.020;
+    // t8: no stick held or mouse moved for 3 s: the input used isn't one this reads (The Witcher 3: the mouse touched once,
+    // its controller not read, every flash eased to nothing) -- left alone
+    if (idle > 3.0) { g_easeUnknown.fetch_add(1); g_easeSum.store(g_easeSum.load() + 1.0); return 1.0f; }
     const float f = idle <= 0.0 ? 1.0f : (float)exp(-idle / (ms / 1000.0));
     if (f < 0.99f) g_easeLess.fetch_add(1);
     g_easeSum.store(g_easeSum.load() + f);
@@ -10150,10 +10173,11 @@ static void EaseLog()
     if (n == 0 || logs >= 90) return;
     logs++;
     LOGI("BFI Presenter: frame warp, ease off on letting go (test): last 10 s: %ld moved flashes, %ld of them eased off (average move %.0f%% of the "
-         "usual)%s; stick flicked the other way %ld times, pulled back (reads) %ld; input: controller %s, mouse %s", n, less,
-         n ? 100.0 * (sum + none) / n : 100.0, none ? ", no input read yet for some" : "", g_reverses.exchange(0), g_pullBacks.exchange(0),
+         "usual)%s, %ld left alone (no input seen for 3 s); stick flicked the other way %ld times, pulled back (reads) %ld; input: controller %s, mouse %s", n, less,
+         n ? 100.0 * (sum + none) / n : 100.0, none ? ", no input read yet for some" : "", g_easeUnknown.exchange(0), g_reverses.exchange(0), g_pullBacks.exchange(0),
          (g_anyInput.load() & 1) ? "read" : "not read", (g_anyInput.load() & 2) ? "moved" : "not moved");
 }
+static void Retry() { if (g_tried) { static double lastT = 0.0; const double t = Now(); if (t - lastT > 2.0) { lastT = t; HookPads(); } } }
 // least-squares through the origin: y = k x
 struct Fit { double sxx = 0, sxy = 0, syy = 0; int n = 0;
              void Add(double x, double y) { sxx += x * x; sxy += x * y; syy += y * y; n++; }
