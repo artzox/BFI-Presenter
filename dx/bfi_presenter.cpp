@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t1"
+#define BFI_ADDON_VERSION "1.0.64-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10011,6 +10011,7 @@ static UINT WINAPI hk_GRIB(PRAWINPUT data, PUINT size, UINT hs)
 // the right stick, sampled whenever the game reads it, integrated over time (full deflection = 1)
 static std::atomic<double> g_stickX{0.0}, g_stickY{0.0}, g_stickT{0.0};
 static std::atomic<double> g_sx{0.0}, g_sy{0.0};               // stick x seconds since the last camera constants
+static std::atomic<double> g_sxAbsMax{0.0};                      // the largest stick deflection (x) read since then
 static SRWLOCK g_padLk = SRWLOCK_INIT;
 static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
 {
@@ -10026,6 +10027,7 @@ static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
         const double t0 = g_stickT.load();
         if (t0 > 0.0 && t - t0 < 0.1) { g_sx.store(g_sx.load() + g_stickX.load() * (t - t0)); g_sy.store(g_sy.load() + g_stickY.load() * (t - t0)); }
         g_stickX.store(x); g_stickY.store(y); g_stickT.store(t);
+        if (fabs(x) > g_sxAbsMax.load()) g_sxAbsMax.store(fabs(x));
         ReleaseSRWLockExclusive(&g_padLk);
         if (x != 0.0 || y != 0.0) g_srcPad.store(1);
     }
@@ -10066,6 +10068,8 @@ static Fit g_yaw0, g_yaw1, g_pit0, g_pit1, g_syaw, g_spit;    // mouse, same fra
 static double g_prevMx = 0, g_prevMy = 0;                       // the frame before's mouse counts (for "a frame earlier")
 static float g_f[3], g_u[3], g_r[3]; static bool g_have = false; static double g_prevT = 0.0;
 static int g_frames = 0, g_still = 0; static double g_sumYaw = 0, g_sumCounts = 0;
+// the stick's response curve: degrees a second of yaw against how far the stick is held (bins of 0.2; frames held steady)
+static double g_binRate[5] = {}; static int g_binN[5] = {};
 static inline double Dot(const float *a, const float *b) { return (double)a[0] * b[0] + (double)a[1] * b[1] + (double)a[2] * b[2]; }
 // From the camera constants, each time the game hands them over (its frame)
 static void Note(const float *fwd, const float *up, const float *right)
@@ -10076,6 +10080,7 @@ static void Note(const float *fwd, const float *up, const float *right)
     double sx, sy;
     AcquireSRWLockExclusive(&g_padLk);
     sx = g_sx.exchange(0.0); sy = g_sy.exchange(0.0);
+    const double sxMax = g_sxAbsMax.exchange(0.0);
     ReleaseSRWLockExclusive(&g_padLk);
     std::lock_guard<std::mutex> l(g_lk);
     if (g_have && t - g_prevT < 0.2)
@@ -10089,6 +10094,16 @@ static void Note(const float *fwd, const float *up, const float *right)
             if (mx != 0.0 || fabs(yaw) > 0.01) { g_yaw0.Add(mx, yaw); g_yaw1.Add(g_prevMx, yaw); g_sumYaw += fabs(yaw); g_sumCounts += fabs(mx); }
             if (my != 0.0 || fabs(pitch) > 0.01) { g_pit0.Add(my, pitch); g_pit1.Add(g_prevMy, pitch); }
             if (sx != 0.0 || fabs(yaw) > 0.01) g_syaw.Add(sx, yaw);    // stick x seconds -> degrees: degrees a second at full stick
+            {
+                // held about steadily over the frame: its average deflection close to its largest
+                const double dt = t - g_prevT;
+                const double avg = dt > 0.0 ? fabs(sx) / dt : 0.0;
+                if (avg > 0.1 && sxMax - avg < 0.08 && mx == 0.0)
+                {
+                    const int b = std::min(4, (int)(avg / 0.2));
+                    g_binRate[b] += fabs(yaw) / dt; g_binN[b]++;
+                }
+            }
             if (sy != 0.0 || fabs(pitch) > 0.01) g_spit.Add(sy, pitch);
             if (mx == 0.0 && sx == 0.0 && fabs(yaw) < 0.01) g_still++;
         }
@@ -10104,17 +10119,26 @@ static void Tick(double t)
     if (lastT == 0.0) { lastT = t; return; }
     if (t - lastT < 10.0 || logs >= 60) return;
     lastT = t; logs++;
-    Fit y0, y1, p0, p1, sy, sp; int frames, still;
+    Fit y0, y1, p0, p1, sy, sp; int frames, still; char curve[200] = "";
     {
         std::lock_guard<std::mutex> l(g_lk);
         y0 = g_yaw0; y1 = g_yaw1; p0 = g_pit0; p1 = g_pit1; sy = g_syaw; sp = g_spit; frames = g_frames; still = g_still;
         g_yaw0 = g_yaw1 = g_pit0 = g_pit1 = g_syaw = g_spit = Fit(); g_frames = g_still = 0;
+        for (int b = 0; b < 5; b++)
+        {
+            char one[48];
+            if (g_binN[b]) snprintf(one, sizeof(one), "%s%.1f-%.1f: %.0f deg/s (%d)", curve[0] ? ", " : "", b * 0.2, b * 0.2 + 0.2, g_binRate[b] / g_binN[b], g_binN[b]);
+            else snprintf(one, sizeof(one), "%s%.1f-%.1f: -", curve[0] ? ", " : "", b * 0.2, b * 0.2 + 0.2);
+            strncat(curve, one, sizeof(curve) - strlen(curve) - 1);
+            g_binRate[b] = 0.0; g_binN[b] = 0;
+        }
     }
     LOGI("BFI Presenter: camera input probe: last 10 s: %d camera frames (%d still), mouse %lld messages (raw input %s, buffered %s), stick %s | "
          "mouse yaw %.5f deg/count (R2 %.2f same frame, %.2f a frame earlier, %d frames), pitch %.5f deg/count (R2 %.2f / %.2f, %d) | "
          "stick yaw %.0f deg/s (R2 %.2f, %d), pitch %.0f deg/s (R2 %.2f, %d)",
          frames, still, g_mouseMsgs.exchange(0), g_srcRaw.load() ? "yes" : "no", g_srcBuf.load() ? "yes" : "no", g_srcPad.load() ? "used" : "not seen",
          y0.K(), y0.R2(), y1.R2(), y0.n, p0.K(), p0.R2(), p1.R2(), p0.n, sy.K(), sy.R2(), sy.n, sp.K(), sp.R2(), sp.n);
+    LOGI("BFI Presenter: camera input probe: stick held steady, yaw by how far it is held: %s", curve);
 }
 }   // namespace cin
 
