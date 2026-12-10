@@ -212,13 +212,17 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if (pc.warpSrc != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
     if (Still(ivec2(p), size)) return false;
     gSrcPos = p;
+    // 1.0.64, FrameWarpWholePixels (as DX): each pixel taken whole, not blended from its neighbours
+    const bool whole = (pc.flags & 2097152u) != 0u;
+    const ivec2 pw = clamp(ivec2(floor(p)), ivec2(0), ivec2(size) - 1);
     if (gFromPrev)   // interpolation: from the frame before
     {
-        c = textureLod(srcPrev, p * inv, 0.0).rgb;
+        c = whole ? texelFetch(srcPrev, pw, 0).rgb : textureLod(srcPrev, p * inv, 0.0).rgb;
         if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) != 0u && (gIpDbg == 2 || gIpDbg == 3)) c = mix(c, gIpDbg == 2 ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0), 0.5);
         else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(1.0, 0.0, 1.0), 0.5);   // 1.0.56: from the frame before
         return true;
     }
+    if (whole) { c = texelFetch(srcLin, pw, 0).rgb; return true; }
     vec2 tc = floor(p - 0.5) + 0.5;
     vec2 f = p - tc;
     vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
