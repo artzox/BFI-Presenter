@@ -252,7 +252,7 @@ struct Settings
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
     int   warpInputEase = 0;    // FrameWarpInputEase (1.0.64 test): the move eased off as soon as the sticks and the mouse go still
-    float warpInputEaseMs = 80.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
+    float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
     int   warpWholePx = 0;      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
@@ -498,7 +498,7 @@ static void LoadSettings(Settings &s)
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
     s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
-    s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 80.0f)));
+    s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
@@ -18012,7 +18012,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                         ImGui::SliderFloat("How quickly (ms)", &s.warpInputEaseMs, 20.0f, 300.0f, "%.0f");
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long the move takes to fall to about a third after you let go. Shorter stops sooner\n"
                                                                       "(less overshoot, but a camera the game still slows on its own is filled less); longer is\n"
-                                                                      "closer to warp without it. FrameWarpInputEaseMs, default 80.");
+                                                                      "closer to warp without it. FrameWarpInputEaseMs, default 60.");
                         ImGui::Unindent(16.0f);
                     }
                 }
