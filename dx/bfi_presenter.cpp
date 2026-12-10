@@ -33,6 +33,7 @@
 #define NOMINMAX
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS   // MinGW: MSVC-compatible struct returns
 #include <windows.h>
+#include <setupapi.h>
 #include <tlhelp32.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -209,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t8"
+#define BFI_ADDON_VERSION "1.0.64-t9"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10051,6 +10052,32 @@ static std::atomic<double> g_stickX{0.0}, g_stickY{0.0}, g_stickT{0.0};
 static std::atomic<double> g_sx{0.0}, g_sy{0.0};               // stick x seconds since the last camera constants
 static std::atomic<double> g_sxAbsMax{0.0};                      // the largest stick deflection (x) read since then
 static SRWLOCK g_padLk = SRWLOCK_INIT;
+// t7: the right stick (the camera) counts as held only while it isn't being pulled back -- 0.25 below its highest in the
+// last 100 ms is letting go, before it is back in the middle -- and flicking it the other way is a reversal. t9: one of these
+// for XInput and one for a DualSense read directly. Sticks from -1 to 1.
+struct StickTrack
+{
+    double hT[16] = {}, hM[16] = {}; int hI = 0;
+    double heldSignT = 0.0; int heldSign = 0;
+    void Add(double rx, double ry, double lx, double ly)
+    {
+        const double now = Now(), mr = std::max(fabs(rx), fabs(ry));
+        hT[hI] = now; hM[hI] = mr; hI = (hI + 1) % 16;
+        double peak = 0.0;
+        for (int i = 0; i < 16; i++) if (now - hT[i] < 0.1 && hM[i] > peak) peak = hM[i];
+        const bool releasing = mr < peak - 0.25;
+        if (fabs(rx) >= 0.4)
+        {
+            const int sg = rx > 0 ? 1 : -1;
+            if (heldSign != 0 && sg != heldSign && now - heldSignT < 0.3) { g_reverseT.store(now); g_reverses.fetch_add(1); }
+            heldSign = sg; heldSignT = now;
+        }
+        if (releasing && mr >= 0.15) g_pullBacks.fetch_add(1);
+        const bool camHeld = mr >= 0.15 && !releasing;
+        const bool moveHeld = fabs(lx) >= 0.15 || fabs(ly) >= 0.15;
+        if (camHeld || moveHeld) g_activeT.store(now);
+    }
+};
 static void PadState(DWORD r, DWORD idx, void *st);
 static PFN_XIGS o_XIGSn[4] = {};
 static DWORD WINAPI hk_XIGS(DWORD idx, void *st) { const DWORD r = o_XIGS(idx, st); PadState(r, idx, st); return r; }
@@ -10065,28 +10092,7 @@ static void PadState(DWORD r, DWORD idx, void *st)
         const SHORT *ls = th - 2;                                           // the left stick (moving the player)
         double x = th[0] / 32767.0, y = th[1] / 32767.0;
         g_anyInput.fetch_or(1);
-        {
-            // t7: the right stick (the camera) counts as held only while it isn't being pulled back -- 0.25 below its highest
-            // in the last 100 ms is letting go, before it is back in the middle -- and flicking it the other way is a reversal
-            const double now = Now();
-            const double rx = th[0] / 32767.0, ry = th[1] / 32767.0, mr = std::max(fabs(rx), fabs(ry));
-            static double hT[16] = {}, hM[16] = {}; static int hI = 0;
-            static double heldSignT = 0.0; static int heldSign = 0;
-            hT[hI] = now; hM[hI] = mr; hI = (hI + 1) % 16;
-            double peak = 0.0;
-            for (int i = 0; i < 16; i++) if (now - hT[i] < 0.1 && hM[i] > peak) peak = hM[i];
-            const bool releasing = mr < peak - 0.25;
-            if (fabs(rx) >= 0.4)
-            {
-                const int sg = rx > 0 ? 1 : -1;
-                if (heldSign != 0 && sg != heldSign && now - heldSignT < 0.3) { g_reverseT.store(now); g_reverses.fetch_add(1); }
-                heldSign = sg; heldSignT = now;
-            }
-            if (releasing && mr >= 0.15) g_pullBacks.fetch_add(1);
-            const bool camHeld = mr >= 0.15 && !releasing;
-            const bool moveHeld = fabs(ls[0] / 32767.0) >= 0.15 || fabs(ls[1] / 32767.0) >= 0.15;
-            if (camHeld || moveHeld) g_activeT.store(now);
-        }
+        static StickTrack xi; xi.Add(th[0] / 32767.0, th[1] / 32767.0, ls[0] / 32767.0, ls[1] / 32767.0);
         if (fabs(x) < 0.12) x = 0.0;                                       // a little past XInput's own dead zone
         if (fabs(y) < 0.12) y = 0.0;
         const double t = Now();
@@ -10098,6 +10104,97 @@ static void PadState(DWORD r, DWORD idx, void *st)
         ReleaseSRWLockExclusive(&g_padLk);
         if (x != 0.0 || y != 0.0) g_srcPad.store(1);
     }
+}
+// t9: a DualSense (or DualSense Edge, DualShock 4) read directly, for games that read it as itself and not through XInput
+// (a native DualSense; also the DS5Dongle, which shows up as a DualSense). Windows hands every program that opens the
+// controller its own copy of each input report, so this takes nothing from the game; read only -- nothing is sent to it.
+// A thread of its own waits on the reports; it lets go of the controller while the ease (and the probe) are off.
+typedef BOOLEAN (WINAPI *PFN_HidGuid)(GUID *);
+typedef void (WINAPI *PFN_HidGuidV)(GUID *);
+struct HidAttr { ULONG Size; USHORT VendorID, ProductID, VersionNumber; };
+typedef BOOLEAN (WINAPI *PFN_HidAttr)(HANDLE, HidAttr *);
+typedef HDEVINFO (WINAPI *PFN_SdGCD)(const GUID *, PCSTR, HWND, DWORD);
+typedef BOOL (WINAPI *PFN_SdEDI)(HDEVINFO, PSP_DEVINFO_DATA, const GUID *, DWORD, PSP_DEVICE_INTERFACE_DATA);
+typedef BOOL (WINAPI *PFN_SdGDID)(HDEVINFO, PSP_DEVICE_INTERFACE_DATA, PSP_DEVICE_INTERFACE_DETAIL_DATA_A, DWORD, PDWORD, PSP_DEVINFO_DATA);
+typedef BOOL (WINAPI *PFN_SdDDIL)(HDEVINFO);
+static std::atomic<int> g_dsKind{0};                             // 0 none, then 1 DualSense, 2 DualSense Edge, 3 DualShock 4 (+10 Bluetooth)
+static HANDLE OpenSony(int *kind, bool *bt)
+{
+    static HMODULE hid = LoadLibraryA("hid.dll"), sa = LoadLibraryA("setupapi.dll");
+    if (!hid || !sa) return INVALID_HANDLE_VALUE;
+    static PFN_HidGuidV hg = (PFN_HidGuidV)GetProcAddress(hid, "HidD_GetHidGuid");
+    static PFN_HidAttr ha = (PFN_HidAttr)GetProcAddress(hid, "HidD_GetAttributes");
+    static PFN_SdGCD gcd = (PFN_SdGCD)GetProcAddress(sa, "SetupDiGetClassDevsA");
+    static PFN_SdEDI edi = (PFN_SdEDI)GetProcAddress(sa, "SetupDiEnumDeviceInterfaces");
+    static PFN_SdGDID gdid = (PFN_SdGDID)GetProcAddress(sa, "SetupDiGetDeviceInterfaceDetailA");
+    static PFN_SdDDIL ddil = (PFN_SdDDIL)GetProcAddress(sa, "SetupDiDestroyDeviceInfoList");
+    if (!hg || !ha || !gcd || !edi || !gdid || !ddil) return INVALID_HANDLE_VALUE;
+    GUID g; hg(&g);
+    HDEVINFO di = gcd(&g, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    HANDLE found = INVALID_HANDLE_VALUE;
+    SP_DEVICE_INTERFACE_DATA ifd; ifd.cbSize = sizeof(ifd);
+    for (DWORD i = 0; found == INVALID_HANDLE_VALUE && edi(di, nullptr, &g, i, &ifd); i++)
+    {
+        alignas(8) char buf[1024];
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_A d = (PSP_DEVICE_INTERFACE_DETAIL_DATA_A)buf;
+        d->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+        if (!gdid(di, &ifd, d, sizeof(buf), nullptr, nullptr)) continue;
+        char low[1024]; size_t n = 0;
+        for (; d->DevicePath[n] && n < sizeof(low) - 1; n++) low[n] = (char)tolower((unsigned char)d->DevicePath[n]);
+        low[n] = 0;
+        if (!strstr(low, "054c")) continue;                      // Sony only: nothing else is opened
+        HANDLE h = CreateFileA(d->DevicePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HidAttr a = {}; a.Size = sizeof(a);
+        int k = 0;
+        if (ha(h, &a) && a.VendorID == 0x054C)
+            k = a.ProductID == 0x0CE6 ? 1 : a.ProductID == 0x0DF2 ? 2 : (a.ProductID == 0x05C4 || a.ProductID == 0x09CC) ? 3 : 0;
+        if (!k) { CloseHandle(h); continue; }
+        *kind = k; *bt = strstr(low, "{00001124") != nullptr || strstr(low, "_vid&0002") != nullptr;
+        found = h;
+    }
+    ddil(di);
+    return found;
+}
+static DWORD WINAPI DsThread(void *)
+{
+    static StickTrack ds;
+    int lastLogged = -1;
+    for (;;)
+    {
+        if (!g_on && !g_shared.warpInputEase) { Sleep(500); continue; }
+        int kind = 0; bool bt = false;
+        HANDLE h = OpenSony(&kind, &bt);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            if (lastLogged != 0) { lastLogged = 0; LOGI("BFI Presenter: controller input (test): no DualSense or DualShock 4 found to read directly (looked again every 3 s)"); }
+            Sleep(3000); continue;
+        }
+        static const char *names[4] = { "", "DualSense", "DualSense Edge", "DualShock 4" };
+        const int code = kind + (bt ? 10 : 0);
+        if (lastLogged != code) { lastLogged = code; LOGI("BFI Presenter: controller input (test): %s over %s found, read directly (read only)", names[kind], bt ? "Bluetooth" : "USB"); }
+        g_dsKind.store(code);
+        unsigned char r[600]; long reads = 0;
+        for (;;)
+        {
+            if (!g_on && !g_shared.warpInputEase) break;
+            DWORD got = 0;
+            if (!ReadFile(h, r, sizeof(r), &got, nullptr)) break;   // unplugged or turned off: looked for again
+            int o = -1;                                          // where the left stick's x is
+            if (r[0] == 0x01 && got >= 5) o = 1;                 // USB (both), Bluetooth before the game asks for full reports
+            else if (r[0] == 0x31 && got >= 6 && kind != 3) o = 2;   // DualSense over Bluetooth
+            else if (r[0] == 0x11 && got >= 7 && kind == 3) o = 3;   // DualShock 4 over Bluetooth
+            if (o < 0) continue;
+            const double lx = (r[o] - 128) / 127.5, ly = (r[o + 1] - 128) / 127.5, rx = (r[o + 2] - 128) / 127.5, ry = (r[o + 3] - 128) / 127.5;
+            ds.Add(rx, ry, lx, ly);
+            if (++reads == 50) g_anyInput.fetch_or(4);           // a steady stream of reports, not one stray
+        }
+        CloseHandle(h);
+        g_dsKind.store(0);
+        Sleep(1000);
+    }
+    return 0;
 }
 // t8: every XInput DLL the game has loaded, also one loaded later (The Witcher 3: its controller wasn't read)
 static void HookPads()
@@ -10139,6 +10236,7 @@ static void Install()
     hook(u, "GetRawInputData", (void *)&hk_GRID, (void **)&o_GRID);
     hook(u, "GetRawInputBuffer", (void *)&hk_GRIB, (void **)&o_GRIB);
     HookPads();                                                  // XInput: each DLL, now and when loaded later (Tick)
+    CloseHandle(CreateThread(nullptr, 0, &DsThread, nullptr, 0, nullptr));   // t9: a DualSense read directly
     LOGI("BFI Presenter: camera input probe (test): %s", list);
 }
 // FrameWarpInputEase: 1 while a stick is held or the mouse moves (and for 20 ms after), then falling off with the time
@@ -10173,9 +10271,10 @@ static void EaseLog()
     if (n == 0 || logs >= 90) return;
     logs++;
     LOGI("BFI Presenter: frame warp, ease off on letting go (test): last 10 s: %ld moved flashes, %ld of them eased off (average move %.0f%% of the "
-         "usual)%s, %ld left alone (no input seen for 3 s); stick flicked the other way %ld times, pulled back (reads) %ld; input: controller %s, mouse %s", n, less,
+         "usual)%s, %ld left alone (no input seen for 3 s); stick flicked the other way %ld times, pulled back (reads) %ld; input: controller %s%s, mouse %s", n, less,
          n ? 100.0 * (sum + none) / n : 100.0, none ? ", no input read yet for some" : "", g_easeUnknown.exchange(0), g_reverses.exchange(0), g_pullBacks.exchange(0),
-         (g_anyInput.load() & 1) ? "read" : "not read", (g_anyInput.load() & 2) ? "moved" : "not moved");
+         (g_anyInput.load() & 5) ? "read" : "not read",
+         (g_anyInput.load() & 4) ? ((g_anyInput.load() & 1) ? " (XInput and directly)" : " (directly)") : "", (g_anyInput.load() & 2) ? "moved" : "not moved");
 }
 static void Retry() { if (g_tried) { static double lastT = 0.0; const double t = Now(); if (t - lastT > 2.0) { lastT = t; HookPads(); } } }
 // least-squares through the origin: y = k x
