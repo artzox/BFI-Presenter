@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.65-b3"
+#define BFI_ADDON_VERSION "1.0.65-b4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2101,6 +2101,16 @@ float BothDiff(float2 uv, float2 mv)
     const float hi = max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));
     return max(max(d.r, d.g), d.b) / max(hi, 0.05);   // relative: the same test in SDR, scRGB and HDR10
 }
+// b4 (flags & 134217728, with 67108864): the frame before's own motion in t13 (the newer frame's is t3) -- xy how far
+// its picture moved since the frame before it, w how near. Constant motion taken: a point at y in the frame before is at
+// y + f x its motion at the moment shown.
+float4 PrevFlow(float2 uv)
+{
+    uint w, h;
+    ipFlow.GetDimensions(w, h);
+    int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
+    return ipFlow.Load(int3(q, 0));
+}
 float2 WarpShiftGame(float2 uv)
 {
     gFillSeen = 0;
@@ -2168,6 +2178,32 @@ float2 WarpShiftGame(float2 uv)
         gPrevShift = clamp(best * (1.0 + warp), -0.08, 0.08);
     }
     else if (both && bestNear >= 0.0) gBothDbg = 3;
+    // b4: where the newer frame has no point both frames agree on (none found, or the nearest disagrees -- the front of
+    // something moving: the background there is covered in the newer frame, and a motion error shows the thing in front
+    // too early), the frame before is searched along its own motion: of the points that land here at the moment shown,
+    // checked with their own motion, the nearest is taken from the frame before alone.
+    if (both && agreeI < 0 && (flags & 134217728) != 0)
+    {
+        const float fp = saturate(1.0 + warp);            // how far the frame before moves on (f)
+        float2 pm[3];
+        pm[0] = PrevFlow(uv).xy;
+        pm[1] = PrevFlow(uv - pm[0] * fp).xy;
+        pm[2] = PrevFlow(uv - pm[1] * fp).xy;
+        float pNear = -1.0;
+        float2 pBest = float2(0.0, 0.0);
+        [unroll] for (int k = 0; k < 3; k++)
+        {
+            const float4 g = PrevFlow(uv - pm[k] * fp);
+            if (g.z < 0.5 || g.w < -0.5) continue;        // no motion there, or the HUD
+            if (length((g.xy - pm[k]) * fp * osz) < 2.0 && g.w > pNear) { pNear = g.w; pBest = pm[k]; }
+        }
+        if (pNear >= 0.0)
+        {
+            gFromPrev = true;
+            gBothDbg = 4;
+            return clamp(pBest * fp, -0.08, 0.08);
+        }
+    }
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
     // Interpolated (warp = -(1 - f): the newer frame moved back to f between the two): what the newer frame doesn't show here
@@ -2479,11 +2515,12 @@ float3 FetchIn(float2 pos)
             if ((flags & 1048576) != 0)
             {
                 if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
+                else if (gBothDbg == 4) m = lerp(m, float3(0.0, 0.3, 1.0), 0.5);   // b4: from the frame before, by its own motion
                 else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
                 // FrameWarpInterpolateBothFrames: only where the check changes or can't help -- blue a farther point won over
                 // a nearer one whose frames disagree, red no point agrees (as before). Agreed and blended is left untinted:
                 // in a camera move that is nearly the whole picture (b2 tinted it green: all green).
-                else if (gBothDbg == 2 || gBothDbg == 3) m = lerp(m, gBothDbg == 2 ? float3(0.0, 0.3, 1.0) : float3(1.0, 0.0, 0.0), 0.5);
+                else if (gBothDbg == 2 || gBothDbg == 3) m = lerp(m, gBothDbg == 2 ? float3(0.0, 1.0, 1.0) : float3(1.0, 0.0, 0.0), 0.5);
                 else if (gBothDbg == 1) {}
                 else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
             }
@@ -5701,6 +5738,7 @@ static DWORD WINAPI PresenterThread(void *)
         // the cycle's refreshes compare equal and drawn buffers can still be reused.
         UINT64 warpOld = 0;
         ID3D12Resource *gFlow = nullptr;                // this refresh's motion texture from the game's motion
+        ID3D12Resource *gFlowPrev = nullptr;            // 1.0.65-b4: the frame before's (FrameWarpInterpolateBothFrames, in t13)
         if (StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT) c.flags |= 1024u;
         bool ipDrawn = false;
         if (ipCycle && warpPrev >= 0 && warpPrevId == ipA && g_stageId[warpPrev] == ipA && pickId == ipA + 1)
@@ -5727,6 +5765,12 @@ static DWORD WINAPI PresenterThread(void *)
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
                 if (s.warpInterpBoth) c.flags |= 67108864u;     // 1.0.65 test: each point checked in both frames (FrameWarpInterpolateBothFrames)
+                if (s.warpInterpBoth && !s.warpInterpSplat && gmo::SlotFor(warpPrev, ipA))
+                {
+                    gFlowPrev = gmo::FlowFor(warpPrev, gameFlowGen);   // b4: the frame before's own motion
+                    if (gFlowPrev == gFlow) gFlowPrev = nullptr;
+                    if (gFlowPrev) c.flags |= 134217728u;
+                }
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
@@ -5745,7 +5789,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.osd && Now() - Osd::drawnT.load() < 0.5)
                 { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
                 const char *pauseWhy = nullptr;
-                if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
+                if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; gFlowPrev = nullptr; c.flags &= ~(262144u | 134217728u); }
             }
         }
         if (ipDrawn) {}
@@ -5969,6 +6013,11 @@ static DWORD WINAPI PresenterThread(void *)
                 D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 list->ResourceBarrier(1, &b4);
             }
+            if (gFlowPrev)
+            {
+                D3D12_RESOURCE_BARRIER b4p = Transition(gFlowPrev, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                list->ResourceBarrier(1, &b4p);
+            }
             if (hudLay)
             {
                 D3D12_RESOURCE_BARRIER b5 = Transition(hudLay, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -5984,6 +6033,12 @@ static DWORD WINAPI PresenterThread(void *)
         list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
         list->SetGraphicsRootDescriptorTable(1, srv);
         list->SetGraphicsRootDescriptorTable(11, srv);                     // t13: read only with flags & 524288 (set below)
+        if (gFlowPrev)                                                     // 1.0.65-b4: or the frame before's own motion (flags & 134217728)
+        {
+            D3D12_GPU_DESCRIPTOR_HANDLE pf = srvHeap->GetGPUDescriptorHandleForHeapStart();
+            pf.ptr += (UINT64)(kGameFlowSrv + (UINT)warpPrev) * srvStride;
+            list->SetGraphicsRootDescriptorTable(11, pf);
+        }
         {
             D3D12_GPU_DESCRIPTOR_HANDLE lt = srv;                          // t14: read only with flags & 2097152
             if (hudLay) { lt = srvHeap->GetGPUDescriptorHandleForHeapStart(); lt.ptr += (UINT64)(kLayerSrv + (UINT)hudLayR) * srvStride; }
@@ -6617,6 +6672,11 @@ static DWORD WINAPI PresenterThread(void *)
             {
                 D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
                 list->ResourceBarrier(1, &b4);
+            }
+            if (gFlowPrev)
+            {
+                D3D12_RESOURCE_BARRIER b4p = Transition(gFlowPrev, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                list->ResourceBarrier(1, &b4p);
             }
             if (hudLay)
             {
