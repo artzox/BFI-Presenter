@@ -61,7 +61,7 @@
 #include "../common/bfi_warpclock.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
-namespace cin { static void Install(); static float EaseFactor(float ms); }   // 1.0.64 tests: the controller and mouse, defined before slp
+namespace cin { static void Install(); static float EaseFactor(float ms); static void EaseLog(); }   // 1.0.64 tests: the controller and mouse, defined before slp
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
 static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
@@ -209,7 +209,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t5"
+#define BFI_ADDON_VERSION "1.0.64-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -6968,6 +6968,7 @@ static DWORD WINAPI PresenterThread(void *)
             }
 #ifdef _WIN64
             cin::Install();                                  // 1.0.64 tests: CameraInputProbe, FrameWarpInputEase
+            if (g_shared.warpInputEase) cin::EaseLog();
             slp::Tick(t);
             ngx::Tick(t);
 #endif
@@ -10002,7 +10003,13 @@ static void AddMouse(const RAWMOUSE &m)
     if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;
     if (m.lLastX == 0 && m.lLastY == 0) return;
     g_mx.fetch_add(m.lLastX); g_my.fetch_add(m.lLastY); g_mouseMsgs.fetch_add(1);
-    g_activeT.store(Now()); g_anyInput.fetch_or(2);
+    // t6: only a real move counts as active -- a mouse resting on the desk sends a count now and then (Oblivion: about 9 a
+    // second while the controller was used), which kept the ease from ever starting. 4 counts within 50 ms.
+    static double winT = 0.0; static long winSum = 0;
+    const double t = Now();
+    if (t - winT > 0.05) { winT = t; winSum = 0; }
+    winSum += labs(m.lLastX) + labs(m.lLastY);
+    if (winSum >= 4) { g_activeT.store(t); g_anyInput.fetch_or(2); }
 }
 static bool FirstRead(HANDLE h)
 {
@@ -10093,12 +10100,32 @@ static void Install()
 }
 // FrameWarpInputEase: 1 while a stick is held or the mouse moves (and for 20 ms after), then falling off with the time
 // constant given -- the game's camera slows on its own after that, and moving a filled flash at the old speed overshoots
+static std::atomic<long> g_easeN{0}, g_easeLess{0}, g_easeNone{0}; static std::atomic<double> g_easeSum{0.0};
 static float EaseFactor(float ms)
 {
-    if (!g_anyInput.load()) return 1.0f;                        // no input read yet: nothing known
+    g_easeN.fetch_add(1);
+    if (!g_anyInput.load()) { g_easeNone.fetch_add(1); return 1.0f; }   // no input read yet: nothing known
     const double idle = Now() - g_activeT.load() - 0.020;
-    if (idle <= 0.0) return 1.0f;
-    return (float)exp(-idle / (ms / 1000.0));
+    const float f = idle <= 0.0 ? 1.0f : (float)exp(-idle / (ms / 1000.0));
+    if (f < 0.99f) g_easeLess.fetch_add(1);
+    g_easeSum.store(g_easeSum.load() + f);
+    return f;
+}
+// every 10 s while it is on (and only when it was asked for this window): how many moved flashes it eased off
+static void EaseLog()
+{
+    static double lastT = 0.0; static int logs = 0;
+    const double t = Now();
+    if (lastT == 0.0) { lastT = t; return; }
+    if (t - lastT < 10.0) return;
+    lastT = t;
+    const long n = g_easeN.exchange(0), less = g_easeLess.exchange(0), none = g_easeNone.exchange(0);
+    const double sum = g_easeSum.exchange(0.0);
+    if (n == 0 || logs >= 90) return;
+    logs++;
+    LOGI("BFI Presenter: frame warp, ease off on letting go (test): last 10 s: %ld moved flashes, %ld of them eased off (average move %.0f%% of the "
+         "usual)%s; input: controller %s, mouse %s", n, less, n ? 100.0 * (sum + none) / n : 100.0, none ? ", no input read yet for some" : "",
+         (g_anyInput.load() & 1) ? "read" : "not read", (g_anyInput.load() & 2) ? "moved" : "not moved");
 }
 // least-squares through the origin: y = k x
 struct Fit { double sxx = 0, sxy = 0, syy = 0; int n = 0;
