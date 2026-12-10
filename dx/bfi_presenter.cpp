@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.65-b1"
+#define BFI_ADDON_VERSION "1.0.65-b2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -792,6 +792,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
     IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
     IniWriteInt("FrameWarpInterpolateBothFrames", s.warpInterpBoth);
+    IniWriteInt("FrameWarpInterpolateDebug", s.warpInterpDebug);
     IniWriteInt("Osd", s.osd);
     IniWriteInt("OsdCorner", s.osdCorner);
     IniWriteInt("OsdGraph", s.osdGraph);
@@ -2088,10 +2089,14 @@ static float gPrevW = 0.0;                      // the frame before's share of t
 static float2 gPrevShift = float2(0.0, 0.0);    // where the frame before is read: uv - this
 static bool gBlend = false;                     // FetchWarped: the blend can be laid on (no HUD layer here or there)
 static int gBothDbg = 0;                        // 1 both frames agree (blended), 2 a farther point chosen over a nearer one, 3 no point agrees
+// b2: compared in the frames from before ReShade's effects where they are kept (flags & 32768) -- film grain and a CRT
+// shader's noise differ from frame to frame, so in the finished frames the two hardly ever agreed
 float BothDiff(float2 uv, float2 mv)
 {
-    const float3 a = src.SampleLevel(linClamp, uv - mv * warp, 0).rgb;
-    const float3 b = srcPrev.SampleLevel(linClamp, uv - mv * (1.0 + warp), 0).rgb;
+    const bool pre = (flags & 32768) != 0;
+    const float2 ua = uv - mv * warp, ub = uv - mv * (1.0 + warp);
+    const float3 a = pre ? preCur.SampleLevel(linClamp, ua, 0).rgb : src.SampleLevel(linClamp, ua, 0).rgb;
+    const float3 b = pre ? prePrev.SampleLevel(linClamp, ub, 0).rgb : srcPrev.SampleLevel(linClamp, ub, 0).rgb;
     const float3 d = abs(a - b);
     const float hi = max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));
     return max(max(d.r, d.g), d.b) / max(hi, 0.05);   // relative: the same test in SDR, scRGB and HDR10
@@ -5723,6 +5728,18 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
+                {
+                    static int bothLogged = 0;                  // FrameWarpInterpolateBothFrames: said once per change
+                    const int bothNow = s.warpInterpBoth ? 1 + ((c.flags & 32768u) ? 2 : 0) + (s.warpInterpDebug ? 4 : 0) : 0;
+                    if (bothNow != bothLogged)
+                    {
+                        bothLogged = bothNow;
+                        if (bothNow) LOGI("BFI Presenter: frame interpolation: each point checked in both frames (test) -- compared in the frames %s%s",
+                                          (bothNow & 2) ? "from before ReShade's effects" : "as finished (no frames from before the effects: grain and noise make them disagree)",
+                                          (bothNow & 4) ? "; debug tint on (green agreed, blue a farther point won, red none agreed)" : "");
+                        else LOGI("BFI Presenter: frame interpolation: the check in both frames off");
+                    }
+                }
                 if (s.osd && Now() - Osd::drawnT.load() < 0.5)
                 { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
                 const char *pauseWhy = nullptr;
@@ -17977,6 +17994,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "frames agree. Aimed at outlines at the front of moving things. Costs a few more reads per pixel.\n"
                                                                   "With FrameWarpInterpolateDebug: green agreed (blended), blue a farther point won, red none agreed.\n"
                                                                   "FrameWarpInterpolateBothFrames, 1.0.65 test, DX only.");
+                    bool dbg = s.warpInterpDebug != 0;
+                    if (ImGui::Checkbox("Interpolation debug tint", &dbg)) s.warpInterpDebug = dbg ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moving parts of interpolated flashes (still parts and the HUD are never tinted).\n"
+                                                                  "Magenta taken from the frame before, cyan not found in the newer frame. With the check in\n"
+                                                                  "both frames: green both agreed (blended), blue a farther point won, red none agreed.\n"
+                                                                  "FrameWarpInterpolateDebug.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its
