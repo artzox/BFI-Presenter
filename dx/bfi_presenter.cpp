@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.62"
+#define BFI_ADDON_VERSION "1.0.63"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -277,6 +277,7 @@ struct Settings
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
     int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
+    int   hudCaptureFloat = 0;  // HudCaptureFloat (1.0.63): also a frame-sized 16-bit float HUD texture (Control Resonant)
                               // (frame generation off) -- for the HUD mask and the HUD layer. DirectX 12, 64-bit
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
     int   warpEase = 1;       // FrameWarpGameMotionEase (test, ini only): with the game's motion and frame generation, the
@@ -480,6 +481,7 @@ static void LoadSettings(Settings &s)
     s.hudFromDlss = std::max(0, std::min(2, IniInt("FrameWarpHudFromDlss", 1)));   // 2 (1.0.61): also when OptiScaler makes the DLSS call
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
+    s.hudCaptureFloat = IniInt("HudCaptureFloat", 0) ? 1 : 0;
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
@@ -557,7 +559,7 @@ static void LoadSettings(Settings &s)
     if (s.laterReleaseMs < 0.5f) s.laterReleaseMs = 0.5f;
     if (s.laterReleaseMs > 5.0f) s.laterReleaseMs = 5.0f;
     s.deferRecreated = IniInt("WaitForResizeOnRecreatedSwapChain", 1) ? 1 : 0;
-    s.virtualStats = IniInt("GameFrameStatistics", 1) ? 1 : 0;
+    s.virtualStats = std::max(0, std::min(2, IniInt("GameFrameStatistics", 2)));   // 2 (1.0.63): the refresh each frame was first shown at
     s.reuseBuffers = IniInt("ReuseDrawnBuffers", 1) ? 1 : 0;
     s.fitWindow = IniInt("ScaleToWindow", 1) ? 1 : 0;
     s.flashHints = IniInt("FlashHints", 1) ? 1 : 0;
@@ -704,6 +706,16 @@ static void MigrateDefaults()
         }
         WritePrivateProfileStringA("BFI", "DefaultsVersion", "45", g_iniPath);
     }
+    if ((int)GetPrivateProfileIntA("BFI", "DefaultsVersion", 0, g_iniPath) < 63)
+    {
+        // 1.0.63: the game's frame statistics report the refresh each frame was first shown at (2); 1 was the default before
+        if (GetPrivateProfileIntA("BFI", "GameFrameStatistics", 2, g_iniPath) == 1)
+        {
+            WritePrivateProfileStringA("BFI", "GameFrameStatistics", "2", g_iniPath);
+            LOGI("BFI Presenter: GameFrameStatistics set to 2 (the default since 1.0.63; 1 reports as before)");
+        }
+        WritePrivateProfileStringA("BFI", "DefaultsVersion", "63", g_iniPath);
+    }
 }
 
 static void LoadShared()
@@ -747,6 +759,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpGameHud", s.warpGameHud);
     IniWriteInt("FrameWarpHudLayer", s.hudLayer);
     IniWriteInt("HudCapture", s.hudCapture);
+    IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
     IniWriteInt("FrameWarpGameMotionWithFG", s.warpGameFg);
     IniWriteFloat("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
@@ -2411,6 +2424,13 @@ float3 Fetch(float2 pos)
     float3 r = FetchIn(pos);
     if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
         r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
+    // 1.0.63: without a HUD layer, the HUD mask (the game's motion: w = -1) tinted magenta
+    else if ((flags & 4194304) != 0 && warpSrc != 0)
+    {
+        uint w, h;
+        src.GetDimensions(w, h);
+        if (GameFlow(pos * srcPerOut / float2(w, h)).w < -0.5) r = lerp(r, float3(1.0, 0.0, 1.0), 0.5);
+    }
     return r;
 }
 
@@ -5703,6 +5723,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (hudLay && s.warpLayerDebug) c.flags |= 4194304u;   // t44: tinted where it holds the HUD (FrameWarpHudLayerDebug)
         }
         else if (cycleStart) gmo::LayerGate(c.warp != 0.0f, s.hudLayer && s.warpGameHud);
+        if (s.warpLayerDebug && c.warp != 0.0f) c.flags |= 4194304u;   // 1.0.63: without a layer, the HUD mask tinted (magenta)
         if (cycleStart && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame[c.warpSrc <= 2 ? c.warpSrc : 0]++; }
         if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
 
@@ -9144,6 +9165,26 @@ static HRESULT STDMETHODCALLTYPE hk_GetDesc1(IDXGISwapChain1 *sc, DXGI_SWAP_CHAI
     return hr;
 }
 
+// The game's frame statistics: its newest frame shown, and the refresh it was shown at. 1.0.63 (GameFrameStatistics=2):
+// that refresh stays where the frame first appeared, as a real swap chain reports it, until a newer frame is shown. It used to
+// be the latest refresh every time (1): Control Resonant's DLSS frame generation reads these well over a thousand times a
+// second to pace its frames, and with each of its frames apparently shown on every refresh it fell to 30 presents a second.
+static void GameStats(DXGI_FRAME_STATISTICS *st)
+{
+    static std::atomic<UINT64> lastId{~0ull};
+    static std::atomic<UINT> atRefresh{0};
+    const UINT64 id = g_shownGameFrames.load();
+    if (g_virtualStats.load() >= 2)
+    {
+        if (lastId.exchange(id) != id) atRefresh.store(st->SyncRefreshCount);
+        st->PresentCount        = (UINT)id;
+        st->PresentRefreshCount = atRefresh.load();
+        return;
+    }
+    st->PresentCount        = (UINT)id;
+    st->PresentRefreshCount = st->SyncRefreshCount;
+}
+
 static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATISTICS *st)
 {
     if (!t_ownCall && !t_presenterThread && IsGame11(sc) && g_sc && st)
@@ -9152,11 +9193,7 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
         // of the game's frames.
         HRESULT hr;
         hr = ScStats(st);
-        if (SUCCEEDED(hr) && g_virtualStats.load() && g_running.load())
-        {
-            st->PresentCount        = (UINT)g_shownGameFrames.load();
-            st->PresentRefreshCount = st->SyncRefreshCount;
-        }
+        if (SUCCEEDED(hr) && g_virtualStats.load() && g_running.load()) GameStats(st);
         return hr;
     }
     const HRESULT hr = o_GetFS(sc, st);
@@ -9164,12 +9201,7 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
     if (!g_statsReadLogged.exchange(true))
         LOGI("BFI Presenter: the game reads frame statistics (%s)",
              g_virtualStats.load() ? "reported in terms of its own frames" : "real values, GameFrameStatistics=0");
-    if (SUCCEEDED(hr) && st && g_virtualStats.load() && g_running.load())
-    {
-        // Its last shown frame appeared at the latest vblank.
-        st->PresentCount        = (UINT)g_shownGameFrames.load();
-        st->PresentRefreshCount = st->SyncRefreshCount;
-    }
+    if (SUCCEEDED(hr) && st && g_virtualStats.load() && g_running.load()) GameStats(st);
     return hr;
 }
 
@@ -10079,6 +10111,7 @@ namespace gmo
 static void NoteSetTags(const slp::Tag *tags, uint32_t n, void *cmd);
 static void NoteConsts(const slp::Consts &c);
 static void OnEvaluate(const slp::Base **in, uint32_t n, void *cmd);
+static void AfterEvaluate(const slp::Base **in, uint32_t n, void *cmd, void *caller);
 }
 namespace slp
 {
@@ -10118,6 +10151,7 @@ static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs,
     g_slDepth++;
     const int r = o_Evaluate(feature, frame, inputs, n, cmd);
     g_slDepth--;
+    if (r == 0 && (feature == 0 || feature == 1001)) gmo::AfterEvaluate(inputs, n, cmd, BFI_RETADDR());   // its output, for the HUD mask
     return r;
 }
 
@@ -10920,7 +10954,7 @@ static void CopyUi(const Tag &t, void *cmd)
 
 // DLSS's output as the stand-in for a HUD-less picture (FrameWarpHudFromDlss): copied on the game's list right after the
 // DLSS call recorded on it (ngx::hk_Eval). Not while the game tags a real HUD-less picture.
-static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
+static void CopyOut(void *cmd, ID3D12Resource *src, void *caller, int stateIn = -1)
 {
     if (!g_shared.hudFromDlss || !g_shared.warpGameHud || hudState.load() < 0 || !g_device || !cmd || !src) return;
     // 1.0.61: not when OptiScaler makes this DLSS call (its own upscaler feature in place of the game's) -- the output DLSS
@@ -10952,7 +10986,7 @@ static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
     }
     if (hudCopy)
     {
-        const D3D12_RESOURCE_STATES st = (D3D12_RESOURCE_STATES)g_shared.dlssOutState;
+        const D3D12_RESOURCE_STATES st = (D3D12_RESOURCE_STATES)(stateIn >= 0 ? stateIn : g_shared.dlssOutState);
         D3D12_RESOURCE_BARRIER b = Transition(src, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
         cl->ResourceBarrier(1, &b);
         cl->CopyResource(hudCopy, src);
@@ -10973,8 +11007,26 @@ static void CopyOut(void *cmd, ID3D12Resource *src, void *caller)
     cl->Release();
 }
 
-static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int from);
+// 1.0.63 (Control Resonant: no HUD-less picture, DLSS ray reconstruction through Streamline): the upscaler's output from
+// the slEvaluateFeature call's inputs, copied after the call on the game's list as the stand-in for a HUD-less picture,
+// as for a direct DLSS call. Only while the game's motion comes through Streamline (the direct call's own copy otherwise).
 static std::atomic<int> via{0};                          // where the game's motion comes from: 0 Streamline, 1 DLSS (NGX)
+static void AfterEvaluate(const Base **in, uint32_t n, void *cmd, void *caller)
+{
+    if (!On() || !g_device || !cmd || !g_shared.hudFromDlss || via.load() != 0 || state.load() <= 0) return;
+    const Tag *outTag = nullptr;
+    if (in && n && n <= 64 && Plaus(in))
+        for (uint32_t i = 0; i < n; i++)
+            for (const Base *b = in[i]; b && Plaus(b); b = (const Base *)b->next)
+                if (memcmp(b->type, slp::kTagGuid, 16) == 0 && ((const Tag *)b)->bufType == 4 && ((const Tag *)b)->res) outTag = (const Tag *)b;
+    if (!outTag || !Plaus(outTag->res) || !outTag->res->native || !Plaus(outTag->res->native)) return;
+    ID3D12Resource *r = nullptr;
+    if (FAILED(((IUnknown *)outTag->res->native)->QueryInterface(__uuidof(ID3D12Resource), (void **)&r)) || !r) return;
+    const uint32_t st = outTag->res->state;
+    CopyOut(cmd, r, caller, st == UINT_MAX ? -1 : (int)st);
+    r->Release();
+}
+static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int from);                          // where the game's motion comes from: 0 Streamline, 1 DLSS (NGX)
 
 // Step 1, from the slEvaluateFeature hook (DLSS), before the call goes on.
 static void OnEvaluate(const Base **in, uint32_t n, void *cmd)
@@ -17684,6 +17736,25 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                               "game. Turn it off in a game where the HUD looks worse or the game misbehaves with it.\n"
                                               "DirectX 12 and 11 (God of War 2018: the frame before and after its HUD), 64-bit.");
                         if (s.hudCapture && gmo::CapPaused()) { ImGui::SameLine(); ImGui::TextDisabled("(paused for this session: see the log)"); }
+                        if (s.hudCapture)
+                        {
+                            // 1.0.63: a 16-bit float HUD texture as well (Control Resonant) -- off by default: it judges by format
+                            // and size alone, and a wrong pick copies one of the game's own textures inside its frame
+                            ImGui::Indent(16.0f);
+                            bool hf = s.hudCaptureFloat != 0;
+                            if (ImGui::Checkbox("Also look for a 16-bit float HUD texture (can crash)", &hf)) s.hudCaptureFloat = hf ? 1 : 0;
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                                ImGui::SetTooltip("For games that draw their HUD into a full-screen 16-bit float texture of its own (Control\n"
+                                                  "Resonant): such a texture is taken as the HUD's when the game draws only small things into\n"
+                                                  "it (text, icons); one that gets a full-screen pass is the game's own and is left alone.\n"
+                                                  "Off by default: it goes by the texture's size and format alone, and a wrong pick copies one\n"
+                                                  "of the game's textures in the middle of its frame, which can freeze or crash the game.\n"
+                                                  "If that happens, set HudCaptureFloat=0 in BFIPresenter.ini before starting the game again.\n"
+                                                  "Remembered per game. Takes effect at once.");
+                            if (s.hudCaptureFloat)
+                                ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            ImGui::Unindent(16.0f);
+                        }
                         ImGui::Unindent(16.0f);
                     }
 #endif

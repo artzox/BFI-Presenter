@@ -51,6 +51,13 @@ static std::atomic<int> uiLogLeft{24};                         // t17: the first
 // 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
 // first seconds, and the GPU hung in that copy
 static std::atomic<bool> uiPattern{false};
+// 1.0.63 (HudCaptureFloat, off by default; Control Resonant): the HUD drawn into a frame-sized 16-bit float texture of its
+// own that is never cleared with a clear call -- taken as a HUD texture candidate when bound, dropped (for the session)
+// if a full-screen pass goes into it: the scene, not a HUD
+static std::atomic<bool> uiFloat[2] = { {false}, {false} };
+static ID3D12Resource *notHud[8] = {}; static int notHudN = 0;    // under lk
+static std::atomic<int> floatLogLeft{12};
+static bool FloatHudFmt(DXGI_FORMAT f) { return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS; }
 static std::atomic<double> uiDrawnT{0.0};     // 1.0.61: when the HUD texture last had something drawn into it
 static std::atomic<uint32_t> drawnFrames{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
@@ -137,6 +144,19 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+    if (g_shared.hudCaptureFloat && tl.full && FloatHudFmt(r->GetDesc().Format) && g_running.load())
+    {
+        for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) return;
+        for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) return;     // already this frame's
+        {
+            std::lock_guard<std::mutex> l(lk);
+            for (int i = 0; i < notHudN; i++) if (notHud[i] == r) return;
+        }
+        int k = uiCandN.load(); if (k > 1) return;
+        uiCandN = k + 1;
+        uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = true; uiDraws = 0;
+        if (floatLogLeft.load() > 0) { floatLogLeft--; LOGI("BFI Presenter: HUD capture: frame %u: 16-bit float HUD texture candidate %p bound (HudCaptureFloat)", presents.load(), (void *)r); }
+    }
 }
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
 static void Draw(command_list *cl, bool fullScreen)
@@ -146,7 +166,24 @@ static void Draw(command_list *cl, bool fullScreen)
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
         if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
-    for (int i = 0; i < 2; i++) if (uiCand[i].load() == tl.rt) { uiDrawn[i] = true; uiDraws++; return; }
+    for (int i = 0; i < 2; i++)
+        if (uiCand[i].load() == tl.rt)
+        {
+            if (fullScreen && uiFloat[i].load())
+            {
+                // a full-screen pass: the scene or a post-processing target, not a HUD texture -- never taken again
+                ID3D12Resource *expect = tl.rt;
+                if (uiCand[i].compare_exchange_strong(expect, nullptr))
+                {
+                    std::lock_guard<std::mutex> l(lk);
+                    if (notHudN < 8) notHud[notHudN++] = tl.rt;
+                    if (floatLogLeft.load() > 0) { floatLogLeft--; LOGI("BFI Presenter: HUD capture: frame %u: float candidate %p got a full-screen pass -- not a HUD texture", presents.load(), (void *)tl.rt); }
+                }
+                uiFloat[i] = false;
+                return;
+            }
+            uiDrawn[i] = true; uiDraws++; return;
+        }
     if (capRes.load() == tl.rt)
     {
         // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
@@ -249,7 +286,7 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
             int k = -1;
             for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) k = i;
             if (k < 0) { k = uiCandN.load(); if (k > 1) return false; uiCandN = k + 1; }
-            uiCand[k] = r; uiDrawn[k] = false; uiDraws = 0;
+            uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = false; uiDraws = 0;
             uiSceneNext = true;
         }
     }

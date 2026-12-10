@@ -7,6 +7,17 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.63] — 2026-12-10
+
+**Frame warp keeps Control Resonant's HUD still, and the game's frame statistics report its frames the way a real swap chain does.**
+
+- **[DX] HUD capture: a 16-bit float HUD texture.** Control Resonant draws its HUD into a frame-sized 16-bit float texture of its own and never clears it with a clear call, so the HUD capture didn't find it, and frame warp moved the objective text with the scene (a doubled copy while turning the camera). **Also look for a 16-bit float HUD texture (can crash)** (`HudCaptureFloat`, under **Capture the HUD from the game's drawing**, off by default) takes such a texture as the HUD texture when the game draws only small things into it (text, icons); one that gets a full-screen pass is left alone for the session. It goes by the texture's size and format alone, so a wrong pick can freeze or crash a game: then set `HudCaptureFloat=0` in `BFIPresenter.ini` before starting it again. Control Resonant: the HUD mostly held still. Returnal: no change.
+- **[DX] Frame warp: the HUD mask from DLSS's output through Streamline too.** In games without a HUD-less picture, DLSS's output stood in for one only where the game called DLSS directly; a game calling it through Streamline (Control Resonant, with ray reconstruction) had no HUD mask at all. Its output is now copied after the Streamline call as well.
+- **[DX] Frame statistics: each frame at the refresh it was first shown.** `GameFrameStatistics=2` (the new default; an ini with 1 is moved to 2 once): the newest frame shown is reported at the refresh it first appeared, until a newer one is shown, as a real swap chain reports it; before, it was reported at the latest refresh every time. Found with Control Resonant, whose DLSS frame generation reads these well over a thousand times a second.
+- **[DX] `FrameWarpHudLayerDebug`: the HUD mask tinted magenta** where no HUD layer is used (green still shows the HUD layer).
+- **[DX] Known issue: Control Resonant's DLSS frame generation.** On an RTX 5080 (driver 616.56) it drops to about 30 fps a few seconds after it starts, with G-SYNC off and Vertical Sync forced on in the game's profile, and also with v1.0.11, which ran it in [#26](https://github.com/artzox/BFI-Presenter/issues/26): its pacing waits on the graphics card, and without the presenter it runs normally. Play it without frame generation, with frame warp and **Also look for a 16-bit float HUD texture** on.
+- **[Docs]** Settings guide and example ini: `HudCaptureFloat`, `GameFrameStatistics=2`, the magenta HUD mask; the tested-games list: Control Resonant.
+
 ## [1.0.62] — 2026-12-09
 
 **The CRT hand-off in HDR games fixed and cheaper, a Riven crash fixed, frame warp's motion from the picture steadier, and the ABL guard more careful with saturated colours.**

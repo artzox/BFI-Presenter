@@ -154,7 +154,7 @@ Reported working by users on their own hardware, in [Post your successful game r
 | Game | Tested by | Notes |
 | --- | --- | --- |
 | Call of Duty: Advanced Warfare | [@JOnceTV](https://github.com/JOnceTV) ([#68](https://github.com/artzox/BFI-Presenter/discussions/68#discussioncomment-19580826)) | Runs very well, HDR |
-| Control: Resonant | [@miguelbogea](https://github.com/miguelbogea) ([#26](https://github.com/artzox/BFI-Presenter/issues/26)) | DLSS frame generation works with G-SYNC off in the game's own NVIDIA profile (NVIDIA Profile Inspector; the NVIDIA app couldn't set it for this .exe) and ReLimiter removed: it read the display as G-SYNC and kept switching DLSS-G's mode. RTX 5070 Ti, LG G6 at 120 and 360 Hz |
+| Control: Resonant | [@miguelbogea](https://github.com/miguelbogea) ([#26](https://github.com/artzox/BFI-Presenter/issues/26)) | DLSS frame generation works with G-SYNC off in the game's own NVIDIA profile (NVIDIA Profile Inspector; the NVIDIA app couldn't set it for this .exe) and ReLimiter removed: it read the display as G-SYNC and kept switching DLSS-G's mode. RTX 5070 Ti, LG G6 at 120 and 360 Hz. v1.0.63, RTX 5080 (driver 616.56): with G-SYNC off and Vertical Sync forced on, DLSS frame generation still drops to about 30 fps after a few seconds, also with v1.0.11; play without frame generation, with frame warp and **Also look for a 16-bit float HUD texture** for its HUD |
 | Death Stranding | [@Fischmann3000](https://github.com/Fischmann3000) ([#32](https://github.com/artzox/BFI-Presenter/issues/32)) | DLSS 5; Half refresh at 144 Hz (72 fps) |
 | DOOM: The Dark Ages (Vulkan) | [@katexpero2-gif](https://github.com/katexpero2-gif) ([#45](https://github.com/artzox/BFI-Presenter/issues/45)) | Vulkan layer. If the game or Steam runs as administrator (or User Account Control is off), register the layer for all users: the Manager's **All users** button (v1.0.12) |
 | Elden Ring | [@mondhersmida87](https://github.com/mondhersmida87) ([#119](https://github.com/artzox/BFI-Presenter/issues/119)) | v1.0.38. With OptiScaler in the game, `HookOuterSwapChain=0` (another swap-chain add-on crashed it at start). At 360 Hz: multi frame generation 60 × 6 with Display Commander's limiter was steadier for them than the presenter's limiter |
@@ -183,7 +183,8 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 | The Dark Pictures Anthology: Directive 8020 | Better; a faint glow along some HUD lines stays | The game's HUD texture |
 | Control | Better (its crosshair added to the game's own HUD buffers) | The game's HUD texture |
 | 007 First Light | Improved; grainy outlines around characters | The frame before and after the HUD |
-| Ratchet & Clank: Rift Apart | Partly (the HUD is blended in the game's last tonemapping pass) | — |
+| Ratchet & Clank: Rift Apart | Steady (retested with v1.0.63; earlier only partly) | The game's HUD texture |
+| Control: Resonant (v1.0.63) | Mostly steady, with **Also look for a 16-bit float HUD texture** on | The game's 16-bit float HUD texture |
 | Returnal | Not usable: turn it off (its HUD doubled) | — |
 | God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
 | Indiana Jones and the Great Circle (Vulkan) | Works, with and without frame generation | The game's transparent HUD target |
