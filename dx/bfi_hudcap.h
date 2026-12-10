@@ -59,6 +59,11 @@ static ID3D12Resource *notHud[8] = {}; static int notHudN = 0;    // under lk
 static std::atomic<int> floatLogLeft{12};
 static bool FloatHudFmt(DXGI_FORMAT f) { return f == DXGI_FORMAT_R16G16B16A16_FLOAT || f == DXGI_FORMAT_R16G16B16A16_TYPELESS; }
 static std::atomic<double> uiDrawnT{0.0};     // 1.0.61: when the HUD texture last had something drawn into it
+// 1.0.64: frames whose HUD texture had something drawn into it, and frames since the first such one -- a game that draws its
+// HUD there most of the time (Oblivion Remastered) has no HUD on screen when it stays empty, and is left on the texture: the
+// copies before and after a HUD then took a pass that draws the sky's moon as its HUD (a disc held still over the moving sky)
+static std::atomic<long> uiDrawnFrames{0}, uiSinceFirst{0};
+static std::atomic<bool> uiSteadyLogged{false};
 static std::atomic<uint32_t> drawnFrames{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<uint32_t> frameCaps{0};
@@ -229,6 +234,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
                 // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
                 // capture its HUD needs off for the session (its HUD broken again since t14)
+                if (Now() - uiDrawnT.load() > 0.004) uiDrawnFrames++;   // once a frame
                 uiDrawnT = Now();
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) secUi++;
@@ -357,7 +363,15 @@ static void AtPresent()
     // 1.0.61: the HUD texture empty for 3 s -- the game's HUD isn't drawn there (Townfall draws into such a texture only in a
     // menu now and then, its HUD straight into the frame): back to the copies before and after the HUD, which were held off
     // while the pattern was on (its HUD moved with the scene from then on). Drawn into again, the pattern is back that frame.
-    if (uiPattern.load() && t - uiDrawnT.load() > 3.0)
+    if (uiDrawnFrames.load() > 0) uiSinceFirst++;
+    const bool uiSteady = uiDrawnFrames.load() >= 120 && uiDrawnFrames.load() * 2 >= uiSinceFirst.load();   // Townfall: its menu now and then only
+    if (uiPattern.load() && t - uiDrawnT.load() > 3.0 && uiSteady)
+    {
+        if (!uiSteadyLogged.exchange(true))
+            LOGI("BFI Presenter: HUD capture: the game's HUD texture is empty now, but it drew its HUD there in %ld of %ld frames -- no HUD on "
+                 "screen, the copies before and after a HUD stay off", uiDrawnFrames.load(), uiSinceFirst.load());
+    }
+    else if (uiPattern.load() && t - uiDrawnT.load() > 3.0)
     {
         uiPattern = false;
         static int fbLogs = 0;

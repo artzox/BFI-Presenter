@@ -39,6 +39,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Pragmata | Working | Refresh cap + automatic frame cap with FG 2× or 3× (60 of 60), or Half refresh + Apply the cap with Reflex's frame limit | v1.0.19 | Resize the game's swap chain to start BFI (`PresenterResize=2`, set by the Manager: the game recreates its swap chain after starting, with HDR on), or change the resolution once or switch the display mode to windowed and back to borderless; don't use ShortFuse's DLSS 5 add-on (even set to off it breaks frame generation's pacing) |
 | Resident Evil 4 (2023) | Working without OptiScaler | Not tested | v0.40 | No OptiScaler; Quarter refresh below 60 fps. Refresh + automatic frame cap with **Presenter's own cap without frame generation** (`AutoCapOwnWithoutFg=1`): held at the frame start, a steady 27 ms from frame start to flash, 60 of 60 (v1.0.27); its Reflex limit shows frames in pairs |
 | Control | Working | Works (2×, 3×, 4× with the [Control-FG](https://github.com/Frooglemcdoo/Control-FG) mod, also with DLSS 5); Refresh cap | v0.54 | G-SYNC off (with it on, VRR took over in heavy scenes and the strobe flickered); G-SYNC-off freeze gone as of v0.54. v1.0.39, 3× frame generation, Lowest latency: 0.05–0.19 frames missing a second (1.7 in v1.0.38), about 28 ms from release to flash |
+| Control: Resonant | Working | Not working: drops to about 30 fps (known issue, v1.0.63) | v1.0.63 | DLSS Balanced, Quarter refresh (30 fps at 120 Hz) with frame warp ([notes](#control-resonant)) |
 | Marvel's Spider-Man 2 | Working | Works in borderless (the game's "Fullscreen"), not in exclusive fullscreen; Refresh + automatic frame cap (v1.0.20) | v1.0.16 | Recommended without FG and ray tracing, in exclusive fullscreen (BFI starts with the game); with FG: borderless and change resolution once to start BFI |
 | Sifu | Working (DX11) | Not tested | — | Borderless window |
 | God of War (2018) | Working (DX11) | Frame warp and interpolation with the game's own motion (DLSS, v1.0.58) | v0.60 | Borderless window |
@@ -290,6 +291,12 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 - **Frame generation off.**
 - **BFI starts only after the game resizes its swap chain:** change the resolution once in the game's settings (and back).
 - Recommended (v1.0.16): Half refresh + Lowest latency, slightly steadier; Refresh rate + Lowest latency with the automatic frame cap on (the defaults) works well too.
+
+### Control: Resonant
+
+- v1.0.64, RTX 5080, 4K: without frame generation the game can't hold 60 fps. At Refresh with the automatic frame cap it ran 37–57 fps with the graphics card at 99%: refreshes missed in most 10-s windows (up to 115), and the strobe flickered, with frame warp and with Queue one refresh ahead. The presenter's own share was 1–1.5 ms per frame.
+- **DLSS Balanced and Quarter refresh** (30 fps at 120 Hz): the card at 79–91%, no missed refreshes in 10 minutes, with frame warp's interpolation (even pacing) and with filling missing frames alike. DLSS Quality ran past the game's video memory budget: 6–20 fps until it was lowered.
+- Turn on **Also look for a 16-bit float HUD texture** under **Capture the HUD from the game's drawing**, so frame warp keeps the HUD still. **Ease off when the controller and mouse let go** (v1.0.64) reads a DualSense directly here.
 
 ### Returnal
 

@@ -33,6 +33,7 @@
 #define NOMINMAX
 #define WIDL_EXPLICIT_AGGREGATE_RETURNS   // MinGW: MSVC-compatible struct returns
 #include <windows.h>
+#include <setupapi.h>
 #include <tlhelp32.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
@@ -61,6 +62,7 @@
 #include "../common/bfi_warpclock.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
+namespace cin { static void Want(int on); static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // FrameWarpInputEase: the controller and mouse, defined before slp
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
 static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
@@ -208,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63"
+#define BFI_ADDON_VERSION "1.0.64"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -250,6 +252,9 @@ struct Settings
                               // without its own brightness and the last pair's motion tried first, 0 as before
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
+    int   warpInputEase = 0;    // FrameWarpInputEase (1.0.64 test): the move eased off as soon as the sticks and the mouse go still
+    float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
+    int   warpWholePx = 0;      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
     int   warpGameFg = 0;     // FrameWarpGameMotionWithFG: the game's motion also while frame generation is on. Off by default:
@@ -492,6 +497,9 @@ static void LoadSettings(Settings &s)
     s.warpMaxGameFg = std::max(0.1f, std::min(1.5f, IniFloat("FrameWarpGameMotionMaxAheadFG", 0.10f)));
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
+    s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
+    s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
+    s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
@@ -771,6 +779,9 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
+    IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
+    IniWriteInt("FrameWarpInputEase", s.warpInputEase);
+    IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
     IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
     IniWriteFloat("FrameWarpSnapY", s.warpSnapY);
     IniWriteInt("FrameWarpEdge", s.warpEdge);
@@ -2333,7 +2344,9 @@ bool FetchWarped(float2 pos, out float3 c)
     if (gFromPrev)                                        // interpolation: from the frame before
     {
         if (layer && (lHere.a > 0.0 || lThere.a > 0.0)) return false;   // its HUD layer isn't kept
-        c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
+        if ((flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001)
+            c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
+        else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
         return true;
     }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
@@ -2351,6 +2364,14 @@ bool FetchWarped(float2 pos, out float3 c)
                     src.SampleLevel(linClamp, (p + float2( o.x, -o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2(-o.x,  o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2( o.x,  o.y)) * inv, 0).rgb);
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        return true;
+    }
+    // 1.0.64 test (FrameWarpWholePixels): the nearest whole pixel, as sharp as the frame shown as rendered on every flash --
+    // blending neighbours (even Catmull-Rom's) softens a moved picture by a different amount at each part-pixel offset
+    if ((flags & 33554432u) != 0)
+    {
+        c = src.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;
         if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
         return true;
     }
@@ -5681,7 +5702,11 @@ static DWORD WINAPI PresenterThread(void *)
             // Even pacing is for the game's motion only: a frame that arrived in time isn't moved by the measured motion.
             else if (s.warpEven && warpClock.repeats == 0) c.warp = 0.0f;
             else c.warp = (float)(floor(warpAhead / (double)(pickId - warpOld) * 256.0 + 0.5) / 256.0);
+#ifdef _WIN64
+            if (s.warpInputEase && c.warp > 0.0f) c.warp = (float)(floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
+#endif
             c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
+            if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -6943,6 +6968,10 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.fgLimitUs = want;
             }
 #ifdef _WIN64
+            cin::Want(g_shared.warpInputEase);
+            cin::Install();                                  // FrameWarpInputEase (1.0.64)
+            if (g_shared.warpInputEase) cin::EaseLog();
+            cin::Retry();
             slp::Tick(t);
             ngx::Tick(t);
 #endif
@@ -9952,6 +9981,9 @@ static void *InlineHook64(void *target, void *hook, char *why, size_t whyLen)
 }
 
 // ---------------------------------------------------------------------------------------------------------
+#include "../common/bfi_inputease.h"           // FrameWarpInputEase (1.0.64): the controller and mouse
+
+// ---------------------------------------------------------------------------------------------------------
 // Streamline probe (test build sl1): what a game hands DLSS through Streamline each frame -- the tagged
 // buffers (depth, motion vectors) and the camera constants -- logged every 10 s. Only sl.interposer.dll's
 // slSetTag, slSetTagForFrame, slSetConstants and slEvaluateFeature are hooked: a few calls a frame, no
@@ -10139,7 +10171,7 @@ static int hk_SetConstants(const Consts &c, const void *frame, const void *vp)
             g_last = c; g_haveLast = true;
         }
     }
-    if (Plaus(&c)) gmo::NoteConsts(c);
+    if (Plaus(&c)) { gmo::NoteConsts(c); }
     return o_SetConstants(c, frame, vp);
 }
 static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs, uint32_t n, void *cmd)
@@ -17655,6 +17687,33 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "scanlines make an overshoot easy to see), but a slowing pan is filled less too.");
                     ImGui::Unindent(16.0f);
                 }
+                }
+                {
+                    bool ie = s.warpInputEase != 0;
+                    if (ImGui::Checkbox("Ease off when the controller and mouse let go (test)", &ie)) s.warpInputEase = ie ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("As soon as both sticks are back in the middle and the mouse is still, a filled flash is\n"
+                                                                  "moved less and less, instead of waiting for the game's frames to show the camera slowing:\n"
+                                                                  "less overshoot and snap-back when you stop turning, most of all at lower frame rates.\n"
+                                                                  "The controller is read through XInput, and a DualSense (also Edge, DualShock 4) directly,\n"
+                                                                  "read only. Something moving on its own while you hold still is filled less too.\n"
+                                                                  "FrameWarpInputEase, 1.0.64 test.");
+                    if (s.warpInputEase)
+                    {
+                        ImGui::Indent(16.0f);
+                        ImGui::SliderFloat("How quickly (ms)", &s.warpInputEaseMs, 20.0f, 300.0f, "%.0f");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long the move takes to fall to about a third after you let go. Shorter stops sooner\n"
+                                                                      "(less overshoot, but a camera the game still slows on its own is filled less); longer is\n"
+                                                                      "closer to warp without it. FrameWarpInputEaseMs, default 60.");
+                        ImGui::Unindent(16.0f);
+                    }
+                }
+                {
+                    bool wp = s.warpWholePx != 0;
+                    if (ImGui::Checkbox("Whole pixels (test)", &wp)) s.warpWholePx = wp ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash takes each pixel whole from the game's frame instead of blending it from the\n"
+                                                                  "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
+                                                                  "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
+                                                                  "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
