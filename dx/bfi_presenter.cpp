@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t3"
+#define BFI_ADDON_VERSION "1.0.64-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -250,6 +250,7 @@ struct Settings
                               // without its own brightness and the last pair's motion tried first, 0 as before
     int   warpEdge = 0;       // FrameWarpEdge: the strip at the screen edge a moved flash has no picture for: 0 the move faded
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
+    int   warpWholePx = 0;      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
     int   warpGameFg = 0;     // FrameWarpGameMotionWithFG: the game's motion also while frame generation is on. Off by default:
@@ -492,6 +493,7 @@ static void LoadSettings(Settings &s)
     s.warpMaxGameFg = std::max(0.1f, std::min(1.5f, IniFloat("FrameWarpGameMotionMaxAheadFG", 0.10f)));
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
+    s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
@@ -771,6 +773,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
+    IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
     IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
     IniWriteFloat("FrameWarpSnapY", s.warpSnapY);
     IniWriteInt("FrameWarpEdge", s.warpEdge);
@@ -2333,7 +2336,9 @@ bool FetchWarped(float2 pos, out float3 c)
     if (gFromPrev)                                        // interpolation: from the frame before
     {
         if (layer && (lHere.a > 0.0 || lThere.a > 0.0)) return false;   // its HUD layer isn't kept
-        c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
+        if ((flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001)
+            c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
+        else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
         return true;
     }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
@@ -2351,6 +2356,14 @@ bool FetchWarped(float2 pos, out float3 c)
                     src.SampleLevel(linClamp, (p + float2( o.x, -o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2(-o.x,  o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2( o.x,  o.y)) * inv, 0).rgb);
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        return true;
+    }
+    // 1.0.64 test (FrameWarpWholePixels): the nearest whole pixel, as sharp as the frame shown as rendered on every flash --
+    // blending neighbours (even Catmull-Rom's) softens a moved picture by a different amount at each part-pixel offset
+    if ((flags & 33554432u) != 0)
+    {
+        c = src.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;
         if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
         return true;
     }
@@ -5682,6 +5695,7 @@ static DWORD WINAPI PresenterThread(void *)
             else if (s.warpEven && warpClock.repeats == 0) c.warp = 0.0f;
             else c.warp = (float)(floor(warpAhead / (double)(pickId - warpOld) * 256.0 + 0.5) / 256.0);
             c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
+            if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -17893,6 +17907,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "scanlines make an overshoot easy to see), but a slowing pan is filled less too.");
                     ImGui::Unindent(16.0f);
                 }
+                }
+                {
+                    bool wp = s.warpWholePx != 0;
+                    if (ImGui::Checkbox("Whole pixels (test)", &wp)) s.warpWholePx = wp ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash takes each pixel whole from the game's frame instead of blending it from the\n"
+                                                                  "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
+                                                                  "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
+                                                                  "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
