@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64"
+#define BFI_ADDON_VERSION "1.0.65-b1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -245,6 +245,7 @@ struct Settings
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, cyan nothing found
+    int   warpInterpBoth = 0;      // FrameWarpInterpolateBothFrames (1.0.65 test): each point checked in both frames; where they agree, both are blended
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpLayerDebug = 0;      // FrameWarpHudLayerDebug (1.0.60 t44): the HUD layer tinted green where it is used
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
@@ -511,6 +512,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
+    s.warpInterpBoth = IniInt("FrameWarpInterpolateBothFrames", 0) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -789,6 +791,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
     IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
+    IniWriteInt("FrameWarpInterpolateBothFrames", s.warpInterpBoth);
     IniWriteInt("Osd", s.osd);
     IniWriteInt("OsdCorner", s.osdCorner);
     IniWriteInt("OsdGraph", s.osdGraph);
@@ -2075,11 +2078,31 @@ float4 GameFlow(float2 uv)
 static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 2 uncovered, nothing in front to fill past (cyan), 3 searched, no background found (yellow)
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
+// FrameWarpInterpolateBothFrames (flags & 67108864, 1.0.65 test): a point found is checked in both frames -- the newer frame
+// moved back by (1 - f) and the frame before moved on by f should show the same thing there. Where they do, the point is
+// seen in both (nothing in front of it in either), and the two are blended, the nearer in time weighted more: an error of the
+// game's motion then moves each frame's copy half as far. A nearer point whose two frames disagree (a motion that doesn't
+// belong to it, as at a moving edge) loses to a farther one whose two frames agree. Where no point agrees, as before.
+// After the two-frame bidirectional check in DroidDeck's frame generation (win-fg's synthesis, The412Banner, MIT).
+static float gPrevW = 0.0;                      // the frame before's share of the blend (0: the newer frame alone)
+static float2 gPrevShift = float2(0.0, 0.0);    // where the frame before is read: uv - this
+static bool gBlend = false;                     // FetchWarped: the blend can be laid on (no HUD layer here or there)
+static int gBothDbg = 0;                        // 1 both frames agree (blended), 2 a farther point chosen over a nearer one, 3 no point agrees
+float BothDiff(float2 uv, float2 mv)
+{
+    const float3 a = src.SampleLevel(linClamp, uv - mv * warp, 0).rgb;
+    const float3 b = srcPrev.SampleLevel(linClamp, uv - mv * (1.0 + warp), 0).rgb;
+    const float3 d = abs(a - b);
+    const float hi = max(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));
+    return max(max(d.r, d.g), d.b) / max(hi, 0.05);   // relative: the same test in SDR, scRGB and HDR10
+}
 float2 WarpShiftGame(float2 uv)
 {
     gFillSeen = 0;
     gFromPrev = false;
     gIpDbg = 0;
+    gPrevW = 0.0;
+    gBothDbg = 0;
     uint w, h;
     src.GetDimensions(w, h);
     const float2 osz = float2(w, h);                      // the check below is to a pixel of the game frame
@@ -2113,16 +2136,33 @@ float2 WarpShiftGame(float2 uv)
     float2 best = float2(0.0, 0.0), back = float2(0.0, 0.0), front = float2(0.0, 0.0), backOwn = float2(0.0, 0.0);
     float bestNear = -1.0, backNear = 2.0, frontNear = -1.0, bestK = 1.0, backK = 1.0;
     int bestI = -1;
+    const bool both = (flags & 67108864) != 0 && (flags & 262144) != 0;
+    float agreeNear = -1.0, agreeE = 1.0, agreeK = 1.0;
+    int agreeI = -1;
     [unroll] for (int i = 0; i < 8; i++)
     {
         if (i >= n) break;
         float4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
+        const bool lands = length((g.xy - m[i]) * abs(L) * osz) < 2.0;
+        if (lands && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
+        if (both && lands && g.w > agreeNear)
+        {
+            const float e = BothDiff(uv, m[i]);
+            if (e < 0.12) { agreeNear = g.w; agreeE = e; agreeK = saturate(g.z - 1.0); agreeI = i; }
+        }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
+    if (both && agreeI >= 0)
+    {
+        gBothDbg = agreeNear < bestNear ? 2 : 1;
+        best = m[agreeI]; bestK = agreeK; bestNear = agreeNear;
+        gPrevW = saturate(-warp) * (1.0 - smoothstep(0.04, 0.12, agreeE));   // the frame before weighs 1 - f, less as they differ
+        gPrevShift = clamp(best * (1.0 + warp), -0.08, 0.08);
+    }
+    else if (both && bestNear >= 0.0) gBothDbg = 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
     // Interpolated (warp = -(1 - f): the newer frame moved back to f between the two): what the newer frame doesn't show here
@@ -2357,6 +2397,8 @@ bool FetchWarped(float2 pos, out float3 c)
             gFillSeen == 5 ? float3(0.8, 0.8, 0.8) : float3(0.0, 0.8, 0.8);
         return true;
     }
+    // FrameWarpInterpolateBothFrames: the frame before is blended in (FetchIn) where both frames agree -- not across the HUD layer
+    gBlend = gPrevW > 0.001 && (!layer || (lHere.a <= 0.0 && lThere.a <= 0.0));
     if (srcPerOut.x > 1.0001 || srcPerOut.y > 1.0001)
     {
         float2 o = 0.25 * srcPerOut;
@@ -2409,11 +2451,23 @@ bool FetchWarped(float2 pos, out float3 c)
 float3 FetchIn(float2 pos)
 {
     gSrcPos = pos * srcPerOut;
+    gBlend = false;
     if (warp != 0.0)
     {
         float3 m;
         if (FetchWarped(pos, m))
         {
+            if (gBlend)                                   // FrameWarpInterpolateBothFrames: the frame before, moved on by f
+            {
+                uint bw, bh;
+                srcPrev.GetDimensions(bw, bh);
+                const float2 bsz = float2(bw, bh);
+                const float2 pp = clamp(pos * srcPerOut - gPrevShift * bsz, float2(0.5, 0.5), bsz - 0.5);
+                const float3 cPrev = (flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001
+                                   ? srcPrev.Load(int3(clamp(int2(floor(pp)), int2(0, 0), int2(bsz) - 1), 0)).rgb
+                                   : srcPrev.SampleLevel(linClamp, pp / bsz, 0).rgb;
+                m = lerp(m, cPrev, gPrevW);
+            }
             // FrameWarpInterpolateDebug: with FrameWarpInterpolateSplat, magenta from the frame before (pushed forward),
             // yellow nothing valid; without it (1.0.56), magenta from the frame before, cyan not found in the newer frame
             // and not taken from the frame before (the background's motion used), untinted found by the check.
@@ -2421,6 +2475,9 @@ float3 FetchIn(float2 pos)
             {
                 if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
                 else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
+                // FrameWarpInterpolateBothFrames: green both frames agree (blended), blue a farther point won over a nearer
+                // one whose frames disagree, red no point agrees (as before)
+                else if (gBothDbg != 0) m = lerp(m, gBothDbg == 1 ? float3(0.0, 1.0, 0.0) : gBothDbg == 2 ? float3(0.0, 0.3, 1.0) : float3(1.0, 0.0, 0.0), 0.35);
                 else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
             }
             return m;
@@ -5662,6 +5719,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
+                if (s.warpInterpBoth) c.flags |= 67108864u;     // 1.0.65 test: each point checked in both frames (FrameWarpInterpolateBothFrames)
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
@@ -17910,6 +17968,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                               ip == 1 ? "In use: one frame behind, only the missing frames drawn between two." :
                                               ip == 2 ? "In use: one frame behind, even pacing." :
                                               "Ready: frames as rendered until one is missing.");
+                    bool bf = s.warpInterpBoth != 0;
+                    if (ImGui::Checkbox("Check each point in both frames (test)", &bf)) s.warpInterpBoth = bf ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each point the game's motion leads to is checked in both frames: the newer frame moved back and\n"
+                                                                  "the frame before moved on should show the same thing there. Where they do, the two are blended\n"
+                                                                  "(the nearer in time weighted more), so an error of the motion moves each copy only half as far;\n"
+                                                                  "a nearer point whose two frames disagree (a wrong motion at a moving edge) loses to one whose\n"
+                                                                  "frames agree. Aimed at outlines at the front of moving things. Costs a few more reads per pixel.\n"
+                                                                  "With FrameWarpInterpolateDebug: green agreed (blended), blue a farther point won, red none agreed.\n"
+                                                                  "FrameWarpInterpolateBothFrames, 1.0.65 test, DX only.");
                 }
             }
             // Moving the last frame: Off, and wherever interpolation can't run (frame generation, no game motion), so its
