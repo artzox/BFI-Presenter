@@ -7,7 +7,7 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
-## [1.0.63] — 2026-12-09
+## [1.0.63] — 2026-12-10
 
 **Frame warp keeps Control Resonant's HUD still, and the game's frame statistics report its frames the way a real swap chain does.**
 
