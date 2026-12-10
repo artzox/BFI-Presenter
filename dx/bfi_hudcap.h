@@ -39,6 +39,14 @@ static std::atomic<int> capFinalsN{0};                            // and copies 
 static std::atomic<ID3D12Resource *> uiCand[2] = { {nullptr}, {nullptr} };
 static std::atomic<bool> uiDrawn[2] = { {false}, {false} };
 static std::atomic<int> uiCandN{0};                            // candidates this frame
+// 1.0.65: a HUD texture copied this frame and bound again (Control Resonant draws its prompts and button hints into the same
+// texture in later passes, after the first switch): copied again at its next switch -- the last copy is the one used
+static std::atomic<ID3D12Resource *> uiCopied[2] = { {nullptr}, {nullptr} };
+static std::atomic<uint32_t> uiCopiedAt[2] = { {0}, {0} };
+static std::atomic<int> uiRecopies{0};                         // this frame
+static std::atomic<bool> uiAgain[2] = { {false}, {false} };    // the candidate is a texture bound again (nothing drawn: not "empty")
+static std::atomic<uint32_t> secUiRecopies{0};
+static std::atomic<int> recopyLogLeft{4};
 // t20: a HUD texture was cleared, and the game's next copy of a frame-sized target not 8-bit is its scene, copied right
 // before the HUD textures are blended over it (Directive 8020: the scene -> a copy, then one pass back into the scene)
 static std::atomic<bool> uiSceneNext{false};
@@ -149,6 +157,15 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+    if (tl.full && r && g_running.load())
+        for (int k = 0; k < 2; k++)
+            if (uiCopied[k].load() == r && uiCand[k].load() == nullptr && presents.load() - uiCopiedAt[k].load() <= 1 && uiRecopies.load() < 8)
+            {
+                uiRecopies++; secUiRecopies++;
+                uiCand[k] = r; uiDrawn[k] = false; uiDraws = 0; uiAgain[k] = true;   // its kind (8-bit or float) stays as it was
+                if (recopyLogLeft.load() > 0) { recopyLogLeft--; LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) bound again after its copy -- copied again when the game is done with it", presents.load(), k, (void *)r); }
+                return;
+            }
     if (g_shared.hudCaptureFloat && tl.full && FloatHudFmt(r->GetDesc().Format) && g_running.load())
     {
         for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) return;
@@ -159,7 +176,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
         }
         int k = uiCandN.load(); if (k > 1) return;
         uiCandN = k + 1;
-        uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = true; uiDraws = 0;
+        uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = true; uiDraws = 0; uiAgain[k] = false;
         if (floatLogLeft.load() > 0) { floatLogLeft--; LOGI("BFI Presenter: HUD capture: frame %u: 16-bit float HUD texture candidate %p bound (HudCaptureFloat)", presents.load(), (void *)r); }
     }
 }
@@ -230,14 +247,15 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                     LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) switched from render target after %u draws -- %s", presents.load(), k,
                          (void *)u, uiDraws.load(), uiDrawn[k].load() ? "copied" : "empty");
                 }
-                if (!uiDrawn[k].exchange(false)) { if (k == 0 && uiPattern.load()) { gmo::UiEmpty(); secUiEmpty++; } break; }
+                const bool again = uiAgain[k].exchange(false);
+                if (!uiDrawn[k].exchange(false)) { if (k == 0 && uiPattern.load() && !again) { gmo::UiEmpty(); secUiEmpty++; } break; }
                 // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
                 // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
                 // capture its HUD needs off for the session (its HUD broken again since t14)
                 if (Now() - uiDrawnT.load() > 0.004) uiDrawnFrames++;   // once a frame
                 uiDrawnT = Now();
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
-                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) secUi++;
+                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
                 break;
             }
     }
@@ -292,7 +310,7 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
             int k = -1;
             for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) k = i;
             if (k < 0) { k = uiCandN.load(); if (k > 1) return false; uiCandN = k + 1; }
-            uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = false; uiDraws = 0;
+            uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = false; uiDraws = 0; uiAgain[k] = false;
             uiSceneNext = true;
         }
     }
@@ -356,7 +374,7 @@ static void AtPresent()
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
     presents++;
-    uiCandN = 0;
+    uiCandN = 0; uiRecopies = 0;
     if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();
@@ -385,10 +403,10 @@ static void AtPresent()
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty), %u of its scene before that layer",
-                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiScene.load());
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
+                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
         }
-        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiScene = 0; logT = t;
+        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }
 }
 

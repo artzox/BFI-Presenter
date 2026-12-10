@@ -185,7 +185,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 | Control | Better (its crosshair added to the game's own HUD buffers) | The game's HUD texture |
 | 007 First Light | Improved; grainy outlines around characters | The frame before and after the HUD |
 | Ratchet & Clank: Rift Apart | Steady (retested with v1.0.63; earlier only partly) | The game's HUD texture |
-| Control: Resonant (v1.0.63) | Mostly steady, with **Also look for a 16-bit float HUD texture** on | The game's 16-bit float HUD texture |
+| Control: Resonant (v1.0.65) | Steady with **Also look for a 16-bit float HUD texture** on, prompts and button hints included (v1.0.65; before, they doubled), except a faint blue glow beside the button hints | The game's 16-bit float HUD texture, copied again after each later pass into it |
 | Returnal | Not usable: turn it off (its HUD doubled) | — |
 | God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
 | Indiana Jones and the Great Circle (Vulkan) | Works, with and without frame generation | The game's transparent HUD target |
@@ -296,7 +296,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 - v1.0.64, RTX 5080, 4K: without frame generation the game can't hold 60 fps. At Refresh with the automatic frame cap it ran 37–57 fps with the graphics card at 99%: refreshes missed in most 10-s windows (up to 115), and the strobe flickered, with frame warp and with Queue one refresh ahead. The presenter's own share was 1–1.5 ms per frame.
 - **DLSS Balanced and Quarter refresh** (30 fps at 120 Hz): the card at 79–91%, no missed refreshes in 10 minutes, with frame warp's interpolation (even pacing) and with filling missing frames alike. DLSS Quality ran past the game's video memory budget: 6–20 fps until it was lowered.
-- Turn on **Also look for a 16-bit float HUD texture** under **Capture the HUD from the game's drawing**, so frame warp keeps the HUD still. **Ease off when the controller and mouse let go** (v1.0.64) reads a DualSense directly here.
+- Turn on **Also look for a 16-bit float HUD texture** under **Capture the HUD from the game's drawing**, so frame warp keeps the HUD still. Since v1.0.65 its prompt boxes and button hints too (they are added to the HUD texture in later passes); a faint blue glow beside the button hints still moves. **Ease off when the controller and mouse let go** (v1.0.64) reads a DualSense directly here.
 
 ### Returnal
 
