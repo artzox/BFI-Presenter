@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.65-b2"
+#define BFI_ADDON_VERSION "1.0.65-b3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2480,9 +2480,11 @@ float3 FetchIn(float2 pos)
             {
                 if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
                 else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
-                // FrameWarpInterpolateBothFrames: green both frames agree (blended), blue a farther point won over a nearer
-                // one whose frames disagree, red no point agrees (as before)
-                else if (gBothDbg != 0) m = lerp(m, gBothDbg == 1 ? float3(0.0, 1.0, 0.0) : gBothDbg == 2 ? float3(0.0, 0.3, 1.0) : float3(1.0, 0.0, 0.0), 0.35);
+                // FrameWarpInterpolateBothFrames: only where the check changes or can't help -- blue a farther point won over
+                // a nearer one whose frames disagree, red no point agrees (as before). Agreed and blended is left untinted:
+                // in a camera move that is nearly the whole picture (b2 tinted it green: all green).
+                else if (gBothDbg == 2 || gBothDbg == 3) m = lerp(m, gBothDbg == 2 ? float3(0.0, 0.3, 1.0) : float3(1.0, 0.0, 0.0), 0.5);
+                else if (gBothDbg == 1) {}
                 else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
             }
             return m;
@@ -5736,7 +5738,7 @@ static DWORD WINAPI PresenterThread(void *)
                         bothLogged = bothNow;
                         if (bothNow) LOGI("BFI Presenter: frame interpolation: each point checked in both frames (test) -- compared in the frames %s%s",
                                           (bothNow & 2) ? "from before ReShade's effects" : "as finished (no frames from before the effects: grain and noise make them disagree)",
-                                          (bothNow & 4) ? "; debug tint on (green agreed, blue a farther point won, red none agreed)" : "");
+                                          (bothNow & 4) ? "; debug tint on (blue a farther point won, red none agreed; agreed is untinted)" : "");
                         else LOGI("BFI Presenter: frame interpolation: the check in both frames off");
                     }
                 }
@@ -17992,13 +17994,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "(the nearer in time weighted more), so an error of the motion moves each copy only half as far;\n"
                                                                   "a nearer point whose two frames disagree (a wrong motion at a moving edge) loses to one whose\n"
                                                                   "frames agree. Aimed at outlines at the front of moving things. Costs a few more reads per pixel.\n"
-                                                                  "With FrameWarpInterpolateDebug: green agreed (blended), blue a farther point won, red none agreed.\n"
+                                                                  "With the debug tint: blue a farther point won, red none agreed (agreed: untinted).\n"
                                                                   "FrameWarpInterpolateBothFrames, 1.0.65 test, DX only.");
                     bool dbg = s.warpInterpDebug != 0;
                     if (ImGui::Checkbox("Interpolation debug tint", &dbg)) s.warpInterpDebug = dbg ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moving parts of interpolated flashes (still parts and the HUD are never tinted).\n"
                                                                   "Magenta taken from the frame before, cyan not found in the newer frame. With the check in\n"
-                                                                  "both frames: green both agreed (blended), blue a farther point won, red none agreed.\n"
+                                                                  "both frames: blue a farther point won, red none agreed (agreed and blended: untinted).\n"
                                                                   "FrameWarpInterpolateDebug.");
                 }
             }
