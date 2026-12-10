@@ -62,7 +62,7 @@
 #include "../common/bfi_warpclock.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
-namespace cin { static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // 1.0.64 tests: the controller and mouse, defined before slp
+namespace cin { static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // FrameWarpInputEase: the controller and mouse, defined before slp
 namespace ngx { static void Tick(double t); }   // DLSS called directly (NGX, test), defined after gmo
 static bool CalledFromOptiScaler(void *ret);                                         // 1.0.61: for the HUD mask from DLSS's output
 namespace gmo                                    // frame warp from the game's own motion (test), defined after slp
@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.64-t10"
+#define BFI_ADDON_VERSION "1.0.64"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -6968,7 +6968,7 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.fgLimitUs = want;
             }
 #ifdef _WIN64
-            cin::Install();                                  // 1.0.64 tests: CameraInputProbe, FrameWarpInputEase
+            cin::Install();                                  // FrameWarpInputEase (1.0.64)
             if (g_shared.warpInputEase) cin::EaseLog();
             cin::Retry();
             slp::Tick(t);
@@ -9980,23 +9980,16 @@ static void *InlineHook64(void *target, void *hook, char *why, size_t whyLen)
 }
 
 // ---------------------------------------------------------------------------------------------------------
-// 1.0.64 test (probe, CameraInputProbe=1, ini only): how the game's camera follows the mouse and the right stick, for a
-// later frame warp that shows the camera's turn from the input itself. The mouse movement the game reads (its raw
-// input: GetRawInputData / GetRawInputBuffer, each input counted once however often it is read) and the right stick
-// (XInputGetState) are summed between the game's camera constants from Streamline, and the camera's turn between two
-// of them (yaw and pitch in the camera's own axes) is fitted to them: degrees per mouse count, degrees a second at full
-// stick, and how well each fit holds (R2, for the input read in the same frame and one frame earlier). Logged every
-// 10 s. Nothing on the screen changes.
+// FrameWarpInputEase (1.0.64, off by default): when the sticks are let go and the mouse rests, a filled flash is moved
+// less and less, before the game's frames show the camera slowing. The mouse is read where the game reads its raw input
+// (GetRawInputData / GetRawInputBuffer), a controller where the game reads XInput, and a DualSense directly (below).
 namespace cin
 {
-static bool g_on = false, g_tried = false;
+static bool g_tried = false;
 static std::atomic<double> g_activeT{0.0};                      // the last time a stick was held or the mouse moved
 static std::atomic<int> g_anyInput{0};                           // 1 controller read, 2 mouse moved (bits)
 static std::atomic<double> g_reverseT{0.0};                      // t7: the last time the right stick was flicked the other way
 static std::atomic<long> g_reverses{0}, g_pullBacks{0};
-static std::atomic<long long> g_mx{0}, g_my{0};                 // mouse counts since the last camera constants
-static std::atomic<long long> g_mouseMsgs{0};
-static std::atomic<int> g_srcRaw{0}, g_srcBuf{0}, g_srcPad{0};
 static HANDLE g_seen[64] = {}; static int g_seenI = 0; static SRWLOCK g_seenLk = SRWLOCK_INIT;
 typedef UINT (WINAPI *PFN_GRID)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
 typedef UINT (WINAPI *PFN_GRIB)(PRAWINPUT, PUINT, UINT);
@@ -10006,7 +9999,6 @@ static void AddMouse(const RAWMOUSE &m)
 {
     if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;
     if (m.lLastX == 0 && m.lLastY == 0) return;
-    g_mx.fetch_add(m.lLastX); g_my.fetch_add(m.lLastY); g_mouseMsgs.fetch_add(1);
     // t6: only a real move counts as active -- a mouse resting on the desk sends a count now and then (Oblivion: about 9 a
     // second while the controller was used), which kept the ease from ever starting. 4 counts within 50 ms.
     static double winT = 0.0; static long winSum = 0;
@@ -10029,7 +10021,7 @@ static UINT WINAPI hk_GRID(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT 
     if (cmd == RID_INPUT && data && r != (UINT)-1 && r >= sizeof(RAWINPUTHEADER))
     {
         const RAWINPUT *ri = (const RAWINPUT *)data;
-        if (ri->header.dwType == RIM_TYPEMOUSE && FirstRead((HANDLE)h)) { g_srcRaw.store(1); AddMouse(ri->data.mouse); }
+        if (ri->header.dwType == RIM_TYPEMOUSE && FirstRead((HANDLE)h)) AddMouse(ri->data.mouse);
     }
     return r;
 }
@@ -10041,17 +10033,12 @@ static UINT WINAPI hk_GRIB(PRAWINPUT data, PUINT size, UINT hs)
         const RAWINPUT *ri = data;
         for (UINT i = 0; i < n; i++)
         {
-            if (ri->header.dwType == RIM_TYPEMOUSE) { g_srcBuf.store(1); AddMouse(ri->data.mouse); }
+            if (ri->header.dwType == RIM_TYPEMOUSE) AddMouse(ri->data.mouse);
             ri = (const RAWINPUT *)((const BYTE *)ri + ((ri->header.dwSize + sizeof(void *) - 1) & ~(sizeof(void *) - 1)));
         }
     }
     return n;
 }
-// the right stick, sampled whenever the game reads it, integrated over time (full deflection = 1)
-static std::atomic<double> g_stickX{0.0}, g_stickY{0.0}, g_stickT{0.0};
-static std::atomic<double> g_sx{0.0}, g_sy{0.0};               // stick x seconds since the last camera constants
-static std::atomic<double> g_sxAbsMax{0.0};                      // the largest stick deflection (x) read since then
-static SRWLOCK g_padLk = SRWLOCK_INIT;
 // t7: the right stick (the camera) counts as held only while it isn't being pulled back -- 0.25 below its highest in the
 // last 100 ms is letting go, before it is back in the middle -- and flicking it the other way is a reversal. t9: one of these
 // for XInput and one for a DualSense read directly. Sticks from -1 to 1.
@@ -10090,19 +10077,8 @@ static void PadState(DWORD r, DWORD idx, void *st)
     {
         const SHORT *th = (const SHORT *)((const BYTE *)st + 4 + 2 + 2 + 4);   // XINPUT_STATE: packet, buttons, triggers, LX LY RX RY
         const SHORT *ls = th - 2;                                           // the left stick (moving the player)
-        double x = th[0] / 32767.0, y = th[1] / 32767.0;
         g_anyInput.fetch_or(1);
         static StickTrack xi; xi.Add(th[0] / 32767.0, th[1] / 32767.0, ls[0] / 32767.0, ls[1] / 32767.0);
-        if (fabs(x) < 0.12) x = 0.0;                                       // a little past XInput's own dead zone
-        if (fabs(y) < 0.12) y = 0.0;
-        const double t = Now();
-        AcquireSRWLockExclusive(&g_padLk);
-        const double t0 = g_stickT.load();
-        if (t0 > 0.0 && t - t0 < 0.1) { g_sx.store(g_sx.load() + g_stickX.load() * (t - t0)); g_sy.store(g_sy.load() + g_stickY.load() * (t - t0)); }
-        g_stickX.store(x); g_stickY.store(y); g_stickT.store(t);
-        if (fabs(x) > g_sxAbsMax.load()) g_sxAbsMax.store(fabs(x));
-        ReleaseSRWLockExclusive(&g_padLk);
-        if (x != 0.0 || y != 0.0) g_srcPad.store(1);
     }
 }
 // t9: a DualSense (or DualSense Edge, DualShock 4) read directly, for games that read it as itself and not through XInput
@@ -10163,7 +10139,7 @@ static DWORD WINAPI DsThread(void *)
     int lastLogged = -1;
     for (;;)
     {
-        if (!g_on && !g_shared.warpInputEase) { Sleep(500); continue; }
+        if (!g_shared.warpInputEase) { Sleep(500); continue; }
         int kind = 0; bool bt = false;
         HANDLE h = OpenSony(&kind, &bt);
         if (h == INVALID_HANDLE_VALUE)
@@ -10178,7 +10154,7 @@ static DWORD WINAPI DsThread(void *)
         unsigned char r[600]; long reads = 0;
         for (;;)
         {
-            if (!g_on && !g_shared.warpInputEase) break;
+            if (!g_shared.warpInputEase) break;
             DWORD got = 0;
             if (!ReadFile(h, r, sizeof(r), &got, nullptr)) break;   // unplugged or turned off: looked for again
             int o = -1;                                          // where the left stick's x is
@@ -10218,10 +10194,7 @@ static void HookPads()
 static void Install()
 {
     if (g_tried) return;
-    static int probe = -1;
-    if (probe < 0) probe = GetPrivateProfileIntA("BFI", "CameraInputProbe", 0, g_iniPath) != 0 ? 1 : 0;
-    g_on = probe == 1;
-    if (!g_on && !g_shared.warpInputEase) return;               // checked again until one of them is on
+    if (!g_shared.warpInputEase) return;               // checked again until one of them is on
     g_tried = true;
     char list[300] = "";
     auto hook = [&](HMODULE m, const char *fn, void *h, void **o) {
@@ -10237,7 +10210,7 @@ static void Install()
     hook(u, "GetRawInputBuffer", (void *)&hk_GRIB, (void **)&o_GRIB);
     HookPads();                                                  // XInput: each DLL, now and when loaded later (Tick)
     CloseHandle(CreateThread(nullptr, 0, &DsThread, nullptr, 0, nullptr));   // t9: a DualSense read directly
-    LOGI("BFI Presenter: camera input probe (test): %s", list);
+    LOGI("BFI Presenter: frame warp, ease off on letting go: %s", list);
 }
 // FrameWarpInputEase: 1 while a stick is held or the mouse moves (and for 20 ms after), then falling off with the time
 // constant given -- the game's camera slows on its own after that, and moving a filled flash at the old speed overshoots
@@ -10277,133 +10250,6 @@ static void EaseLog()
          (g_anyInput.load() & 4) ? ((g_anyInput.load() & 1) ? " (XInput and directly)" : " (directly)") : "", (g_anyInput.load() & 2) ? "moved" : "not moved");
 }
 static void Retry() { if (g_tried) { static double lastT = 0.0; const double t = Now(); if (t - lastT > 2.0) { lastT = t; HookPads(); } } }
-// least-squares through the origin: y = k x
-struct Fit { double sxx = 0, sxy = 0, syy = 0; int n = 0;
-             void Add(double x, double y) { sxx += x * x; sxy += x * y; syy += y * y; n++; }
-             double K() const { return sxx > 0 ? sxy / sxx : 0.0; }
-             double R2() const { return syy > 0 && sxx > 0 ? 1.0 - (syy - sxy * sxy / sxx) / syy : 0.0; } };
-// t3: the camera's turn rate from its own last rate and the input (the game's smoothing, acceleration and a frame's delay):
-// r(t) = a r(t-1) + b u(t) + c u(t-1) + d u(t)|u(t)| -- least squares over four terms
-struct Fit4
-{
-    double A[4][4] = {}, B[4] = {}, yy = 0; int n = 0;
-    void Add(const double x[4], double y) { for (int i = 0; i < 4; i++) { for (int j = 0; j < 4; j++) A[i][j] += x[i] * x[j]; B[i] += x[i] * y; } yy += y * y; n++; }
-    bool Solve(double k[4]) const
-    {
-        double M[4][5];
-        for (int i = 0; i < 4; i++) { for (int j = 0; j < 4; j++) M[i][j] = A[i][j] + (i == j ? 1e-9 : 0.0); M[i][4] = B[i]; }
-        for (int c = 0; c < 4; c++)
-        {
-            int p = c; for (int r = c + 1; r < 4; r++) if (fabs(M[r][c]) > fabs(M[p][c])) p = r;
-            if (fabs(M[p][c]) < 1e-12) return false;
-            for (int j = 0; j < 5; j++) std::swap(M[c][j], M[p][j]);
-            for (int r = 0; r < 4; r++) if (r != c) { const double f = M[r][c] / M[c][c]; for (int j = c; j < 5; j++) M[r][j] -= f * M[c][j]; }
-        }
-        for (int i = 0; i < 4; i++) k[i] = M[i][4] / M[i][i];
-        return true;
-    }
-    double R2(const double k[4]) const
-    {
-        // residual = yy - 2 k.B + k.A.k
-        double kb = 0, kak = 0;
-        for (int i = 0; i < 4; i++) { kb += k[i] * B[i]; for (int j = 0; j < 4; j++) kak += k[i] * A[i][j] * k[j]; }
-        return yy > 0 ? 1.0 - (yy - 2 * kb + kak) / yy : 0.0;
-    }
-};
-static Fit4 g_mDyn, g_sDyn;                                     // mouse (per frame, degrees and counts), stick (degrees a second)
-static double g_prevYawM = 0, g_prevYawRate = 0, g_prevU = 0; static bool g_prevDyn = false;
-static std::mutex g_lk;
-static Fit g_yaw0, g_yaw1, g_pit0, g_pit1, g_syaw, g_spit;    // mouse, same frame / a frame earlier; stick
-static double g_prevMx = 0, g_prevMy = 0;                       // the frame before's mouse counts (for "a frame earlier")
-static float g_f[3], g_u[3], g_r[3]; static bool g_have = false; static double g_prevT = 0.0;
-static int g_frames = 0, g_still = 0; static double g_sumYaw = 0, g_sumCounts = 0;
-// the stick's response curve: degrees a second of yaw against how far the stick is held (bins of 0.2; frames held steady)
-static double g_binRate[5] = {}; static int g_binN[5] = {};
-static inline double Dot(const float *a, const float *b) { return (double)a[0] * b[0] + (double)a[1] * b[1] + (double)a[2] * b[2]; }
-// From the camera constants, each time the game hands them over (its frame)
-static void Note(const float *fwd, const float *up, const float *right)
-{
-    if (!g_on) return;
-    const double t = Now();
-    const double mx = (double)g_mx.exchange(0), my = (double)g_my.exchange(0);
-    double sx, sy;
-    AcquireSRWLockExclusive(&g_padLk);
-    sx = g_sx.exchange(0.0); sy = g_sy.exchange(0.0);
-    const double sxMax = g_sxAbsMax.exchange(0.0);
-    ReleaseSRWLockExclusive(&g_padLk);
-    std::lock_guard<std::mutex> l(g_lk);
-    if (!(g_have && t - g_prevT < 0.2)) g_prevDyn = false;      // a gap (loading, a menu): the chain starts again
-    if (g_have && t - g_prevT < 0.2)
-    {
-        // the new forward direction in the previous camera's axes
-        const double x = Dot(fwd, g_r), y = Dot(fwd, g_u), z = Dot(fwd, g_f);
-        const double yaw = atan2(x, z) * 57.29578, pitch = atan2(y, sqrt(x * x + z * z)) * 57.29578;
-        if (fabs(yaw) < 20.0 && fabs(pitch) < 20.0)
-        {
-            g_frames++;
-            if (mx != 0.0 || fabs(yaw) > 0.01) { g_yaw0.Add(mx, yaw); g_yaw1.Add(g_prevMx, yaw); g_sumYaw += fabs(yaw); g_sumCounts += fabs(mx); }
-            if (my != 0.0 || fabs(pitch) > 0.01) { g_pit0.Add(my, pitch); g_pit1.Add(g_prevMy, pitch); }
-            if (sx != 0.0 || fabs(yaw) > 0.01) g_syaw.Add(sx, yaw);    // stick x seconds -> degrees: degrees a second at full stick
-            {
-                // held about steadily over the frame: its average deflection close to its largest
-                const double dt = t - g_prevT;
-                const double avg = dt > 0.0 ? fabs(sx) / dt : 0.0;
-                if (avg > 0.1 && sxMax - avg < 0.08 && mx == 0.0)
-                {
-                    const int b = std::min(4, (int)(avg / 0.2));
-                    g_binRate[b] += fabs(yaw) / dt; g_binN[b]++;
-                }
-            }
-            if (sy != 0.0 || fabs(pitch) > 0.01) g_spit.Add(sy, pitch);
-            if (mx == 0.0 && sx == 0.0 && fabs(yaw) < 0.01) g_still++;
-            const double dt = t - g_prevT;
-            const double rate = dt > 0.0 ? yaw / dt : 0.0, u = dt > 0.0 ? sx / dt : 0.0;
-            if (g_prevDyn && dt > 0.002)
-            {
-                if (mx != 0.0 || g_prevMx != 0.0 || fabs(yaw) > 0.01) { const double x[4] = { g_prevYawM, mx, g_prevMx, 0.0 }; g_mDyn.Add(x, yaw); }
-                if (u != 0.0 || g_prevU != 0.0 || fabs(rate) > 1.0) { const double x[4] = { g_prevYawRate, u, g_prevU, u * fabs(u) }; g_sDyn.Add(x, rate); }
-            }
-            g_prevYawM = yaw; g_prevYawRate = rate; g_prevU = u; g_prevDyn = true;
-        }
-    }
-    g_prevMx = mx; g_prevMy = my;
-    memcpy(g_f, fwd, 12); memcpy(g_u, up, 12); memcpy(g_r, right, 12);
-    g_have = true; g_prevT = t;
-}
-static void Tick(double t)
-{
-    if (!g_on) return;
-    static double lastT = 0.0; static int logs = 0;
-    if (lastT == 0.0) { lastT = t; return; }
-    if (t - lastT < 10.0 || logs >= 60) return;
-    lastT = t; logs++;
-    Fit y0, y1, p0, p1, sy, sp; int frames, still; char curve[200] = ""; Fit4 md, sd;
-    {
-        std::lock_guard<std::mutex> l(g_lk);
-        y0 = g_yaw0; y1 = g_yaw1; p0 = g_pit0; p1 = g_pit1; sy = g_syaw; sp = g_spit; frames = g_frames; still = g_still;
-        md = g_mDyn; sd = g_sDyn; g_mDyn = g_sDyn = Fit4();
-        g_yaw0 = g_yaw1 = g_pit0 = g_pit1 = g_syaw = g_spit = Fit(); g_frames = g_still = 0;
-        for (int b = 0; b < 5; b++)
-        {
-            char one[48];
-            if (g_binN[b]) snprintf(one, sizeof(one), "%s%.1f-%.1f: %.0f deg/s (%d)", curve[0] ? ", " : "", b * 0.2, b * 0.2 + 0.2, g_binRate[b] / g_binN[b], g_binN[b]);
-            else snprintf(one, sizeof(one), "%s%.1f-%.1f: -", curve[0] ? ", " : "", b * 0.2, b * 0.2 + 0.2);
-            strncat(curve, one, sizeof(curve) - strlen(curve) - 1);
-            g_binRate[b] = 0.0; g_binN[b] = 0;
-        }
-    }
-    LOGI("BFI Presenter: camera input probe: last 10 s: %d camera frames (%d still), mouse %lld messages (raw input %s, buffered %s), stick %s | "
-         "mouse yaw %.5f deg/count (R2 %.2f same frame, %.2f a frame earlier, %d frames), pitch %.5f deg/count (R2 %.2f / %.2f, %d) | "
-         "stick yaw %.0f deg/s (R2 %.2f, %d), pitch %.0f deg/s (R2 %.2f, %d)",
-         frames, still, g_mouseMsgs.exchange(0), g_srcRaw.load() ? "yes" : "no", g_srcBuf.load() ? "yes" : "no", g_srcPad.load() ? "used" : "not seen",
-         y0.K(), y0.R2(), y1.R2(), y0.n, p0.K(), p0.R2(), p1.R2(), p0.n, sy.K(), sy.R2(), sy.n, sp.K(), sp.R2(), sp.n);
-    LOGI("BFI Presenter: camera input probe: stick held steady, yaw by how far it is held: %s", curve);
-    double km[4] = {}, ks[4] = {};
-    const bool okm = md.n >= 30 && md.Solve(km), oks = sd.n >= 30 && sd.Solve(ks);
-    LOGI("BFI Presenter: camera input probe: with the game's own smoothing and delay -- mouse yaw: %s%.2f x last turn + %.5f x counts + %.5f x counts a frame earlier "
-         "(R2 %.2f, %d frames) | stick yaw, deg/s: %s%.2f x last rate + %.0f x stick + %.0f x stick a frame earlier + %.0f x stick x |stick| (R2 %.2f, %d frames)",
-         okm ? "" : "(too few) ", km[0], km[1], km[2], okm ? md.R2(km) : 0.0, md.n, oks ? "" : "(too few) ", ks[0], ks[1], ks[2], ks[3], oks ? sd.R2(ks) : 0.0, sd.n);
-}
 }   // namespace cin
 
 // ---------------------------------------------------------------------------------------------------------
@@ -10594,7 +10440,7 @@ static int hk_SetConstants(const Consts &c, const void *frame, const void *vp)
             g_last = c; g_haveLast = true;
         }
     }
-    if (Plaus(&c)) { gmo::NoteConsts(c); cin::Note(c.fwd, c.up, c.right); }
+    if (Plaus(&c)) { gmo::NoteConsts(c); }
     return o_SetConstants(c, frame, vp);
 }
 static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs, uint32_t n, void *cmd)
@@ -10672,7 +10518,6 @@ static void Tick(double t)
         return;
     }
     if (!g_hooked) return;
-    cin::Tick(t);
     g_deepDue = true;                                  // one sampled (fully checked) call a second
     if (g_reports >= 60 || t - g_winT < 10.0) return;
     // Take the window's numbers under the lock, then log without it (the game's render thread waits on the lock).
