@@ -208,7 +208,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.63"
+#define BFI_ADDON_VERSION "1.0.64-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -9952,6 +9952,173 @@ static void *InlineHook64(void *target, void *hook, char *why, size_t whyLen)
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// 1.0.64 test (probe, CameraInputProbe=1, ini only): how the game's camera follows the mouse and the right stick, for a
+// later frame warp that shows the camera's turn from the input itself. The mouse movement the game reads (its raw
+// input: GetRawInputData / GetRawInputBuffer, each input counted once however often it is read) and the right stick
+// (XInputGetState) are summed between the game's camera constants from Streamline, and the camera's turn between two
+// of them (yaw and pitch in the camera's own axes) is fitted to them: degrees per mouse count, degrees a second at full
+// stick, and how well each fit holds (R2, for the input read in the same frame and one frame earlier). Logged every
+// 10 s. Nothing on the screen changes.
+namespace cin
+{
+static bool g_on = false, g_tried = false;
+static std::atomic<long long> g_mx{0}, g_my{0};                 // mouse counts since the last camera constants
+static std::atomic<long long> g_mouseMsgs{0};
+static std::atomic<int> g_srcRaw{0}, g_srcBuf{0}, g_srcPad{0};
+static HANDLE g_seen[64] = {}; static int g_seenI = 0; static SRWLOCK g_seenLk = SRWLOCK_INIT;
+typedef UINT (WINAPI *PFN_GRID)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+typedef UINT (WINAPI *PFN_GRIB)(PRAWINPUT, PUINT, UINT);
+typedef DWORD (WINAPI *PFN_XIGS)(DWORD, void *);
+static PFN_GRID o_GRID = nullptr; static PFN_GRIB o_GRIB = nullptr; static PFN_XIGS o_XIGS = nullptr;
+static void AddMouse(const RAWMOUSE &m)
+{
+    if (m.usFlags & MOUSE_MOVE_ABSOLUTE) return;
+    if (m.lLastX == 0 && m.lLastY == 0) return;
+    g_mx.fetch_add(m.lLastX); g_my.fetch_add(m.lLastY); g_mouseMsgs.fetch_add(1);
+}
+static bool FirstRead(HANDLE h)
+{
+    AcquireSRWLockExclusive(&g_seenLk);
+    for (HANDLE s : g_seen) if (s == h) { ReleaseSRWLockExclusive(&g_seenLk); return false; }
+    g_seen[g_seenI] = h; g_seenI = (g_seenI + 1) % 64;
+    ReleaseSRWLockExclusive(&g_seenLk);
+    return true;
+}
+static UINT WINAPI hk_GRID(HRAWINPUT h, UINT cmd, LPVOID data, PUINT size, UINT hs)
+{
+    const UINT r = o_GRID(h, cmd, data, size, hs);
+    if (cmd == RID_INPUT && data && r != (UINT)-1 && r >= sizeof(RAWINPUTHEADER))
+    {
+        const RAWINPUT *ri = (const RAWINPUT *)data;
+        if (ri->header.dwType == RIM_TYPEMOUSE && FirstRead((HANDLE)h)) { g_srcRaw.store(1); AddMouse(ri->data.mouse); }
+    }
+    return r;
+}
+static UINT WINAPI hk_GRIB(PRAWINPUT data, PUINT size, UINT hs)
+{
+    const UINT n = o_GRIB(data, size, hs);
+    if (data && n != (UINT)-1 && n > 0 && n < 4096)
+    {
+        const RAWINPUT *ri = data;
+        for (UINT i = 0; i < n; i++)
+        {
+            if (ri->header.dwType == RIM_TYPEMOUSE) { g_srcBuf.store(1); AddMouse(ri->data.mouse); }
+            ri = (const RAWINPUT *)((const BYTE *)ri + ((ri->header.dwSize + sizeof(void *) - 1) & ~(sizeof(void *) - 1)));
+        }
+    }
+    return n;
+}
+// the right stick, sampled whenever the game reads it, integrated over time (full deflection = 1)
+static std::atomic<double> g_stickX{0.0}, g_stickY{0.0}, g_stickT{0.0};
+static std::atomic<double> g_sx{0.0}, g_sy{0.0};               // stick x seconds since the last camera constants
+static SRWLOCK g_padLk = SRWLOCK_INIT;
+static DWORD WINAPI hk_XIGS(DWORD idx, void *st)
+{
+    const DWORD r = o_XIGS(idx, st);
+    if (r == 0 && st && idx == 0)
+    {
+        const SHORT *th = (const SHORT *)((const BYTE *)st + 4 + 2 + 2 + 4);   // XINPUT_STATE: packet, buttons, triggers, LX LY RX RY
+        double x = th[0] / 32767.0, y = th[1] / 32767.0;
+        if (fabs(x) < 0.12) x = 0.0;                                       // a little past XInput's own dead zone
+        if (fabs(y) < 0.12) y = 0.0;
+        const double t = Now();
+        AcquireSRWLockExclusive(&g_padLk);
+        const double t0 = g_stickT.load();
+        if (t0 > 0.0 && t - t0 < 0.1) { g_sx.store(g_sx.load() + g_stickX.load() * (t - t0)); g_sy.store(g_sy.load() + g_stickY.load() * (t - t0)); }
+        g_stickX.store(x); g_stickY.store(y); g_stickT.store(t);
+        ReleaseSRWLockExclusive(&g_padLk);
+        if (x != 0.0 || y != 0.0) g_srcPad.store(1);
+    }
+    return r;
+}
+static void Install()
+{
+    if (g_tried) return;
+    g_tried = true;
+    g_on = GetPrivateProfileIntA("BFI", "CameraInputProbe", 0, g_iniPath) != 0;
+    if (!g_on) return;
+    char list[300] = "";
+    auto hook = [&](HMODULE m, const char *fn, void *h, void **o) {
+        void *p = m ? (void *)GetProcAddress(m, fn) : nullptr;
+        char why[96] = "not found";
+        void *orig = p ? InlineHook64(p, h, why, sizeof(why)) : nullptr;
+        if (orig) *o = orig;
+        char one[140]; snprintf(one, sizeof(one), "%s%s %s%s%s", list[0] ? "; " : "", fn, orig ? "hooked" : "not hooked", orig ? "" : " -- ", orig ? "" : why);
+        strncat(list, one, sizeof(list) - strlen(list) - 1);
+    };
+    HMODULE u = GetModuleHandleA("user32.dll");
+    hook(u, "GetRawInputData", (void *)&hk_GRID, (void **)&o_GRID);
+    hook(u, "GetRawInputBuffer", (void *)&hk_GRIB, (void **)&o_GRIB);
+    HMODULE x = GetModuleHandleA("xinput1_4.dll");
+    if (!x) x = GetModuleHandleA("xinput1_3.dll");
+    if (!x) x = GetModuleHandleA("xinput9_1_0.dll");
+    if (x) hook(x, "XInputGetState", (void *)&hk_XIGS, (void **)&o_XIGS);
+    else strncat(list, "; XInput not loaded (no controller read)", sizeof(list) - strlen(list) - 1);
+    LOGI("BFI Presenter: camera input probe (test): %s", list);
+}
+// least-squares through the origin: y = k x
+struct Fit { double sxx = 0, sxy = 0, syy = 0; int n = 0;
+             void Add(double x, double y) { sxx += x * x; sxy += x * y; syy += y * y; n++; }
+             double K() const { return sxx > 0 ? sxy / sxx : 0.0; }
+             double R2() const { return syy > 0 && sxx > 0 ? 1.0 - (syy - sxy * sxy / sxx) / syy : 0.0; } };
+static std::mutex g_lk;
+static Fit g_yaw0, g_yaw1, g_pit0, g_pit1, g_syaw, g_spit;    // mouse, same frame / a frame earlier; stick
+static double g_prevMx = 0, g_prevMy = 0;                       // the frame before's mouse counts (for "a frame earlier")
+static float g_f[3], g_u[3], g_r[3]; static bool g_have = false; static double g_prevT = 0.0;
+static int g_frames = 0, g_still = 0; static double g_sumYaw = 0, g_sumCounts = 0;
+static inline double Dot(const float *a, const float *b) { return (double)a[0] * b[0] + (double)a[1] * b[1] + (double)a[2] * b[2]; }
+// From the camera constants, each time the game hands them over (its frame)
+static void Note(const float *fwd, const float *up, const float *right)
+{
+    if (!g_on) return;
+    const double t = Now();
+    const double mx = (double)g_mx.exchange(0), my = (double)g_my.exchange(0);
+    double sx, sy;
+    AcquireSRWLockExclusive(&g_padLk);
+    sx = g_sx.exchange(0.0); sy = g_sy.exchange(0.0);
+    ReleaseSRWLockExclusive(&g_padLk);
+    std::lock_guard<std::mutex> l(g_lk);
+    if (g_have && t - g_prevT < 0.2)
+    {
+        // the new forward direction in the previous camera's axes
+        const double x = Dot(fwd, g_r), y = Dot(fwd, g_u), z = Dot(fwd, g_f);
+        const double yaw = atan2(x, z) * 57.29578, pitch = atan2(y, sqrt(x * x + z * z)) * 57.29578;
+        if (fabs(yaw) < 20.0 && fabs(pitch) < 20.0)
+        {
+            g_frames++;
+            if (mx != 0.0 || fabs(yaw) > 0.01) { g_yaw0.Add(mx, yaw); g_yaw1.Add(g_prevMx, yaw); g_sumYaw += fabs(yaw); g_sumCounts += fabs(mx); }
+            if (my != 0.0 || fabs(pitch) > 0.01) { g_pit0.Add(my, pitch); g_pit1.Add(g_prevMy, pitch); }
+            if (sx != 0.0 || fabs(yaw) > 0.01) g_syaw.Add(sx, yaw);    // stick x seconds -> degrees: degrees a second at full stick
+            if (sy != 0.0 || fabs(pitch) > 0.01) g_spit.Add(sy, pitch);
+            if (mx == 0.0 && sx == 0.0 && fabs(yaw) < 0.01) g_still++;
+        }
+    }
+    g_prevMx = mx; g_prevMy = my;
+    memcpy(g_f, fwd, 12); memcpy(g_u, up, 12); memcpy(g_r, right, 12);
+    g_have = true; g_prevT = t;
+}
+static void Tick(double t)
+{
+    if (!g_on) return;
+    static double lastT = 0.0; static int logs = 0;
+    if (lastT == 0.0) { lastT = t; return; }
+    if (t - lastT < 10.0 || logs >= 60) return;
+    lastT = t; logs++;
+    Fit y0, y1, p0, p1, sy, sp; int frames, still;
+    {
+        std::lock_guard<std::mutex> l(g_lk);
+        y0 = g_yaw0; y1 = g_yaw1; p0 = g_pit0; p1 = g_pit1; sy = g_syaw; sp = g_spit; frames = g_frames; still = g_still;
+        g_yaw0 = g_yaw1 = g_pit0 = g_pit1 = g_syaw = g_spit = Fit(); g_frames = g_still = 0;
+    }
+    LOGI("BFI Presenter: camera input probe: last 10 s: %d camera frames (%d still), mouse %lld messages (raw input %s, buffered %s), stick %s | "
+         "mouse yaw %.5f deg/count (R2 %.2f same frame, %.2f a frame earlier, %d frames), pitch %.5f deg/count (R2 %.2f / %.2f, %d) | "
+         "stick yaw %.0f deg/s (R2 %.2f, %d), pitch %.0f deg/s (R2 %.2f, %d)",
+         frames, still, g_mouseMsgs.exchange(0), g_srcRaw.load() ? "yes" : "no", g_srcBuf.load() ? "yes" : "no", g_srcPad.load() ? "used" : "not seen",
+         y0.K(), y0.R2(), y1.R2(), y0.n, p0.K(), p0.R2(), p1.R2(), p0.n, sy.K(), sy.R2(), sy.n, sp.K(), sp.R2(), sp.n);
+}
+}   // namespace cin
+
+// ---------------------------------------------------------------------------------------------------------
 // Streamline probe (test build sl1): what a game hands DLSS through Streamline each frame -- the tagged
 // buffers (depth, motion vectors) and the camera constants -- logged every 10 s. Only sl.interposer.dll's
 // slSetTag, slSetTagForFrame, slSetConstants and slEvaluateFeature are hooked: a few calls a frame, no
@@ -10139,7 +10306,7 @@ static int hk_SetConstants(const Consts &c, const void *frame, const void *vp)
             g_last = c; g_haveLast = true;
         }
     }
-    if (Plaus(&c)) gmo::NoteConsts(c);
+    if (Plaus(&c)) { gmo::NoteConsts(c); cin::Note(c.fwd, c.up, c.right); }
     return o_SetConstants(c, frame, vp);
 }
 static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs, uint32_t n, void *cmd)
@@ -10217,6 +10384,8 @@ static void Tick(double t)
         return;
     }
     if (!g_hooked) return;
+    cin::Install();                                    // 1.0.64 test: the camera input probe (CameraInputProbe=1)
+    cin::Tick(t);
     g_deepDue = true;                                  // one sampled (fully checked) call a second
     if (g_reports >= 60 || t - g_winT < 10.0) return;
     // Take the window's numbers under the lock, then log without it (the game's render thread waits on the lock).
