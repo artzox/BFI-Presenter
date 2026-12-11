@@ -7,6 +7,12 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.68] — 2026-12-11
+
+**Turning off Show what frame warp holds still is saved.**
+
+- **[DX] Show what frame warp holds still: turning it off is saved.** The checkbox (v1.0.66) was never written to the ini, so where `FrameWarpHudLayerDebug=1` was set there, the green and magenta tint came back at every start however often it was turned off. Turning it off now writes `FrameWarpHudLayerDebug=0` at once (and **Save** writes it while it's off); turning it on still lasts only for the session.
+
 ## [1.0.67] — 2026-12-11
 
 **The HUD capture no longer pauses itself after a while with Also hold what's drawn after the HUD texture on.**

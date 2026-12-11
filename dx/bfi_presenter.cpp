@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.67"
+#define BFI_ADDON_VERSION "1.0.68"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -779,6 +779,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("HudCapture", s.hudCapture);
     IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
     IniWriteInt("HudCaptureAfterHud", s.hudCaptureAfter);
+    if (!s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);   // 1.0.68: off is saved (on lasts for the session)
     IniWriteFloat("FrameWarpHudCurve", s.hudCurve);
     IniWriteFloat("FrameWarpHudScaleX", s.hudScaleX);
     IniWriteFloat("FrameWarpHudScaleY", s.hudScaleY);
@@ -17860,12 +17861,19 @@ static void draw_overlay(reshade::api::effect_runtime *)
                             {
                                 // 1.0.66: FrameWarpHudLayerDebug from the window too (not saved: off again at the next start)
                                 bool ld = s.warpLayerDebug != 0;
-                                if (ImGui::Checkbox("Show what frame warp holds still (green, magenta)", &ld)) s.warpLayerDebug = ld ? 1 : 0;
+                                if (ImGui::Checkbox("Show what frame warp holds still (green, magenta)", &ld))
+                                {
+                                    s.warpLayerDebug = ld ? 1 : 0;
+                                    // 1.0.68: turned off, written to the ini at once -- in 1.0.66 and 1.0.67 it was never written, and
+                                    // FrameWarpHudLayerDebug=1 in the ini brought the tint back at every start
+                                    if (!ld) WritePrivateProfileStringA("BFI", "FrameWarpHudLayerDebug", "0", g_iniPath);
+                                }
                                 if (ImGui::IsItemHovered())
                                     ImGui::SetTooltip("Tints the moved flashes where the HUD is held still: green where the HUD layer holds it,\n"
                                                       "magenta where only the HUD mask does; what isn't tinted moves with the scene. For setting\n"
-                                                      "the HUD sliders below, or seeing why a HUD moves. Not saved -- off again at the next start\n"
-                                                      "(FrameWarpHudLayerDebug=1 in the ini keeps it on).");
+                                                      "the HUD sliders below, or seeing why a HUD moves. Turning it on lasts for this session;\n"
+                                                      "turning it off is saved at once (FrameWarpHudLayerDebug=0). FrameWarpHudLayerDebug=1 in\n"
+                                                      "the ini keeps it on.");
                             }
                             ImGui::SliderFloat("HUD curve (test)", &s.hudCurve, -0.5f, 0.5f, "%.3f");
                             if (ImGui::IsItemHovered())
