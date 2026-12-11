@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.68"
+#define BFI_ADDON_VERSION "1.0.69-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -254,7 +254,10 @@ struct Settings
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
     int   warpInputEase = 0;    // FrameWarpInputEase (1.0.64 test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
-    int   warpWholePx = 0;      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
+    int   warpWholePx = 0;
+    int   warpAntiRing = 0;       // FrameWarpAntiRinging (1.0.69 test): a moved pixel kept within the four it falls between
+    int   warpEdgeGuide = 0;      // FrameWarpEdgeGuide (1.0.69 test): at an edge, the motion of the texel whose colour matches the pixel
+    float warpSoftFill = 0.0f;    // FrameWarpSoftFill (1.0.69 test): uncovered background taken softly, and interpolation's picks blended, 0..1      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
     int   warpGameFg = 0;     // FrameWarpGameMotionWithFG: the game's motion also while frame generation is on. Off by default:
@@ -508,6 +511,9 @@ static void LoadSettings(Settings &s)
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
+    s.warpAntiRing = IniInt("FrameWarpAntiRinging", 0) ? 1 : 0;
+    s.warpEdgeGuide = IniInt("FrameWarpEdgeGuide", 0) ? 1 : 0;
+    s.warpSoftFill = std::max(0.0f, std::min(1.0f, IniFloat("FrameWarpSoftFill", 0.0f)));
     s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
     s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
@@ -797,6 +803,9 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
     IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
+    IniWriteInt("FrameWarpAntiRinging", s.warpAntiRing);
+    IniWriteInt("FrameWarpEdgeGuide", s.warpEdgeGuide);
+    IniWriteFloat("FrameWarpSoftFill", s.warpSoftFill);
     IniWriteInt("FrameWarpInputEase", s.warpInputEase);
     IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
     IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
@@ -2057,6 +2066,8 @@ cbuffer C : register(b0)
     float warpEase;   // the game's motion: 1 = the part of a move past the rendered frame is scaled by how much the motion
                       // kept up from the frame before (z - 1 of the motion texture): no overshoot when the camera slows down
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
+    float warpSoft;   // 1.0.69 test, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
+    float pad69a, pad69b, pad69c;
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2079,7 +2090,40 @@ float4 GameFlow(float2 uv)
     uint w, h;
     flowTex.GetDimensions(w, h);
     int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
-    return flowTex.Load(int3(q, 0));
+    const float4 g = flowTex.Load(int3(q, 0));
+    // 1.0.69 test, FrameWarpEdgeGuide (flags & 134217728): the game's motion is at its render resolution, so along an edge
+    // each texel moved a block of the frame's pixels with one motion -- a stair-stepped outline around a moving character.
+    // Where the 2x2 texels around this point disagree (an edge), it takes the motion of the one whose own colour in the
+    // frame is closest to this pixel's: the edge follows the picture's outline instead of the texel grid.
+    if ((flags & 134217728u) == 0 || warpSrc == 0 || g.w < -0.5) return g;
+    const float2 fp = uv * float2(w, h) - 0.5;
+    const int2 b = int2(floor(fp));
+    const int2 o4[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
+    uint sw, sh;
+    src.GetDimensions(sw, sh);
+    float4 t[4];
+    bool edge = false;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        t[k] = flowTex.Load(int3(clamp(b + o4[k], int2(0, 0), int2(w, h) - 1), 0));
+        if (t[k].w < -0.5 || t[k].z < 0.5) continue;
+        if (abs(t[k].w - g.w) > 0.03 * max(abs(g.w), 1e-4) || length((t[k].xy - g.xy) * float2(sw, sh)) > 0.75) edge = true;
+    }
+    if (!edge) return g;
+    float3 cp = src.SampleLevel(linClamp, uv, 0).rgb;
+    cp = cp / (1.0 + max(cp, 0.0));                          // HDR: compared after a soft roll-off
+    float4 best = g;
+    float bd = 1e9;
+    [unroll] for (int k2 = 0; k2 < 4; k2++)
+    {
+        if (t[k2].w < -0.5 || t[k2].z < 0.5) continue;
+        const float2 cuv = (float2(clamp(b + o4[k2], int2(0, 0), int2(w, h) - 1)) + 0.5) / float2(w, h);
+        float3 cc = src.SampleLevel(linClamp, cuv, 0).rgb;
+        cc = cc / (1.0 + max(cc, 0.0));
+        const float dd = dot(cc - cp, cc - cp);
+        if (dd < bd) { bd = dd; best = t[k2]; }
+    }
+    return best;
 }
 // With the game's own motion (one vector per pixel of the game's vectors, per game frame, with how near each point is): the place
 // the output pixel comes from is found in up to three steps along the motion, and each step checked -- does the
@@ -2091,6 +2135,7 @@ float4 GameFlow(float2 uv)
 // motion (ep8). The picture is still moved by warp.
 static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 2 uncovered, nothing in front to fill past (cyan), 3 searched, no background found (yellow)
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
+static float2 gAltShift = float2(0.0, 0.0);   // 1.0.69 FrameWarpSoftFill: where the newer frame would take it from instead
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
@@ -2145,6 +2190,7 @@ float2 WarpShiftGame(float2 uv)
     // Interpolated (warp = -(1 - f): the newer frame moved back to f between the two): what the newer frame doesn't show here
     // is about to be covered in it -- the frame before still shows it, moved on by f along the background's motion (pushed
     // forward: the farthest point landed nearby, which also covers a band wider than the search reaches).
+    gAltShift = backNear <= 1.0 ? clamp(back * warp, -0.08, 0.08) : float2(0.0, 0.0);
     if ((flags & 262144) != 0 && uncovered && (flags & 524288) != 0 && sp.z > 0.1 && sp.z < 0.75)
     {
         gFromPrev = true;
@@ -2364,6 +2410,28 @@ bool FetchWarped(float2 pos, out float3 c)
         if ((flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001)
             c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
+        // 1.0.69 test, FrameWarpSoftFill: blended with what the newer frame shows there -- a wrong pick between the two frames at
+        // an edge becomes a faint ghost instead of a sharp bright outline (Control: the background's edge down a character's back)
+        if ((flags & 268435456u) != 0 && warpSoft > 0.0)
+        {
+            const float2 pn = clamp(cp - gAltShift * size, float2(0.5, 0.5), size - 0.5);
+            c = lerp(c, src.SampleLevel(linClamp, pn * inv, 0).rgb, 0.5 * warpSoft);
+        }
+        return true;
+    }
+    // 1.0.69 test, FrameWarpSoftFill: background being uncovered (nothing found to move onto this pixel) is taken softly -- a
+    // small blur around where it comes from, so a guess shows as a soft smear instead of torn, sharp streaks beside a character
+    if ((flags & 268435456u) != 0 && warpSoft > 0.0 && gFillSeen == 2 && (flags & 16384) == 0)
+    {
+        const float r = 1.0 + 6.0 * warpSoft;
+        float3 a = src.SampleLevel(linClamp, p * inv, 0).rgb;
+        [unroll] for (int k = 0; k < 8; k++)
+        {
+            const float ang = 0.785398 * k;
+            a += src.SampleLevel(linClamp, clamp(p + float2(cos(ang), sin(ang)) * r, float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+        }
+        c = a / 9.0;
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
         return true;
     }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
@@ -2417,6 +2485,15 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
+    // 1.0.69 test, FrameWarpAntiRinging (flags & 67108864): kept within the four frame pixels it falls between -- Catmull-Rom
+    // overshoots on high-contrast edges (a thin bright or dark ring), which BFI shows sharply on every moved flash
+    if ((flags & 67108864u) != 0)
+    {
+        const int2 i0 = clamp(int2(floor(p - 0.5)), int2(0, 0), int2(size) - 2);
+        const float3 a0 = src.Load(int3(i0, 0)).rgb, a1 = src.Load(int3(i0 + int2(1, 0), 0)).rgb;
+        const float3 a2 = src.Load(int3(i0 + int2(0, 1), 0)).rgb, a3 = src.Load(int3(i0 + int2(1, 1), 0)).rgb;
+        c = clamp(c, min(min(a0, a1), min(a2, a3)), max(max(a0, a1), max(a2, a3)));
+    }
     if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
     return true;
 }
@@ -3004,6 +3081,7 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
+    float    warpSoft, pad69[3];          // 1.0.69 test, FrameWarpSoftFill: how much uncovered background is softened (0..1)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
@@ -5724,6 +5802,10 @@ static DWORD WINAPI PresenterThread(void *)
 #endif
             c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
+            if (s.warpAntiRing) c.flags |= 67108864u;           // 1.0.69 tests: FrameWarpAntiRinging, FrameWarpEdgeGuide, FrameWarpSoftFill
+            if (s.warpEdgeGuide) c.flags |= 134217728u;
+            if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;
+            c.warpSoft = s.warpSoftFill;
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -17750,6 +17832,25 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
                                                                   "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
                                                                   "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
+                    {
+                        bool ar = s.warpAntiRing != 0;
+                        if (ImGui::Checkbox("Anti-ringing (test)", &ar)) s.warpAntiRing = ar ? 1 : 0;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved pixel is kept within the brightness of the four frame pixels it falls between: no thin\n"
+                                                                      "bright or dark ring along high-contrast edges on moved flashes (the sharp filter overshoots\n"
+                                                                      "there). As sharp everywhere else. FrameWarpAntiRinging, 1.0.69 test.");
+                        bool eg = s.warpEdgeGuide != 0;
+                        if (ImGui::Checkbox("Edges follow the picture (test)", &eg)) s.warpEdgeGuide = eg ? 1 : 0;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: at the edge of something moving, each pixel takes the motion of the\n"
+                                                                      "side whose colour it matches, instead of the game's coarser motion grid -- no stair-stepped\n"
+                                                                      "outline around a moving character. Try Edge dilation lower with it (1-2): dilation spreads\n"
+                                                                      "the front's motion onto the background before this can tell them apart.\n"
+                                                                      "FrameWarpEdgeGuide, 1.0.69 test.");
+                        ImGui::SliderFloat("Soften uncertain fill (test)", &s.warpSoftFill, 0.0f, 1.0f, s.warpSoftFill > 0.0f ? "%.2f" : "off");
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Background coming out from behind something moving, which no frame shows yet, is filled\n"
+                                                                      "with a small blur instead of sharp torn streaks; with interpolation, a pick between the two\n"
+                                                                      "frames there is blended with the other frame, so a wrong pick is a faint ghost instead of a\n"
+                                                                      "sharp outline. 0 = off. FrameWarpSoftFill, 1.0.69 test.");
+                    }
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
