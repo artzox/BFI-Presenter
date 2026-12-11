@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t5"
+#define BFI_ADDON_VERSION "1.0.66-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -282,6 +282,7 @@ struct Settings
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
     int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
+    int   hudCaptureAfter = 0;  // HudCaptureAfterHud (1.0.66, test): also what is drawn onto the frame after the HUD texture (the Exodus demo)
     float hudCurve = 0.0f;      // FrameWarpHudCurve (1.0.66, test): the game bends its HUD texture onto the screen (the Exodus demo)
     float hudScaleX = 1.0f, hudScaleY = 1.0f;  // FrameWarpHudScaleX/Y (1.0.66, test): and shrinks or grows it from the middle
     float hudOffX = 0.0f, hudOffY = 0.0f;      // FrameWarpHudMoveX/Y (1.0.66, test): and moves it, % of the screen
@@ -490,6 +491,7 @@ static void LoadSettings(Settings &s)
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.hudCaptureFloat = IniInt("HudCaptureFloat", 0) ? 1 : 0;
+    s.hudCaptureAfter = IniInt("HudCaptureAfterHud", 0) ? 1 : 0;
     s.hudCurve = std::max(-0.5f, std::min(0.5f, IniFloat("FrameWarpHudCurve", 0.0f)));
     s.hudScaleX = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleX", 1.0f)));
     s.hudScaleY = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleY", 1.0f)));
@@ -776,6 +778,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpHudLayer", s.hudLayer);
     IniWriteInt("HudCapture", s.hudCapture);
     IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
+    IniWriteInt("HudCaptureAfterHud", s.hudCaptureAfter);
     IniWriteFloat("FrameWarpHudCurve", s.hudCurve);
     IniWriteFloat("FrameWarpHudScaleX", s.hudScaleX);
     IniWriteFloat("FrameWarpHudScaleY", s.hudScaleY);
@@ -11757,7 +11760,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
     // buffers are a rendered frame's, and with frame generation the generated frames are shown before it.
     int kind = -1;
-    if (capPair && g_shared.hudLayer && hudState.load() >= 0 && !ul)
+    // 1.0.66 t6: HudCaptureAfterHud -- with the game's HUD texture captured, it gives the layer (kind 4, 5: bent and scaled as
+    // set); the copies only add what is drawn after it, through the HUD mask
+    const bool uiRecent = g_shared.hudCaptureAfter && ((uiCap[0] && Now() - uiCapT[0] < 0.1) || (uiCap[1] && Now() - uiCapT[1] < 0.1));
+    if (capPair && !uiRecent && g_shared.hudLayer && hudState.load() >= 0 && !ul)
     {
         ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
         const D3D12_RESOURCE_DESC sd = ul->GetDesc();
@@ -17832,6 +17838,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            {
+                                bool ha = s.hudCaptureAfter != 0;
+                                if (ImGui::Checkbox("Also hold what's drawn after the HUD texture (test)", &ha)) s.hudCaptureAfter = ha ? 1 : 0;
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("For a game that draws some of its HUD straight onto the frame after blending in its HUD\n"
+                                                      "texture (the Exodus demo: two icons at the bottom left): the frame is copied before and\n"
+                                                      "after those last draws too, and what they add is held still (magenta with the tint below).\n"
+                                                      "Only while the game's HUD texture is captured. HudCaptureAfterHud, 1.0.66 test. Remembered\n"
+                                                      "per game.");
+                            }
                             {
                                 // 1.0.66: FrameWarpHudLayerDebug from the window too (not saved: off again at the next start)
                                 bool ld = s.warpLayerDebug != 0;

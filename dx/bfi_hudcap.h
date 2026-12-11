@@ -29,6 +29,8 @@ static std::atomic<uint32_t> lastFullAt{0};                       // the Present
 static std::atomic<uint32_t> presents{0};
 static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
 static std::atomic<uint32_t> secFinals{0};
+static std::atomic<command_list *> capList{nullptr};             // 1.0.66 t6: the list the copy before the HUD was made in
+static std::atomic<uint32_t> secAfterUi{0};                       // t6: copies before the last draws, with the HUD texture too
 static std::atomic<uint32_t> capDraws{0};                         // t28: draws into it between the two copies (the log)
 static std::atomic<int> capLogLeft{8};
 static std::atomic<uint32_t> capAt{0};                            // t29: the Present count at the copy before the HUD
@@ -210,9 +212,20 @@ static void Draw(command_list *cl, bool fullScreen)
     {
         // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
         if (fullScreen) capRes = nullptr;
-        else capDraws++;
+        else
+        {
+            capDraws++;
+            // 1.0.66 t6, HudCaptureAfterHud: with the game's HUD texture as well, the copy before is made again where a later
+            // list draws into the target -- what is drawn there last (the Exodus demo: 4 icons straight onto the frame, after
+            // its HUD texture is blended in) is all the copies differ by, not the HUD texture blended in before it
+            if (g_shared.hudCaptureAfter && uiPattern.load() && capList.load() != cl && frameCaps.load() < 4 && presents.load() - capAt.load() <= 1)
+            {
+                ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+                if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; secAfterUi++; capList = cl; capDraws = 1; capFinalsN = 0; }
+            }
+        }
     }
-    if (uiPattern.load() || drawnFrames.load() < 300) return;
+    if ((uiPattern.load() && !g_shared.hudCaptureAfter) || drawnFrames.load() < 300) return;
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
     ID3D12Resource *expect = tl.rt;
     if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
@@ -221,7 +234,7 @@ static void Draw(command_list *cl, bool fullScreen)
     if (presents.load() - lastFullAt.load() > 1) return;
     if (frameCaps.load() >= 4) return;                            // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
 }
 // t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
 // again right before that switch (ReShade calls this before the barrier is recorded), still a render target
@@ -403,10 +416,10 @@ static void AtPresent()
         if (logs < 30)
         {
             logs++;
-            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD, %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
-                 t - logT, secFrames.load(), secCaps.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
+            LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD (%u of them before its last draws, with the HUD texture), %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
+                 t - logT, secFrames.load(), secCaps.load(), secAfterUi.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
         }
-        secFrames = 0; secCaps = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
+        secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }
 }
 
