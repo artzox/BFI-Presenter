@@ -446,8 +446,12 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         hLess.GetDimensions(lw, lh);
         hUi.GetDimensions(uw, uh);
         hPrev.GetDimensions(pw, ph);
-        float ua = hFinal.Load(int3(q, 0)).a;
-        ua = saturate(max(ua, hPrev.Load(int3(clamp(int2(uv * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1), 0))));
+        // 1.0.66 t10: the HUD textures where the game bends them onto the screen (FrameWarpHudCurve, scale, move) -- the scene
+        // copy and the frame shown are the screen's own
+        const float2 ub = HudBend(uv);
+        const int2 qb = clamp(int2(ub * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
+        float ua = hFinal.Load(int3(qb, 0)).a;
+        ua = saturate(max(ua, hPrev.Load(int3(clamp(int2(ub * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1), 0))));
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
         const float3 h = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
         const float3 hud = max(shown - (1.0 - ua) * h, 0.0);
@@ -464,7 +468,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
             [unroll] for (int y = -2; y <= 2; y++)
                 [unroll] for (int x = -2; x <= 2; x++)
                 {
-                    const int2 nq = clamp(q + int2(x, y) * 2, int2(0, 0), int2(fw, fh) - 1);
+                    const int2 nq = clamp(qb + int2(x, y) * 2, int2(0, 0), int2(fw, fh) - 1);
                     an = max(an, hFinal.Load(int3(nq, 0)).a);
                 }
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
@@ -472,10 +476,10 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         if (ua <= 0.004)
         {
-            const float3 ca = hFinal.Load(int3(q, 0)).rgb;
+            const float3 ca = hFinal.Load(int3(qb, 0)).rgb;
             uint mw, mh;
             gMvPrev.GetDimensions(mw, mh);
-            const float2 cb = gMvPrev.Load(int3(clamp(int2(uv * float2(mw, mh)), int2(0, 0), int2(mw, mh) - 1), 0));
+            const float2 cb = gMvPrev.Load(int3(clamp(int2(ub * float2(mw, mh)), int2(0, 0), int2(mw, mh) - 1), 0));
             const float ui = max(max(max(ca.r, ca.g), ca.b), max(cb.x, cb.y));
             if (ui < 0.01 || max(max(hud.r, hud.g), hud.b) < 0.004) return float4(0.0, 0.0, 0.0, 0.0);
         }

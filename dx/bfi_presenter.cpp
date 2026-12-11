@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t9"
+#define BFI_ADDON_VERSION "1.0.66-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11840,7 +11840,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         const int r = (int)(layerNext++ % (UINT)kLayerN);
         GConsts lc = gc;
         lc.layerKind = (float)kind;
-        if (kind == 4 || kind == 5)                          // 1.0.66: FrameWarpHudCurve, the game's HUD texture bent as the game does
+        if (kind == 4 || kind == 5 || kind == 6)             // 1.0.66: FrameWarpHudCurve, the game's HUD texture bent as the game does
         {
             const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
             lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
