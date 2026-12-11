@@ -31,6 +31,9 @@ static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before
 static std::atomic<uint32_t> secFinals{0};
 static std::atomic<command_list *> capList{nullptr};             // 1.0.66 t6: the list the copy before the HUD was made in
 static std::atomic<uint32_t> secAfterUi{0};
+static std::atomic<ID3D12Resource *> finals[4] = { {nullptr}, {nullptr}, {nullptr}, {nullptr} };   // t9: copied to the back buffer lately
+static std::atomic<int> finalsI{0};
+static std::atomic<uint32_t> secAfFinalSeen{0};
 static std::atomic<uint32_t> secAfMarks{0}, secAfNoMark{0}, secAfOld{0}, secAfMany{0}, secAfFail{0};   // t8: why not (the log)                       // t6: copies before the last draws, with the HUD texture too
 static std::atomic<uint32_t> capDraws{0};                         // t28: draws into it between the two copies (the log)
 static std::atomic<int> capLogLeft{8};
@@ -209,6 +212,26 @@ static void Draw(command_list *cl, bool fullScreen)
             }
             uiDrawn[i] = true; uiDraws++; return;
         }
+    // 1.0.66 t9, HudCaptureAfterHud: the game's last target, the one it copies to the back buffer (the Exodus demo: three in
+    // turn) -- copied before the first draw a list makes into it, so what the frame's last list draws there is held too; t6-t8
+    // waited for a full-screen pass to mark it, and this game draws those indexed (never taken as full-screen)
+    if (g_shared.hudCaptureAfter && uiPattern.load() && !fullScreen && drawnFrames.load() >= 300 &&
+        (capRes.load() != tl.rt || presents.load() - capAt.load() > 1))
+    {
+        bool fin = false;
+        for (int i = 0; i < 4; i++) if (finals[i].load() == tl.rt) fin = true;
+        if (fin)
+        {
+            secAfFinalSeen++;
+            if (frameCaps.load() < 4)
+            {
+                ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+                if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; secAfterUi++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
+                else secAfFail++;
+            }
+            return;
+        }
+    }
     if (capRes.load() == tl.rt)
     {
         // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
@@ -337,6 +360,18 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 static void Copy(command_list *cl, resource src, resource dst)
 {
     if (!GameCmdList(cl)) return;                                    // 1.0.62: another device's list (Riven: a video player's D3D11 copy)
+    if (On() && g_shared.hudCaptureAfter)                           // 1.0.66 t9: the game's last target, copied to the back buffer
+    {
+        ID3D12Resource *s0 = (ID3D12Resource *)(uintptr_t)src.handle, *d0 = (ID3D12Resource *)(uintptr_t)dst.handle;
+        bool toBB = false;
+        for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == d0) toBB = true;
+        if (toBB && s0 && FrameSized(s0))
+        {
+            bool have = false;
+            for (int i = 0; i < 4; i++) if (finals[i].load() == s0) have = true;
+            if (!have) { const int k = finalsI.load(); finals[k & 3] = s0; finalsI = k + 1; }
+        }
+    }
     if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;
     if (gmo::SceneBad()) return;                                     // t36: found not to match the frame   // t25: only in a game that draws into its HUD texture
     ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
@@ -422,10 +457,10 @@ static void AtPresent()
             LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD (%u of them before its last draws, with the HUD texture), %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
                  t - logT, secFrames.load(), secCaps.load(), secAfterUi.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
             if (g_shared.hudCaptureAfter)
-                LOGI("BFI Presenter: HUD capture, what's drawn after the HUD texture (test): on%s; last 10 s: %u full-screen passes marked, %u draws after none, %u marks too old, %u past 4 a frame, %u copies refused",
-                     uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
+                LOGI("BFI Presenter: HUD capture, what's drawn after the HUD texture (test): on%s; last 10 s: %u draws into the game's last target (%d known), %u full-screen passes marked, %u draws after none, %u marks too old, %u past 4 a frame, %u copies refused",
+                     uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfFinalSeen.load(), std::min(finalsI.load(), 4), secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
         }
-        secAfMarks = 0; secAfNoMark = 0; secAfOld = 0; secAfMany = 0; secAfFail = 0;
+        secAfFinalSeen = 0; secAfMarks = 0; secAfNoMark = 0; secAfOld = 0; secAfMany = 0; secAfFail = 0;
         secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }
 }
