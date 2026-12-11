@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t4"
+#define BFI_ADDON_VERSION "1.0.66-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -17832,6 +17832,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            {
+                                // 1.0.66: FrameWarpHudLayerDebug from the window too (not saved: off again at the next start)
+                                bool ld = s.warpLayerDebug != 0;
+                                if (ImGui::Checkbox("Show what frame warp holds still (green, magenta)", &ld)) s.warpLayerDebug = ld ? 1 : 0;
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Tints the moved flashes where the HUD is held still: green where the HUD layer holds it,\n"
+                                                      "magenta where only the HUD mask does; what isn't tinted moves with the scene. For setting\n"
+                                                      "the HUD sliders below, or seeing why a HUD moves. Not saved -- off again at the next start\n"
+                                                      "(FrameWarpHudLayerDebug=1 in the ini keeps it on).");
+                            }
                             ImGui::SliderFloat("HUD curve (test)", &s.hudCurve, -0.5f, 0.5f, "%.3f");
                             if (ImGui::IsItemHovered())
                                 ImGui::SetTooltip("For a game that bends its HUD onto the screen from the middle out (a curved display or\n"
