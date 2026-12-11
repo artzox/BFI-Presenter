@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t1"
+#define BFI_ADDON_VERSION "1.0.65"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11757,11 +11757,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *uiA = nullptr, *uiB = nullptr; DXGI_FORMAT uiAF = DXGI_FORMAT_UNKNOWN, uiBF = DXGI_FORMAT_UNKNOWN;
     {
         std::lock_guard<std::mutex> l(lk);
-        // 1.0.66: only the copies of the newest frame -- a game that draws its HUD into two textures in turn (the Exodus demo)
-        // left one slot a frame or two old, and both together held the HUD where it was then as well as where it is now
-        const double newest = std::max(uiCapT[0], uiCapT[1]);
         for (int i = 0; i < 2; i++)
-            if (uiCap[i] && Now() - uiCapT[i] < 0.1 && uiCapT[i] >= newest - 0.006)
+            if (uiCap[i] && Now() - uiCapT[i] < 0.1)
             {
                 if (!uiA) { uiA = uiCap[i]; uiAF = uiCapFmt[i]; } else { uiB = uiCap[i]; uiBF = uiCapFmt[i]; }
             }
