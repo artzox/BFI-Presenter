@@ -244,17 +244,18 @@ cbuffer G : register(b1)
     float  gLayerKind;    // the HUD layer pass (1.0.59): 0 from the HUD-less picture alone, 1 the game's HUD colour and transparency,
                           // 2 its HUD transparency with the HUD-less picture
     float4 gUMap;         // screen uv -> the game's HUD buffer's texel (1.0.59)
-    float4 gBend;         // 1.0.66, FrameWarpHudCurve: x how much the game bends its HUD texture onto the screen (0 flat), y width / height, z its scale (1 as it is; t3)
+    float4 gBend;         // 1.0.66, FrameWarpHudCurve: x how much the game bends its HUD texture onto the screen (0 flat), y width / height, z 1 = in use
+    float4 gBend2;        // t4: x, y its scale across and down (1 as it is), z, w how far it is moved (uv)
 };
 // 1.0.66: where on the game's (flat) HUD texture a point of the screen comes from, for a game that bends its HUD onto the screen
 // from the middle out (the Exodus demo: a curved display) -- r^2 1 in the corners, the width corrected to round
 float2 HudBend(float2 uv)
 {
-    if (gBend.x == 0.0 && (gBend.z == 1.0 || gBend.z == 0.0)) return uv;
-    const float2 d = uv - 0.5;
+    if (gBend.z == 0.0) return uv;
+    const float2 d = uv - gBend2.zw - 0.5;
     const float2 e = d * float2(gBend.y, 1.0);
     const float r2 = dot(e, e) / (0.25 * (gBend.y * gBend.y + 1.0));
-    return 0.5 + d / (max(gBend.z, 0.1) * (1.0 + gBend.x * r2));
+    return 0.5 + d / (max(gBend2.xy, 0.1) * (1.0 + gBend.x * r2));
 }
 Texture2D<float2> gMv    : register(t5);
 Texture2D<float>  gDepth : register(t6);
