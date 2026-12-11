@@ -244,7 +244,18 @@ cbuffer G : register(b1)
     float  gLayerKind;    // the HUD layer pass (1.0.59): 0 from the HUD-less picture alone, 1 the game's HUD colour and transparency,
                           // 2 its HUD transparency with the HUD-less picture
     float4 gUMap;         // screen uv -> the game's HUD buffer's texel (1.0.59)
+    float4 gBend;         // 1.0.66, FrameWarpHudCurve: x how much the game bends its HUD texture onto the screen (0 flat), y width / height
 };
+// 1.0.66: where on the game's (flat) HUD texture a point of the screen comes from, for a game that bends its HUD onto the screen
+// from the middle out (the Exodus demo: a curved display) -- r^2 1 in the corners, the width corrected to round
+float2 HudBend(float2 uv)
+{
+    if (gBend.x == 0.0) return uv;
+    const float2 d = uv - 0.5;
+    const float2 e = d * float2(gBend.y, 1.0);
+    const float r2 = dot(e, e) / (0.25 * (gBend.y * gBend.y + 1.0));
+    return 0.5 + d / (1.0 + gBend.x * r2);
+}
 Texture2D<float2> gMv    : register(t5);
 Texture2D<float>  gDepth : register(t6);
 Texture2D<float>  gHud   : register(t7);   // HUD mask (1 = HUD), the size of the motion texture
@@ -476,14 +487,15 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         uint lw, lh, uw, uh;
         hLess.GetDimensions(lw, lh);
         hUi.GetDimensions(uw, uh);
-        const float4 u0 = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0));
+        const float2 ub = HudBend(uv);                       // 1.0.66: the HUD texture where the game bends it onto the screen
+        const float4 u0 = hLess.Load(int3(clamp(int2(ub * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0));
         float ua = u0.a;
         // t32: HUD drawn into the texture with colour but (almost) no alpha -- added light (Mortal Shell's stamina bar under its
         // health bar, glows): its brightness counts as cover, else that part was taken as scene and moved
         float uc = max(max(u0.r, u0.g), u0.b);
         if (kind == 5)                                       // t18: a second HUD texture
         {
-            const float4 u1 = hFinal.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0));
+            const float4 u1 = hFinal.Load(int3(clamp(int2(ub * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0));
             ua = max(ua, u1.a);
             uc = max(uc, max(max(u1.r, u1.g), u1.b));
         }
@@ -500,7 +512,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
             [unroll] for (int y = -2; y <= 2; y++)
                 [unroll] for (int x = -2; x <= 2; x++)
                 {
-                    const int2 nq = clamp(int2(uv * float2(lw, lh)) + int2(x, y) * 2, int2(0, 0), int2(lw, lh) - 1);
+                    const int2 nq = clamp(int2(ub * float2(lw, lh)) + int2(x, y) * 2, int2(0, 0), int2(lw, lh) - 1);
                     const float4 un = hLess.Load(int3(nq, 0));
                     an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
                 }
