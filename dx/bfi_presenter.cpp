@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.65"
+#define BFI_ADDON_VERSION "1.0.66"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -282,6 +282,10 @@ struct Settings
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
     int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
+    int   hudCaptureAfter = 0;  // HudCaptureAfterHud (1.0.66, test): also what is drawn onto the frame after the HUD texture (the Exodus demo)
+    float hudCurve = 0.0f;      // FrameWarpHudCurve (1.0.66, test): the game bends its HUD texture onto the screen (the Exodus demo)
+    float hudScaleX = 1.0f, hudScaleY = 1.0f;  // FrameWarpHudScaleX/Y (1.0.66, test): and shrinks or grows it from the middle
+    float hudOffX = 0.0f, hudOffY = 0.0f;      // FrameWarpHudMoveX/Y (1.0.66, test): and moves it, % of the screen
     int   hudCaptureFloat = 0;  // HudCaptureFloat (1.0.63): also a frame-sized 16-bit float HUD texture (Control Resonant)
                               // (frame generation off) -- for the HUD mask and the HUD layer. DirectX 12, 64-bit
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
@@ -487,6 +491,12 @@ static void LoadSettings(Settings &s)
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.hudCaptureFloat = IniInt("HudCaptureFloat", 0) ? 1 : 0;
+    s.hudCaptureAfter = IniInt("HudCaptureAfterHud", 0) ? 1 : 0;
+    s.hudCurve = std::max(-0.5f, std::min(0.5f, IniFloat("FrameWarpHudCurve", 0.0f)));
+    s.hudScaleX = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleX", 1.0f)));
+    s.hudScaleY = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleY", 1.0f)));
+    s.hudOffX = std::max(-5.0f, std::min(5.0f, IniFloat("FrameWarpHudMoveX", 0.0f)));
+    s.hudOffY = std::max(-5.0f, std::min(5.0f, IniFloat("FrameWarpHudMoveY", 0.0f)));
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
@@ -768,6 +778,12 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpHudLayer", s.hudLayer);
     IniWriteInt("HudCapture", s.hudCapture);
     IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
+    IniWriteInt("HudCaptureAfterHud", s.hudCaptureAfter);
+    IniWriteFloat("FrameWarpHudCurve", s.hudCurve);
+    IniWriteFloat("FrameWarpHudScaleX", s.hudScaleX);
+    IniWriteFloat("FrameWarpHudScaleY", s.hudScaleY);
+    IniWriteFloat("FrameWarpHudMoveX", s.hudOffX);
+    IniWriteFloat("FrameWarpHudMoveY", s.hudOffY);
     IniWriteInt("FrameWarpGameMotionWithFG", s.warpGameFg);
     IniWriteFloat("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     IniWriteInt("FrameWarpEvenPacing", s.warpEven);
@@ -10349,8 +10365,8 @@ struct Entry
     ID3D11Texture2D *mv11 = nullptr, *dp11 = nullptr;
     ID3D11ShaderResourceView *mvSrv11 = nullptr, *dpSrv11 = nullptr;
 };
-struct GConsts { float outTexel[2], mvScale[2], mvMap[4], dMap[4], mvInvalid; uint32_t flags; float pad[2]; float hMap[4]; float hudThr; uint32_t hudMode; float dilAhead, layerKind; float uMap[4]; };
-static_assert(sizeof(GConsts) == 112, "PSWarpGame / PSWarpHud / PSWarpHudLayer constants");
+struct GConsts { float outTexel[2], mvScale[2], mvMap[4], dMap[4], mvInvalid; uint32_t flags; float pad[2]; float hMap[4]; float hudThr; uint32_t hudMode; float dilAhead, layerKind; float uMap[4]; float bend[4], bend2[4]; };
+static_assert(sizeof(GConsts) == 144, "PSWarpGame / PSWarpHud / PSWarpHudLayer constants");
 
 static std::mutex lk;
 static Entry ring[kRing];
@@ -10789,7 +10805,15 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
     // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
     std::unique_lock<std::mutex> l(lk, std::try_to_lock);
     if (!l.owns_lock() || capPaused) return false;
-    if (Now() - hudTagT < 1.0 && hudTagSame) return false;
+    // 1.0.66 t7: HudCaptureAfterHud with the game's HUD texture captured -- also where DLSS's output stands in for a HUD-less
+    // picture (the Exodus demo: its copies stopped the moment that began, t6)
+    const bool afterUi = g_shared.hudCaptureAfter && (Now() - uiCapT[0] < 0.1 || Now() - uiCapT[1] < 0.1);
+    if (Now() - hudTagT < 1.0 && hudTagSame && !afterUi)
+    {
+        static int lg = 3;
+        if (g_shared.hudCaptureAfter && lg > 0) { lg--; LOGI("BFI Presenter: HUD capture: the copy before the HUD skipped -- the game's HUD-less picture is used (the HUD texture's last copy %.0f ms ago)", (Now() - std::max(uiCapT[0], uiCapT[1])) * 1000.0); }
+        return false;
+    }
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
     {
@@ -11744,7 +11768,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
     // buffers are a rendered frame's, and with frame generation the generated frames are shown before it.
     int kind = -1;
-    if (capPair && g_shared.hudLayer && hudState.load() >= 0 && !ul)
+    // 1.0.66 t6: HudCaptureAfterHud -- with the game's HUD texture captured, it gives the layer (kind 4, 5: bent and scaled as
+    // set); the copies only add what is drawn after it, through the HUD mask
+    const bool uiRecent = g_shared.hudCaptureAfter && ((uiCap[0] && Now() - uiCapT[0] < 0.1) || (uiCap[1] && Now() - uiCapT[1] < 0.1));
+    if (capPair && !uiRecent && g_shared.hudLayer && hudState.load() >= 0 && !ul)
     {
         ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
         const D3D12_RESOURCE_DESC sd = ul->GetDesc();
@@ -11813,6 +11840,14 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         const int r = (int)(layerNext++ % (UINT)kLayerN);
         GConsts lc = gc;
         lc.layerKind = (float)kind;
+        if (kind == 4 || kind == 5 || kind == 6)             // 1.0.66: FrameWarpHudCurve, the game's HUD texture bent as the game does
+        {
+            const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
+            lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
+            lc.bend2[0] = g_shared.hudScaleX; lc.bend2[1] = g_shared.hudScaleY; lc.bend2[2] = g_shared.hudOffX * 0.01f; lc.bend2[3] = g_shared.hudOffY * 0.01f;
+            lc.bend[3] = (kind == 6 && g_shared.hudCaptureAfter) ? 1.0f : 0.0f;
+            lc.bend[2] = (g_shared.hudCurve != 0.0f || g_shared.hudScaleX != 1.0f || g_shared.hudScaleY != 1.0f || g_shared.hudOffX != 0.0f || g_shared.hudOffY != 0.0f) ? 1.0f : 0.0f;
+        }
         // 1.0.61 t7: from the HUD capture's scene copy (kinds 0 and 6), all or nothing with a fringe -- the copy and the frame shown
         // aren't the same picture apart from the HUD where the game or ReShade changes the frame after it, and frame - (1 - a) x
         // scene then left part of the HUD in the scene, moving with it (Townfall: a faint see-through layer of its prompts)
@@ -17812,6 +17847,49 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            {
+                                bool ha = s.hudCaptureAfter != 0;
+                                if (ImGui::Checkbox("Also hold what's drawn after the HUD texture (test)", &ha)) s.hudCaptureAfter = ha ? 1 : 0;
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("For a game that draws some of its HUD straight onto the frame after blending in its HUD\n"
+                                                      "texture (the Exodus demo: two icons at the bottom left): the frame is copied before and\n"
+                                                      "after those last draws too, and what they add is held still (magenta with the tint below).\n"
+                                                      "Only while the game's HUD texture is captured. HudCaptureAfterHud, 1.0.66 test. Remembered\n"
+                                                      "per game.");
+                            }
+                            {
+                                // 1.0.66: FrameWarpHudLayerDebug from the window too (not saved: off again at the next start)
+                                bool ld = s.warpLayerDebug != 0;
+                                if (ImGui::Checkbox("Show what frame warp holds still (green, magenta)", &ld)) s.warpLayerDebug = ld ? 1 : 0;
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("Tints the moved flashes where the HUD is held still: green where the HUD layer holds it,\n"
+                                                      "magenta where only the HUD mask does; what isn't tinted moves with the scene. For setting\n"
+                                                      "the HUD sliders below, or seeing why a HUD moves. Not saved -- off again at the next start\n"
+                                                      "(FrameWarpHudLayerDebug=1 in the ini keeps it on).");
+                            }
+                            ImGui::SliderFloat("HUD curve (test)", &s.hudCurve, -0.5f, 0.5f, "%.3f");
+                            if (ImGui::IsItemHovered())
+                                ImGui::SetTooltip("For a game that bends its HUD onto the screen from the middle out (a curved display or\n"
+                                                  "visor, the Exodus demo): the HUD's copy is bent the same way, so what frame warp holds\n"
+                                                  "still lines up with the HUD on screen. Turn on FrameWarpHudLayerDebug=1 and move this\n"
+                                                  "until the green sits on the HUD's edges, also near the screen's corners. 0 = flat (most\n"
+                                                  "games). Only with the game's own HUD texture. FrameWarpHudCurve, 1.0.66 test. Remembered per game.");
+                            if (s.hudCurve != 0.0f) { ImGui::SameLine(); if (ImGui::SmallButton("Reset##hudcurve")) s.hudCurve = 0.0f; }
+                            const char *fitTip = "For a game that shows its HUD on the screen smaller, larger or moved from where it draws it\n"
+                                                 "(the Exodus demo): with FrameWarpHudLayerDebug=1, set these so the green sits on the HUD.\n"
+                                                 "Scale: below 1 the HUD is shown smaller, toward the middle; across and down apart. Move:\n"
+                                                 "% of the screen, right and down positive. Then HUD curve for the corners. 1 and 0 = as\n"
+                                                 "drawn (most games). FrameWarpHudScaleX/Y, FrameWarpHudMoveX/Y, 1.0.66 test. Remembered per game.";
+                            ImGui::SliderFloat("HUD scale across (test)", &s.hudScaleX, 0.7f, 1.3f, "%.3f");
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fitTip);
+                            ImGui::SliderFloat("HUD scale down (test)", &s.hudScaleY, 0.7f, 1.3f, "%.3f");
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fitTip);
+                            ImGui::SliderFloat("HUD move right (test, %)", &s.hudOffX, -5.0f, 5.0f, "%.2f");
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fitTip);
+                            ImGui::SliderFloat("HUD move down (test, %)", &s.hudOffY, -5.0f, 5.0f, "%.2f");
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fitTip);
+                            if (s.hudScaleX != 1.0f || s.hudScaleY != 1.0f || s.hudOffX != 0.0f || s.hudOffY != 0.0f)
+                                if (ImGui::SmallButton("Reset scale and move##hudfit")) { s.hudScaleX = s.hudScaleY = 1.0f; s.hudOffX = s.hudOffY = 0.0f; }
                             ImGui::Unindent(16.0f);
                         }
                         ImGui::Unindent(16.0f);
