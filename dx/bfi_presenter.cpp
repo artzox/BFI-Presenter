@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t10"
+#define BFI_ADDON_VERSION "1.0.66-t11"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11845,6 +11845,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
             lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
             lc.bend2[0] = g_shared.hudScaleX; lc.bend2[1] = g_shared.hudScaleY; lc.bend2[2] = g_shared.hudOffX * 0.01f; lc.bend2[3] = g_shared.hudOffY * 0.01f;
+            lc.bend[3] = (kind == 6 && g_shared.hudCaptureAfter) ? 1.0f : 0.0f;
             lc.bend[2] = (g_shared.hudCurve != 0.0f || g_shared.hudScaleX != 1.0f || g_shared.hudScaleY != 1.0f || g_shared.hudOffX != 0.0f || g_shared.hudOffY != 0.0f) ? 1.0f : 0.0f;
         }
         // 1.0.61 t7: from the HUD capture's scene copy (kinds 0 and 6), all or nothing with a fringe -- the copy and the frame shown

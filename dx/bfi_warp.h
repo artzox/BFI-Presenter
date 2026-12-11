@@ -244,7 +244,7 @@ cbuffer G : register(b1)
     float  gLayerKind;    // the HUD layer pass (1.0.59): 0 from the HUD-less picture alone, 1 the game's HUD colour and transparency,
                           // 2 its HUD transparency with the HUD-less picture
     float4 gUMap;         // screen uv -> the game's HUD buffer's texel (1.0.59)
-    float4 gBend;         // 1.0.66, FrameWarpHudCurve: x how much the game bends its HUD texture onto the screen (0 flat), y width / height, z 1 = in use
+    float4 gBend;         // 1.0.66, FrameWarpHudCurve: x how much the game bends its HUD texture onto the screen (0 flat), y width / height, z 1 = in use, w 1 = HudCaptureAfterHud (t11)
     float4 gBend2;        // t4: x, y its scale across and down (1 as it is), z, w how far it is moved (uv)
 };
 // 1.0.66: where on the game's (flat) HUD texture a point of the screen comes from, for a game that bends its HUD onto the screen
@@ -474,6 +474,14 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
+        // 1.0.66 t11, HudCaptureAfterHud: what the game drew onto the frame after its HUD textures (the copy is from just before
+        // those last draws) -- held as shown where the frame differs from it, wherever the (bent) HUD textures are; t9 held
+        // the Exodus demo's two icons only where the unbent texture happened to have its panel beside them
+        if (ua <= 0.004 && gBend.w > 0.5)
+        {
+            const float3 e = abs(shown - h);
+            if (max(max(e.r, e.g), e.b) > 0.02) return float4(max(shown, 0.0), 1.0);
+        }
         if (ua <= 0.004)
         {
             const float3 ca = hFinal.Load(int3(qb, 0)).rgb;
