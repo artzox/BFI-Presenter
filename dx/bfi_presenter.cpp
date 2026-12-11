@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t6"
+#define BFI_ADDON_VERSION "1.0.66-t7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10805,7 +10805,10 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
     // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
     std::unique_lock<std::mutex> l(lk, std::try_to_lock);
     if (!l.owns_lock() || capPaused) return false;
-    if (Now() - hudTagT < 1.0 && hudTagSame) return false;
+    // 1.0.66 t7: HudCaptureAfterHud with the game's HUD texture captured -- also where DLSS's output stands in for a HUD-less
+    // picture (the Exodus demo: its copies stopped the moment that began, t6)
+    const bool afterUi = g_shared.hudCaptureAfter && (Now() - uiCapT[0] < 0.1 || Now() - uiCapT[1] < 0.1);
+    if (Now() - hudTagT < 1.0 && hudTagSame && !afterUi) return false;
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
     {
