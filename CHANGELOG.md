@@ -7,6 +7,12 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.67] — 2026-12-11
+
+**The HUD capture no longer pauses itself after a while with Also hold what's drawn after the HUD texture on.**
+
+- **[DX] HUD capture: no pause with Also hold what's drawn after the HUD texture.** With `HudCaptureAfterHud` on, its copies of the game's last target and the copy of the game's scene taken before its HUD textures are blended in went into the same copy, in different formats (the Exodus demo: 10-bit and 16-bit float). When both ran, the copy was made anew each second, and after 6 times in 10 s the HUD capture paused itself for the rest of the session ("HUD capture paused for this session: the textures it copies keep changing size or format"), in the Exodus demo after about 45 minutes. The scene copy is no longer taken while the option is on (its copies take its place). Tested for about an hour in the Exodus demo; with the option off nothing changes.
+
 ## [1.0.66] — 2026-12-11
 
 **Frame warp can hold a HUD the game bends, scales or moves onto the screen, and what it draws onto the frame after its HUD texture.**

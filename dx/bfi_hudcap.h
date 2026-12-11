@@ -372,6 +372,10 @@ static void Copy(command_list *cl, resource src, resource dst)
             if (!have) { const int k = finalsI.load(); finals[k & 3] = s0; finalsI = k + 1; }
         }
     }
+    // 1.0.67: not with HudCaptureAfterHud -- its copies before the last draws go into the same copy as this scene copy, in the
+    // game's last target's format; the two in turn remade it each second, and after 6 in 10 s the HUD capture paused for the
+    // session (the Exodus demo, after about 45 minutes: its scene in 16-bit float, its last target in 10-bit)
+    if (g_shared.hudCaptureAfter) return;
     if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;
     if (gmo::SceneBad()) return;                                     // t36: found not to match the frame   // t25: only in a game that draws into its HUD texture
     ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
