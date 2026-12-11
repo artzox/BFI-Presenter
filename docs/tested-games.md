@@ -296,7 +296,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Exodus (demo)
 
-- v1.0.66, RTX 5080, 4K, DLSS: the game draws its HUD flat into its HUD texture and shows it on the screen smaller and slightly bent, and draws two icons at the bottom left straight onto the frame afterwards. With **Capture the HUD from the game's drawing** on, set under it: HUD_SETTINGS_HERE, and **Also hold what's drawn after the HUD texture** on. The HUD then stays still with frame warp; the crosshair and the markers in the scene are drawn into the scene and move with it.
+- v1.0.66, RTX 5080, 4K, DLSS: the game draws its HUD flat into its HUD texture and shows it on the screen smaller and slightly bent, and draws two icons at the bottom left straight onto the frame afterwards. With **Capture the HUD from the game's drawing** on, set under it: **HUD curve** 0.075, **HUD scale across** 0.919, **HUD scale down** 0.922, **HUD move right** 1.47 %, **HUD move down** 0.18 % (`FrameWarpHudCurve=0.075`, `FrameWarpHudScaleX=0.919`, `FrameWarpHudScaleY=0.922`, `FrameWarpHudMoveX=1.470`, `FrameWarpHudMoveY=0.180`), and **Also hold what's drawn after the HUD texture** on. The HUD then stays still with frame warp; the crosshair and the markers in the scene are drawn into the scene and move with it.
 - **Motion blur** can't be turned off in the game's settings. To turn it off: press Win+R, type `%LOCALAPPDATA%\Exodus (Demo)\Saved\Config\Windows` and press Enter, open `Engine.ini` in Notepad, and add under `[SystemSettings]` (add the header if it isn't there):
 
   ```
