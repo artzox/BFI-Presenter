@@ -30,7 +30,8 @@ static std::atomic<uint32_t> presents{0};
 static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
 static std::atomic<uint32_t> secFinals{0};
 static std::atomic<command_list *> capList{nullptr};             // 1.0.66 t6: the list the copy before the HUD was made in
-static std::atomic<uint32_t> secAfterUi{0};                       // t6: copies before the last draws, with the HUD texture too
+static std::atomic<uint32_t> secAfterUi{0};
+static std::atomic<uint32_t> secAfMarks{0}, secAfNoMark{0}, secAfOld{0}, secAfMany{0}, secAfFail{0};   // t8: why not (the log)                       // t6: copies before the last draws, with the HUD texture too
 static std::atomic<uint32_t> capDraws{0};                         // t28: draws into it between the two copies (the log)
 static std::atomic<int> capLogLeft{8};
 static std::atomic<uint32_t> capAt{0};                            // t29: the Present count at the copy before the HUD
@@ -226,15 +227,17 @@ static void Draw(command_list *cl, bool fullScreen)
         }
     }
     if ((uiPattern.load() && !g_shared.hudCaptureAfter) || drawnFrames.load() < 300) return;
-    if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); return; }
+    const bool af = uiPattern.load();                             // t8: HudCaptureAfterHud's way here -- counted for the log
+    if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); if (af) secAfMarks++; return; }
     ID3D12Resource *expect = tl.rt;
-    if (!lastFull.compare_exchange_strong(expect, nullptr)) return;
+    if (!lastFull.compare_exchange_strong(expect, nullptr)) { if (af) secAfNoMark++; return; }
     // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
     // copy could land long after the pass that marked it (God of War Ragnarok hung once with it)
-    if (presents.load() - lastFullAt.load() > 1) return;
-    if (frameCaps.load() >= 4) return;                            // a few a frame at most
+    if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
+    if (frameCaps.load() >= 4) { if (af) secAfMany++; return; }  // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
     if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
+    else if (af) secAfFail++;
 }
 // t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
 // again right before that switch (ReShade calls this before the barrier is recorded), still a render target
@@ -418,7 +421,11 @@ static void AtPresent()
             logs++;
             LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD (%u of them before its last draws, with the HUD texture), %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
                  t - logT, secFrames.load(), secCaps.load(), secAfterUi.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
+            if (g_shared.hudCaptureAfter)
+                LOGI("BFI Presenter: HUD capture, what's drawn after the HUD texture (test): on%s; last 10 s: %u full-screen passes marked, %u draws after none, %u marks too old, %u past 4 a frame, %u copies refused",
+                     uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
         }
+        secAfMarks = 0; secAfNoMark = 0; secAfOld = 0; secAfMany = 0; secAfFail = 0;
         secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }
 }

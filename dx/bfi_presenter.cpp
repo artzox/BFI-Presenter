@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.66-t7"
+#define BFI_ADDON_VERSION "1.0.66-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10808,7 +10808,12 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
     // 1.0.66 t7: HudCaptureAfterHud with the game's HUD texture captured -- also where DLSS's output stands in for a HUD-less
     // picture (the Exodus demo: its copies stopped the moment that began, t6)
     const bool afterUi = g_shared.hudCaptureAfter && (Now() - uiCapT[0] < 0.1 || Now() - uiCapT[1] < 0.1);
-    if (Now() - hudTagT < 1.0 && hudTagSame && !afterUi) return false;
+    if (Now() - hudTagT < 1.0 && hudTagSame && !afterUi)
+    {
+        static int lg = 3;
+        if (g_shared.hudCaptureAfter && lg > 0) { lg--; LOGI("BFI Presenter: HUD capture: the copy before the HUD skipped -- the game's HUD-less picture is used (the HUD texture's last copy %.0f ms ago)", (Now() - std::max(uiCapT[0], uiCapT[1])) * 1000.0); }
+        return false;
+    }
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
     {
