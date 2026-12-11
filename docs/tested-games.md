@@ -22,7 +22,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 
 ## Compatibility
 
-113 tested games and emulators run with BFI: the 64 in the table below (some only with a setting, without frame generation or without a conflicting mod; fifteen of them 32-bit; one with the engine's own stutter) and 49 more listed after it. Users have reported 7 more working ([Tested by users](#tested-by-users)).
+114 tested games and emulators run with BFI: the 65 in the table below (some only with a setting, without frame generation or without a conflicting mod; fifteen of them 32-bit; one with the engine's own stutter) and 49 more listed after it. Users have reported 7 more working ([Tested by users](#tested-by-users)).
 
 | Game | Status | Frame generation with the presenter | Min. version | Key requirement |
 | --- | --- | --- | --- | --- |
@@ -39,6 +39,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Pragmata | Working | Refresh cap + automatic frame cap with FG 2× or 3× (60 of 60), or Half refresh + Apply the cap with Reflex's frame limit | v1.0.19 | Resize the game's swap chain to start BFI (`PresenterResize=2`, set by the Manager: the game recreates its swap chain after starting, with HDR on), or change the resolution once or switch the display mode to windowed and back to borderless; don't use ShortFuse's DLSS 5 add-on (even set to off it breaks frame generation's pacing) |
 | Resident Evil 4 (2023) | Working without OptiScaler | Not tested | v0.40 | No OptiScaler; Quarter refresh below 60 fps. Refresh + automatic frame cap with **Presenter's own cap without frame generation** (`AutoCapOwnWithoutFg=1`): held at the frame start, a steady 27 ms from frame start to flash, 60 of 60 (v1.0.27); its Reflex limit shows frames in pairs |
 | Control | Working | Works (2×, 3×, 4× with the [Control-FG](https://github.com/Frooglemcdoo/Control-FG) mod, also with DLSS 5); Refresh cap | v0.54 | G-SYNC off (with it on, VRR took over in heavy scenes and the strobe flickered); G-SYNC-off freeze gone as of v0.54. v1.0.39, 3× frame generation, Lowest latency: 0.05–0.19 frames missing a second (1.7 in v1.0.38), about 28 ms from release to flash |
+| Exodus (demo) | Working | Not tested | v1.0.66 | HUD capture with its HUD settings, motion blur off in `Engine.ini`, DLSS off and on once per launch ([notes](#exodus-demo)) |
 | Control: Resonant | Working | Not working: drops to about 30 fps (known issue, v1.0.63) | v1.0.63 | DLSS Balanced, Quarter refresh (30 fps at 120 Hz) with frame warp ([notes](#control-resonant)) |
 | Marvel's Spider-Man 2 | Working | Works in borderless (the game's "Fullscreen"), not in exclusive fullscreen; Refresh + automatic frame cap (v1.0.20) | v1.0.16 | Recommended without FG and ray tracing, in exclusive fullscreen (BFI starts with the game); with FG: borderless and change resolution once to start BFI |
 | Sifu | Working (DX11) | Not tested | — | Borderless window |
@@ -185,6 +186,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 | Control | Better (its crosshair added to the game's own HUD buffers) | The game's HUD texture |
 | 007 First Light | Improved; grainy outlines around characters | The frame before and after the HUD |
 | Ratchet & Clank: Rift Apart | Steady (retested with v1.0.63; earlier only partly) | The game's HUD texture |
+| Exodus (demo) (v1.0.66) | Steady with its HUD curve, scale and move set and **Also hold what's drawn after the HUD texture** on; the crosshair and in-scene markers move with the scene | The game's HUD texture, bent and scaled onto the screen, and what it draws after it |
 | Control: Resonant (v1.0.65) | Steady with **Also look for a 16-bit float HUD texture** on, prompts and button hints included (v1.0.65; before, they doubled), except a faint blue glow beside the button hints | The game's 16-bit float HUD texture, copied again after each later pass into it |
 | Returnal | Not usable: turn it off (its HUD doubled) | — |
 | God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
@@ -292,10 +294,24 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 - **BFI starts only after the game resizes its swap chain:** change the resolution once in the game's settings (and back).
 - Recommended (v1.0.16): Half refresh + Lowest latency, slightly steadier; Refresh rate + Lowest latency with the automatic frame cap on (the defaults) works well too.
 
+### Exodus (demo)
+
+- v1.0.66, RTX 5080, 4K, DLSS: the game draws its HUD flat into its HUD texture and shows it on the screen smaller and slightly bent, and draws two icons at the bottom left straight onto the frame afterwards. With **Capture the HUD from the game's drawing** on, set under it: HUD_SETTINGS_HERE, and **Also hold what's drawn after the HUD texture** on. The HUD then stays still with frame warp; the crosshair and the markers in the scene are drawn into the scene and move with it.
+- **Motion blur** can't be turned off in the game's settings. To turn it off: press Win+R, type `%LOCALAPPDATA%\Exodus (Demo)\Saved\Config\Windows` and press Enter, open `Engine.ini` in Notepad, and add under `[SystemSettings]` (add the header if it isn't there):
+
+  ```
+  [SystemSettings]
+  r.MotionBlurQuality=0
+  r.DefaultFeature.MotionBlur=0
+  ```
+- **Each time the game starts, turn DLSS off and on again once** in its settings: until then frame warp measures the motion from the picture instead of using the game's motion vectors.
+- Letterboxed cutscenes pause frame warp (**Pause frame warp in letterboxed cutscenes**, on by default), as intended.
+
 ### Control: Resonant
 
 - v1.0.64, RTX 5080, 4K: without frame generation the game can't hold 60 fps. At Refresh with the automatic frame cap it ran 37–57 fps with the graphics card at 99%: refreshes missed in most 10-s windows (up to 115), and the strobe flickered, with frame warp and with Queue one refresh ahead. The presenter's own share was 1–1.5 ms per frame.
 - **DLSS Balanced and Quarter refresh** (30 fps at 120 Hz): the card at 79–91%, no missed refreshes in 10 minutes, with frame warp's interpolation (even pacing) and with filling missing frames alike. DLSS Quality ran past the game's video memory budget: 6–20 fps until it was lowered.
+- Best feel (v1.0.65): **Quarter refresh** with frame warp's **interpolation** and **Apply the cap with Reflex's frame limit**. With Reflex's frame limit the game's frame took 12–17 ms from its start to the present; with the presenter's own cap about 92 ms at the same 30 fps. Filling missing frames instead feels more responsive (interpolation shows each frame one frame later) but moves more choppily; with **Even pacing** on, turning **Ease off as the motion slows** off made it steadier.
 - Turn on **Also look for a 16-bit float HUD texture** under **Capture the HUD from the game's drawing**, so frame warp keeps the HUD still. Since v1.0.65 its prompt boxes and button hints too (they are added to the HUD texture in later passes); a faint blue glow beside the button hints still moves. **Ease off when the controller and mouse let go** (v1.0.64) reads a DualSense directly here.
 
 ### Returnal

@@ -7,6 +7,15 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.66] — 2026-12-11
+
+**Frame warp can hold a HUD the game bends, scales or moves onto the screen, and what it draws onto the frame after its HUD texture.**
+
+- **[DX] HUD capture: HUD curve, scale and move.** `FrameWarpHudCurve`, `FrameWarpHudScaleX`, `FrameWarpHudScaleY`, `FrameWarpHudMoveX`, `FrameWarpHudMoveY` (**HUD curve**, **HUD scale across**, **HUD scale down**, **HUD move right**, **HUD move down**, tests, under **Capture the HUD from the game's drawing**): for a game that draws its HUD flat into its HUD texture but shows it on the screen bent from the middle out (a curved display or visor), smaller, larger or moved. The presenter reads the HUD texture where the game puts each point on the screen, so what frame warp holds still lines up with the HUD; with the defaults (0 and 1) the HUD texture is read as before. The Exodus demo: its HUD panels doubled with frame warp, the held parts flat and straight while the HUD on screen curved; now held where they are shown. Remembered per game.
+- **[DX] HUD capture: also hold what's drawn after the HUD texture.** `HudCaptureAfterHud` (**Also hold what's drawn after the HUD texture**, off by default, a test): for a game that draws part of its HUD straight onto the frame after blending its HUD texture in (the Exodus demo: two icons at the bottom left). The presenter follows the target the game copies to the screen at the end of each frame and copies it before the first draws a later command list makes into it and again when the game is done with it; what those last draws add is held still too. Remembered per game; with it off the HUD capture works as in v1.0.65.
+- **[DX] Frame warp: Show what frame warp holds still.** A checkbox under **Capture the HUD from the game's drawing** for `FrameWarpHudLayerDebug` (green where the HUD layer holds the HUD, magenta where only the HUD mask does), for setting the sliders above. Not saved: off again at the next start.
+- **[Docs]** The settings guide and example ini: the new HUD settings. The tested-games list: the Exodus demo (its HUD settings, motion blur off through `Engine.ini`, DLSS turned off and on once per launch); Control Resonant: Quarter refresh with frame warp's interpolation and Reflex's frame limit, Ease off as the motion slows off with even pacing.
+
 ## [1.0.65] — 2026-12-10
 
 **Frame warp keeps Control Resonant's prompts and button hints still too.**
