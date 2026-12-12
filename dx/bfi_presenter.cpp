@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.68"
+#define BFI_ADDON_VERSION "1.0.69"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -254,7 +254,8 @@ struct Settings
                               // out toward the edge, 1 the picture mirrored at the edge, 2 the edge repeated (stretched, before 1.0.45)
     int   warpInputEase = 0;    // FrameWarpInputEase (1.0.64 test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
-    int   warpWholePx = 0;      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
+    int   warpWholePx = 0;
+    float warpSoftFill = 0.0f;    // FrameWarpSoftFill (1.0.69): uncovered background taken softly (frame warp), 0..1      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
     int   warpGameFg = 0;     // FrameWarpGameMotionWithFG: the game's motion also while frame generation is on. Off by default:
@@ -508,6 +509,7 @@ static void LoadSettings(Settings &s)
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
+    s.warpSoftFill = std::max(0.0f, std::min(1.0f, IniFloat("FrameWarpSoftFill", 0.0f)));
     s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
     s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
@@ -797,6 +799,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
     IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
+    IniWriteFloat("FrameWarpSoftFill", s.warpSoftFill);
     IniWriteInt("FrameWarpInputEase", s.warpInputEase);
     IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
     IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
@@ -2057,6 +2060,8 @@ cbuffer C : register(b0)
     float warpEase;   // the game's motion: 1 = the part of a move past the rendered frame is scaled by how much the motion
                       // kept up from the frame before (z - 1 of the motion texture): no overshoot when the camera slows down
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
+    float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
+    float pad69a, pad69b, pad69c;
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2079,7 +2084,8 @@ float4 GameFlow(float2 uv)
     uint w, h;
     flowTex.GetDimensions(w, h);
     int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
-    return flowTex.Load(int3(q, 0));
+    const float4 g = flowTex.Load(int3(q, 0));
+    return g;
 }
 // With the game's own motion (one vector per pixel of the game's vectors, per game frame, with how near each point is): the place
 // the output pixel comes from is found in up to three steps along the motion, and each step checked -- does the
@@ -2364,6 +2370,21 @@ bool FetchWarped(float2 pos, out float3 c)
         if ((flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001)
             c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
+        return true;
+    }
+    // 1.0.69, FrameWarpSoftFill: background being uncovered (nothing found to move onto this pixel) is taken softly -- a
+    // small blur around where it comes from, so a guess shows as a soft smear instead of torn, sharp streaks beside a character
+    if ((flags & 268435456u) != 0 && warpSoft > 0.0 && gFillSeen == 2 && (flags & 16384) == 0 && (flags & 262144) == 0)
+    {
+        const float r = 1.0 + 6.0 * warpSoft;
+        float3 a = src.SampleLevel(linClamp, p * inv, 0).rgb;
+        [unroll] for (int k = 0; k < 8; k++)
+        {
+            const float ang = 0.785398 * k;
+            a += src.SampleLevel(linClamp, clamp(p + float2(cos(ang), sin(ang)) * r, float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+        }
+        c = a / 9.0;
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
         return true;
     }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
@@ -3004,10 +3025,11 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
+    float    warpSoft, pad69[3];          // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
-namespace hc { static void AtPresent(); static void SetBB11(uint64_t); }
+namespace hc { static void AtPresent(); static void SetBB11(uint64_t); static bool UiTexture(); }
 static ID3D11Texture2D *Stage11(UINT s);   // DX11: the staging frame on the game's device (1.0.60, the HUD layer)
 // (hc: HUD capture, 1.0.60 test, dx/bfi_hudcap.h; hp: its probe, dx/bfi_hudprobe.h)
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
@@ -5724,6 +5746,8 @@ static DWORD WINAPI PresenterThread(void *)
 #endif
             c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
+            if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
+            c.warpSoft = s.warpSoftFill;
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -9346,8 +9370,10 @@ static HRESULT Present11Paced(IDXGISwapChain *sc, UINT sync, UINT flags)
     return hr;
 }
 
+static void NoteHookPresent(void *sc);
 static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
+    NoteHookPresent(sc);
     if (!t_ownCall && IsGame11(sc) && !(flags & DXGI_PRESENT_TEST)) return Present11Paced(sc, sync, flags);
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present(sc, sync, flags); ReleaseGameSlot(); return hr; }
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
@@ -9361,6 +9387,7 @@ static HRESULT STDMETHODCALLTYPE hk_Present(IDXGISwapChain *sc, UINT sync, UINT 
 
 static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *p)
 {
+    NoteHookPresent(sc);
     if (!t_ownCall && IsGame11(sc) && !(flags & DXGI_PRESENT_TEST)) return Present11Paced(sc, sync, flags);
     if (StuckPassThrough(sc)) { const HRESULT hr = o_Present1(sc, sync, flags, p); ReleaseGameSlot(); return hr; }
     if (t_ownCall || !IsManaged(sc) || (flags & DXGI_PRESENT_TEST))
@@ -9370,6 +9397,61 @@ static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UIN
     const HRESULT hr = SubmitGameFrame();
     FgPaceAfterPresent();
     return hr;
+}
+
+// 1.0.69 (issue #165): the game's frames must come through hk_Present. A mod that replaces dxgi.dll with its own and puts
+// a swap chain wrapper in the path (FINAL FANTASY VII REMAKE with Luma's dxgi.dll, which loads ReShade64.dll) can send
+// them past it, straight to DXGI's Present -- while the presenter presents the same swap chain from its own thread. Two
+// presents at once crashed D3D12 (D3D12Core, reading 0x10). ReShade's present event comes right before its call to the
+// swap chain's Present, so a run of events with no hk_Present call in between means the frames go around the presenter:
+// BFI is switched off before the two collide.
+static std::atomic<bool> g_rsPresentOpen{false};   // ReShade's present event seen, the hook not yet entered
+static std::atomic<int>  g_rsBypassRun{0};         // events in a row the hook didn't follow
+static std::atomic<bool> g_rsBypassed{false};      // set once: BFI off until the game restarts
+static void NoteHookPresent(void *sc)
+{
+    if (sc == (void *)g_sc) { g_rsPresentOpen.store(false); g_rsBypassRun.store(0); }
+}
+static void ModulePathOf(const void *addr, char *out, size_t n)
+{
+    HMODULE m = nullptr;
+    out[0] = '\0';
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)addr, &m) && m && GetModuleFileNameA(m, out, (DWORD)n)) return;
+    snprintf(out, n, "%p (not in a module)", addr);
+}
+static void on_present_guard(reshade::api::command_queue *, reshade::api::swapchain *swapchain, const reshade::api::rect *,
+                             const reshade::api::rect *, uint32_t, const reshade::api::rect *)
+{
+    // BFI off after a bypass: a game that waits on the frame-latency waitable it was given (the presenter's, which nobody
+    // releases now) gets one release per frame it presents, as DXGI's own would
+    if (g_rsBypassed.load()) { if (g_waitSem && !g_dx11.load()) ReleaseSemaphore(g_waitSem, 1, nullptr); return; }
+    if (g_dx11.load() || !g_active.load() || !g_sc || !g_hookedVtbl || !swapchain) return;
+    if (reinterpret_cast<void *>(swapchain->get_native()) != (void *)g_sc) return;
+    if (!g_rsPresentOpen.exchange(true)) return;            // the previous one was followed by the hook
+    if (g_rsBypassRun.fetch_add(1) + 1 < 4) return;         // several in a row: not two threads interleaving
+    if (g_rsBypassed.exchange(true)) return;
+    char now[MAX_PATH], obj[MAX_PATH], orig[MAX_PATH];
+    void **vt = *(void ***)g_sc;
+    ModulePathOf(vt[VT_Present], now, sizeof(now));
+    ModulePathOf(vt, obj, sizeof(obj));
+    ModulePathOf((const void *)o_Present, orig, sizeof(orig));
+    LOGE("BFI Presenter: the game's frames go past BFI Presenter's hook to the swap chain's Present (%d in a row) -- "
+         "switching BFI off so the presenter and the game don't present at the same time", g_rsBypassRun.load());
+    LOGE("BFI Presenter: swap chain object in %s; its Present slot now goes to %s (%s); BFI Presenter's hook went on to %s",
+         obj, now, vt[VT_Present] == (void *)&hk_Present ? "BFI Presenter's hook" : "not BFI Presenter's hook", orig);
+    g_presenterFailed.store(true);
+    g_active.store(false);
+    if (g_running.load())
+    {
+        g_running.store(false);                             // the presenter thread leaves its loop after this refresh
+        if (g_tickEvent) SetEvent(g_tickEvent);
+        if (g_thread) WaitForSingleObject(g_thread, 250);   // no message wait here: it presents on a flip-model swap chain
+    }
+    if (g_waitSem) ReleaseSemaphore(g_waitSem, 1, nullptr);   // a game thread waiting on it now isn't left waiting
+    SetReason(0, "BFI stopped: the game's frames go around BFI Presenter (another dxgi.dll, e.g. a mod's own, wraps the swap "
+                 "chain). Use the mod as a ReShade add-on with ReShade as dxgi.dll. Restart the game (change display mode once "
+                 "if the picture doesn't update).");
 }
 
 static HRESULT STDMETHODCALLTYPE hk_GetBuffer(IDXGISwapChain *sc, UINT idx, REFIID riid, void **pp)
@@ -17751,6 +17833,10 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
                                                                   "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
                 }
+                ImGui::SliderFloat("Soften uncertain fill", &s.warpSoftFill, 0.0f, 1.0f, s.warpSoftFill > 0.0f ? "%.2f" : "off");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Background coming out from behind something moving, which the frame doesn't show yet, is\n"
+                                                              "filled with a small blur instead of sharp copies of the moving edge (repeated outlines,\n"
+                                                              "torn streaks). Higher = a wider blur. Frame warp only. 0 = off. FrameWarpSoftFill.");
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
                                                               "CRT-Standalone), set it to the mask's width so the mask stays in place. 0 = off.");
@@ -17773,6 +17859,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             ImGui::SeparatorText("Both ways");
             // 1.0.60: the HUD options together, in the order they build on each other
+            ImGui::Spacing();
             ImGui::TextUnformatted("HUD");
             ImGui::SameLine();
             ImGui::TextDisabled("(each builds on the one above; the one above is used where the one below has nothing)");
@@ -17848,7 +17935,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            // 1.0.69: these only act on the game's own HUD texture -- greyed out while the HUD comes from elsewhere
+                            // (God of War Ragnarok: copies of the frame before and after its HUD; the sliders did nothing there)
+                            const bool uiTex = hc::UiTexture();
+                            if (!uiTex) ImGui::TextDisabled("HUD texture settings below: not in use -- the HUD isn't taken from the game's own HUD texture now.");
                             {
+                                ImGui::BeginDisabled(!uiTex);
                                 bool ha = s.hudCaptureAfter != 0;
                                 if (ImGui::Checkbox("Also hold what's drawn after the HUD texture (test)", &ha)) s.hudCaptureAfter = ha ? 1 : 0;
                                 if (ImGui::IsItemHovered())
@@ -17857,6 +17949,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "after those last draws too, and what they add is held still (magenta with the tint below).\n"
                                                       "Only while the game's HUD texture is captured. HudCaptureAfterHud, 1.0.66 test. Remembered\n"
                                                       "per game.");
+                                ImGui::EndDisabled();
                             }
                             {
                                 // 1.0.66: FrameWarpHudLayerDebug from the window too (not saved: off again at the next start)
@@ -17875,6 +17968,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "turning it off is saved at once (FrameWarpHudLayerDebug=0). FrameWarpHudLayerDebug=1 in\n"
                                                       "the ini keeps it on.");
                             }
+                            ImGui::BeginDisabled(!uiTex);
                             ImGui::SliderFloat("HUD curve (test)", &s.hudCurve, -0.5f, 0.5f, "%.3f");
                             if (ImGui::IsItemHovered())
                                 ImGui::SetTooltip("For a game that bends its HUD onto the screen from the middle out (a curved display or\n"
@@ -17898,6 +17992,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fitTip);
                             if (s.hudScaleX != 1.0f || s.hudScaleY != 1.0f || s.hudOffX != 0.0f || s.hudOffY != 0.0f)
                                 if (ImGui::SmallButton("Reset scale and move##hudfit")) { s.hudScaleX = s.hudScaleY = 1.0f; s.hudOffX = s.hudOffY = 0.0f; }
+                            ImGui::EndDisabled();
                             ImGui::Unindent(16.0f);
                         }
                         ImGui::Unindent(16.0f);
@@ -18230,6 +18325,7 @@ static void UnregisterAll(HMODULE hModule)
     reshade::unregister_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
     reshade::unregister_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
     reshade::unregister_event<reshade::addon_event::create_resource_view>(on_create_resource_view);
+    reshade::unregister_event<reshade::addon_event::present>(on_present_guard);
     RegisterDx9Events(false);
     reshade::unregister_overlay("BFI Presenter", draw_overlay);
     reshade::unregister_event<reshade::addon_event::reshade_overlay>(on_osd);
@@ -18259,6 +18355,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE)
     reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
     reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
     reshade::register_event<reshade::addon_event::create_resource_view>(on_create_resource_view);
+    reshade::register_event<reshade::addon_event::present>(on_present_guard);
     RegisterDx9Events(true);
     reshade::register_overlay("BFI Presenter", draw_overlay);
     reshade::register_event<reshade::addon_event::reshade_overlay>(on_osd);
@@ -18320,6 +18417,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
         reshade::register_event<reshade::addon_event::create_resource_view>(on_create_resource_view);
+        reshade::register_event<reshade::addon_event::present>(on_present_guard);
         RegisterDx9Events(true);
         reshade::register_overlay("BFI Presenter", draw_overlay);
         reshade::register_event<reshade::addon_event::reshade_overlay>(on_osd);

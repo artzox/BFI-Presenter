@@ -421,6 +421,7 @@ static bool on_indirect(command_list *cl, indirect_command type, resource, uint6
 
 // At the game's Present: a new frame; once in 10 s, how often it was captured.
 static void Sync();
+static bool UiTexture() { return uiPattern.load(); }   // 1.0.69: the HUD is taken from the game's own HUD texture now (the settings window)
 static void AtPresent()
 {
     Sync();

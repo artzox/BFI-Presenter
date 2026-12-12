@@ -7,6 +7,16 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.69] — 2026-12-12
+
+**Frame warp can soften the background it uncovers, and a mod's own `dxgi.dll` that sends the game's frames around the presenter switches BFI off instead of crashing the game.**
+
+- **[DX] Frame warp: Soften uncertain fill.** `FrameWarpSoftFill` (**Soften uncertain fill**, 0–1, off by default, under **Moving the last frame**): background coming out from behind something moving, which the game's frame doesn't show yet, is filled with a small blur instead of sharp copies of the moving edge (repeated outlines and torn streaks beside a character, which BFI shows sharply on every moved flash). Higher is a wider blur. Frame warp only. Control at 35–37 fps: the fill beside a moving character less noticeable. Two other fill tests tried alongside it (keeping the sharp filter from overshooting on edges, and edges following the picture's outline instead of the game's motion grid) showed no visible benefit and were left out.
+- **[DX] A mod's own `dxgi.dll`: BFI off instead of a crash.** With FINAL FANTASY VII REMAKE and a Luma `dxgi.dll` that loads `ReShade64.dll` itself (issue #165, thanks to teezaken for the report and logs), the game's frames went past the presenter's hook straight to DirectX while the presenter presented the same swap chain, and the game crashed in D3D12 as the presenter started. The presenter now compares ReShade's presents with the ones that reach its hook; when several in a row don't, it switches BFI off for the session, says so in the overlay, and logs which modules sit in the swap chain's path. Luma's ReShade add-on versions (ReShade as `dxgi.dll`) are not affected.
+- **[DX] HUD texture settings greyed out when not in use.** **Also hold what's drawn after the HUD texture** and the HUD curve, scale and move sliders are greyed out, with a note, while the HUD isn't taken from the game's own HUD texture (God of War Ragnarök: they did nothing there, as its HUD comes from elsewhere).
+- **[Vulkan]** Version 1.0.69; no changes.
+- **[Docs]** The settings guide and example ini: Soften uncertain fill, and a mod's own `dxgi.dll` under the compatibility switches.
+
 ## [1.0.68] — 2026-12-11
 
 **Turning off Show what frame warp holds still is saved.**
