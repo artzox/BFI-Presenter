@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.69"
+#define BFI_ADDON_VERSION "1.0.70-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2097,6 +2097,8 @@ float4 GameFlow(float2 uv)
 // motion (ep8). The picture is still moved by warp.
 static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 2 uncovered, nothing in front to fill past (cyan), 3 searched, no background found (yellow)
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
+static float2 gSoftAxis = float2(0.0, 0.0);   // FrameWarpSoftFill (1.0.70 t1): the front's move against the background, game-frame pixels
+static float gSoftBack = 2.0;                 // and how near the background is (GameFlow w)
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
@@ -2148,6 +2150,8 @@ float2 WarpShiftGame(float2 uv)
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
+    gSoftBack = backNear;
+    gSoftAxis = (m[0] - backOwn) * abs(warp) * osz;
     // Interpolated (warp = -(1 - f): the newer frame moved back to f between the two): what the newer frame doesn't show here
     // is about to be covered in it -- the frame before still shows it, moved on by f along the background's motion (pushed
     // forward: the farthest point landed nearby, which also covers a band wider than the search reaches).
@@ -2340,6 +2344,7 @@ bool FetchWarped(float2 pos, out float3 c)
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (Still(int2(cp), size)) return false;
     float2 p = cp - d;
+    const float2 pRaw = p;                                // before it is kept inside the frame (Soften uncertain fill, the screen's edge)
     if ((flags & 4096) != 0) p = EdgeMirror(p, size);
     p = clamp(p, float2(0.5, 0.5), size - 0.5);
     if (InOsd(p)) return false;                           // and nothing moved is taken from it
@@ -2372,20 +2377,59 @@ bool FetchWarped(float2 pos, out float3 c)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
         return true;
     }
-    // 1.0.69, FrameWarpSoftFill: background being uncovered (nothing found to move onto this pixel) is taken softly -- a
-    // small blur around where it comes from, so a guess shows as a soft smear instead of torn, sharp streaks beside a character
-    if ((flags & 268435456u) != 0 && warpSoft > 0.0 && gFillSeen == 2 && (flags & 16384) == 0 && (flags & 262144) == 0)
+    // FrameWarpSoftFill: what the frame doesn't show is filled with a smear instead of sharp copies of the moving edge.
+    // 1.0.70 t1, after the edge blur of chasmlol's reflex2-framewarp-reshade (MIT): smeared along the motion, 16 taps with a
+    // little noise between pixels so no bands show, as long as the move. Background coming out from behind something moving:
+    // along the front's move against the background, both ways, from what is as far as the background only (the front's
+    // own edge is what was copied; 1.0.69 took a round blur of everything there). The strip a pan brings in at the screen's
+    // edge (taken from outside the frame, kept at its edge before): smeared inward, faded in over a few pixels.
+    if ((flags & 268435456u) != 0 && warpSoft > 0.0 && (flags & 16384) == 0 && (flags & 262144) == 0)
     {
-        const float r = 1.0 + 6.0 * warpSoft;
-        float3 a = src.SampleLevel(linClamp, p * inv, 0).rgb;
-        [unroll] for (int k = 0; k < 8; k++)
+        const float2 mv = pRaw - cp;
+        const float mvl = length(mv);
+        const float over = (flags & 4096) == 0 ? max(max(-pRaw.x, pRaw.x - size.x), max(-pRaw.y, pRaw.y - size.y)) : -1e9;
+        const float edge = mvl > 0.5 ? smoothstep(-3.0, 3.0, over) : 0.0;
+        const bool hole = gFillSeen == 2;
+        if (hole || edge > 0.001)
         {
-            const float ang = 0.785398 * k;
-            a += src.SampleLevel(linClamp, clamp(p + float2(cos(ang), sin(ang)) * r, float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+            float2 axis;
+            float reach;
+            float a0, a1;                                 // the taps run from a0 to a1 times reach along the axis
+            if (hole)
+            {
+                const float al = length(gSoftAxis);
+                axis = al > 0.5 ? gSoftAxis / al : (mvl > 0.5 ? mv / mvl : float2(1.0, 0.0));
+                reach = min(2.0 + max(al, 1.0) * (0.5 + 1.5 * warpSoft), 160.0);
+                a0 = -1.0; a1 = 1.0;
+            }
+            else
+            {
+                axis = -mv / mvl;
+                reach = min(max(mvl, over) * (0.5 + 1.5 * warpSoft), 240.0);
+                a0 = -0.5; a1 = 1.0;
+            }
+            const float nz = frac(52.9829189 * frac(dot(cp, float2(0.06711056, 0.00583715))));
+            float3 sum = float3(0.0, 0.0, 0.0);
+            float wsum = 0.0;
+            [loop] for (int k = 0; k < 16; k++)
+            {
+                const float t = a0 + (a1 - a0) * (k + nz) / 16.0;
+                const float2 q = clamp(p + axis * reach * t, float2(0.5, 0.5), size - 0.5);
+                float wt = 1.0;
+                if (hole && warpSrc != 0)
+                {
+                    const float td = GameFlow(q * inv).w;
+                    wt = td < -0.5 ? 0.0 : (td <= gSoftBack * 1.03 ? 1.0 : 0.03);   // the HUD: never; nearer than the background: hardly
+                }
+                sum += src.SampleLevel(linClamp, q * inv, 0).rgb * wt;
+                wsum += wt;
+            }
+            const float3 here = src.SampleLevel(linClamp, p * inv, 0).rgb;
+            const float3 sm = wsum > 0.01 ? sum / wsum : here;
+            c = hole ? sm : lerp(here, sm, edge);
+            if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+            return true;
         }
-        c = a / 9.0;
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
-        return true;
     }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
     // cyan found uncovered but not filled
@@ -17835,8 +17879,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 }
                 ImGui::SliderFloat("Soften uncertain fill", &s.warpSoftFill, 0.0f, 1.0f, s.warpSoftFill > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Background coming out from behind something moving, which the frame doesn't show yet, is\n"
-                                                              "filled with a small blur instead of sharp copies of the moving edge (repeated outlines,\n"
-                                                              "torn streaks). Higher = a wider blur. Frame warp only. 0 = off. FrameWarpSoftFill.");
+                                                              "filled with a smear along the motion, from the background only, instead of sharp copies of the\n"
+                                                              "moving edge (repeated outlines, torn streaks); the strip a pan brings in at the screen's edge\n"
+                                                              "is smeared inward too. Higher = a longer smear. Frame warp only. 0 = off. FrameWarpSoftFill.");
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
                                                               "CRT-Standalone), set it to the mask's width so the mask stays in place. 0 = off.");
