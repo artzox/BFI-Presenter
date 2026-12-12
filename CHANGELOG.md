@@ -7,6 +7,15 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.70] — 2026-12-13
+
+**Soften uncertain fill now smears along the motion, and a swap chain wrapped by another `dxgi.dll` is left alone instead of crashing the game.**
+
+- **[DX] Soften uncertain fill: a smear along the motion.** `FrameWarpSoftFill` no longer takes a round blur of everything around the place: background coming out from behind something moving is smeared along that thing's move against the background, from samples as far away as the background only (the moving thing's own edge is what was copied before), as long as the move, with a little noise between pixels so no bands show. With **Screen edges** at 2 (repeat), the strip a pan brings in is smeared inward and faded in over a few pixels; fade (0, default) still looked best. God of War Ragnarök: the outline copies beside Kratos turn into a soft streak, better than 1.0.69's blur; 0.5 is a good starting point (default stays off). After the edge blur of [chasmlol's reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade) (MIT).
+- **[DX] A swap chain wrapped by another `dxgi.dll` is left alone.** With FINAL FANTASY VII REMAKE and Luma's own `dxgi.dll`, which loads `ReShade64.dll` itself, the swap chain below ReShade is a wrapper made at run time (the log: "implemented by unknown"). It took the presenter's queue at the game's first resize and refused it at the next, and the game crashed (1.0.68) or lost its device (1.0.69) — also with BFI switched off at that resize. Such a swap chain is no longer managed: the game runs as without BFI, the overlay says why, and `ManageUnknownSwapChain=1` tries anyway. 1.0.69's note that its frame check stops this crash was wrong: the game's frames did reach the presenter. That check stays as a safeguard. Thanks to teezaken for the testing and logs (issue #165).
+- **[Vulkan]** Version 1.0.70; no changes.
+- **[Docs]** The settings guide and example ini: Soften uncertain fill as a smear, with 0.5 to start, and the section on a mod's own `dxgi.dll`.
+
 ## [1.0.69] — 2026-12-12
 
 **Frame warp can soften the background it uncovers, and a mod's own `dxgi.dll` that sends the game's frames around the presenter switches BFI off instead of crashing the game.**

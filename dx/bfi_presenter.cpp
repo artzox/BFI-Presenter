@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.70-t3"
+#define BFI_ADDON_VERSION "1.0.70"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -17895,8 +17895,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::SliderFloat("Soften uncertain fill", &s.warpSoftFill, 0.0f, 1.0f, s.warpSoftFill > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Background coming out from behind something moving, which the frame doesn't show yet, is\n"
                                                               "filled with a smear along the motion, from the background only, instead of sharp copies of the\n"
-                                                              "moving edge (repeated outlines, torn streaks); the strip a pan brings in at the screen's edge\n"
-                                                              "is smeared inward too. Higher = a longer smear. Frame warp only. 0 = off. FrameWarpSoftFill.");
+                                                              "moving edge (repeated outlines, torn streaks); with Screen edges at repeat, the strip a pan\n"
+                                                              "brings in too. Higher = a longer smear; 0.5 to start. Frame warp only. 0 = off. FrameWarpSoftFill.");
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
                                                               "CRT-Standalone), set it to the mask's width so the mask stays in place. 0 = off.");
