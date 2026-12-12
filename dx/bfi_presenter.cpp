@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.69-t1"
+#define BFI_ADDON_VERSION "1.0.69-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2107,7 +2107,9 @@ float4 GameFlow(float2 uv)
     {
         t[k] = flowTex.Load(int3(clamp(b + o4[k], int2(0, 0), int2(w, h) - 1), 0));
         if (t[k].w < -0.5 || t[k].z < 0.5) continue;
-        if (abs(t[k].w - g.w) > 0.03 * max(abs(g.w), 1e-4) || length((t[k].xy - g.xy) * float2(sw, sh)) > 0.75) edge = true;
+        // t2: only where the depth jumps (an outline against what is behind) -- t1 also took texels that only moved
+        // differently, and inside a character picked by colour between parts of it (a stepped notch in a shirt)
+        if (abs(t[k].w - g.w) > 0.08 * max(abs(g.w), 1e-4) && length((t[k].xy - g.xy) * float2(sw, sh)) > 0.75) edge = true;
     }
     if (!edge) return g;
     float3 cp = src.SampleLevel(linClamp, uv, 0).rgb;
@@ -2412,10 +2414,18 @@ bool FetchWarped(float2 pos, out float3 c)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
         // 1.0.69 test, FrameWarpSoftFill: blended with what the newer frame shows there -- a wrong pick between the two frames at
         // an edge becomes a faint ghost instead of a sharp bright outline (Control: the background's edge down a character's back)
+        // t2: a small blur of the frame before, as with warp -- t1 blended in the newer frame's guess, a pale see-through copy
+        // of the background over the character's edge (Control)
         if ((flags & 268435456u) != 0 && warpSoft > 0.0)
         {
-            const float2 pn = clamp(cp - gAltShift * size, float2(0.5, 0.5), size - 0.5);
-            c = lerp(c, src.SampleLevel(linClamp, pn * inv, 0).rgb, 0.5 * warpSoft);
+            const float r = 1.0 + 6.0 * warpSoft;
+            float3 a = c;
+            [unroll] for (int k = 0; k < 8; k++)
+            {
+                const float ang = 0.785398 * k;
+                a += srcPrev.SampleLevel(linClamp, clamp(p + float2(cos(ang), sin(ang)) * r, float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+            }
+            c = a / 9.0;
         }
         return true;
     }
@@ -17832,25 +17842,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
                                                                   "rendered (blending softens it a little, by a different amount at each part-pixel move), but\n"
                                                                   "fine detail steps by whole pixels. Same-size frames only. FrameWarpWholePixels, 1.0.64 test.");
-                    {
-                        bool ar = s.warpAntiRing != 0;
-                        if (ImGui::Checkbox("Anti-ringing (test)", &ar)) s.warpAntiRing = ar ? 1 : 0;
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved pixel is kept within the brightness of the four frame pixels it falls between: no thin\n"
-                                                                      "bright or dark ring along high-contrast edges on moved flashes (the sharp filter overshoots\n"
-                                                                      "there). As sharp everywhere else. FrameWarpAntiRinging, 1.0.69 test.");
-                        bool eg = s.warpEdgeGuide != 0;
-                        if (ImGui::Checkbox("Edges follow the picture (test)", &eg)) s.warpEdgeGuide = eg ? 1 : 0;
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: at the edge of something moving, each pixel takes the motion of the\n"
-                                                                      "side whose colour it matches, instead of the game's coarser motion grid -- no stair-stepped\n"
-                                                                      "outline around a moving character. Try Edge dilation lower with it (1-2): dilation spreads\n"
-                                                                      "the front's motion onto the background before this can tell them apart.\n"
-                                                                      "FrameWarpEdgeGuide, 1.0.69 test.");
-                        ImGui::SliderFloat("Soften uncertain fill (test)", &s.warpSoftFill, 0.0f, 1.0f, s.warpSoftFill > 0.0f ? "%.2f" : "off");
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Background coming out from behind something moving, which no frame shows yet, is filled\n"
-                                                                      "with a small blur instead of sharp torn streaks; with interpolation, a pick between the two\n"
-                                                                      "frames there is blended with the other frame, so a wrong pick is a faint ghost instead of a\n"
-                                                                      "sharp outline. 0 = off. FrameWarpSoftFill, 1.0.69 test.");
-                    }
                 }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
@@ -17874,6 +17865,27 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             ImGui::SeparatorText("Both ways");
             // 1.0.60: the HUD options together, in the order they build on each other
+            // 1.0.69 t2: out of the group greyed out while interpolation runs -- they apply to it as well
+                {
+                    bool ar = s.warpAntiRing != 0;
+                    if (ImGui::Checkbox("Anti-ringing (test)", &ar)) s.warpAntiRing = ar ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved pixel is kept within the brightness of the four frame pixels it falls between: no thin\n"
+                                                                  "bright or dark ring along high-contrast edges on moved flashes (the sharp filter overshoots\n"
+                                                                  "there). As sharp everywhere else. FrameWarpAntiRinging, 1.0.69 test.");
+                    bool eg = s.warpEdgeGuide != 0;
+                    if (ImGui::Checkbox("Edges follow the picture (test)", &eg)) s.warpEdgeGuide = eg ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: at the edge of something moving, each pixel takes the motion of the\n"
+                                                                  "side whose colour it matches, instead of the game's coarser motion grid -- no stair-stepped\n"
+                                                                  "outline around a moving character. Try Edge dilation lower with it (1-2): dilation spreads\n"
+                                                                  "the front's motion onto the background before this can tell them apart.\n"
+                                                                  "FrameWarpEdgeGuide, 1.0.69 test.");
+                    ImGui::SliderFloat("Soften uncertain fill (test)", &s.warpSoftFill, 0.0f, 1.0f, s.warpSoftFill > 0.0f ? "%.2f" : "off");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Background coming out from behind something moving, which no frame shows yet, is filled\n"
+                                                                  "with a small blur instead of sharp torn streaks; with interpolation, a pick between the two\n"
+                                                                  "frames there is blended with the other frame, so a wrong pick is a faint ghost instead of a\n"
+                                                                  "sharp outline. 0 = off. FrameWarpSoftFill, 1.0.69 test.");
+                }
+            ImGui::Spacing();
             ImGui::TextUnformatted("HUD");
             ImGui::SameLine();
             ImGui::TextDisabled("(each builds on the one above; the one above is used where the one below has nothing)");
