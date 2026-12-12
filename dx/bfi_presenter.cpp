@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.70-t1"
+#define BFI_ADDON_VERSION "1.0.70-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -9452,6 +9452,7 @@ static HRESULT STDMETHODCALLTYPE hk_Present1(IDXGISwapChain1 *sc, UINT sync, UIN
 static std::atomic<bool> g_rsPresentOpen{false};   // ReShade's present event seen, the hook not yet entered
 static std::atomic<int>  g_rsBypassRun{0};         // events in a row the hook didn't follow
 static std::atomic<bool> g_rsBypassed{false};      // set once: BFI off until the game restarts
+static std::atomic<bool> g_offRelease{false};      // BFI switched off under a running game: its waitable is released per present
 static void NoteHookPresent(void *sc)
 {
     if (sc == (void *)g_sc) { g_rsPresentOpen.store(false); g_rsBypassRun.store(0); }
@@ -9469,7 +9470,7 @@ static void on_present_guard(reshade::api::command_queue *, reshade::api::swapch
 {
     // BFI off after a bypass: a game that waits on the frame-latency waitable it was given (the presenter's, which nobody
     // releases now) gets one release per frame it presents, as DXGI's own would
-    if (g_rsBypassed.load()) { if (g_waitSem && !g_dx11.load()) ReleaseSemaphore(g_waitSem, 1, nullptr); return; }
+    if (g_rsBypassed.load() || g_offRelease.load()) { if (g_waitSem && !g_dx11.load()) ReleaseSemaphore(g_waitSem, 1, nullptr); return; }
     if (g_dx11.load() || !g_active.load() || !g_sc || !g_hookedVtbl || !swapchain) return;
     if (reinterpret_cast<void *>(swapchain->get_native()) != (void *)g_sc) return;
     if (!g_rsPresentOpen.exchange(true)) return;            // the previous one was followed by the hook
@@ -9486,6 +9487,7 @@ static void on_present_guard(reshade::api::command_queue *, reshade::api::swapch
          obj, now, vt[VT_Present] == (void *)&hk_Present ? "BFI Presenter's hook" : "not BFI Presenter's hook", orig);
     g_presenterFailed.store(true);
     g_active.store(false);
+    g_offRelease.store(true);
     if (g_running.load())
     {
         g_running.store(false);                             // the presenter thread leaves its loop after this refresh
@@ -13628,6 +13630,27 @@ static void Hdr12ApplyColorSpace(IDXGISwapChain *sc, bool wasOn)
     }
 }
 
+// 1.0.70 (issue #165): the swap chain below ReShade is a wrapper whose vtable lies in no module ("unknown": FINAL FANTASY
+// VII REMAKE with Luma's dxgi.dll) and it took the move to the presenter's queue at the first resize but refused it at the
+// next (0x80070057). Presenting on the game's queue from then on crashed D3D12 (1.0.68) or removed the device (1.0.69)
+// within the first tenth of a second. BFI is switched off instead: the game's resize goes through as asked, with its own
+// buffers, and the game runs without BFI.
+static bool RefusedMoveGivesUp(bool wasOwn, bool wantOwn, HRESULT hr)
+{
+    if (!wasOwn || !wantOwn || SUCCEEDED(hr) || strncmp(g_scOwner, "unknown", 7) != 0) return false;
+    LOGW("BFI Presenter: the swap chain's wrapper (%s) refused the move to the presenter's queue at this resize (0x%08lX) after "
+         "taking it before -- BFI off for this session (presenting on the game's queue through it crashed)", g_scOwner, (unsigned long)hr);
+    g_presenterFailed.store(true);
+    g_active.store(false);
+    g_offRelease.store(true);
+    g_hdrUp.store(false);
+    g_stageFmt = DXGI_FORMAT_UNKNOWN;
+    if (g_waitSem) ReleaseSemaphore(g_waitSem, 1, nullptr);   // the game may wait on the presenter's waitable before its next present
+    SetReason(0, "BFI stopped: this game's swap chain wrapper (another dxgi.dll, e.g. a mod's own) refused the presenter's queue "
+                 "at a resize. The game continues without BFI. Use the mod as a ReShade add-on with ReShade as dxgi.dll.");
+    return true;
+}
+
 static HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain *sc, UINT cnt, UINT w, UINT h, DXGI_FORMAT f, UINT fl)
 {
     if (!t_ownCall && IsGame11(sc)) return Resize11(sc, cnt, w, h, f, fl, nullptr, nullptr, false);
@@ -13649,6 +13672,15 @@ static HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain *sc, UINT cnt, 
     // real buffers and ReShade's lock is not held.
     const bool wantOwn = g_ownPresentQueue || g_needRebind.exchange(false);
     HRESULT hr = wantOwn ? ResizeOnPresenterQueue((IDXGISwapChain3 *)sc, cnt, w, h, rf, fl) : E_FAIL;
+    if (RefusedMoveGivesUp(g_ownPresentQueue, wantOwn, hr))
+    {
+        g_ownPresentQueue = false;
+        OwnCall own;
+        hr = o_ResizeBuffers(sc, cnt, w, h, f, fl);
+        LOGI("BFI Presenter: ResizeBuffers, unmanaged (0x%08lX)", (unsigned long)hr);
+        GameStage(ST_G_OUTSIDE);
+        return hr;
+    }
     if (wantOwn && FAILED(hr) && !g_ownPresentQueue) g_needRebind.store(true);   // try again at the next resize
     g_ownPresentQueue = SUCCEEDED(hr);
     if (wantOwn) LOGI("BFI Presenter: presenting on %s queue after resize", g_ownPresentQueue ? "its own" : "the game's");
@@ -13692,6 +13724,15 @@ static HRESULT STDMETHODCALLTYPE hk_ResizeBuffers1(IDXGISwapChain3 *sc, UINT cnt
     const DXGI_FORMAT rf = Hdr12ResizeFormat(sc, f);
     const bool wantOwn = g_ownPresentQueue || g_needRebind.exchange(false);
     HRESULT hr = wantOwn ? ResizeOnPresenterQueue(sc, cnt, w, h, rf, fl) : E_FAIL;
+    if (RefusedMoveGivesUp(g_ownPresentQueue, wantOwn, hr))
+    {
+        g_ownPresentQueue = false;
+        OwnCall own;
+        hr = o_ResizeBuffers1(sc, cnt, w, h, f, fl, mask, queues);
+        LOGI("BFI Presenter: ResizeBuffers1, unmanaged (0x%08lX)", (unsigned long)hr);
+        GameStage(ST_G_OUTSIDE);
+        return hr;
+    }
     if (wantOwn && FAILED(hr) && !g_ownPresentQueue) g_needRebind.store(true);   // try again at the next resize
     g_ownPresentQueue = SUCCEEDED(hr);
     if (wantOwn) LOGI("BFI Presenter: presenting on %s queue after resize", g_ownPresentQueue ? "its own" : "the game's");
