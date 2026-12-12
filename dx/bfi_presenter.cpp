@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.69-t2"
+#define BFI_ADDON_VERSION "1.0.69-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3095,7 +3095,7 @@ struct Constants
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
-namespace hc { static void AtPresent(); static void SetBB11(uint64_t); }
+namespace hc { static void AtPresent(); static void SetBB11(uint64_t); static bool UiTexture(); }
 static ID3D11Texture2D *Stage11(UINT s);   // DX11: the staging frame on the game's device (1.0.60, the HUD layer)
 // (hc: HUD capture, 1.0.60 test, dx/bfi_hudcap.h; hp: its probe, dx/bfi_hudprobe.h)
 namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
@@ -17961,7 +17961,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            // 1.0.69: these only act on the game's own HUD texture -- greyed out while the HUD comes from elsewhere
+                            // (God of War Ragnarok: copies of the frame before and after its HUD; the sliders did nothing there)
+                            const bool uiTex = hc::UiTexture();
+                            if (!uiTex) ImGui::TextDisabled("HUD texture settings below: not in use -- the HUD isn't taken from the game's own HUD texture now.");
                             {
+                                ImGui::BeginDisabled(!uiTex);
                                 bool ha = s.hudCaptureAfter != 0;
                                 if (ImGui::Checkbox("Also hold what's drawn after the HUD texture (test)", &ha)) s.hudCaptureAfter = ha ? 1 : 0;
                                 if (ImGui::IsItemHovered())
@@ -17970,6 +17975,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "after those last draws too, and what they add is held still (magenta with the tint below).\n"
                                                       "Only while the game's HUD texture is captured. HudCaptureAfterHud, 1.0.66 test. Remembered\n"
                                                       "per game.");
+                                ImGui::EndDisabled();
                             }
                             {
                                 // 1.0.66: FrameWarpHudLayerDebug from the window too (not saved: off again at the next start)
@@ -17988,6 +17994,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "turning it off is saved at once (FrameWarpHudLayerDebug=0). FrameWarpHudLayerDebug=1 in\n"
                                                       "the ini keeps it on.");
                             }
+                            ImGui::BeginDisabled(!uiTex);
                             ImGui::SliderFloat("HUD curve (test)", &s.hudCurve, -0.5f, 0.5f, "%.3f");
                             if (ImGui::IsItemHovered())
                                 ImGui::SetTooltip("For a game that bends its HUD onto the screen from the middle out (a curved display or\n"
@@ -18011,6 +18018,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", fitTip);
                             if (s.hudScaleX != 1.0f || s.hudScaleY != 1.0f || s.hudOffX != 0.0f || s.hudOffY != 0.0f)
                                 if (ImGui::SmallButton("Reset scale and move##hudfit")) { s.hudScaleX = s.hudScaleY = 1.0f; s.hudOffX = s.hudOffY = 0.0f; }
+                            ImGui::EndDisabled();
                             ImGui::Unindent(16.0f);
                         }
                         ImGui::Unindent(16.0f);
