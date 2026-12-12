@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.70-t2"
+#define BFI_ADDON_VERSION "1.0.70-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -13630,27 +13630,6 @@ static void Hdr12ApplyColorSpace(IDXGISwapChain *sc, bool wasOn)
     }
 }
 
-// 1.0.70 (issue #165): the swap chain below ReShade is a wrapper whose vtable lies in no module ("unknown": FINAL FANTASY
-// VII REMAKE with Luma's dxgi.dll) and it took the move to the presenter's queue at the first resize but refused it at the
-// next (0x80070057). Presenting on the game's queue from then on crashed D3D12 (1.0.68) or removed the device (1.0.69)
-// within the first tenth of a second. BFI is switched off instead: the game's resize goes through as asked, with its own
-// buffers, and the game runs without BFI.
-static bool RefusedMoveGivesUp(bool wasOwn, bool wantOwn, HRESULT hr)
-{
-    if (!wasOwn || !wantOwn || SUCCEEDED(hr) || strncmp(g_scOwner, "unknown", 7) != 0) return false;
-    LOGW("BFI Presenter: the swap chain's wrapper (%s) refused the move to the presenter's queue at this resize (0x%08lX) after "
-         "taking it before -- BFI off for this session (presenting on the game's queue through it crashed)", g_scOwner, (unsigned long)hr);
-    g_presenterFailed.store(true);
-    g_active.store(false);
-    g_offRelease.store(true);
-    g_hdrUp.store(false);
-    g_stageFmt = DXGI_FORMAT_UNKNOWN;
-    if (g_waitSem) ReleaseSemaphore(g_waitSem, 1, nullptr);   // the game may wait on the presenter's waitable before its next present
-    SetReason(0, "BFI stopped: this game's swap chain wrapper (another dxgi.dll, e.g. a mod's own) refused the presenter's queue "
-                 "at a resize. The game continues without BFI. Use the mod as a ReShade add-on with ReShade as dxgi.dll.");
-    return true;
-}
-
 static HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain *sc, UINT cnt, UINT w, UINT h, DXGI_FORMAT f, UINT fl)
 {
     if (!t_ownCall && IsGame11(sc)) return Resize11(sc, cnt, w, h, f, fl, nullptr, nullptr, false);
@@ -13672,15 +13651,6 @@ static HRESULT STDMETHODCALLTYPE hk_ResizeBuffers(IDXGISwapChain *sc, UINT cnt, 
     // real buffers and ReShade's lock is not held.
     const bool wantOwn = g_ownPresentQueue || g_needRebind.exchange(false);
     HRESULT hr = wantOwn ? ResizeOnPresenterQueue((IDXGISwapChain3 *)sc, cnt, w, h, rf, fl) : E_FAIL;
-    if (RefusedMoveGivesUp(g_ownPresentQueue, wantOwn, hr))
-    {
-        g_ownPresentQueue = false;
-        OwnCall own;
-        hr = o_ResizeBuffers(sc, cnt, w, h, f, fl);
-        LOGI("BFI Presenter: ResizeBuffers, unmanaged (0x%08lX)", (unsigned long)hr);
-        GameStage(ST_G_OUTSIDE);
-        return hr;
-    }
     if (wantOwn && FAILED(hr) && !g_ownPresentQueue) g_needRebind.store(true);   // try again at the next resize
     g_ownPresentQueue = SUCCEEDED(hr);
     if (wantOwn) LOGI("BFI Presenter: presenting on %s queue after resize", g_ownPresentQueue ? "its own" : "the game's");
@@ -13724,15 +13694,6 @@ static HRESULT STDMETHODCALLTYPE hk_ResizeBuffers1(IDXGISwapChain3 *sc, UINT cnt
     const DXGI_FORMAT rf = Hdr12ResizeFormat(sc, f);
     const bool wantOwn = g_ownPresentQueue || g_needRebind.exchange(false);
     HRESULT hr = wantOwn ? ResizeOnPresenterQueue(sc, cnt, w, h, rf, fl) : E_FAIL;
-    if (RefusedMoveGivesUp(g_ownPresentQueue, wantOwn, hr))
-    {
-        g_ownPresentQueue = false;
-        OwnCall own;
-        hr = o_ResizeBuffers1(sc, cnt, w, h, f, fl, mask, queues);
-        LOGI("BFI Presenter: ResizeBuffers1, unmanaged (0x%08lX)", (unsigned long)hr);
-        GameStage(ST_G_OUTSIDE);
-        return hr;
-    }
     if (wantOwn && FAILED(hr) && !g_ownPresentQueue) g_needRebind.store(true);   // try again at the next resize
     g_ownPresentQueue = SUCCEEDED(hr);
     if (wantOwn) LOGI("BFI Presenter: presenting on %s queue after resize", g_ownPresentQueue ? "its own" : "the game's");
@@ -16769,6 +16730,19 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     if (d.SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD && d.SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL)
     {
         SetReason(0, "Not managed: the swap chain is not flip-model.");
+        return;
+    }
+    // 1.0.70 (issue #165): a swap chain whose object lies in no module ("unknown") is a wrapper made at run time -- FINAL
+    // FANTASY VII REMAKE with Luma's own dxgi.dll, which loads ReShade64.dll itself. Managed, it took the presenter's queue
+    // at the first resize and refused it at the next; then the device was removed, also with BFI switched off at that
+    // resize and the presenter never having presented (1.0.70-t2). Left alone: the game runs as without BFI Presenter.
+    // ManageUnknownSwapChain=1 (ini) manages it anyway.
+    if (strncmp(g_scOwner, "unknown", 7) == 0 && GetPrivateProfileIntA("BFI", "ManageUnknownSwapChain", 0, g_iniPath) != 1)
+    {
+        LOGW("BFI Presenter: the swap chain below ReShade is a wrapper in no module (another dxgi.dll's, e.g. a mod's own) -- "
+             "not managed (managing it removed the device in FINAL FANTASY VII REMAKE with Luma; ManageUnknownSwapChain=1 tries)");
+        SetReason(0, "Not managed: the game's swap chain is wrapped by another dxgi.dll (e.g. a mod's own), which BFI can't run "
+                     "through. With ReShade as dxgi.dll and the mod as a ReShade add-on it can.");
         return;
     }
 
