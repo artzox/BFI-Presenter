@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.71-t2"
+#define BFI_ADDON_VERSION "1.0.71-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2408,7 +2408,10 @@ bool FetchWarped(float2 pos, out float3 c)
                 reach = min(max(mvl, over) * (0.5 + 1.5 * warpSoft), 240.0);
                 a0 = -0.5; a1 = 1.0;
             }
-            const float nz = frac(52.9829189 * frac(dot(cp, float2(0.06711056, 0.00583715))));
+            // 1.0.71 t3: the same tap positions at every pixel (t1-t2: shifted by a little noise per pixel). With CRT-Standalone
+            // the frame carries its mask and scanlines, bright and dark a pixel apart: each pixel's taps landed on a
+            // different mix of them and the smear showed white dots all over
+            const float nz = 0.5;
             float3 sum = float3(0.0, 0.0, 0.0);
             float wsum = 0.0;
             [loop] for (int k = 0; k < 16; k++)
@@ -2424,13 +2427,18 @@ bool FetchWarped(float2 pos, out float3 c)
                 // 1.0.71: each tap weighted down by its brightness (a Karis average). With CRT-Standalone the frame
                 // carries its mask, grain and bright phosphor peaks: a tap that hit one outweighed the other 15 and the
                 // smear showed white dots, a different one at each pixel
-                const float3 tc = src.SampleLevel(linClamp, q * inv, 0).rgb;
+                float3 tc = src.SampleLevel(linClamp, q * inv, 0).rgb;
+                // 1.0.71 t3: a tap that isn't a number (NaN, infinite) or is far out of range leaves the smear: one such
+                // texel made every pixel whose taps reached it a white dot (seen with CRT-Standalone)
+                const float tl = tc.r + tc.g + tc.b;
+                if (!(tl > -1.0 && tl < 3000.0)) { tc = float3(0.0, 0.0, 0.0); wt = 0.0; }
                 wt /= 1.0 + max(dot(max(tc, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0);
                 sum += tc * wt;
                 wsum += wt;
             }
             const float3 here = src.SampleLevel(linClamp, p * inv, 0).rgb;
-            const float3 sm = wsum > 1e-4 ? sum / wsum : here;
+            float3 sm = wsum > 1e-4 ? sum / wsum : here;
+            { const float sl = sm.r + sm.g + sm.b; if (!(sl > -1.0 && sl < 3000.0)) sm = float3(0.0, 0.0, 0.0); }
             c = hole ? sm : lerp(here, sm, edge);
             if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
             return true;
