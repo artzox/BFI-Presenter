@@ -479,7 +479,17 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
         // the Exodus demo's two icons only where the unbent texture happened to have its panel beside them
         if (ua <= 0.004 && gBend.w > 0.5)
         {
-            const float3 e = abs(shown - h);
+            // 1.0.71: compared with the frame from before ReShade's effects where it is given (t5 its red and green, t6 its
+            // blue): a CRT shader's mask, scanlines and grain made the finished frame differ from the scene copy everywhere
+            float3 cmp = shown;
+            if ((gFlags & 67108864u) != 0)
+            {
+                uint aw, ah;
+                gMv.GetDimensions(aw, ah);
+                const int3 aq = int3(clamp(int2(uv * float2(aw, ah)), int2(0, 0), int2(aw, ah) - 1), 0);
+                cmp = float3(gMv.Load(aq), gDepth.Load(aq));
+            }
+            const float3 e = abs(cmp - h);
             if (max(max(e.r, e.g), e.b) > 0.02) return float4(max(shown, 0.0), 1.0);
         }
         if (ua <= 0.004)

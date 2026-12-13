@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.71-t5"
+#define BFI_ADDON_VERSION "1.0.71-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11940,6 +11940,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = hFrameFmt;
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
+    ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
     bool capLess = false;
     { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
     if (kind < 0 && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
@@ -11957,12 +11958,16 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         // what the game drew after its HUD is found where the frame differs from the scene copy, and with CRT-Standalone
         // (its mask, scanlines, grain) the finished frame differed everywhere -- all of it was held still, and frame warp
         // moved nothing (Exodus: as choppy as without frame warp)
+        // t6: only the comparison: the HUD's colour stays the finished frame's unless the CRT hand-off draws the CRT after
+        // frame warp (t5 took it from the earlier frame too: without the hand-off the moved scene has the CRT and the HUD laid
+        // on it didn't -- the CRT's mask left as dots around the moving crosshair and HUD)
         if (g_shared.hudCaptureAfter)
             if (ID3D12Resource *pre = pfx::Peek12())
             {
+                preCmp = pre; preCmp->AddRef();
                 const DXGI_FORMAT pf = pre->GetDesc().Format;
-                ul->Release(); ul = pre; ul->AddRef();
-                ulFmt = ColorView(pf) != DXGI_FORMAT_UNKNOWN ? pf : StageFormat();
+                preCmpF = ColorView(pf) != DXGI_FORMAT_UNKNOWN ? ColorView(pf) : StageFormat();
+                if (crt::StateNow() == 2) { ul->Release(); ul = pre; ul->AddRef(); ulFmt = preCmpF; }
                 static bool said = false;
                 if (!said) { said = true; LOGI("BFI Presenter: HUD layer: what the game draws after its HUD is found in the frame from before ReShade's effects"); }
             }
@@ -12011,6 +12016,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         // aren't the same picture apart from the HUD where the game or ReShade changes the frame after it, and frame - (1 - a) x
         // scene then left part of the HUD in the scene, moving with it (Townfall: a faint see-through layer of its prompts)
         if ((kind == 0 && hudFromCap) || kind == 6) lc.flags |= 16777216u;
+        if (kind == 6 && preCmp) lc.flags |= 67108864u;    // 1.0.71: compared with the frame before ReShade's effects (t5, t6)
         if (kind == 3)                                     // t26: the copies' encoding, not the frame's
         {
             const DXGI_FORMAT cv = ColorView(hlFmt);
@@ -12029,6 +12035,16 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             auto at = [&](int k) { D3D12_CPU_DESCRIPTOR_HANDLE h = lb0; h.ptr += (SIZE_T)k * srvStride; return h; };
             sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             for (int k : { 0, 1, 2, 5, 6 }) g_device->CreateShaderResourceView(nullptr, &sv, at(k));
+            if (kind == 6 && preCmp)
+            {
+                // 1.0.71: the frame before ReShade's effects as t5 (its red and green) and t6 (its blue)
+                D3D12_SHADER_RESOURCE_VIEW_DESC pv = sv;
+                pv.Format = preCmpF;
+                pv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 3);
+                g_device->CreateShaderResourceView(preCmp, &pv, at(0));
+                pv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 2, 2, 2);
+                g_device->CreateShaderResourceView(preCmp, &pv, at(1));
+            }
             if (uiAl)
             {
                 // t20: t10 is read as one channel -- the alpha, put there by the view
@@ -12050,8 +12066,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             lg.ptr += (UINT64)(8 * kStage + 8 * s) * srvStride;
             list->SetGraphicsRootDescriptorTable(1, lg);
         }
-        D3D12_RESOURCE_BARRIER lb[5]; UINT nl = 0;
+        D3D12_RESOURCE_BARRIER lb[6]; UINT nl = 0;
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const bool pcTr = kind == 6 && preCmp && preCmp != ul && preCmp != hFrameL && preCmp != uiAl && preCmp != hl;
+        if (pcTr) lb[nl++] = Transition(preCmp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const bool alTr = uiAl && uiAl != hFrameL;
         if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -12073,6 +12091,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         nl = 0;
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (pcTr) lb[nl++] = Transition(preCmp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         if (hlTr) lb[nl++] = Transition(hl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)hlState);
         if (ulTr) lb[nl++] = Transition(ul, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)ulState);
@@ -12097,6 +12116,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     if (hl) hl->Release();
     if (ul) ul->Release();
+    if (preCmp) preCmp->Release();
 }
 
 // After the frame in slot s is published as game frame id.
