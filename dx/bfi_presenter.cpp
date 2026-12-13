@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.71-t4"
+#define BFI_ADDON_VERSION "1.0.71-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11953,6 +11953,19 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         hFrameL = uiA; hFrameLF = uiAF;
         uiAl = uiB ? uiB : uiA; uiAlF = uiB ? uiBF : uiAF;   // (the captures are retired, not released, when replaced -- as kind 5's)
         kind = 6;
+        // 1.0.71 t5: with HudCaptureAfterHud, the frame from before ReShade's effects where it is kept, not the finished one:
+        // what the game drew after its HUD is found where the frame differs from the scene copy, and with CRT-Standalone
+        // (its mask, scanlines, grain) the finished frame differed everywhere -- all of it was held still, and frame warp
+        // moved nothing (Exodus: as choppy as without frame warp)
+        if (g_shared.hudCaptureAfter)
+            if (ID3D12Resource *pre = pfx::Peek12())
+            {
+                const DXGI_FORMAT pf = pre->GetDesc().Format;
+                ul->Release(); ul = pre; ul->AddRef();
+                ulFmt = ColorView(pf) != DXGI_FORMAT_UNKNOWN ? pf : StageFormat();
+                static bool said = false;
+                if (!said) { said = true; LOGI("BFI Presenter: HUD layer: what the game draws after its HUD is found in the frame from before ReShade's effects"); }
+            }
     }
     if (kind < 0 && uiA && g_shared.hudLayer && !ul)
     {
