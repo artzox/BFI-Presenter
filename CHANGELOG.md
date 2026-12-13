@@ -7,6 +7,15 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.71] — 2026-12-14
+
+**Frame warp no longer switches on and off at its lower limit, and Soften uncertain fill and the HUD hold work with CRT-Standalone.**
+
+- **[DX] [Vulkan] Frame warp: a margin below Only from.** Once on, frame warp stays on down to 5 points below **Only from (% of the strobe rate)**, so a game whose frame rate wobbles right at the limit no longer switches it on and off every few seconds (Riven at 24–25 fps against a 60 Hz strobe read 39–41% against 40). The limit now goes down to 30% (40 before).
+- **[DX] Soften uncertain fill with CRT-Standalone: no white dots.** The smear laid the HUD layer on as a moved pixel does, taking off the HUD of the place it would have come from — with CRT-Standalone that layer is faintly see-through in specks all over (its grain), and each speck turned the smear into a white dot. Only the HUD of the place shown now goes on top. The smear's taps are also the same at every pixel (no per-pixel jitter), each weighted down by its brightness, and any out of range are left out.
+- **[DX] Also hold what's drawn after the HUD texture with CRT-Standalone.** It found what the game drew after its HUD where the finished frame differs from the game's own scene copy — with CRT-Standalone's mask, scanlines and grain that was everywhere, the whole picture was held still and frame warp moved nothing (the Exodus demo: as choppy as without it). The comparison now uses the frame from before ReShade's effects; the HUD's colour stays the finished frame's (with the CRT hand-off, the earlier one's, as the CRT is drawn after frame warp) — taking it from before the effects without the hand-off left the CRT's mask as dots around the moving crosshair and HUD.
+- **[Docs]** Only from's new range and margin; with CRT-Standalone without the hand-off, Snap moves remove the moiré of scanlines moved by frame warp, and the hand-off's cost together with frame warp (the Exodus demo at 4K: 45 fps without it, 31–33 with it).
+
 ## [1.0.70] — 2026-12-13
 
 **Soften uncertain fill now smears along the motion, and a swap chain wrapped by another `dxgi.dll` is left alone instead of crashing the game.**

@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.70"
+#define BFI_ADDON_VERSION "1.0.71"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -231,7 +231,7 @@ struct Settings
     int   frameWarp = 0;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
                               // along the camera's motion instead of lit again (no frame is held back: no added latency)
     float warpMax = 0.8f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 1.0 before 1.0.45)
-    int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (40-95)
+    int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (30-95)
     int   warpGame = 1;       // FrameWarpGameMotion: use the game's own motion vectors and depth where it hands them to
                               // its upscaler (Streamline / DLSS, D3D12, 64-bit); otherwise the motion measured from the picture
     int   warpGameHud = 1;    // FrameWarpGameHud: keep the HUD still with the game's HUD-less picture, where it gives one
@@ -474,7 +474,7 @@ static void LoadSettings(Settings &s)
     s.splitSeam = std::max(0, std::min(400, IniInt("SplitCompareSeamPx", 0)));
     s.frameWarp = IniInt("FrameWarp", 0) != 0 ? 1 : 0;      // 2 (even pacing, test builds t1-t2) is gone: fill
     s.warpMax = std::max(0.25f, std::min(1.5f, IniFloat("FrameWarpMaxAhead", 0.8f)));
-    s.warpMinRate = std::max(40, std::min(95, IniInt("FrameWarpMinRate", 75)));
+    s.warpMinRate = std::max(30, std::min(95, IniInt("FrameWarpMinRate", 75)));
     s.warpGame = IniInt("FrameWarpGameMotion", 1) != 0 ? 1 : 0;
     s.warpGameSign = IniInt("FrameWarpGameMotionSign", 1) < 0 ? -1 : 1;
     s.warpGameScale = std::max(0.25f, std::min(2.0f, IniFloat("FrameWarpGameMotionScale", 1.0f)));
@@ -2408,7 +2408,10 @@ bool FetchWarped(float2 pos, out float3 c)
                 reach = min(max(mvl, over) * (0.5 + 1.5 * warpSoft), 240.0);
                 a0 = -0.5; a1 = 1.0;
             }
-            const float nz = frac(52.9829189 * frac(dot(cp, float2(0.06711056, 0.00583715))));
+            // 1.0.71 t3: the same tap positions at every pixel (t1-t2: shifted by a little noise per pixel). With CRT-Standalone
+            // the frame carries its mask and scanlines, bright and dark a pixel apart: each pixel's taps landed on a
+            // different mix of them and the smear showed white dots all over
+            const float nz = 0.5;
             float3 sum = float3(0.0, 0.0, 0.0);
             float wsum = 0.0;
             [loop] for (int k = 0; k < 16; k++)
@@ -2421,13 +2424,27 @@ bool FetchWarped(float2 pos, out float3 c)
                     const float td = GameFlow(q * inv).w;
                     wt = td < -0.5 ? 0.0 : (td <= gSoftBack * 1.03 ? 1.0 : 0.03);   // the HUD: never; nearer than the background: hardly
                 }
-                sum += src.SampleLevel(linClamp, q * inv, 0).rgb * wt;
+                // 1.0.71: each tap weighted down by its brightness (a Karis average). With CRT-Standalone the frame
+                // carries its mask, grain and bright phosphor peaks: a tap that hit one outweighed the other 15 and the
+                // smear showed white dots, a different one at each pixel
+                float3 tc = src.SampleLevel(linClamp, q * inv, 0).rgb;
+                // 1.0.71 t3: a tap that isn't a number (NaN, infinite) or is far out of range leaves the smear: one such
+                // texel made every pixel whose taps reached it a white dot (seen with CRT-Standalone)
+                const float tl = tc.r + tc.g + tc.b;
+                if (!(tl > -1.0 && tl < 3000.0)) { tc = float3(0.0, 0.0, 0.0); wt = 0.0; }
+                wt /= 1.0 + max(dot(max(tc, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0);
+                sum += tc * wt;
                 wsum += wt;
             }
             const float3 here = src.SampleLevel(linClamp, p * inv, 0).rgb;
-            const float3 sm = wsum > 0.01 ? sum / wsum : here;
+            float3 sm = wsum > 1e-4 ? sum / wsum : here;
+            { const float sl = sm.r + sm.g + sm.b; if (!(sl > -1.0 && sl < 3000.0)) sm = float3(0.0, 0.0, 0.0); }
             c = hole ? sm : lerp(here, sm, edge);
-            if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+            // 1.0.71 t4: the smear is taken from elsewhere, so it has no HUD of the place it came from to take off: only
+            // the HUD here goes on top. t1-t3 took the HUD of that place off too, divided by what it let through -- with
+            // CRT-Standalone its grain makes the HUD layer faintly see-through in specks all over (it differs from the
+            // HUD-less picture), and each speck turned the smear into a white dot
+            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
             return true;
         }
     }
@@ -11923,6 +11940,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = hFrameFmt;
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
+    ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
     bool capLess = false;
     { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
     if (kind < 0 && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
@@ -11936,6 +11954,23 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         hFrameL = uiA; hFrameLF = uiAF;
         uiAl = uiB ? uiB : uiA; uiAlF = uiB ? uiBF : uiAF;   // (the captures are retired, not released, when replaced -- as kind 5's)
         kind = 6;
+        // 1.0.71 t5: with HudCaptureAfterHud, the frame from before ReShade's effects where it is kept, not the finished one:
+        // what the game drew after its HUD is found where the frame differs from the scene copy, and with CRT-Standalone
+        // (its mask, scanlines, grain) the finished frame differed everywhere -- all of it was held still, and frame warp
+        // moved nothing (Exodus: as choppy as without frame warp)
+        // t6: only the comparison: the HUD's colour stays the finished frame's unless the CRT hand-off draws the CRT after
+        // frame warp (t5 took it from the earlier frame too: without the hand-off the moved scene has the CRT and the HUD laid
+        // on it didn't -- the CRT's mask left as dots around the moving crosshair and HUD)
+        if (g_shared.hudCaptureAfter)
+            if (ID3D12Resource *pre = pfx::Peek12())
+            {
+                preCmp = pre; preCmp->AddRef();
+                const DXGI_FORMAT pf = pre->GetDesc().Format;
+                preCmpF = ColorView(pf) != DXGI_FORMAT_UNKNOWN ? ColorView(pf) : StageFormat();
+                if (crt::StateNow() == 2) { ul->Release(); ul = pre; ul->AddRef(); ulFmt = preCmpF; }
+                static bool said = false;
+                if (!said) { said = true; LOGI("BFI Presenter: HUD layer: what the game draws after its HUD is found in the frame from before ReShade's effects"); }
+            }
     }
     if (kind < 0 && uiA && g_shared.hudLayer && !ul)
     {
@@ -11981,6 +12016,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         // aren't the same picture apart from the HUD where the game or ReShade changes the frame after it, and frame - (1 - a) x
         // scene then left part of the HUD in the scene, moving with it (Townfall: a faint see-through layer of its prompts)
         if ((kind == 0 && hudFromCap) || kind == 6) lc.flags |= 16777216u;
+        if (kind == 6 && preCmp) lc.flags |= 67108864u;    // 1.0.71: compared with the frame before ReShade's effects (t5, t6)
         if (kind == 3)                                     // t26: the copies' encoding, not the frame's
         {
             const DXGI_FORMAT cv = ColorView(hlFmt);
@@ -11999,6 +12035,16 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             auto at = [&](int k) { D3D12_CPU_DESCRIPTOR_HANDLE h = lb0; h.ptr += (SIZE_T)k * srvStride; return h; };
             sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             for (int k : { 0, 1, 2, 5, 6 }) g_device->CreateShaderResourceView(nullptr, &sv, at(k));
+            if (kind == 6 && preCmp)
+            {
+                // 1.0.71: the frame before ReShade's effects as t5 (its red and green) and t6 (its blue)
+                D3D12_SHADER_RESOURCE_VIEW_DESC pv = sv;
+                pv.Format = preCmpF;
+                pv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 3);
+                g_device->CreateShaderResourceView(preCmp, &pv, at(0));
+                pv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(2, 2, 2, 2);
+                g_device->CreateShaderResourceView(preCmp, &pv, at(1));
+            }
             if (uiAl)
             {
                 // t20: t10 is read as one channel -- the alpha, put there by the view
@@ -12020,8 +12066,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             lg.ptr += (UINT64)(8 * kStage + 8 * s) * srvStride;
             list->SetGraphicsRootDescriptorTable(1, lg);
         }
-        D3D12_RESOURCE_BARRIER lb[5]; UINT nl = 0;
+        D3D12_RESOURCE_BARRIER lb[6]; UINT nl = 0;
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        const bool pcTr = kind == 6 && preCmp && preCmp != ul && preCmp != hFrameL && preCmp != uiAl && preCmp != hl;
+        if (pcTr) lb[nl++] = Transition(preCmp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const bool alTr = uiAl && uiAl != hFrameL;
         if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -12043,6 +12091,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         nl = 0;
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        if (pcTr) lb[nl++] = Transition(preCmp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         lb[nl++] = Transition(layerTex[r], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
         if (hlTr) lb[nl++] = Transition(hl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)hlState);
         if (ulTr) lb[nl++] = Transition(ul, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, (D3D12_RESOURCE_STATES)ulState);
@@ -12067,6 +12116,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     if (hl) hl->Release();
     if (ul) ul->Release();
+    if (preCmp) preCmp->Release();
 }
 
 // After the frame in slot s is published as game frame id.
@@ -17835,10 +17885,11 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::SliderFloat("Furthest ahead (game frames)", &s.warpMax, 0.25f, 1.5f, "%.2f");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("A frame is never shown further ahead than this. Lower = fewer errors, but a\n"
                                                               "missing frame is only partly filled.");
-                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 40, 95);
+                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 30, 95);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
                                                               "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
-                                                              "further a frame has to be moved, the more errors show.");
+                                                              "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
+                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.");
                 if (s.warpGame)
                 {
                 bool ev = s.warpEven != 0;
