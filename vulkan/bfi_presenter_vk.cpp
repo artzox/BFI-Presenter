@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.70"
+#define BFI_VERSION "1.0.71-t1"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -286,7 +286,7 @@ struct Settings
     int   frameWarp = 0;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
                               // along the camera's motion instead of lit again (as in the DX add-on, v1.0.41)
     float warpMax = 0.8f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 1.0 before 1.0.45)
-    int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (40-95)
+    int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (30-95)
     int   warpGame = 1;       // FrameWarpGameMotion (as DX 1.0.44): the game's own motion vectors and depth where it hands them to DLSS
     int   warpGameFg = 0;     // FrameWarpGameMotionWithFG: also while frame generation is on (edges double up on generated frames)
     float warpMaxGameFg = 0.10f;   // FrameWarpGameMotionMaxAheadFG: with the game's motion and frame generation, at most this many shown frames
@@ -441,7 +441,7 @@ static void LoadSettings(Settings &s)
     s.osd = KvInt(kv, "Osd", 0) ? 1 : 0;
     s.frameWarp = KvInt(kv, "FrameWarp", 0) != 0 ? 1 : 0;
     s.warpMax = Clamp(KvFloat(kv, "FrameWarpMaxAhead", 0.8f), 0.25f, 1.5f);
-    s.warpMinRate = Clamp(KvInt(kv, "FrameWarpMinRate", 75), 40, 95);
+    s.warpMinRate = Clamp(KvInt(kv, "FrameWarpMinRate", 75), 30, 95);
     s.warpGame = KvInt(kv, "FrameWarpGameMotion", 1) ? 1 : 0;
     s.warpGameFg = KvInt(kv, "FrameWarpGameMotionWithFG", 0) ? 1 : 0;
     s.warpMaxGameFg = Clamp(KvFloat(kv, "FrameWarpGameMotionMaxAheadFG", 0.10f), 0.1f, 1.5f);
@@ -9265,10 +9265,11 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::SliderFloat("Furthest ahead (game frames)", &s.warpMax, 0.25f, 1.5f, "%.2f");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("A frame is never shown further ahead than this. Lower = fewer errors, but a\n"
                                                               "missing frame is only partly filled.");
-                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 40, 95);
+                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 30, 95);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
                                                               "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
-                                                              "further a frame has to be moved, the more errors show.");
+                                                              "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
+                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.");
                 if (s.warpGame)
                 {
                     bool ev = s.warpEven != 0;

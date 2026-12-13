@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.70"
+#define BFI_ADDON_VERSION "1.0.71-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -231,7 +231,7 @@ struct Settings
     int   frameWarp = 0;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
                               // along the camera's motion instead of lit again (no frame is held back: no added latency)
     float warpMax = 0.8f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 1.0 before 1.0.45)
-    int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (40-95)
+    int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (30-95)
     int   warpGame = 1;       // FrameWarpGameMotion: use the game's own motion vectors and depth where it hands them to
                               // its upscaler (Streamline / DLSS, D3D12, 64-bit); otherwise the motion measured from the picture
     int   warpGameHud = 1;    // FrameWarpGameHud: keep the HUD still with the game's HUD-less picture, where it gives one
@@ -474,7 +474,7 @@ static void LoadSettings(Settings &s)
     s.splitSeam = std::max(0, std::min(400, IniInt("SplitCompareSeamPx", 0)));
     s.frameWarp = IniInt("FrameWarp", 0) != 0 ? 1 : 0;      // 2 (even pacing, test builds t1-t2) is gone: fill
     s.warpMax = std::max(0.25f, std::min(1.5f, IniFloat("FrameWarpMaxAhead", 0.8f)));
-    s.warpMinRate = std::max(40, std::min(95, IniInt("FrameWarpMinRate", 75)));
+    s.warpMinRate = std::max(30, std::min(95, IniInt("FrameWarpMinRate", 75)));
     s.warpGame = IniInt("FrameWarpGameMotion", 1) != 0 ? 1 : 0;
     s.warpGameSign = IniInt("FrameWarpGameMotionSign", 1) < 0 ? -1 : 1;
     s.warpGameScale = std::max(0.25f, std::min(2.0f, IniFloat("FrameWarpGameMotionScale", 1.0f)));
@@ -17835,10 +17835,11 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::SliderFloat("Furthest ahead (game frames)", &s.warpMax, 0.25f, 1.5f, "%.2f");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("A frame is never shown further ahead than this. Lower = fewer errors, but a\n"
                                                               "missing frame is only partly filled.");
-                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 40, 95);
+                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 30, 95);
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
                                                               "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
-                                                              "further a frame has to be moved, the more errors show.");
+                                                              "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
+                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.");
                 if (s.warpGame)
                 {
                 bool ev = s.warpEven != 0;

@@ -84,7 +84,10 @@ struct WarpClock
         }
         else repeats++;
 
-        engaged = on && rate >= minRate && rate <= 2.5 && maxAhead > 0.0;
+        // 1.0.71: a margin below the limit before it stops. Riven at 24-25 fps of 60 strobe cycles read 39-41% against a
+        // limit of 40% and frame warp went on and off every few seconds: once on, it stays on down to 5 points under it.
+        const double floorRate = engaged ? minRate - 0.05 : minRate;
+        engaged = on && rate >= floorRate && rate > 0.0 && rate <= 2.5 && maxAhead > 0.0;
         if (!engaged)
         {
             if (isNew) ahead = 0.0;                        // never backward: the offset goes as the next frame arrives
