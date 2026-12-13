@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.71-t3"
+#define BFI_ADDON_VERSION "1.0.71-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2440,7 +2440,11 @@ bool FetchWarped(float2 pos, out float3 c)
             float3 sm = wsum > 1e-4 ? sum / wsum : here;
             { const float sl = sm.r + sm.g + sm.b; if (!(sl > -1.0 && sl < 3000.0)) sm = float3(0.0, 0.0, 0.0); }
             c = hole ? sm : lerp(here, sm, edge);
-            if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+            // 1.0.71 t4: the smear is taken from elsewhere, so it has no HUD of the place it came from to take off: only
+            // the HUD here goes on top. t1-t3 took the HUD of that place off too, divided by what it let through -- with
+            // CRT-Standalone its grain makes the HUD layer faintly see-through in specks all over (it differs from the
+            // HUD-less picture), and each speck turned the smear into a white dot
+            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
             return true;
         }
     }
