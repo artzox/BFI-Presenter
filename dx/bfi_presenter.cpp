@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.71"
+#define BFI_ADDON_VERSION "1.0.72-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7657,6 +7657,41 @@ static DWORD WINAPI PresenterThread(void *)
                 // seconds (The Callisto Protocol, Riven), so the cap stays at Refresh while that limit is in use.
                 const bool fgLimitOn = g_fgPaceUs.load() > 0 && g_fgPaceKind.load() == 1;
                 const bool capOn = s.autoCap && userCap == 1 && s.frames >= 2 && s.enabled && hzA > 0.0 && (rfxUse || !fg) && !fgLimitOn;
+                {
+                    // 1.0.72: the automatic frame cap stopping (or starting again) is logged with its reason. It went off
+                    // without a word in Hellraiser a second after stepping down (16:57:53) and the game ran uncapped for 13
+                    // minutes; the log couldn't say whether a setting or the presenter's own state took it off.
+                    static int prevCapOn = -1, prevUserCap = -1;
+                    static double offSince = -1.0;
+                    if (userCap != prevUserCap)
+                    {
+                        static const char *kCapLog[] = { "Off", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom" };
+                        if (prevUserCap >= 0)
+                            LOGI("BFI Presenter: game frame cap set to %s", kCapLog[(userCap >= 0 && userCap <= 5) ? userCap : 0]);
+                        prevUserCap = userCap;
+                    }
+                    if ((capOn ? 1 : 0) != prevCapOn)
+                    {
+                        if (capOn && prevCapOn == 0)
+                            LOGI("BFI Presenter: automatic frame cap active again (off %.0f s)", offSince >= 0.0 ? t - offSince : 0.0);
+                        else if (!capOn && prevCapOn == 1)
+                        {
+                            char why[200]; why[0] = 0;
+                            auto add = [&](const char *w) { snprintf(why + strlen(why), sizeof(why) - strlen(why), "%s%s", why[0] ? ", " : "", w); };
+                            if (!s.autoCap) add("switched off");
+                            if (userCap != 1) add("the cap isn't Refresh rate");
+                            if (!s.enabled) add("BFI off");
+                            else if (s.frames < 2) add("one refresh per flash");
+                            if (hzA <= 0.0) add("refresh rate not measured");
+                            if (fg && !rfxUse) add("frame generation without Reflex reports");
+                            if (fgLimitOn) add("the frame limit for frame generation holds the game");
+                            LOGI("BFI Presenter: automatic frame cap not in use (%s)%s", why[0] ? why : "?",
+                                 autoCapDown ? " -- its step down to one game frame per strobe cycle is let go" : "");
+                            offSince = t;
+                        }
+                        prevCapOn = capOn ? 1 : 0;
+                    }
+                }
                 // Frame generation under Reflex's limit: skip the 5-minute try at Refresh rate when the game's rendered
                 // frames can't reach it anyway -- the frame-generation factor times what the GPU / CPU time per rendered
                 // frame allows, against the refresh rate. Each try was 4 s of uneven frames (Alan Wake 2, 3x: GPU 33 ms
@@ -7839,6 +7874,7 @@ static DWORD WINAPI PresenterThread(void *)
                     {
                         // No Reflex reports (or frame generation, whose reports are for rendered frames):
                         // try Refresh for a few seconds.
+                        LOGI("BFI Presenter: automatic frame cap: trying Refresh rate for a few seconds");
                         autoCapDown = false; capProbe = true; probeSecs = probeGood = 0; capSwitchT = t; capUpT = t;
                         rfxUpNeedMs = 0.0;
                         fgTryNeedMs = fg ? fgNeedNow : 0.0; fgFillSecs = 0;
@@ -7879,6 +7915,15 @@ static DWORD WINAPI PresenterThread(void *)
                                   ? (int)(1e6 * s.frames / hzL + 0.5) : 0;
                 if (limitUs == 0 && reflexCap && s.capReflex && userCap >= 2 && s.enabled && hzL > 0.0)
                     limitUs = (int)(1e6 * CapPeriod(userCap, s.frames, s.capDivisor) / hzL + 0.5);
+                {
+                    // 1.0.72: the frame limit wanted going off, with the state behind it (see the automatic frame cap above)
+                    static int prevLim = 0;
+                    if ((limitUs > 0) != (prevLim > 0))
+                        LOGI("BFI Presenter: frame limit wanted %s (%d us: automatic cap %s, down %d, by Reflex %d, cap setting %d, "
+                             "BFI %d, refreshes per flash %d, %.2f Hz)", limitUs > 0 ? "on" : "off", limitUs, s.autoCap ? "on" : "off",
+                             stNow.autoCapDown, capByReflex ? 1 : 0, userCap, s.enabled, s.frames, hzL);
+                    prevLim = limitUs;
+                }
                 // Phase: the limiter paces the game on its own clock, so its frames can settle right at
                 // the moment the presenter picks a frame for the lit refresh, where a little jitter
                 // repeats one frame and skips the next, again and again (God of War Ragnarok: 10-18
