@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t1"
+#define BFI_ADDON_VERSION "1.0.72-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7666,15 +7666,17 @@ static DWORD WINAPI PresenterThread(void *)
                     if (userCap != prevUserCap)
                     {
                         static const char *kCapLog[] = { "Off", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom" };
-                        if (prevUserCap >= 0)
-                            LOGI("BFI Presenter: game frame cap set to %s", kCapLog[(userCap >= 0 && userCap <= 5) ? userCap : 0]);
+                        LOGI("BFI Presenter: game frame cap %s %s (automatic frame cap %s)", prevUserCap >= 0 ? "set to" : "at the start:",
+                             kCapLog[(userCap >= 0 && userCap <= 5) ? userCap : 0], s.autoCap ? "on" : "off");
                         prevUserCap = userCap;
                     }
                     if ((capOn ? 1 : 0) != prevCapOn)
                     {
                         if (capOn && prevCapOn == 0)
                             LOGI("BFI Presenter: automatic frame cap active again (off %.0f s)", offSince >= 0.0 ? t - offSince : 0.0);
-                        else if (!capOn && prevCapOn == 1)
+                        else if (capOn)
+                            LOGI("BFI Presenter: automatic frame cap in use");
+                        else
                         {
                             char why[200]; why[0] = 0;
                             auto add = [&](const char *w) { snprintf(why + strlen(why), sizeof(why) - strlen(why), "%s%s", why[0] ? ", " : "", w); };
