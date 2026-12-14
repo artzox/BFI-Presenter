@@ -41,7 +41,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Control | Working | Works (2×, 3×, 4× with the [Control-FG](https://github.com/Frooglemcdoo/Control-FG) mod, also with DLSS 5); Refresh cap | v0.54 | G-SYNC off (with it on, VRR took over in heavy scenes and the strobe flickered); G-SYNC-off freeze gone as of v0.54. v1.0.39, 3× frame generation, Lowest latency: 0.05–0.19 frames missing a second (1.7 in v1.0.38), about 28 ms from release to flash |
 | Exodus (demo) | Working | Not tested | v1.0.66 | HUD capture with its HUD settings, motion blur off in `Engine.ini`, DLSS off and on once per launch ([notes](#exodus-demo)) |
 | Control: Resonant | Working | Not working: drops to about 30 fps (known issue, v1.0.63) | v1.0.63 | DLSS Balanced, Quarter refresh (30 fps at 120 Hz) with frame warp ([notes](#control-resonant)) |
-| Clive Barker's Hellraiser: Revival (demo) | Working | Not tested | v1.0.71 | Refresh + automatic frame cap (it steps down to 60 fps: the game holds about 100 of 120); frame warp with the game's own motion vectors ([notes](#clive-barkers-hellraiser-revival-demo)) |
+| Clive Barker's Hellraiser: Revival (demo) | Working | Not tested | v1.0.71 | Refresh + automatic frame cap (it steps down to 60 fps: the game holds about 100 of 120); frame warp with the game's own motion vectors; native HDR via `Engine.ini` and RenoDX ([notes](#clive-barkers-hellraiser-revival-demo)) |
 | Marvel's Spider-Man 2 | Working | Works in borderless (the game's "Fullscreen"), not in exclusive fullscreen; Refresh + automatic frame cap (v1.0.20) | v1.0.16 | Recommended without FG and ray tracing, in exclusive fullscreen (BFI starts with the game); with FG: borderless and change resolution once to start BFI |
 | Sifu | Working (DX11) | Not tested | — | Borderless window |
 | God of War (2018) | Working (DX11) | Frame warp and interpolation with the game's own motion (DLSS, v1.0.58) | v0.60 | Borderless window |
@@ -321,6 +321,17 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 - v1.0.72 test build, 4K, DLSS, Reflex, RenoDX, without frame generation: **Refresh rate with the automatic frame cap**. The game's Reflex reports say a frame takes about 4 ms, but uncapped it holds only 67–109 of 120 fps, so the cap steps down to one game frame per strobe cycle (60 fps) and its tries at Refresh rate keep failing, as they should.
 - **Frame warp** (fill missing frames) is worth having on: at the 60 fps cap the game still missed about one strobe cycle every 2 seconds (up to 18 a second in heavy scenes), and frame warp filled 1,068 of 1,101 in 30 minutes with the game's own motion vectors and depth, for about 0.05 ms of the presenter's time per refresh. Camera cuts the game flags are left as they are.
 - The automatic frame cap works only while BFI is on: with BFI off (e.g. at the start) it waits, and it picks up as soon as BFI is switched on (logged since v1.0.72).
+- **HDR:** add these lines to the game's `Engine.ini` (in its `Saved\Config\Windows` folder under `%LOCALAPPDATA%`), under `[SystemSettings]` (add the header if it isn't there):
+
+  ```
+  [SystemSettings]
+  r.AllowHDR=1
+  r.HDR.EnableHDROutput=1
+  r.HDR.Display.OutputDevice=3
+  r.HDR.Display.ColorGamut=2
+  r.HDR.UI.CompositeMode=1
+  ```
+  and with RenoDX's **Unreal Engine Extended** mod, set it to **Fix Native HDR** in its settings in ReShade.
 
 ### Returnal
 
