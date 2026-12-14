@@ -41,6 +41,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Control | Working | Works (2×, 3×, 4× with the [Control-FG](https://github.com/Frooglemcdoo/Control-FG) mod, also with DLSS 5); Refresh cap | v0.54 | G-SYNC off (with it on, VRR took over in heavy scenes and the strobe flickered); G-SYNC-off freeze gone as of v0.54. v1.0.39, 3× frame generation, Lowest latency: 0.05–0.19 frames missing a second (1.7 in v1.0.38), about 28 ms from release to flash |
 | Exodus (demo) | Working | Not tested | v1.0.66 | HUD capture with its HUD settings, motion blur off in `Engine.ini`, DLSS off and on once per launch ([notes](#exodus-demo)) |
 | Control: Resonant | Working | Not working: drops to about 30 fps (known issue, v1.0.63) | v1.0.63 | DLSS Balanced, Quarter refresh (30 fps at 120 Hz) with frame warp ([notes](#control-resonant)) |
+| Clive Barker's Hellraiser: Revival (demo) | Working | Not tested | v1.0.71 | Refresh + automatic frame cap (it steps down to 60 fps: the game holds about 100 of 120); frame warp with the game's own motion vectors ([notes](#clive-barkers-hellraiser-revival-demo)) |
 | Marvel's Spider-Man 2 | Working | Works in borderless (the game's "Fullscreen"), not in exclusive fullscreen; Refresh + automatic frame cap (v1.0.20) | v1.0.16 | Recommended without FG and ray tracing, in exclusive fullscreen (BFI starts with the game); with FG: borderless and change resolution once to start BFI |
 | Sifu | Working (DX11) | Not tested | — | Borderless window |
 | God of War (2018) | Working (DX11) | Frame warp and interpolation with the game's own motion (DLSS, v1.0.58) | v0.60 | Borderless window |
@@ -306,6 +307,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
   ```
 - **Each time the game starts, turn DLSS off and on again once** in its settings: until then frame warp measures the motion from the picture instead of using the game's motion vectors.
 - Letterboxed cutscenes pause frame warp (**Pause frame warp in letterboxed cutscenes**, on by default), as intended.
+- With **CRT-Standalone** (v1.0.71): without **Apply CRT-Standalone after frame warp**, turn on **Snap moves** (up and down to the scanline width, across to the mask's width) — moved flashes otherwise show fine diagonal lines (the scanlines moved by fractions of a pixel). The hand-off keeps them still too, but together with frame warp it took the game from about 45 to 31–33 fps at 4K here; each alone costs about 4–6 fps. **Soften uncertain fill** at 0.5 hides the outline copies beside moving things, and **Also hold what's drawn after the HUD texture** works with it since v1.0.71.
 
 ### Control: Resonant
 
@@ -313,6 +315,12 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 - **DLSS Balanced and Quarter refresh** (30 fps at 120 Hz): the card at 79–91%, no missed refreshes in 10 minutes, with frame warp's interpolation (even pacing) and with filling missing frames alike. DLSS Quality ran past the game's video memory budget: 6–20 fps until it was lowered.
 - Best feel (v1.0.65): **Quarter refresh** with frame warp's **interpolation** and **Apply the cap with Reflex's frame limit**. With Reflex's frame limit the game's frame took 12–17 ms from its start to the present; with the presenter's own cap about 92 ms at the same 30 fps. Filling missing frames instead feels more responsive (interpolation shows each frame one frame later) but moves more choppily; with **Even pacing** on, turning **Ease off as the motion slows** off made it steadier.
 - Turn on **Also look for a 16-bit float HUD texture** under **Capture the HUD from the game's drawing**, so frame warp keeps the HUD still. Since v1.0.65 its prompt boxes and button hints too (they are added to the HUD texture in later passes); a faint blue glow beside the button hints still moves. **Ease off when the controller and mouse let go** (v1.0.64) reads a DualSense directly here.
+
+### Clive Barker's Hellraiser: Revival (demo)
+
+- v1.0.72 test build, 4K, DLSS, Reflex, RenoDX, without frame generation: **Refresh rate with the automatic frame cap**. The game's Reflex reports say a frame takes about 4 ms, but uncapped it holds only 67–109 of 120 fps, so the cap steps down to one game frame per strobe cycle (60 fps) and its tries at Refresh rate keep failing, as they should.
+- **Frame warp** (fill missing frames) is worth having on: at the 60 fps cap the game still missed about one strobe cycle every 2 seconds (up to 18 a second in heavy scenes), and frame warp filled 1,068 of 1,101 in 30 minutes with the game's own motion vectors and depth, for about 0.05 ms of the presenter's time per refresh. Camera cuts the game flags are left as they are.
+- The automatic frame cap works only while BFI is on: with BFI off (e.g. at the start) it waits, and it picks up as soon as BFI is switched on (logged since v1.0.72).
 
 ### Returnal
 
