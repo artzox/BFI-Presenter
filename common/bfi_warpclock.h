@@ -32,38 +32,33 @@ struct WarpClock
     double   lastNewT = 0.0;
     double   ahead = 0.0;        // position shown, in game frames past the newest frame
     double   rate = 0.0;         // game frames per strobe cycle (0 = not known yet)
-    double   rateFast = 0.0;     // the same over the last half second (1.0.72: even pacing follows frame rate changes with it)
     int      repeats = 0;        // cycles in a row without a new frame
     bool     engaged = false;
 
     void Reset()
     {
         histN = histAt = 0;
-        lastId = 0; lastNewT = 0.0; ahead = 0.0; rate = 0.0; rateFast = 0.0; repeats = 0; engaged = false;
+        lastId = 0; lastNewT = 0.0; ahead = 0.0; rate = 0.0; repeats = 0; engaged = false;
     }
 
     // The game's frames per strobe cycle, from the frames presented in the last second (ids count the frames that
     // were never shown too, so a game faster than the strobe reads above 1).
-    double RateOver(double now, double cycleSec, double window, double minN, double minSpan) const
+    void Measure(double now, double cycleSec)
     {
-        if (histN < 4 || cycleSec <= 0.0) return 0.0;
+        rate = 0.0;
+        if (histN < 8 || cycleSec <= 0.0) return;
         const int newest = (histAt + kHist - 1) % kHist;
         int oldest = newest;
         for (int i = 1; i < histN; i++)
         {
             const int k = (histAt + kHist - 1 - i) % kHist;
-            if (histT[newest] - histT[k] > window) break;
+            if (histT[newest] - histT[k] > 1.0) break;
             oldest = k;
         }
         const double span = histT[newest] - histT[oldest];
         const double n = (double)(histId[newest] - histId[oldest]);
-        if (n < minN || span < minSpan || now - histT[newest] > 0.5) return 0.0;
-        return cycleSec * n / span;
-    }
-    void Measure(double now, double cycleSec)
-    {
-        rate = histN < 8 ? 0.0 : RateOver(now, cycleSec, 1.0, 6.0, 0.2);
-        rateFast = rate > 0.0 ? RateOver(now, cycleSec, 0.5, 3.0, 0.1) : 0.0;
+        if (n < 6.0 || span < 0.2 || now - histT[newest] > 0.5) return;
+        rate = cycleSec * n / span;
     }
 
     // Once per strobe cycle, at its start. id: the frame the cycle shows; frameT: when the game presented it;
@@ -109,13 +104,7 @@ struct WarpClock
         const bool locked = rate > 0.9 && std::fabs(rate - std::floor(rate + 0.5)) < 0.012;
         if (mode == 2)
         {
-            // 1.0.72: the last half second, not the last second (Hellraiser swinging 60 -> 48 -> 59 fps from one second to
-            // the next: on each drop the clock still ran at the old rate, ran into the limit and the steps shrank to
-            // 0.2-0.6 of a frame, then caught up with a jump), and a pull back toward the middle of the range, so the
-            // offset doesn't rest on a limit where the next change can't be taken up.
-            const double rf = rateFast > 0.0 ? rateFast : rate;
-            double r = locked ? std::floor(rate + 0.5) : rf;
-            if (!locked) r -= 0.1 * (ahead - 0.5 * maxAhead);
+            const double r = locked ? std::floor(rate + 0.5) : rate;
             double a = ahead + r - step;
             a *= locked ? 0.9 : 0.99;                      // settles back toward the frames as rendered (measuring errors)
             if (a < 0.0) a = 0.0;

@@ -322,6 +322,8 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 - v1.0.72 test build, 4K, DLSS, Reflex, RenoDX, without frame generation: **Refresh rate with the automatic frame cap**. The game's Reflex reports say a frame takes about 4 ms, but uncapped it holds only 67–109 of 120 fps, so the cap steps down to one game frame per strobe cycle (60 fps) and its tries at Refresh rate keep failing, as they should.
 - **Frame warp** (fill missing frames) is worth having on: at the 60 fps cap the game still missed about one strobe cycle every 2 seconds (up to 18 a second in heavy scenes), and frame warp filled 1,068 of 1,101 in 30 minutes with the game's own motion vectors and depth, for about 0.05 ms of the presenter's time per refresh. Camera cuts the game flags are left as they are.
 - The automatic frame cap works only while BFI is on: with BFI off (e.g. at the start) it waits, and it picks up as soon as BFI is switched on (logged since v1.0.72).
+- **DLSS Balanced** holds 60 fps on an RTX 5080; Quality and native drop the game to about 50 fps in heavier areas, which shows as frame-time spikes whatever the cap.
+- If the frame pacing still feels uneven at a steady 60 fps, try unticking **Hold at the frame start** in the automatic frame cap settings (`AutoCapAtFrameStart=0`) and see how it feels: the cap then holds the game at its Present, as the Half cap does, for a few ms more latency.
 - **HDR:** add these lines to the game's `Engine.ini` (in its `Saved\Config\Windows` folder under `%LOCALAPPDATA%`), under `[SystemSettings]` (add the header if it isn't there):
 
   ```
