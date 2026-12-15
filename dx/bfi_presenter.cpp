@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t4"
+#define BFI_ADDON_VERSION "1.0.72-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7040,11 +7040,30 @@ static DWORD WINAPI PresenterThread(void *)
                 // seconds.
                 {
                     static unsigned feBits = 0; static int feSeen = 0;
+                    // t5: what the check saw, every 10 s while the hold is on (seconds counted / skipped and why, frames off)
+                    static int dSecs = 0, dCounted = 0, dUneven = 0, dFps = 0, dLong = 0, dHitch = 0; static long dN = 0, dOff = 0, dLg = 0;
                     const int n = g_feN.exchange(0), off = g_feOff.exchange(0), lg = g_feLong.exchange(0);
                     const double capFps = hzP > 0.0 && s.frames > 0 ? hzP / s.frames : 0.0;
-                    if (g_fgPaceKind.load() == 2 && !g_feUneven.load() && capFps > 0.0 && n > 0 && lg == 0 && !hitchPaused &&
-                        std::fabs(n - capFps) <= 0.03 * capFps)
+                    const bool feOn = g_fgPaceKind.load() == 2 && !g_feUneven.load() && capFps > 0.0 && n > 0;
+                    if (feOn)
                     {
+                        dSecs++; dN += n; dOff += off; dLg += lg;
+                        if (hitchPaused) dHitch++;
+                        else if (lg > 0) dLong++;
+                        else if (std::fabs(n - capFps) > 0.03 * capFps) dFps++;
+                        if (dSecs >= 10)
+                        {
+                            LOGI("BFI Presenter: frame-start hold check, last 10 s: %d seconds counted (%d uneven), skipped %d (hitch guard), "
+                                 "%d (a frame over 2 intervals), %d (fps off the cap; cap %.2f) -- %ld frames, %ld more than 3 ms off (%.0f %%), "
+                                 "%ld long; uneven seconds in the window %d of %d",
+                                 dCounted, dUneven, dHitch, dLong, dFps, capFps, dN, dOff, dN ? 100.0 * dOff / dN : 0.0, dLg,
+                                 __builtin_popcount(feBits), feSeen);
+                            dSecs = dCounted = dUneven = dFps = dLong = dHitch = 0; dN = dOff = dLg = 0;
+                        }
+                    }
+                    if (feOn && lg == 0 && !hitchPaused && std::fabs(n - capFps) <= 0.03 * capFps)
+                    {
+                        dCounted++; if (off * 4 >= n) dUneven++;
                         feBits = ((feBits << 1) | (off * 4 >= n ? 1u : 0u)) & 0x3FFFFFFFu;
                         if (feSeen < 30) feSeen++;
                         if (feSeen >= 30 && __builtin_popcount(feBits) >= 24)
