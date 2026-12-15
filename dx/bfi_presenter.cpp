@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t5"
+#define BFI_ADDON_VERSION "1.0.72-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1003,7 +1003,8 @@ static std::atomic<int>   g_fgPaceKind{0};
 // 1.0.72: the game's frames handed over under the automatic frame cap at the frame start -- all, more than 3 ms off the
 // cap's interval, and long ones (a hitch: more than twice the interval). Counted on the game's thread, read each second.
 static std::atomic<int>   g_feN{0}, g_feOff{0}, g_feLong{0};
-static std::atomic<bool>  g_feUneven{false};   // the frame-start hold left uneven frames: held at Present for this session
+static std::atomic<bool>  g_feUneven{false};
+static std::atomic<int>   g_feIvUs{0};          // the cap interval the hand-overs are measured against (0: not measured)   // the frame-start hold left uneven frames: held at Present for this session
 static std::atomic<DWORD> g_fgGameTid{0};
 static std::atomic<int>   g_fgShiftUs{0};     // phase step requested by the presenter (one refresh)
 static void CountTo(ThreadCount &c)
@@ -7032,59 +7033,92 @@ static DWORD WINAPI PresenterThread(void *)
                     want = (int)(1e6 * s.frames / hzP * fgFact + 0.5);
                 // The automatic frame cap without Reflex and without frame generation: the same pacing after the game's
                 // present, at one game frame per strobe cycle, instead of holding the finished frame at the present.
-                // 1.0.72: the hold at the frame start can leave the game's own frame-to-frame spread in the hand-over (Hellraiser:
-                // every fifth frame 4 ms late and the next 4 ms early, 35-43 % of frames more than 3 ms off, every second; the
-                // hold at Present takes that up). A second counts only when the game held the cap (within 3 %), with no frame
-                // longer than two intervals and the hitch guard not paused, so hitches and loading don't; 24 of the last 30
-                // such seconds at 25 % or more switch to the hold at Present for the session. Other games' logs: 0-5 % in most
-                // seconds.
+                // 1.0.72: the hold at the frame start can leave the game's frames uneven where the hold at Present doesn't
+                // (Hellraiser, after a DLSS quality change: the game's Reflex reports 17-61 frames a second and 46-81 rendered fps
+                // under it, against 60 and 60 at Present; its hand-overs 5-10 % more than 3 ms off against 0.3 %). A fixed limit
+                // can't tell that from a game's normal spread (in other games' logs the Reflex counts strayed as often), so the
+                // two are compared in place: when seconds under the hold look rough, 10 s at Present, then 10 s back on the hold,
+                // and Present is kept for the session only if it was clearly steadier. A second counts only when the game held
+                // the cap (within 3 %), with no frame over two intervals and the hitch guard not paused.
+                const bool feElig = want == 0 && s.autoCapFrameStart && s.autoCap && userCap == 1 && autoCapDown && !capByReflex && !fgWas &&
+                                    fgFact <= 1 && s.enabled && s.frames >= 2 && s.pacingMode == 1 && hzP > 0.0 && feTid != 0;
+                static int feAb = 0;              // 0 watching, 1 trying the hold at Present, 2 back on the hold to compare
                 {
-                    static unsigned feBits = 0; static int feSeen = 0;
-                    // t5: what the check saw, every 10 s while the hold is on (seconds counted / skipped and why, frames off)
-                    static int dSecs = 0, dCounted = 0, dUneven = 0, dFps = 0, dLong = 0, dHitch = 0; static long dN = 0, dOff = 0, dLg = 0;
-                    const int n = g_feN.exchange(0), off = g_feOff.exchange(0), lg = g_feLong.exchange(0);
+                    static unsigned feSus = 0; static int feSusN = 0;
+                    static int abSecs = 0, abCnt = 0, abBadP = 0, abBadH = 0, abTries = 0;
+                    static double abNextT = 0.0;
+                    static int dSecs = 0, dCounted = 0, dRough = 0, dSkip = 0; static long dN = 0, dOff = 0, dRfx = 0;
+                    const double tNow = Now();
                     const double capFps = hzP > 0.0 && s.frames > 0 ? hzP / s.frames : 0.0;
-                    const bool feOn = g_fgPaceKind.load() == 2 && !g_feUneven.load() && capFps > 0.0 && n > 0;
-                    if (feOn)
+                    g_feIvUs.store(feElig && capFps > 0.0 ? (int)(1e6 / capFps + 0.5) : 0);
+                    const int n = g_feN.exchange(0), off = g_feOff.exchange(0), lg = g_feLong.exchange(0);
+                    const double rend = Now() - g_rfxRenderedT.load() < 3.0 ? g_rfxRenderedFps.load() : 0.0;
+                    const bool rfx = rsLast.frames > 0 && tNow - rsLastT < 2.5;
+                    const bool rfxBad = rfx && (rsLast.frames < 0.9 * n || (rend > 0.0 && std::fabs(rend - n) > 3.0));
+                    const bool counted = feElig && !g_feUneven.load() && capFps > 0.0 && n > 0 && lg == 0 && !hitchPaused &&
+                                         std::fabs(n - capFps) <= 0.03 * capFps;
+                    const bool rough = counted && (rfxBad || off * 10 >= n);
+                    if (!feElig || g_feUneven.load() || !s.autoCapFrameStart)
                     {
-                        dSecs++; dN += n; dOff += off; dLg += lg;
-                        if (hitchPaused) dHitch++;
-                        else if (lg > 0) dLong++;
-                        else if (std::fabs(n - capFps) > 0.03 * capFps) dFps++;
+                        if (feAb) LOGI("BFI Presenter: frame-start hold test stopped (the cap changed)");
+                        feAb = 0; feSus = 0; feSusN = 0; abSecs = abCnt = 0;
+                        if (!s.autoCapFrameStart) { g_feUneven.store(false); abTries = 0; abNextT = 0.0; }
+                    }
+                    else if (feAb == 0)
+                    {
+                        dSecs++; dN += n; dOff += off;
+                        if (counted) { dCounted++; if (rough) dRough++; if (rfxBad) dRfx++; } else dSkip++;
                         if (dSecs >= 10)
                         {
-                            LOGI("BFI Presenter: frame-start hold check, last 10 s: %d seconds counted (%d uneven), skipped %d (hitch guard), "
-                                 "%d (a frame over 2 intervals), %d (fps off the cap; cap %.2f) -- %ld frames, %ld more than 3 ms off (%.0f %%), "
-                                 "%ld long; uneven seconds in the window %d of %d",
-                                 dCounted, dUneven, dHitch, dLong, dFps, capFps, dN, dOff, dN ? 100.0 * dOff / dN : 0.0, dLg,
-                                 __builtin_popcount(feBits), feSeen);
-                            dSecs = dCounted = dUneven = dFps = dLong = dHitch = 0; dN = dOff = dLg = 0;
+                            LOGI("BFI Presenter: frame-start hold check, last 10 s: %d seconds counted, %d rough (%ld with the game's Reflex "
+                                 "frames off the presented ones), %d skipped -- %ld frames, %ld more than 3 ms off (%.0f %%)",
+                                 dCounted, dRough, dRfx, dSkip, dN, dOff, dN ? 100.0 * dOff / dN : 0.0);
+                            dSecs = dCounted = dRough = dSkip = 0; dN = dOff = dRfx = 0;
                         }
-                    }
-                    if (feOn && lg == 0 && !hitchPaused && std::fabs(n - capFps) <= 0.03 * capFps)
-                    {
-                        dCounted++; if (off * 4 >= n) dUneven++;
-                        feBits = ((feBits << 1) | (off * 4 >= n ? 1u : 0u)) & 0x3FFFFFFFu;
-                        if (feSeen < 30) feSeen++;
-                        if (feSeen >= 30 && __builtin_popcount(feBits) >= 24)
+                        if (counted)
                         {
-                            g_feUneven.store(true);
-                            LOGI("BFI Presenter: automatic frame cap at the frame start: the game's frames came out uneven under it "
-                                 "(%d of %d more than 3 ms off in the last second; 24 or more of the last 30 seconds) -- held at "
-                                 "Present for this session (Hold at the frame start: AutoCapAtFrameStart)", off, n);
+                            feSus = ((feSus << 1) | (rough ? 1u : 0u)) & 1023u;
+                            if (feSusN < 10) feSusN++;
+                        }
+                        if (feSusN >= 10 && __builtin_popcount(feSus) >= 6 && tNow >= abNextT && abTries < 3)
+                        {
+                            feAb = 1; abSecs = abCnt = abBadP = abBadH = 0; abTries++;
+                            LOGI("BFI Presenter: frame-start hold: %d of the last 10 seconds rough -- trying the hold at Present for 10 s to "
+                                 "compare (test %d of 3)", __builtin_popcount(feSus), abTries);
                         }
                     }
-                    if (!s.autoCapFrameStart) { g_feUneven.store(false); feBits = 0; feSeen = 0; }
+                    else
+                    {
+                        // each phase: 2 s to settle, then up to 8 counted seconds (at most 20 s)
+                        abSecs++;
+                        if (abSecs > 2 && counted) { abCnt++; if (rough) (feAb == 1 ? abBadP : abBadH)++; }
+                        if (abCnt >= 8 || abSecs >= 20)
+                        {
+                            if (feAb == 1)
+                            {
+                                const int got = abCnt;
+                                feAb = 2; abSecs = abCnt = 0;
+                                if (got < 5) { feAb = 0; abNextT = tNow + 60.0; LOGI("BFI Presenter: frame-start hold test: not enough steady seconds at Present -- back on the hold"); }
+                            }
+                            else
+                            {
+                                const bool keepPresent = abCnt >= 5 && abBadP <= 2 && abBadH >= abBadP + 4;
+                                LOGI("BFI Presenter: frame-start hold test: rough seconds %d of 8 at Present, %d of %d back on the hold -- %s",
+                                     abBadP, abBadH, abCnt, keepPresent ? "the hold at Present kept for this session" : "the hold at the frame start kept");
+                                if (keepPresent) g_feUneven.store(true);
+                                feAb = 0; feSus = 0; feSusN = 0; abNextT = tNow + (abTries == 1 ? 60.0 : 120.0);
+                            }
+                        }
+                    }
                 }
                 int feWant = 0;
-                if (want == 0 && !g_feUneven.load() && s.autoCapFrameStart && s.autoCap && userCap == 1 && autoCapDown && !capByReflex && !fgWas &&
-                    fgFact <= 1 && s.enabled && s.frames >= 2 && s.pacingMode == 1 && hzP > 0.0 && feTid != 0)
+                if (feElig && !g_feUneven.load() && feAb != 1)
                     feWant = (int)(1e6 * s.frames / hzP + 0.5);
                 {
                     static int feWas = 0;
                     if ((feWas > 0) != (feWant > 0))
                     {
-                        const char *why = feWant > 0 ? "" : !s.autoCapFrameStart ? ": switched off" : g_feUneven.load() ? ": uneven frames under it, held at Present" : !autoCapDown ? ": the cap is at Refresh rate" :
+                        const char *why = feWant > 0 ? "" : !s.autoCapFrameStart ? ": switched off" : g_feUneven.load() ? ": uneven frames under it, held at Present" : feAb == 1 ? ": trying the hold at Present" : !autoCapDown ? ": the cap is at Refresh rate" :
                                           capByReflex ? ": Reflex's frame limit holds the game" : (fgWas || fgFact > 1) ? ": frame generation" :
                                           s.pacingMode != 1 ? ": needs Lowest latency pacing" : feTid == 0 ? ": the game's present thread isn't known" : ": BFI off or cap changed";
                         LOGI("BFI Presenter: automatic frame cap at the frame start %s%s (%d us per game frame, game thread %lu)",
@@ -9346,8 +9380,8 @@ static HRESULT SubmitGameFrame()
     {
         static double feLastT = 0.0;
         const double t0 = Now();
-        const int us = g_fgPaceUs.load();
-        if (g_fgPaceKind.load() == 2 && us > 0 && feLastT > 0.0)
+        const int us = g_feIvUs.load();
+        if (us > 0 && feLastT > 0.0)
         {
             const double d = (t0 - feLastT) * 1e6;
             g_feN.fetch_add(1);
