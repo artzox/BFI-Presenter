@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t2"
+#define BFI_ADDON_VERSION "1.0.72-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7174,7 +7174,15 @@ static DWORD WINAPI PresenterThread(void *)
             g_status.warpCycles   = secWarpCycles;
             // CRT hand-off: when most cycles are shown moved (e.g. with frame generation), the picture made with each frame
             // is rarely shown -- not made then (it cost the game's GPU time for nothing); moved flashes draw their own
-            crt::SetBakeSkip(secCycles > 0 && secWarpCycles * 10 > secCycles * 6);
+            // 1.0.72: a margin -- on above 60 % moved, off again below 45 % (even pacing sat right at 60 % and it switched
+            // every 1-4 s)
+            {
+                static bool skipNow = false;
+                if (secCycles <= 0) skipNow = false;
+                else if (secWarpCycles * 100 > secCycles * 60) skipNow = true;
+                else if (secWarpCycles * 100 < secCycles * 45) skipNow = false;
+                crt::SetBakeSkip(skipNow);
+            }
             secCycles = 0;
             g_status.warpAvg      = secWarpCycles ? secWarpSum / secWarpCycles : 0.0;
             g_status.warpRate     = warpClock.rate;

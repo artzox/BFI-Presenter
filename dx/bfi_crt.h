@@ -857,7 +857,8 @@ static void SetMemoryTight(bool tight)
 }
 static void SetBakeSkip(bool skip)
 {
-    if (bSkip.exchange(skip) != skip)
+    // 1.0.72: told only while the shader hands off (it was logged with the hand-off off too, where it changes nothing)
+    if (bSkip.exchange(skip) != skip && state.load() == 2)
         LOGI("BFI Presenter: CRT hand-off: %s", skip ? "most flashes are moved by frame warp -- each draws its CRT picture, none is made with the frame (with grain on it still is: moved flashes take its grain)"
                                                      : "the CRT picture is made with each frame again (most flashes shown as rendered)");
 }
