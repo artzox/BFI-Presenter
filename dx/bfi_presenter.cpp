@@ -210,7 +210,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t3"
+#define BFI_ADDON_VERSION "1.0.72-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1000,6 +1000,10 @@ static std::atomic<int>   g_fgPaceUs{0};
 // (God of War Ragnarok at 60 of 120 Hz: about 65 ms from frame start to flash held at the present, about 33 ms with
 // Reflex's limit at the frame start).
 static std::atomic<int>   g_fgPaceKind{0};
+// 1.0.72: the game's frames handed over under the automatic frame cap at the frame start -- all, more than 3 ms off the
+// cap's interval, and long ones (a hitch: more than twice the interval). Counted on the game's thread, read each second.
+static std::atomic<int>   g_feN{0}, g_feOff{0}, g_feLong{0};
+static std::atomic<bool>  g_feUneven{false};   // the frame-start hold left uneven frames: held at Present for this session
 static std::atomic<DWORD> g_fgGameTid{0};
 static std::atomic<int>   g_fgShiftUs{0};     // phase step requested by the presenter (one refresh)
 static void CountTo(ThreadCount &c)
@@ -7028,15 +7032,40 @@ static DWORD WINAPI PresenterThread(void *)
                     want = (int)(1e6 * s.frames / hzP * fgFact + 0.5);
                 // The automatic frame cap without Reflex and without frame generation: the same pacing after the game's
                 // present, at one game frame per strobe cycle, instead of holding the finished frame at the present.
+                // 1.0.72: the hold at the frame start can leave the game's own frame-to-frame spread in the hand-over (Hellraiser:
+                // every fifth frame 4 ms late and the next 4 ms early, 35-43 % of frames more than 3 ms off, every second; the
+                // hold at Present takes that up). A second counts only when the game held the cap (within 3 %), with no frame
+                // longer than two intervals and the hitch guard not paused, so hitches and loading don't; 24 of the last 30
+                // such seconds at 25 % or more switch to the hold at Present for the session. Other games' logs: 0-5 % in most
+                // seconds.
+                {
+                    static unsigned feBits = 0; static int feSeen = 0;
+                    const int n = g_feN.exchange(0), off = g_feOff.exchange(0), lg = g_feLong.exchange(0);
+                    const double capFps = hzP > 0.0 && s.frames > 0 ? hzP / s.frames : 0.0;
+                    if (g_fgPaceKind.load() == 2 && !g_feUneven.load() && capFps > 0.0 && n > 0 && lg == 0 && !hitchPaused &&
+                        std::fabs(n - capFps) <= 0.03 * capFps)
+                    {
+                        feBits = ((feBits << 1) | (off * 4 >= n ? 1u : 0u)) & 0x3FFFFFFFu;
+                        if (feSeen < 30) feSeen++;
+                        if (feSeen >= 30 && __builtin_popcount(feBits) >= 24)
+                        {
+                            g_feUneven.store(true);
+                            LOGI("BFI Presenter: automatic frame cap at the frame start: the game's frames came out uneven under it "
+                                 "(%d of %d more than 3 ms off in the last second; 24 or more of the last 30 seconds) -- held at "
+                                 "Present for this session (Hold at the frame start: AutoCapAtFrameStart)", off, n);
+                        }
+                    }
+                    if (!s.autoCapFrameStart) { g_feUneven.store(false); feBits = 0; feSeen = 0; }
+                }
                 int feWant = 0;
-                if (want == 0 && s.autoCapFrameStart && s.autoCap && userCap == 1 && autoCapDown && !capByReflex && !fgWas &&
+                if (want == 0 && !g_feUneven.load() && s.autoCapFrameStart && s.autoCap && userCap == 1 && autoCapDown && !capByReflex && !fgWas &&
                     fgFact <= 1 && s.enabled && s.frames >= 2 && s.pacingMode == 1 && hzP > 0.0 && feTid != 0)
                     feWant = (int)(1e6 * s.frames / hzP + 0.5);
                 {
                     static int feWas = 0;
                     if ((feWas > 0) != (feWant > 0))
                     {
-                        const char *why = feWant > 0 ? "" : !s.autoCapFrameStart ? ": switched off" : !autoCapDown ? ": the cap is at Refresh rate" :
+                        const char *why = feWant > 0 ? "" : !s.autoCapFrameStart ? ": switched off" : g_feUneven.load() ? ": uneven frames under it, held at Present" : !autoCapDown ? ": the cap is at Refresh rate" :
                                           capByReflex ? ": Reflex's frame limit holds the game" : (fgWas || fgFact > 1) ? ": frame generation" :
                                           s.pacingMode != 1 ? ": needs Lowest latency pacing" : feTid == 0 ? ": the game's present thread isn't known" : ": BFI off or cap changed";
                         LOGI("BFI Presenter: automatic frame cap at the frame start %s%s (%d us per game frame, game thread %lu)",
@@ -9295,6 +9324,19 @@ static void FgPaceAfterPresent()
 static HRESULT SubmitGameFrame()
 {
     g_lastGamePresentT.store(Now());
+    {
+        static double feLastT = 0.0;
+        const double t0 = Now();
+        const int us = g_fgPaceUs.load();
+        if (g_fgPaceKind.load() == 2 && us > 0 && feLastT > 0.0)
+        {
+            const double d = (t0 - feLastT) * 1e6;
+            g_feN.fetch_add(1);
+            if (d > 2.0 * us) g_feLong.fetch_add(1);
+            else if (std::fabs(d - us) > 3000.0) g_feOff.fetch_add(1);
+        }
+        feLastT = t0;
+    }
     CountPresent();
     CountTo(g_feCount);
     const DWORD tid = GetCurrentThreadId();
