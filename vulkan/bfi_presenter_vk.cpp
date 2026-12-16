@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t2"
+#define BFI_VERSION "1.0.73-t3"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4212,6 +4212,17 @@ static void PresenterThread(Swapchain *sc)
             const long long us = sc->capWaitUs.exchange(0);
             const int n = sc->capWaits.exchange(0);
             const double capWaitMs = n ? us / 1000.0 / n : 0.0;
+            {
+                // t3: the frame rate cap logged when it comes on, changes or goes off
+                static float capLogged = 0.0f;
+                const float capNow = s.gameCap == 6 ? s.capFps : 0.0f;
+                if (fabsf(capNow - capLogged) > 0.05f)
+                {
+                    if (capNow > 0.0f) LOGI("BFI Presenter: frame rate cap %.1f fps (%.0f us per game frame), held after the game's present", capNow, 1e6 / capNow);
+                    else LOGI("BFI Presenter: frame rate cap off");
+                    capLogged = capNow;
+                }
+            }
             if (s.autoAhead && s.maxAhead != 0)
             {
                 repSum -= repWin[repIdx];
@@ -4240,7 +4251,7 @@ static void PresenterThread(Swapchain *sc)
                 }
                 else
                 {
-                    spareSecs = (!aheadLocked && (s.gameCap == 6 ? g_status.gameFps >= 0.99 * s.capFps : secRepU == 0) && capWaitMs > 6.0) ? spareSecs + 1 : 0;
+                    spareSecs = (!aheadLocked && (s.gameCap == 6 ? g_status.gameFps >= 0.97 * s.capFps : secRepU == 0)   /* t3: 0.97 (Vulkan t2: 39.5-40.0 of 40 fps at half the GPU, stayed at 2) */ && capWaitMs > 6.0) ? spareSecs + 1 : 0;
                     if (spareSecs >= 10)
                     {
                         autoAhead = 1; spareSecs = 0; missSecs = 0; aheadDropT = t;

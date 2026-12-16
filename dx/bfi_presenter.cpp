@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t5"
+#define BFI_ADDON_VERSION "1.0.73-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7505,7 +7505,7 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     else
                     {
-                        spareSecs = (!aheadLocked && (userCap == 6 ? g_status.gameFps >= 0.99 * s.capFps : secRepU == 0) && capWaitMs > 6.0) ? spareSecs + 1 : 0;
+                        spareSecs = (!aheadLocked && (userCap == 6 ? g_status.gameFps >= 0.97 * s.capFps : secRepU == 0) && capWaitMs > 6.0) ? spareSecs + 1 : 0;
                         if (spareSecs >= 10)
                         {
                             autoAhead = 1; spareSecs = 0; missSecs = 0; aheadDropT = t;
