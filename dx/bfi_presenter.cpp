@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t4"
+#define BFI_ADDON_VERSION "1.0.73-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -421,6 +421,8 @@ static std::atomic<int> g_strobeFrames{2};
 static std::atomic<int> g_maxAhead{1};          // in effect for the game (set by settings or the automatic mode)
 static std::atomic<long long> g_capWaitUs{0};    // game time spent waiting in the frame cap (for the automatic mode)
 static std::atomic<int> g_capWaits{0};
+static std::atomic<long long> g_sleepWaitUs{0};  // 1.0.73 t5: the same at the game's Reflex sleep (the frame limit there)
+static std::atomic<int> g_sleepWaits{0};
 // Later release (Lowest latency + Refresh cap). The cap normally lets the game
 // go at the vblank, a full refresh before the pick that shows its frame; a
 // light game (118 fps, frames finished ~1 ms after release) then waited ~7 ms
@@ -7463,7 +7465,11 @@ static DWORD WINAPI PresenterThread(void *)
             {
                 const long long us = g_capWaitUs.exchange(0);
                 const int n = g_capWaits.exchange(0);
-                const double capWaitMs = n ? us / 1000.0 / n : 0.0;
+                const long long sUs = g_sleepWaitUs.exchange(0);
+                const int sN = g_sleepWaits.exchange(0);
+                // 1.0.73 t5: at the frame rate cap held by Reflex's frame limit the game waits in its Reflex sleep, not in the
+                // presenter's cap (Control Resonant stayed at 2 frames ahead for the session after a level load: no cap wait seen)
+                const double capWaitMs = (userCap == 6 && sN > n) ? sUs / 1000.0 / sN : n ? us / 1000.0 / n : 0.0;
                 if (s.autoAhead && s.maxAhead != 0)
                 {
                     repSum -= repWin[repIdx];
@@ -7480,7 +7486,8 @@ static DWORD WINAPI PresenterThread(void *)
                         // with Reflex's limit: 34-35 at 2 frames ahead, 20-30 held at 1 by t2 -- its simulation waited 40 ms a frame)
                         // t4: 10% short for 5 s (t3: 5% for 3 -- Control Resonant's dips to 32 of 35 fps with Reflex's limit went to 2
                         // frames ahead and stayed: about 50-70 ms from its simulation to the present against 15-27 at 1, at the same 35 fps)
-                        const bool shortOfCap = userCap == 6 && g_status.gameFps > 1.0 && g_status.gameFps < 0.9 * s.capFps;
+                        // t5: not below half the cap (a level load: Control Resonant at 12 of 35 fps while loading went to 2 for good)
+                        const bool shortOfCap = userCap == 6 && g_status.gameFps >= 0.5 * s.capFps && g_status.gameFps < 0.9 * s.capFps;
                         missSecs = (((secRepU >= 2 && s.gameCap >= 1 && userCap != 6) || shortOfCap) && aheadCount) ? missSecs + 1 : 0;
                         if (missSecs >= (userCap == 6 ? 5 : 3) || repSum >= 6)
                         {
@@ -10090,8 +10097,11 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
                 g_sleepPhaseT.store(now);
             }
         }
+        const double w0 = Now();
         while (nextT - Now() > 0.015) SleepUntil(Now() + 0.015, timer);
         SleepUntil(nextT, timer);
+        g_sleepWaitUs.fetch_add((long long)((Now() - w0) * 1e6));
+        g_sleepWaits.fetch_add(1);
         nextT += iv;
     }
     return o_NvSleep(dev);

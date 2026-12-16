@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t1"
+#define BFI_VERSION "1.0.73-t2"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4224,7 +4224,7 @@ static void PresenterThread(Swapchain *sc)
                 {
                     // 1.0.73: at the frame rate cap, flashes without a new frame are expected; the game 10% short of the cap
                     // for 5 s counts instead (as the DX add-on)
-                    const bool shortOfCap = s.gameCap == 6 && g_status.gameFps > 1.0 && g_status.gameFps < 0.9 * s.capFps;
+                    const bool shortOfCap = s.gameCap == 6 && g_status.gameFps >= 0.5 * s.capFps && g_status.gameFps < 0.9 * s.capFps;   // t2: not below half the cap (a level load)
                     missSecs = (((secRepU >= 2 && s.gameCap >= 1 && s.gameCap != 6) || shortOfCap) && aheadCount) ? missSecs + 1 : 0;
                     if (missSecs >= (s.gameCap == 6 ? 5 : 3) || repSum >= 6)
                     {
