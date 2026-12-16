@@ -389,19 +389,21 @@ HudOut PSWarpHud(float4 pos : SV_Position)
     }
     if (gHudMode == 4)
     {
-        // t14: the HUD capture's pair, averaged signed difference over 3x3 (fine zero-mean noise cancels)
-        float3 sd = 0.0;
-        [unroll] for (int y = 0; y < 3; y++)
-            [unroll] for (int x = 0; x < 3; x++)
+        // t17: the HUD capture's pair (the same encoding), grown: the largest difference over this mask texel and the ones
+        // beside it (5x5 samples over 3 texels), at half the threshold -- the HUD's soft glow and coloured fringe (Hellraiser's
+        // numbers) fell outside the mask, moved with the scene, and the soften fill's smear drew them out into streaks
+        float d4 = 0.0;
+        [unroll] for (int y = 0; y < 5; y++)
+            [unroll] for (int x = 0; x < 5; x++)
             {
-                float2 fu = uv + ((float2(x, y) + 0.5) / 3.0 - 0.5) * gOutTexel;
+                float2 fu = uv + ((float2(x, y) + 0.5) / 5.0 - 0.5) * 3.0 * gOutTexel;
                 int2 fq = clamp(int2(fu * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
                 int2 lq = clamp(int2(fu * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1);
-                sd += hFinal.Load(int3(fq, 0)).rgb - hLess.Load(int3(lq, 0)).rgb;
+                const float3 e4 = abs(hFinal.Load(int3(fq, 0)).rgb - hLess.Load(int3(lq, 0)).rgb);
+                d4 = max(d4, max(max(e4.r, e4.g), e4.b));
             }
-        sd = abs(sd / 9.0);
         HudOut o4;
-        o4.raw = max(max(sd.r, sd.g), sd.b) > gHudThr ? 1.0 : 0.0;
+        o4.raw = d4 > gHudThr * 0.5 ? 1.0 : 0.0;
         o4.hud = (o4.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
         return o4;
     }
@@ -585,8 +587,9 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
             if ((gFlags & 8) != 0) d0 /= 0.2 + max(max(abs(f.r), abs(f.g)), abs(f.b));
             if (d0 <= gHudThr * 0.5) return float4(0.0, 0.0, 0.0, 0.0);
             float dn = 0.0;
-            [unroll] for (int y = -1; y <= 1; y++)
-                [unroll] for (int x = -1; x <= 1; x++)
+            // t17: two pixels beside the HUD, not one (its soft glow)
+            [unroll] for (int y = -2; y <= 2; y++)
+                [unroll] for (int x = -2; x <= 2; x++)
                 {
                     const int2 nq = clamp(q + int2(x, y), int2(0, 0), int2(fw, fh) - 1);
                     const float3 en = abs(hFinal.Load(int3(nq, 0)).rgb - hLess.Load(int3(nq, 0)).rgb);

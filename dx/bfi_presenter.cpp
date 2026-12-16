@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t16"
+#define BFI_ADDON_VERSION "1.0.72-t17"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10899,7 +10899,7 @@ static const char *HudModeName(uint32_t m)
 {
     return m == 1 ? "HDR10 frame against a linear scRGB picture" : m == 2 ? "sRGB frame against a linear picture"
          : m == 3 ? "by structure (tone mapping and post-processing between them allowed)"
-         : m == 4 ? "the HUD capture's two copies, averaged over 3x3 pixels (fine noise left out)" : "the same encoding";
+         : m == 4 ? "the HUD capture's two copies, the same encoding, grown over its soft edges" : "the same encoding";
 }
 
 static DXGI_FORMAT ColorView(DXGI_FORMAT f)
@@ -11917,8 +11917,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // before as it was, two copies in the same encoding -- the mask covered the bright parts of the picture, 96-100% in play
     // t16: as they are (per pixel, the most over 3x3), not averaged -- the averaging (t14) was for noise that turned out to be
     // the encoding above; it let a thin or soft HUD edge (averaged with the scene beside it) fall under the threshold
-    if (capPair && ColorView(hlFmt) == hFrameFmt) gc.hudMode = 0;
-    gc.hudThr = (linear || gc.hudMode != 0) ? 0.08f : 0.04f;
+    if (capPair && ColorView(hlFmt) == hFrameFmt) gc.hudMode = 4;   // t17: grown (bfi_warp.h)
+    gc.hudThr = (linear || (gc.hudMode != 0 && gc.hudMode != 4)) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
     if (hl && hlForMask)
