@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t9"
+#define BFI_ADDON_VERSION "1.0.73-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -9320,6 +9320,35 @@ static void FgPaceAfterPresent()
             double ph = std::fmod(phase, cyc);
             if (ph < 0.0) ph += cyc;
             nextT = cycStart + ph + std::floor((nextT - cycStart - ph) / cyc + 0.5) * cyc;
+        }
+        // t10: the frame rate cap on a fraction of the strobe cycle when its rate is a simple one (30, 40 or 45 fps on a
+        // 60 Hz strobe: 2, 1.5 and 1.33 cycles), as in the Vulkan layer since its t4. On the PC's clock alone the release
+        // drifted through the cycle and frames crossed the lit refresh's pick (Hellraiser at 45 fps, t9: the 1-1-2
+        // pattern broke into 1-1-1 or 2-2 up to 2 times a second). Only a release still ahead is placed, never more than
+        // a quarter step later; other rates stay on the PC's clock.
+        else if (tick > 0.0 && per > 0.0 && now - tick < 0.1 && g_fgPaceKind.load() == 3 && nextT > now)
+        {
+            static double phase3 = -1.0;
+            static int steps3 = 0;
+            const double k = iv / cyc;
+            int steps = 0;
+            for (int m = 1; m <= 4 && k >= 0.9; m++)
+                if (std::fabs(k * m - std::floor(k * m + 0.5)) * cyc < 0.0003) { steps = m; break; }
+            if (steps)
+            {
+                const double step = cyc / steps, cycStart = tick - sl * per;
+                if (phase3 < 0.0 || steps3 != steps) phase3 = std::fmod(nextT - cycStart, step);
+                if (phase3 < 0.0) phase3 += step;
+                const double g = cycStart + phase3 + std::floor((nextT - cycStart - phase3) / step + 0.5) * step;
+                if (g - nextT <= 0.25 * step || g < nextT) nextT = std::max(now, g);
+            }
+            else phase3 = -1.0;
+            if (steps != steps3)
+            {
+                steps3 = steps;
+                LOGI("BFI Presenter: frame rate cap: %s", steps ? "releases placed on the strobe cycle"
+                     : "on the PC's clock (the rate isn't a simple fraction of the strobe cycle)");
+            }
         }
     }
     const double held0 = Now();
