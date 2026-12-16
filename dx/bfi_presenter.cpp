@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t11"
+#define BFI_ADDON_VERSION "1.0.73-t12"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7470,7 +7470,10 @@ static DWORD WINAPI PresenterThread(void *)
                 const int sN = g_sleepWaits.exchange(0);
                 // 1.0.73 t5: at the frame rate cap held by Reflex's frame limit the game waits in its Reflex sleep, not in the
                 // presenter's cap (Control Resonant stayed at 2 frames ahead for the session after a level load: no cap wait seen)
-                const double capWaitMs = (userCap == 6 && sN > n) ? sUs / 1000.0 / sN : n ? us / 1000.0 / n : 0.0;
+                // t12: the larger of the two -- the presenter's cap counts each game frame even when it holds nothing, so "more sleeps
+                // than cap waits" never held and the Reflex sleep was never used (Witcher 3: 30.0 fps at 60-70 % GPU stayed at 2)
+                const double capAvgMs = n ? us / 1000.0 / n : 0.0, sleepAvgMs = sN ? sUs / 1000.0 / sN : 0.0;
+                const double capWaitMs = userCap == 6 ? std::max(capAvgMs, sleepAvgMs) : capAvgMs;
                 if (s.autoAhead && s.maxAhead != 0)
                 {
                     repSum -= repWin[repIdx];
