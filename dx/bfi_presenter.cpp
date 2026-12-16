@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t1"
+#define BFI_ADDON_VERSION "1.0.73-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7069,6 +7069,13 @@ static DWORD WINAPI PresenterThread(void *)
                     fpsWant = (int)(1e6 / std::max(20.0f, s.capFps) + 0.5);
                 {
                     static int fpsWas = 0;
+                    static int fpsRfxWas = -1;
+                    const int fpsRfx = (userCap == 6 && reflexCap && s.capReflex) ? 1 : 0;
+                    if (fpsRfx != fpsRfxWas)
+                    {
+                        if (fpsRfx) LOGI("BFI Presenter: frame rate cap %.1f fps held by Reflex's frame limit (Cap with Reflex's frame limit is on)", (double)s.capFps);
+                        fpsRfxWas = fpsRfx;
+                    }
                     if (fpsWant != fpsWas)
                     {
                         if (fpsWant > 0) LOGI("BFI Presenter: frame rate cap %.1f fps (%d us per game frame), held at the frame start, game thread %lu",
@@ -7463,12 +7470,12 @@ static DWORD WINAPI PresenterThread(void *)
                     // Not in the first 8 s after the cap changes (the switch itself and the frame-start hold coming on make uneven
                     // cycles: Shadow of the Tomb Raider went to 2 frames ahead 6 s after the remembered cap came on, for good).
                     const bool aheadCount = !hitchPaused && !learnHoldAhead && !swSearching && t - capSwitchT > 8.0;
-                    repWin[repIdx] = (s.gameCap >= 1 && s.gameCap != 6 && autoAhead == 1 && aheadCount && ++repSecsRun > 5) ? secRepU : 0;   // only what happened at 1 frame ahead, not while paused (loading)
+                    repWin[repIdx] = (s.gameCap >= 1 && userCap != 6 && autoAhead == 1 && aheadCount && ++repSecsRun > 5) ? secRepU : 0;   // only what happened at 1 frame ahead, not while paused (loading)
                     repSum += repWin[repIdx];
                     repIdx = (repIdx + 1) % 30;
                     if (autoAhead == 1)
                     {
-                        missSecs = (secRepU >= 2 && s.gameCap >= 1 && s.gameCap != 6 && aheadCount) ? missSecs + 1 : 0;
+                        missSecs = (secRepU >= 2 && s.gameCap >= 1 && userCap != 6 && aheadCount) ? missSecs + 1 : 0;
                         if (missSecs >= 3 || repSum >= 6)
                         {
                             if (missSecs < 3)
