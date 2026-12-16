@@ -360,6 +360,35 @@ static void on_finish(effect_runtime *rt, command_list *cmd, resource_view, reso
 }
 
 // The game's Present, on the frame copy list: this frame's halation and glow textures into the slot.
+// 1.0.72: slot textures the presenter may be reading are not released on the game's thread straight away. The
+// presenter checks a slot (SlotReady) and reads its textures (SlotTex) while recording, outside any lock the game's
+// thread takes, so a release there could land between the two: the presenter then recorded a barrier and a view on a
+// freed texture (Hellraiser: an access violation in the driver on the presenter's thread, at the same moment as "the
+// copies made for ReShade's window freed"). Retired here: the pointer cleared at once (later reads get none), the
+// texture released only once the presenter has begun a recording after the one in progress at the time, and the GPU has
+// finished all the presenter and the game had submitted by then.
+static std::atomic<uint64_t> presStep{0};                // the presenter's recordings begun (NoteStep, on its thread)
+static void NoteStep() { presStep.fetch_add(1); }
+struct Retired { ID3D12Resource *r; uint64_t step; UINT64 game; UINT64 pres; };
+static std::vector<Retired> retiredTex;                 // the game's thread only
+static void Retire(ID3D12Resource *&r)
+{
+    if (!r) return;
+    retiredTex.push_back({ r, presStep.load(), g_gameFenceVal, 0 });
+    r = nullptr;
+}
+static void ReleaseRetired()
+{
+    for (size_t i = 0; i < retiredTex.size();)
+    {
+        Retired &e = retiredTex[i];
+        if (!e.pres && presStep.load() >= e.step + 2) e.pres = g_presFenceVal ? g_presFenceVal : 1;
+        const bool gameDone = !g_gameFence || !e.game || g_gameFence->GetCompletedValue() >= e.game;
+        const bool presDone = e.pres && (!g_presFence || g_presFence->GetCompletedValue() >= e.pres);
+        if (gameDone && presDone) { e.r->Release(); retiredTex.erase(retiredTex.begin() + i); }
+        else i++;
+    }
+}
 static void CountBytes();
 static void ReleaseIdle();
 static void CopyAtPresent(ID3D12GraphicsCommandList *list, UINT s)
@@ -377,16 +406,17 @@ static void CopyAtPresent(ID3D12GraphicsCommandList *list, UINT s)
             for (UINT k = 0; k < kStage && !any; k++) if (slotTex[kBase][k]) any = true;
             if (any)
             {
-                WaitGame();
-                if (g_presFence && g_presFenceVal) WaitFence(g_presFence, g_presFenceVal, g_gameFenceEvent);
-                SafeRelease(cur[kBase]); curHas[kBase] = false;
-                for (UINT k = 0; k < kStage; k++) SafeRelease(slotTex[kBase][k]);
+                curHas[kBase] = false;
+                for (UINT k = 0; k < kStage; k++) Retire(slotTex[kBase][k]);
                 slotGen++;
+                WaitGame();                                       // ReShade's list read cur[kBase] on the game's queue only
+                SafeRelease(cur[kBase]);
                 LOGI("BFI Presenter: CRT hand-off: the copies made for ReShade's window freed (closed for 5 s)");
             }
         }
     }
     ReleaseIdle();
+    ReleaseRetired();
     bool ok = false;
     if (state.load() == 2 && curOk && Wanted())
     {
@@ -395,7 +425,7 @@ static void CopyAtPresent(ID3D12GraphicsCommandList *list, UINT s)
         {
             if (!curHas[k])
             {
-                if (k != kBase && slotTex[k][s]) { SafeRelease(slotTex[k][s]); slotGen++; }   // compiled out
+                if (k != kBase && slotTex[k][s]) { Retire(slotTex[k][s]); slotGen++; }   // compiled out
                 continue;                                                                    // the frame before ReShade's window: kept (not read while it is closed)
             }
             const D3D12_RESOURCE_DESC d = cur[k]->GetDesc();
@@ -448,6 +478,8 @@ static void ReleaseSlots()
 {
     BakeRelease();
     for (int k = 0; k < kTexN; k++) for (UINT s = 0; s < kStage; s++) SafeRelease(slotTex[k][s]);
+    for (auto &e : retiredTex) e.r->Release();         // the presenter is stopped here
+    retiredTex.clear();
     for (UINT s = 0; s < kStage; s++) slotOk[s] = false;
     slotGen++;
 }
@@ -857,7 +889,8 @@ static void SetMemoryTight(bool tight)
 }
 static void SetBakeSkip(bool skip)
 {
-    if (bSkip.exchange(skip) != skip)
+    // 1.0.72: told only while the shader hands off (it was logged with the hand-off off too, where it changes nothing)
+    if (bSkip.exchange(skip) != skip && state.load() == 2)
         LOGI("BFI Presenter: CRT hand-off: %s", skip ? "most flashes are moved by frame warp -- each draws its CRT picture, none is made with the frame (with grain on it still is: moved flashes take its grain)"
                                                      : "the CRT picture is made with each frame again (most flashes shown as rendered)");
 }

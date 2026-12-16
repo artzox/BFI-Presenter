@@ -145,6 +145,7 @@ static void CopyAtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static ID3D12Resource *SlotTex(UINT s, int k);
 static bool SlotReady(UINT s);
 static void ReleaseSlots();
+static void NoteStep();
 static const int kBlobN = 2 + kCrtPostN;
 static bool TakeBlobs(UINT *gen, ID3DBlob *out[kBlobN]);
 static bool PostIsGrainRaw(int k);
@@ -210,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.71"
+#define BFI_ADDON_VERSION "1.0.72"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -283,6 +284,7 @@ struct Settings
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
     int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
+    int   hudCaptureIdx = 0;    // HudCaptureIndexedPasses (1.0.72): full-screen passes drawn indexed (3 indices) count as passes (Hellraiser)
     int   hudCaptureAfter = 0;  // HudCaptureAfterHud (1.0.66, test): also what is drawn onto the frame after the HUD texture (the Exodus demo)
     float hudCurve = 0.0f;      // FrameWarpHudCurve (1.0.66, test): the game bends its HUD texture onto the screen (the Exodus demo)
     float hudScaleX = 1.0f, hudScaleY = 1.0f;  // FrameWarpHudScaleX/Y (1.0.66, test): and shrinks or grows it from the middle
@@ -493,6 +495,7 @@ static void LoadSettings(Settings &s)
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.hudCaptureFloat = IniInt("HudCaptureFloat", 0) ? 1 : 0;
     s.hudCaptureAfter = IniInt("HudCaptureAfterHud", 0) ? 1 : 0;
+    s.hudCaptureIdx = IniInt("HudCaptureIndexedPasses", 0) ? 1 : 0;
     s.hudCurve = std::max(-0.5f, std::min(0.5f, IniFloat("FrameWarpHudCurve", 0.0f)));
     s.hudScaleX = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleX", 1.0f)));
     s.hudScaleY = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleY", 1.0f)));
@@ -781,6 +784,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("HudCapture", s.hudCapture);
     IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
     IniWriteInt("HudCaptureAfterHud", s.hudCaptureAfter);
+    IniWriteInt("HudCaptureIndexedPasses", s.hudCaptureIdx);
     if (!s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);   // 1.0.68: off is saved (on lasts for the session)
     IniWriteFloat("FrameWarpHudCurve", s.hudCurve);
     IniWriteFloat("FrameWarpHudScaleX", s.hudScaleX);
@@ -5203,6 +5207,7 @@ static DWORD WINAPI PresenterThread(void *)
 
         double tFence = Now();
         PresStage(ST_SUBMIT);
+        crt::NoteStep();                                  // 1.0.72: a recording begun (slot textures retired before it are kept until it is done)
 
         // Which game frame this refresh shows. A new frame is taken only at
         // the start of each strobe cycle (the lit refresh); the rest of the
@@ -7174,7 +7179,15 @@ static DWORD WINAPI PresenterThread(void *)
             g_status.warpCycles   = secWarpCycles;
             // CRT hand-off: when most cycles are shown moved (e.g. with frame generation), the picture made with each frame
             // is rarely shown -- not made then (it cost the game's GPU time for nothing); moved flashes draw their own
-            crt::SetBakeSkip(secCycles > 0 && secWarpCycles * 10 > secCycles * 6);
+            // 1.0.72: a margin -- on above 60 % moved, off again below 45 % (even pacing sat right at 60 % and it switched
+            // every 1-4 s)
+            {
+                static bool skipNow = false;
+                if (secCycles <= 0) skipNow = false;
+                else if (secWarpCycles * 100 > secCycles * 60) skipNow = true;
+                else if (secWarpCycles * 100 < secCycles * 45) skipNow = false;
+                crt::SetBakeSkip(skipNow);
+            }
             secCycles = 0;
             g_status.warpAvg      = secWarpCycles ? secWarpSum / secWarpCycles : 0.0;
             g_status.warpRate     = warpClock.rate;
@@ -7657,6 +7670,43 @@ static DWORD WINAPI PresenterThread(void *)
                 // seconds (The Callisto Protocol, Riven), so the cap stays at Refresh while that limit is in use.
                 const bool fgLimitOn = g_fgPaceUs.load() > 0 && g_fgPaceKind.load() == 1;
                 const bool capOn = s.autoCap && userCap == 1 && s.frames >= 2 && s.enabled && hzA > 0.0 && (rfxUse || !fg) && !fgLimitOn;
+                {
+                    // 1.0.72: the automatic frame cap stopping (or starting again) is logged with its reason. It went off
+                    // without a word in Hellraiser a second after stepping down (16:57:53) and the game ran uncapped for 13
+                    // minutes; the log couldn't say whether a setting or the presenter's own state took it off.
+                    static int prevCapOn = -1, prevUserCap = -1;
+                    static double offSince = -1.0;
+                    if (userCap != prevUserCap)
+                    {
+                        static const char *kCapLog[] = { "Off", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom" };
+                        LOGI("BFI Presenter: game frame cap %s %s (automatic frame cap %s)", prevUserCap >= 0 ? "set to" : "at the start:",
+                             kCapLog[(userCap >= 0 && userCap <= 5) ? userCap : 0], s.autoCap ? "on" : "off");
+                        prevUserCap = userCap;
+                    }
+                    if ((capOn ? 1 : 0) != prevCapOn)
+                    {
+                        if (capOn && prevCapOn == 0)
+                            LOGI("BFI Presenter: automatic frame cap active again (off %.0f s)", offSince >= 0.0 ? t - offSince : 0.0);
+                        else if (capOn)
+                            LOGI("BFI Presenter: automatic frame cap in use");
+                        else
+                        {
+                            char why[200]; why[0] = 0;
+                            auto add = [&](const char *w) { snprintf(why + strlen(why), sizeof(why) - strlen(why), "%s%s", why[0] ? ", " : "", w); };
+                            if (!s.autoCap) add("switched off");
+                            if (userCap != 1) add("the cap isn't Refresh rate");
+                            if (!s.enabled) add("BFI off");
+                            else if (s.frames < 2) add("one refresh per flash");
+                            if (hzA <= 0.0) add("refresh rate not measured");
+                            if (fg && !rfxUse) add("frame generation without Reflex reports");
+                            if (fgLimitOn) add("the frame limit for frame generation holds the game");
+                            LOGI("BFI Presenter: automatic frame cap not in use (%s)%s", why[0] ? why : "?",
+                                 autoCapDown ? " -- its step down to one game frame per strobe cycle is let go" : "");
+                            offSince = t;
+                        }
+                        prevCapOn = capOn ? 1 : 0;
+                    }
+                }
                 // Frame generation under Reflex's limit: skip the 5-minute try at Refresh rate when the game's rendered
                 // frames can't reach it anyway -- the frame-generation factor times what the GPU / CPU time per rendered
                 // frame allows, against the refresh rate. Each try was 4 s of uneven frames (Alan Wake 2, 3x: GPU 33 ms
@@ -7839,6 +7889,7 @@ static DWORD WINAPI PresenterThread(void *)
                     {
                         // No Reflex reports (or frame generation, whose reports are for rendered frames):
                         // try Refresh for a few seconds.
+                        LOGI("BFI Presenter: automatic frame cap: trying Refresh rate for a few seconds");
                         autoCapDown = false; capProbe = true; probeSecs = probeGood = 0; capSwitchT = t; capUpT = t;
                         rfxUpNeedMs = 0.0;
                         fgTryNeedMs = fg ? fgNeedNow : 0.0; fgFillSecs = 0;
@@ -7879,6 +7930,15 @@ static DWORD WINAPI PresenterThread(void *)
                                   ? (int)(1e6 * s.frames / hzL + 0.5) : 0;
                 if (limitUs == 0 && reflexCap && s.capReflex && userCap >= 2 && s.enabled && hzL > 0.0)
                     limitUs = (int)(1e6 * CapPeriod(userCap, s.frames, s.capDivisor) / hzL + 0.5);
+                {
+                    // 1.0.72: the frame limit wanted going off, with the state behind it (see the automatic frame cap above)
+                    static int prevLim = 0;
+                    if ((limitUs > 0) != (prevLim > 0))
+                        LOGI("BFI Presenter: frame limit wanted %s (%d us: automatic cap %s, down %d, by Reflex %d, cap setting %d, "
+                             "BFI %d, refreshes per flash %d, %.2f Hz)", limitUs > 0 ? "on" : "off", limitUs, s.autoCap ? "on" : "off",
+                             stNow.autoCapDown, capByReflex ? 1 : 0, userCap, s.enabled, s.frames, hzL);
+                    prevLim = limitUs;
+                }
                 // Phase: the limiter paces the game on its own clock, so its frames can settle right at
                 // the moment the presenter picks a frame for the lit refresh, where a little jitter
                 // repeats one frame and skips the next, again and again (God of War Ragnarok: 10-18
@@ -10841,7 +10901,8 @@ static void Map(const Tag &t, UINT w, UINT h, float m[4])
 static const char *HudModeName(uint32_t m)
 {
     return m == 1 ? "HDR10 frame against a linear scRGB picture" : m == 2 ? "sRGB frame against a linear picture"
-         : m == 3 ? "by structure (tone mapping and post-processing between them allowed)" : "the same encoding";
+         : m == 3 ? "by structure (tone mapping and post-processing between them allowed)"
+         : m == 4 ? "the HUD capture's two copies, the same encoding, grown over its soft edges" : "the same encoding";
 }
 
 static DXGI_FORMAT ColorView(DXGI_FORMAT f)
@@ -11849,7 +11910,18 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // as it is (Directive 8020 kept "by structure" from earlier sessions: the mask found 0-1% of the picture, its HUD missed)
     { std::lock_guard<std::mutex> l(lk);
       if (hl && hl == hudCopy && hudFromCap && hudCapScene && ColorView(hlFmt) == ColorView(StageFormat())) gc.hudMode = 0; }
-    gc.hudThr = (linear || gc.hudMode != 0) ? 0.08f : 0.04f;
+    // t14: the HUD capture's two copies of this frame (before and after its HUD, the same encoding): compared averaged over
+    // 3x3 pixels (gHudMode 4) -- Hellraiser in play: the mask covered 96-100% of the picture while the HUD layer from the
+    // same two copies held only the HUD; something faint over the whole screen with the HUD (fine noise, a grain) set the
+    // per-pixel difference over the threshold almost everywhere. Averaged, zero-mean noise cancels; the HUD's own change
+    // (its colour over the scene, one sign over its area) stays.
+    // t15: whatever way of comparing is in use or kept for the game -- Hellraiser had "HDR10 frame against a linear scRGB
+    // picture" (from its sessions against DLSS's output): it decoded the copy with the HUD from PQ and compared it with the one
+    // before as it was, two copies in the same encoding -- the mask covered the bright parts of the picture, 96-100% in play
+    // t16: as they are (per pixel, the most over 3x3), not averaged -- the averaging (t14) was for noise that turned out to be
+    // the encoding above; it let a thin or soft HUD edge (averaged with the scene beside it) fall under the threshold
+    if (capPair && ColorView(hlFmt) == hFrameFmt) gc.hudMode = 4;   // t17: grown (bfi_warp.h)
+    gc.hudThr = (linear || (gc.hudMode != 0 && gc.hudMode != 4)) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
     if (hl && hlForMask)
@@ -11887,6 +11959,15 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     else if (!(hudFromCap && Now() - hudCopyT < 0.25)) hudMaskOk = false;   // a frame without the HUD capture's copy: the mask before
     if (hudMaskOk) gc.flags |= 4u;
+    {
+        static uint32_t modeSeen = 99;
+        if (hudMaskOk && gc.hudMode != modeSeen)
+        {
+            modeSeen = gc.hudMode;
+            static int ml = 6;
+            if (ml-- > 0) LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask compared as: %s", HudModeName(gc.hudMode));
+        }
+    }
 
     // 2. The motion texture
     D3D12_RESOURCE_BARRIER b[4] = {
@@ -18046,6 +18127,18 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            {
+                                // 1.0.72: off by default -- on in the Exodus demo (its own HUD texture, HudCaptureAfterHud) it made copies
+                                // where 1.0.71 made none, and the GPU hung inside one when DLSS was switched off and on
+                                bool hi = s.hudCaptureIdx != 0;
+                                if (ImGui::Checkbox("Find full-screen passes drawn indexed", &hi)) s.hudCaptureIdx = hi ? 1 : 0;
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("For a game whose HUD capture finds nothing because it draws its full-screen passes as an\n"
+                                                      "indexed triangle (Clive Barker's Hellraiser: Revival). Leave off elsewhere: in the Exodus\n"
+                                                      "demo it hung the GPU when DLSS was switched off and on. Restart the game after\n"
+                                                      "switching it on: the HUD is found from the next start. HudCaptureIndexedPasses,\n"
+                                                      "remembered per game.");
+                            }
                             // 1.0.69: these only act on the game's own HUD texture -- greyed out while the HUD comes from elsewhere
                             // (God of War Ragnarok: copies of the frame before and after its HUD; the sliders did nothing there)
                             const bool uiTex = hc::UiTexture();

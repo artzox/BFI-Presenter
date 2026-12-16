@@ -22,10 +22,16 @@ using namespace reshade::api;
 
 static bool enabled = false;
 static std::mutex lk;
-struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; };
+struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; command_list *vpCl = nullptr; float vpW = 0.0f, vpH = 0.0f; };
 static thread_local TL tl;
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
 static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
+// 1.0.72 t10: targets marked by an indexed full-screen pass, several at once (Hellraiser: its tone mapping marked the target
+// its HUD goes into, then other indexed full-screen passes into other frame-sized targets took the one mark before the
+// HUD's first draw -- copies on only 6-56 of 400 frames, and frames without one used an older frame's: the HUD mask then
+// covered 90-96% of a moving picture)
+static const int kIdxMarks = 4;
+static ID3D12Resource *idxMark[kIdxMarks] = {}; static uint32_t idxMarkAt[kIdxMarks] = {};   // under lk
 static std::atomic<uint32_t> presents{0};
 static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
 static std::atomic<uint32_t> secFinals{0};
@@ -80,6 +86,16 @@ static std::atomic<long> uiDrawnFrames{0}, uiSinceFirst{0};
 static std::atomic<bool> uiSteadyLogged{false};
 static std::atomic<uint32_t> drawnFrames{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
+// t13: whether the lists holding this frame's copies had been executed by its Present (the copies on the GPU in this frame's
+// order) -- a list recorded ahead and executed after the Present would leave the presenter reading another frame's copies
+static std::atomic<command_list *> befList{nullptr}, finList{nullptr};
+static std::atomic<bool> befExec{false}, finExec{false}, befNew{false}, finNew{false};
+static std::atomic<uint32_t> secBefExec{0}, secBefLate{0}, secFinExec{0}, secFinLate{0}, secNoBef{0}, secNoFin{0};
+static void on_execute(command_queue *, command_list *cl)
+{
+    if (cl && befList.load() == cl) befExec = true;
+    if (cl && finList.load() == cl) finExec = true;
+}
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
 
@@ -187,13 +203,13 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     }
 }
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
-static void Draw(command_list *cl, bool fullScreen)
+static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
 {
     if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
     // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
-        if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
+        if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }   // (indexed marks age out: one frame)
     for (int i = 0; i < 2; i++)
         if (uiCand[i].load() == tl.rt)
         {
@@ -251,15 +267,44 @@ static void Draw(command_list *cl, bool fullScreen)
     }
     if ((uiPattern.load() && !g_shared.hudCaptureAfter) || drawnFrames.load() < 300) return;
     const bool af = uiPattern.load();                             // t8: HudCaptureAfterHud's way here -- counted for the log
+    if (fullScreen && idxFull)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        int at = -1, old = 0;
+        for (int i = 0; i < kIdxMarks; i++)
+        {
+            if (idxMark[i] == tl.rt) { at = i; break; }
+            if (!idxMark[i] && at < 0) at = i;
+            if (idxMark[i] && idxMarkAt[i] < idxMarkAt[old]) old = i;
+        }
+        if (at < 0) at = old;
+        idxMark[at] = tl.rt; idxMarkAt[at] = presents.load();
+        if (af) secAfMarks++;
+        return;
+    }
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); if (af) secAfMarks++; return; }
     ID3D12Resource *expect = tl.rt;
-    if (!lastFull.compare_exchange_strong(expect, nullptr)) { if (af) secAfNoMark++; return; }
+    if (!lastFull.compare_exchange_strong(expect, nullptr))
+    {
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> l(lk);
+            for (int i = 0; i < kIdxMarks; i++)
+                if (idxMark[i] == tl.rt)
+                {
+                    found = presents.load() - idxMarkAt[i] <= 1;
+                    idxMark[i] = nullptr;
+                    break;
+                }
+        }
+        if (!found) { if (af) secAfNoMark++; return; }
+    }
     // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
     // copy could land long after the pass that marked it (God of War Ragnarok hung once with it)
-    if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
+    else if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
     if (frameCaps.load() >= 4) { if (af) secAfMany++; return; }  // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; befList = cl; befExec = false; befNew = true; }
     else if (af) secAfFail++;
 }
 // t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
@@ -318,7 +363,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                      presents.load(), (void *)c, (unsigned long long)d.Width, d.Height, (int)d.Format, nd, capFinalsN.load(), (unsigned)from[i], (unsigned)to[i]);
             }
             ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-            if (gmo::CaptureHudFinal(n, c)) secFinals++;
+            if (gmo::CaptureHudFinal(n, c)) { secFinals++; finList = cl; finExec = false; finNew = true; }
             return;
         }
 }
@@ -406,11 +451,29 @@ static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t
     if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
     Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
 }
-static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t, int32_t, uint32_t)
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, false); return false; }
-    Draw(cl, false); return false;
+    // 1.0.72: a full-screen triangle drawn indexed (3 indices, one instance) is a full-screen pass too (Hellraiser: its tone
+    // mapping into the frame-sized target, then its HUD as 6-index quads into the same target -- the capture never saw the
+    // pass and made no copy). Quads (6 indices) stay HUD draws.
+    // t11: only where the viewport covers the target -- Hellraiser also draws a blurred box behind its HUD text as one
+    // indexed triangle with a 380x90 viewport; taken as full-screen in t9-t10, it ended the HUD early or (recorded ahead of
+    // the Present) was mistaken for part of it, and the copies after the HUD came from the next frame's scene: the HUD mask
+    // covered 96-99% of a moving picture
+    bool full = g_shared.hudCaptureIdx && idx == 3 && inst <= 1;   // t18: only with HudCaptureIndexedPasses (Exodus hung with it)
+    if (full && tl.vpCl == cl && tl.rt)
+    {
+        const D3D12_RESOURCE_DESC d = tl.rt->GetDesc();
+        full = tl.vpW >= 0.9f * (float)d.Width && tl.vpH >= 0.9f * (float)d.Height;
+    }
+    Draw(cl, full, full); return false;
+}
+static void on_viewports(command_list *cl, uint32_t first, uint32_t count, const viewport *vp)
+{
+    if (first != 0 || count == 0 || !vp) return;
+    tl.vpCl = cl; tl.vpW = vp[0].width; tl.vpH = vp[0].height;
 }
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
@@ -429,6 +492,8 @@ static void AtPresent()
     // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
+    if (befNew.exchange(false)) { if (befExec.load()) secBefExec++; else secBefLate++; } else secNoBef++;
+    if (finNew.exchange(false)) { if (finExec.load()) secFinExec++; else secFinLate++; } else secNoFin++;
     presents++;
     uiCandN = 0; uiRecopies = 0;
     if (g_running.load()) drawnFrames++;
@@ -466,6 +531,11 @@ static void AtPresent()
                      uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfFinalSeen.load(), std::min(finalsI.load(), 4), secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
         }
         secAfFinalSeen = 0; secAfMarks = 0; secAfNoMark = 0; secAfOld = 0; secAfMany = 0; secAfFail = 0;
+        if (secBefExec.load() + secBefLate.load() > 0)
+            LOGI("BFI Presenter: HUD capture: at the Present, the copy before the HUD on the GPU already in %u frames, its list executed later in %u, none "
+                 "made %u; the copy after it: already %u, later %u, none %u", secBefExec.load(), secBefLate.load(), secNoBef.load(), secFinExec.load(),
+                 secFinLate.load(), secNoFin.load());
+        secBefExec = secBefLate = secFinExec = secFinLate = secNoBef = secNoFin = 0;
         secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }
 }
@@ -483,8 +553,10 @@ static void Events(bool on)
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::register_event<reshade::addon_event::draw>(on_draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::register_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::register_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::register_event<reshade::addon_event::execute_command_list>(on_execute);
         reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
         reshade::register_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_region);
@@ -494,8 +566,10 @@ static void Events(bool on)
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::unregister_event<reshade::addon_event::draw>(on_draw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::unregister_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::unregister_event<reshade::addon_event::execute_command_list>(on_execute);
         reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
         reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
