@@ -21,14 +21,17 @@
 #include <cmath>
 #include <cstdint>
 
-// 1.0.73: how far ahead Even pacing has to go at a steady rate below the strobe's (r game frames per cycle): the last
-// cycle before the next frame is r x (cycles per frame - 1) ahead -- 0.667 at 40 fps on a 60 Hz strobe, 0.75 at 45. A
-// lower Furthest ahead clipped it and the steps on screen went 0.6, 0.65, 0.75 (Vulkan, 40 fps: judder). At the frame
+// 1.0.73: how far ahead Even pacing has to go at a steady rate below the strobe's (r game frames per cycle). With r = p/q
+// (lowest terms) the cycles between two frames step through q places, the furthest 1 - 1/q ahead: 0.667 at 40 fps on a
+// 60 Hz strobe (2/3), 0.75 at 45 (3/4), 0.917 at 35 (7/12); a rate that is no simple fraction comes close to 1. A lower
+// Furthest ahead clipped it and the steps on screen went uneven (Vulkan t4-t5, 40 and 35 fps: judder). At the frame
 // rate cap the limit is raised to this (at most 1 frame).
 static inline double WarpEvenNeed(double r)
 {
     if (r <= 0.05 || r >= 1.0) return 0.0;
-    return std::fmin(1.0, r * (std::ceil(1.0 / r - 1e-3) - 1.0) + 0.02);
+    for (int q = 2; q <= 12; q++)
+        if (std::fabs(r * q - std::floor(r * q + 0.5)) < 0.01) return std::fmin(1.0, 1.0 - 1.0 / q + 0.02);
+    return 1.0;
 }
 
 struct WarpClock

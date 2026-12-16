@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t5"
+#define BFI_VERSION "1.0.73-t6"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4208,7 +4208,7 @@ static void PresenterThread(Swapchain *sc)
             const int n = sc->capWaits.exchange(0);
             const double capWaitMs = n ? us / 1000.0 / n : 0.0;
             {
-                // t4: on the strobe-cycle grid, frames ready under 1 ms before the lit refresh's pick for 2 s in a row: the release
+                // t4: on the strobe-cycle grid, frames ready under 2.5 ms before the lit refresh's pick for 2 s in a row: the release
                 // moves 2 ms earlier (at most every 3 s)
                 static int capTight = 0;
                 static double capNudgeT = 0.0;
@@ -4220,7 +4220,7 @@ static void PresenterThread(Swapchain *sc)
                     std::nth_element(tmp, tmp + secReadyN / 10, tmp + secReadyN);
                     rp10 = tmp[secReadyN / 10];
                 }
-                capTight = (s.gameCap == 6 && g_fpsCapGrid.load() > 0 && !hitchPaused && rp10 >= 0.0 && rp10 < 1.0) ? capTight + 1 : 0;
+                capTight = (s.gameCap == 6 && g_fpsCapGrid.load() > 0 && !hitchPaused && rp10 >= 0.0 && rp10 < 2.5) ? capTight + 1 : 0;   // t6: 2.5 ms (t4-t5: 1 ms; 40 fps frames ready 2-4 ms before the pick still missed it now and then)
                 if (capTight >= 2 && t - capNudgeT >= 3.0)
                 {
                     capTight = 0; capNudgeT = t;
