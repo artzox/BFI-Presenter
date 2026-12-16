@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t9"
+#define BFI_VERSION "1.0.73-t10"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4275,6 +4275,16 @@ static void PresenterThread(Swapchain *sc)
                 }
                 else
                 {
+                    {
+                        // t11 (DX) / t10 (Vulkan): a new cap or rate lets frames ahead try 1 again: the lock was set under the cap before
+                        // (Oblivion: locked at 2 under Refresh rate, then 32 and 40 fps with Reflex's limit at 63-81 % GPU stayed at 2)
+                        static int lockCap = -1; static float lockFps = 0.0f;
+                        if (s.gameCap != lockCap || (s.gameCap == 6 && s.capFps != lockFps))
+                        {
+                            if (aheadLocked && lockCap >= 0) LOGI("BFI Presenter: automatic frames ahead: the cap changed -- may try 1 again");
+                            aheadLocked = false; aheadDropT = -1.0; lockCap = s.gameCap; lockFps = s.capFps;
+                        }
+                    }
                     spareSecs = (!aheadLocked && (s.gameCap == 6 ? g_status.gameFps >= 0.97 * s.capFps : secRepU == 0)   /* t3: 0.97 (Vulkan t2: 39.5-40.0 of 40 fps at half the GPU, stayed at 2) */ && capWaitMs > 6.0) ? spareSecs + 1 : 0;
                     if (spareSecs >= 10)
                     {

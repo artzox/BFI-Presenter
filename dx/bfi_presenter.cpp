@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t10"
+#define BFI_ADDON_VERSION "1.0.73-t11"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7506,6 +7506,16 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     else
                     {
+                        {
+                            // t11 (DX) / t10 (Vulkan): a new cap or rate lets frames ahead try 1 again: the lock was set under the cap before
+                            // (Oblivion: locked at 2 under Refresh rate, then 32 and 40 fps with Reflex's limit at 63-81 % GPU stayed at 2)
+                            static int lockCap = -1; static float lockFps = 0.0f;
+                            if (userCap != lockCap || (userCap == 6 && s.capFps != lockFps))
+                            {
+                                if (aheadLocked && lockCap >= 0) LOGI("BFI Presenter: automatic frames ahead: the cap changed -- may try 1 again");
+                                aheadLocked = false; aheadDropT = -1.0; lockCap = userCap; lockFps = s.capFps;
+                            }
+                        }
                         spareSecs = (!aheadLocked && (userCap == 6 ? g_status.gameFps >= 0.97 * s.capFps : secRepU == 0) && capWaitMs > 6.0) ? spareSecs + 1 : 0;
                         if (spareSecs >= 10)
                         {
