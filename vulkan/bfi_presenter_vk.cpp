@@ -4231,7 +4231,7 @@ static void PresenterThread(Swapchain *sc)
                 const float capNow = s.gameCap == 6 ? s.capFps : 0.0f;
                 if (fabsf(capNow - capLogged) > 0.05f)
                 {
-                    if (capNow > 0.0f) LOGI("BFI Presenter: frame rate cap %.1f fps (%.0f us per game frame), held after the game's present%s", capNow, 1e6 / capNow, g_fpsCapGrid.load() > 0 ? ", on the strobe cycle" : "");
+                    if (capNow > 0.0f) LOGI("BFI Presenter: frame rate cap %.1f fps (%.0f us per game frame), held after the game's present", capNow, 1e6 / capNow);
                     else LOGI("BFI Presenter: frame rate cap off");
                     capLogged = capNow;
                 }
