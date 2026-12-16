@@ -28,10 +28,10 @@
 // rate cap the limit is raised to this (at most 1 frame).
 static inline double WarpEvenNeed(double r)
 {
-    if (r <= 0.05 || r >= 1.0) return 0.0;
-    for (int q = 2; q <= 12; q++)
-        if (std::fabs(r * q - std::floor(r * q + 0.5)) < 0.01) return std::fmin(1.0, 1.0 - 1.0 / q + 0.02);
-    return 1.0;
+    // t9 (Vulkan) / t9 (DX): 1 - 1/q holds only when the repeated cycle falls on the frame shown as rendered; it can fall
+    // on any of the q places, and then needs up to one frame less a step (Uncharted at 45 fps: a frame shown 0.24 ahead
+    // repeated, needing 0.99, clipped at 0.77 -- steps of 0.53 then 0.75). So at the frame rate cap: up to one frame.
+    return (r > 0.05 && r < 1.0) ? 1.0 : 0.0;
 }
 
 struct WarpClock
