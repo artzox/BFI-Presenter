@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t3"
+#define BFI_ADDON_VERSION "1.0.73-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7478,9 +7478,11 @@ static DWORD WINAPI PresenterThread(void *)
                         // 1.0.73 t3: at the frame rate cap, flashes without a new frame are expected (45 fps on a 60 Hz strobe: 15 a
                         // second), so not those: the game falling short of the cap's rate is what counts (Control Resonant at 35 fps
                         // with Reflex's limit: 34-35 at 2 frames ahead, 20-30 held at 1 by t2 -- its simulation waited 40 ms a frame)
-                        const bool shortOfCap = userCap == 6 && g_status.gameFps > 1.0 && g_status.gameFps < 0.95 * s.capFps;
+                        // t4: 10% short for 5 s (t3: 5% for 3 -- Control Resonant's dips to 32 of 35 fps with Reflex's limit went to 2
+                        // frames ahead and stayed: about 50-70 ms from its simulation to the present against 15-27 at 1, at the same 35 fps)
+                        const bool shortOfCap = userCap == 6 && g_status.gameFps > 1.0 && g_status.gameFps < 0.9 * s.capFps;
                         missSecs = (((secRepU >= 2 && s.gameCap >= 1 && userCap != 6) || shortOfCap) && aheadCount) ? missSecs + 1 : 0;
-                        if (missSecs >= 3 || repSum >= 6)
+                        if (missSecs >= (userCap == 6 ? 5 : 3) || repSum >= 6)
                         {
                             if (missSecs < 3)
                                 LOGI("BFI Presenter: %d uneven strobe cycles in the last 30 s at 1 frame ahead", repSum);
