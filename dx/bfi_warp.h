@@ -387,6 +387,24 @@ HudOut PSWarpHud(float4 pos : SV_Position)
         s.hud = (s.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
         return s;
     }
+    if (gHudMode == 4)
+    {
+        // t14: the HUD capture's pair, averaged signed difference over 3x3 (fine zero-mean noise cancels)
+        float3 sd = 0.0;
+        [unroll] for (int y = 0; y < 3; y++)
+            [unroll] for (int x = 0; x < 3; x++)
+            {
+                float2 fu = uv + ((float2(x, y) + 0.5) / 3.0 - 0.5) * gOutTexel;
+                int2 fq = clamp(int2(fu * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
+                int2 lq = clamp(int2(fu * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1);
+                sd += hFinal.Load(int3(fq, 0)).rgb - hLess.Load(int3(lq, 0)).rgb;
+            }
+        sd = abs(sd / 9.0);
+        HudOut o4;
+        o4.raw = max(max(sd.r, sd.g), sd.b) > gHudThr ? 1.0 : 0.0;
+        o4.hud = (o4.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
+        return o4;
+    }
     float d = 0.0;
     [unroll] for (int y = 0; y < 3; y++)
     {

@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t13"
+#define BFI_ADDON_VERSION "1.0.72-t14"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10898,7 +10898,8 @@ static void Map(const Tag &t, UINT w, UINT h, float m[4])
 static const char *HudModeName(uint32_t m)
 {
     return m == 1 ? "HDR10 frame against a linear scRGB picture" : m == 2 ? "sRGB frame against a linear picture"
-         : m == 3 ? "by structure (tone mapping and post-processing between them allowed)" : "the same encoding";
+         : m == 3 ? "by structure (tone mapping and post-processing between them allowed)"
+         : m == 4 ? "the HUD capture's two copies, averaged over 3x3 pixels (fine noise left out)" : "the same encoding";
 }
 
 static DXGI_FORMAT ColorView(DXGI_FORMAT f)
@@ -11906,7 +11907,13 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // as it is (Directive 8020 kept "by structure" from earlier sessions: the mask found 0-1% of the picture, its HUD missed)
     { std::lock_guard<std::mutex> l(lk);
       if (hl && hl == hudCopy && hudFromCap && hudCapScene && ColorView(hlFmt) == ColorView(StageFormat())) gc.hudMode = 0; }
-    gc.hudThr = (linear || gc.hudMode != 0) ? 0.08f : 0.04f;
+    // t14: the HUD capture's two copies of this frame (before and after its HUD, the same encoding): compared averaged over
+    // 3x3 pixels (gHudMode 4) -- Hellraiser in play: the mask covered 96-100% of the picture while the HUD layer from the
+    // same two copies held only the HUD; something faint over the whole screen with the HUD (fine noise, a grain) set the
+    // per-pixel difference over the threshold almost everywhere. Averaged, zero-mean noise cancels; the HUD's own change
+    // (its colour over the scene, one sign over its area) stays.
+    if (capPair && gc.hudMode == 0 && ColorView(hlFmt) == hFrameFmt) gc.hudMode = 4;
+    gc.hudThr = (linear || (gc.hudMode != 0 && gc.hudMode != 4)) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
     if (hl && hlForMask)
@@ -11944,6 +11951,15 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     else if (!(hudFromCap && Now() - hudCopyT < 0.25)) hudMaskOk = false;   // a frame without the HUD capture's copy: the mask before
     if (hudMaskOk) gc.flags |= 4u;
+    {
+        static uint32_t modeSeen = 99;
+        if (hudMaskOk && gc.hudMode != modeSeen)
+        {
+            modeSeen = gc.hudMode;
+            static int ml = 6;
+            if (ml-- > 0) LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask compared as: %s", HudModeName(gc.hudMode));
+        }
+    }
 
     // 2. The motion texture
     D3D12_RESOURCE_BARRIER b[4] = {
