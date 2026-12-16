@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t3"
+#define BFI_VERSION "1.0.73-t4"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -106,20 +106,14 @@ static void SleepUntil(double target)
 }
 
 // 1.0.73: the frame rate cap (cap 6) -- the game held after its present to a frame rate of its own, as a frame limiter
-// does (45 or 50 fps, between the whole-refresh caps); not on the strobe cycle's grid, so frame warp's Even pacing places
-// each flash in time. Returns the time held (s).
-static double FpsCapWait(float fps)
-{
-    thread_local double nextT = 0.0;
-    const double iv = 1.0 / std::max(20.0f, fps);
-    const double now = Now();
-    if (nextT <= 0.0 || now > nextT + iv || nextT - now > 2.0 * iv) nextT = now;   // start, a hitch, or a changed rate
-    const double t0 = Now();
-    while (nextT - Now() > 0.015) SleepSec(0.010);
-    SleepUntil(nextT);
-    nextT += iv;
-    return Now() - t0;
-}
+// does (45 or 50 fps, between the whole-refresh caps). t3: where the rate is a simple fraction of the strobe cycle (30 or
+// 40 fps on a 60 Hz strobe: 2 and 1.5 cycles) each release is placed on that fraction of the presenter's strobe cycle:
+// on the PC's clock alone the release drifted through the cycle and the frames crossed the lit refresh's pick every so
+// often (Vulkan t2, 40 fps: 1-2-1-2 broke into 1-1 or 2-2 for 16% of the frames, 30 fps: 1-3 pairs; seen as stutter
+// with frame warp and interpolation). Other rates stay on the PC's clock. Returns the time held (s).
+static std::atomic<int> g_fpsCapShiftUs{0};   // move the frame rate cap's release by this much (- earlier), taken once
+static std::atomic<int> g_fpsCapGrid{0};      // steps per strobe cycle the release is placed on (0 = the PC's clock)
+static double FpsCapWait(float fps, Swapchain *g);
 static void SleepShort(double s) { SleepUntil(Now() + s); }
 static std::string g_exeDir;     // with trailing separator
 static std::string g_outDir;     // logs: the folder of BFIPresenter.ini
@@ -4213,14 +4207,41 @@ static void PresenterThread(Swapchain *sc)
             const int n = sc->capWaits.exchange(0);
             const double capWaitMs = n ? us / 1000.0 / n : 0.0;
             {
+                // t4: on the strobe-cycle grid, frames ready under 1 ms before the lit refresh's pick for 2 s in a row: the release
+                // moves 2 ms earlier (at most every 3 s)
+                static int capTight = 0;
+                static double capNudgeT = 0.0;
+                double rp10 = -1.0;
+                if (secReadyN >= 10)
+                {
+                    double tmp[256];
+                    std::copy(secReady, secReady + secReadyN, tmp);
+                    std::nth_element(tmp, tmp + secReadyN / 10, tmp + secReadyN);
+                    rp10 = tmp[secReadyN / 10];
+                }
+                capTight = (s.gameCap == 6 && g_fpsCapGrid.load() > 0 && !hitchPaused && rp10 >= 0.0 && rp10 < 1.0) ? capTight + 1 : 0;
+                if (capTight >= 2 && t - capNudgeT >= 3.0)
+                {
+                    capTight = 0; capNudgeT = t;
+                    g_fpsCapShiftUs.fetch_add(-2000);
+                    LOGI("BFI Presenter: frame rate cap: frames ready %.1f ms before the lit refresh's pick -- the release moves 2 ms earlier", rp10);
+                }
                 // t3: the frame rate cap logged when it comes on, changes or goes off
                 static float capLogged = 0.0f;
                 const float capNow = s.gameCap == 6 ? s.capFps : 0.0f;
                 if (fabsf(capNow - capLogged) > 0.05f)
                 {
-                    if (capNow > 0.0f) LOGI("BFI Presenter: frame rate cap %.1f fps (%.0f us per game frame), held after the game's present", capNow, 1e6 / capNow);
+                    if (capNow > 0.0f) LOGI("BFI Presenter: frame rate cap %.1f fps (%.0f us per game frame), held after the game's present%s", capNow, 1e6 / capNow, g_fpsCapGrid.load() > 0 ? ", on the strobe cycle" : "");
                     else LOGI("BFI Presenter: frame rate cap off");
                     capLogged = capNow;
+                }
+                static int gridLogged = 0;
+                const int gridNow = s.gameCap == 6 ? g_fpsCapGrid.load() : 0;
+                if (gridNow != gridLogged)
+                {
+                    if (gridNow > 0) LOGI("BFI Presenter: frame rate cap: releases placed on the strobe cycle (%d per cycle's grid)", gridNow);
+                    else if (s.gameCap == 6) LOGI("BFI Presenter: frame rate cap: on the PC's clock (the rate isn't a simple fraction of the strobe cycle)");
+                    gridLogged = gridNow;
                 }
             }
             if (s.autoAhead && s.maxAhead != 0)
@@ -6521,7 +6542,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
     if (per && sc->running.load() && !rfxPaced) CapWait(sc, per);
     if (cap == 6 && sc->running.load() && !rfxPaced)
     {
-        const double held = FpsCapWait(capFpsNow);
+        const double held = FpsCapWait(capFpsNow, g_vkSleepGrid.load() ? sc : nullptr);
         sc->capWaitUs.fetch_add((long long)(held * 1e6));      // headroom for automatic frames ahead
         sc->capWaits.fetch_add(1);
     }
@@ -7226,6 +7247,48 @@ static void CheckCaller(void *ret)
 
 #include "bfi_hudprobe_vk.h"   // HUD probe (1.0.60 test): "Log how the game draws its HUD"
 #include "bfi_hudcap_vk.h"     // HUD capture (1.0.60 test): the frame before and after the game's HUD
+static double FpsCapWait(float fps, Swapchain *g)
+{
+    thread_local double nextT = 0.0, phase = -1.0;
+    const double iv = 1.0 / std::max(20.0f, fps);
+    const double now = Now();
+    if (nextT <= 0.0 || now > nextT + iv || nextT - now > 2.0 * iv) nextT = now;   // start, a hitch, or a changed rate
+    const int sh = g_fpsCapShiftUs.exchange(0);
+    int steps = 0;
+    if (g)
+    {
+        uint64_t c = 0; int sl = 0; double tick = 0.0;
+        for (int i = 0; i < 4; i++)
+        {
+            c = g->ticks.load(); sl = g->tickSlot.load(); tick = g->tickT.load();
+            if (g->ticks.load() == c) break;
+        }
+        const double per = g->period.load();
+        const double cyc = per * std::max(1, g->strobeFrames.load());
+        const double k = cyc > 0.0 ? iv / cyc : 0.0;
+        for (int m = 1; m <= 4 && k >= 0.9; m++)
+            if (fabs(k * m - std::floor(k * m + 0.5)) * cyc < 0.0003) { steps = m; break; }
+        if (steps && tick > 0.0 && per > 0.0 && now - tick < 0.1)
+        {
+            const double step = cyc / steps, cycStart = tick - sl * per;
+            if (phase < 0.0 || g_fpsCapGrid.load() != steps) phase = std::fmod(nextT - cycStart, step);   // keeps where it began
+            phase += sh * 1e-6;
+            double ph = std::fmod(phase, step);
+            if (ph < 0.0) ph += step;
+            phase = ph;
+            nextT = cycStart + ph + std::floor((nextT - cycStart - ph) / step + 0.5) * step;
+        }
+        else steps = 0;
+    }
+    if (!steps) phase = -1.0;
+    g_fpsCapGrid.store(steps);
+    const double t0 = Now();
+    while (nextT - Now() > 0.015) SleepSec(0.010);
+    SleepUntil(nextT);
+    nextT += iv;
+    return Now() - t0;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)
 {
     DeviceData *d = GetDev(Key(queue));
