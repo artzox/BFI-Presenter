@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t6"
+#define BFI_VERSION "1.0.73-vrr1"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -380,6 +380,7 @@ struct Settings
     int   hitchGapMs = 1000;  // no new game frame for this long counts as loading
     int   pacing   = 1;       // wait for vblank before each present
     int   queueAhead = 0;     // keep one extra refresh queued (covers a late draw; +1 refresh latency): 0 off, 1 on, 2 automatic (1.0.57, as DX)
+    int   vrrTest = 0;        // VrrTest (test builds): BFI with VRR on -- a lit refresh for each new game frame, the dark one as long as the lit one
     int   queueDark = 1;      // QueueDarkRefresh (as DX 1.0.43): the cycle's second refresh is drawn and queued right after the lit one
     int   log      = 0;
     int   ownQueue = 1;       // present on a queue of the layer's own (else share the game's)
@@ -536,6 +537,7 @@ static void LoadSettings(Settings &s)
     s.pacing   = KvInt(kv, "WaitForVBlank", 1);
     s.queueAhead = std::max(0, std::min(2, KvInt(kv, "QueueAhead", 0)));
     s.queueDark = KvInt(kv, "QueueDarkRefresh", 1) ? 1 : 0;
+    s.vrrTest = KvInt(kv, "VrrTest", 0) ? 1 : 0;
     s.log      = KvInt(kv, "Log", 0);
     s.ownQueue = KvInt(kv, "VulkanOwnQueue", 1) ? 1 : 0;
     s.queuePriority = Clamp(KvInt(kv, "PresenterQueuePriority", 2), 0, 2);
@@ -573,7 +575,7 @@ static void LoadSettings(Settings &s)
     I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); F("CapFps", s.capFps); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
     I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard); I("AblGuardColor", s.ablColor);
     I("AblGuardBudgetNits", s.ablBudget); k.push_back({"AblCurve", s.ablCurve}); I("HitchGuard", s.hitchGuard); I("HitchGuardLoadingMs", s.hitchGapMs); I("FlashHints", s.flashHints);
-    I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("Log", s.log); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
+    I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("VrrTest", s.vrrTest); I("Log", s.log); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
     I("SdrToHdr", s.sdrToHdr); F("SdrWhiteNits", s.sdrWhite); F("SdrHighlightNits", s.sdrHiNits);
     F("SdrHighlightKnee", s.sdrKnee); I("SdrGamma", s.sdrGamma); I("SdrHighlightMethod", s.sdrMethod); F("SdrBoostStart", s.sdrBoostStart); F("SdrBoostRamp", s.sdrBoostRamp); I("SdrBoostSpace", s.sdrBoostSpace); F("SdrBoostColor", s.sdrBoostColor); I("SdrBoostAplLimiter", s.sdrBoostApl); F("SdrGamutExpansion", s.sdrGamut);
     return k;
@@ -2409,6 +2411,12 @@ static void PresenterThread(Swapchain *sc)
     uint64_t presents = 0, lastShownId = 0, presSub = 0, measSub = 0;
     // LCD phase swap: refreshes held back from the strobe count (see the DX add-on).
     uint64_t phaseShift = 0;
+    // VRR test: when the last lit refresh was presented, the game's frame interval (smoothed), and 10 s of lit/dark lengths
+    double vrrLitT = 0.0, vrrDarkT = 0.0, vrrPema = 1.0 / 55.0, vrrLastPT = 0.0, vrrLogT = 0.0;
+    uint64_t vrrLastId = 0;
+    double vrrSumL = 0.0, vrrSumD = 0.0, vrrMinD = 1.0, vrrMaxD = 0.0;
+    int vrrN = 0, vrrRelit = 0;
+    bool vrrWas = false;
     double   lastPhaseSwapT = 0.0;
     int      swapState = 0;          // 0 idle, 1 fading to the steady picture, 2 fading back
     float    soften = 0.0f;          // current fade (0 = full strobe, 1 = steady average)
@@ -2609,6 +2617,22 @@ static void PresenterThread(Swapchain *sc)
         }
         qaSetting = s.queueAhead;
         if (s.queueAhead == 2) s.queueAhead = qaAuto ? 1 : 0;   // automatic (1.0.57): the rest of the loop sees on or off
+        // VRR test: one lit + one dark refresh per game frame, timed by the presenter (VRR shows a present when it comes);
+        // nothing that needs a fixed refresh: no queued refreshes, no hitch guard, no refresh-based caps.
+        const bool vrrOn = s.vrrTest && s.enabled && s.pacing;
+        if (vrrOn)
+        {
+            s.queueAhead = 0; s.queueDark = 0; s.hitchGuard = 0; s.frames = 2;
+            if (s.gameCap != 6) s.gameCap = 0;
+            s.autoCap = 0;
+        }
+        if (vrrOn != vrrWas)
+        {
+            vrrWas = vrrOn;
+            LOGI("BFI Presenter: VRR test %s", vrrOn ? "on: a lit refresh for each new game frame, then a dark one as long as it "
+                 "(needs G-SYNC / VRR on for the game; game frame cap off or Frame rate)" : "off");
+            vrrLitT = vrrDarkT = 0.0; vrrN = 0; vrrSumL = vrrSumD = 0.0; vrrMinD = 1.0; vrrMaxD = 0.0; vrrRelit = 0; vrrLogT = Now();
+        }
         // BFI off: a plain presenter, a new game frame every refresh. Kept at
         // the strobe's cycle, every second frame of a 120 fps game was dropped
         // and each shown twice (60 Hz motion), which also made a CRT shader's
@@ -2666,7 +2690,66 @@ static void PresenterThread(Swapchain *sc)
             sc->ticks.fetch_add(1);
             sc->tickCv.notify_all();
         };
-        if (s.pacing && !primeIter)
+        if (vrrOn && !primeIter)
+        {
+            // Lit (slot 0): wait for a new game frame, but not before two lit lengths after the last lit refresh (the
+            // dark one as long as the lit one). Dark (slot 1): one lit length after the lit refresh. The lit length is
+            // half the game's frame interval, at least one refresh at the mode's rate (8.3 ms at 120 Hz) and at most
+            // 10.4 ms (48 Hz, the bottom of a TV's VRR range: 2 x 10.4 = 20.8 ms). No new frame within 41.7 ms: the last
+            // one is lit again.
+            const double perMin = 1.0 / (vb.modeHz > 1.0 ? vb.modeHz : 120.0) + 0.0003;
+            const double L = std::min(0.0104, std::max(perMin, vrrPema * 0.5));
+            const bool litNext = ((presents - phaseShift) % 2ull) == 0;
+            if (!litNext)
+            {
+                SleepUntil(vrrLitT + L);
+                vrrDarkT = Now();
+            }
+            else
+            {
+                const double tMin = vrrLitT + 2.0 * L, tMax = vrrLitT + 0.0417;
+                bool relit = true;
+                for (;;)
+                {
+                    const double tn = Now();
+                    if (vrrLitT <= 0.0) { relit = false; break; }
+                    if (tn >= tMax) break;
+                    if (tn >= tMin)
+                    {
+                        bool fresh = false;
+                        {
+                            std::lock_guard<std::mutex> l(sc->lock);
+                            for (uint32_t i = 0; i < kStage && !fresh; i++)
+                                if (sc->stageId[i] > lastShownId && sc->copySubmitted[i] &&
+                                    (sc->copyDone[i] || d->GetFenceStatus(dev, sc->copyFence[i]) == VK_SUCCESS))
+                                    fresh = true;
+                        }
+                        if (fresh) { relit = false; break; }
+                    }
+                    SleepShort(0.0002);
+                }
+                const double tl = Now();
+                if (vrrLitT > 0.0 && vrrDarkT > vrrLitT)
+                {
+                    const double lit = vrrDarkT - vrrLitT, dark = tl - vrrDarkT;
+                    vrrSumL += lit; vrrSumD += dark; vrrN++;
+                    vrrMinD = std::min(vrrMinD, dark); vrrMaxD = std::max(vrrMaxD, dark);
+                }
+                if (relit) vrrRelit++;
+                vrrLitT = tl;
+                if (tl - vrrLogT >= 10.0)
+                {
+                    if (vrrN > 0)
+                        LOGI("BFI Presenter: VRR test: last 10 s, %d lit refreshes (%.1f a second), lit %.2f ms, dark %.2f ms on "
+                             "average (%.2f-%.2f), game frames %.2f ms apart (smoothed), %d lit again without a new frame",
+                             vrrN, vrrN / (tl - vrrLogT), vrrSumL * 1e3 / vrrN, vrrSumD * 1e3 / vrrN, vrrMinD * 1e3, vrrMaxD * 1e3,
+                             vrrPema * 1e3, vrrRelit);
+                    vrrLogT = tl; vrrN = 0; vrrSumL = vrrSumD = 0.0; vrrMinD = 1.0; vrrMaxD = 0.0; vrrRelit = 0;
+                }
+            }
+            vblank = true;
+        }
+        else if (s.pacing && !primeIter)
         {
             vblank = vb.Wait();
             if (vblank && pairVbT > 0.0)
@@ -3006,6 +3089,15 @@ static void PresenterThread(Swapchain *sc)
                 pickTime = sc->stageTime[pick];
                 // A new frame at the lit pick: when it was released, and how long it was ready (copy done) before now.
                 pickNewG = cycleStart && pickId != lastShownId;
+                if (vrrOn && cycleStart && pickId > vrrLastId)
+                {
+                    if (vrrLastId && pickTime > vrrLastPT)
+                    {
+                        const double dt = (pickTime - vrrLastPT) / (double)(pickId - vrrLastId);
+                        if (dt > 0.004 && dt < 0.1) vrrPema = vrrPema * 0.85 + dt * 0.15;
+                    }
+                    vrrLastId = pickId; vrrLastPT = pickTime;
+                }
                 pickRelG = (pickNewG && sc->gRelId[pickId % kLr] == pickId) ? sc->gRelT[pickId % kLr] : 0.0;
                 pickReadyMs = pickNewG ? (sc->gDoneId[pickId % kLr] == pickId ? (Now() - sc->gDoneT[pickId % kLr]) * 1000.0 : 0.0) : -1.0;
                 pickPresentId = sc->stagePresentId[pick];
@@ -6518,11 +6610,14 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
     // the presenter's refreshes so it stays in step with the strobe.
     int cap, pacingLL, capPer;
     float capFpsNow = 0.0f;
+    bool vrrNow = false;
     {
         std::lock_guard<std::mutex> l(g_cfgLock);
         cap = g_shared.gameCap;
         capFpsNow = g_shared.capFps;
+        vrrNow = g_shared.vrrTest != 0;
         if (g_shared.autoCap && cap == 1 && sc->autoCapDown.load() && g_shared.enabled && g_shared.frames >= 2) cap = 4;
+        if (vrrNow && cap != 6) cap = 0;   // VRR test: no refresh-based cap (the presenter's refreshes follow the game)
         pacingLL = g_shared.pacingMode;
         capPer = CapPeriod(cap, g_shared.frames, g_shared.capDivisor);
     }
@@ -6543,7 +6638,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
     if (per && sc->running.load() && !rfxPaced) CapWait(sc, per);
     if (cap == 6 && sc->running.load() && !rfxPaced)
     {
-        const double held = FpsCapWait(capFpsNow, g_vkSleepGrid.load() ? sc : nullptr);
+        const double held = FpsCapWait(capFpsNow, (g_vkSleepGrid.load() && !vrrNow) ? sc : nullptr);   // VRR test: no strobe grid
         sc->capWaitUs.fetch_add((long long)(held * 1e6));      // headroom for automatic frames ahead
         sc->capWaits.fetch_add(1);
     }
@@ -9638,6 +9733,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "lighter game settings.");
         bool hg = s.hitchGuard != 0;
         if (ImGui::Checkbox("Hitch guard (pause BFI during loading and missed refreshes)", &hg)) s.hitchGuard = hg ? 1 : 0;
+        {
+            bool vt = s.vrrTest != 0;
+            if (ImGui::Checkbox("VRR test (G-SYNC on): a lit refresh per game frame, the dark one as long", &vt)) s.vrrTest = vt ? 1 : 0;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Test build. With VRR (G-SYNC) on for the game, each new game frame is shown lit for half its\n"
+                                  "frame interval, then dark for as long, so the lit share stays 50 %% as the frame rate moves\n"
+                                  "(e.g. 50, 55 or 57 fps). At 120 Hz the lit refresh is at least 8.3 ms, so this covers up to\n"
+                                  "60 fps; above that frames are dropped. Below 48 fps the TV repeats the dark refresh.\n"
+                                  "Queued refreshes, the hitch guard and the refresh-based caps are off while it runs;\n"
+                                  "use the game's own limiter or the Frame rate cap. Frame warp and interpolation aren't needed.");
+        }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("While the presenter misses refreshes or the game delivers no new frame for the loading\ntime, every refresh is shown at the strobe's average brightness instead of strobing.");
         if (s.hitchGuard)
         {
