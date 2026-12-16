@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t14"
+#define BFI_ADDON_VERSION "1.0.72-t15"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11912,7 +11912,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // same two copies held only the HUD; something faint over the whole screen with the HUD (fine noise, a grain) set the
     // per-pixel difference over the threshold almost everywhere. Averaged, zero-mean noise cancels; the HUD's own change
     // (its colour over the scene, one sign over its area) stays.
-    if (capPair && gc.hudMode == 0 && ColorView(hlFmt) == hFrameFmt) gc.hudMode = 4;
+    // t15: whatever way of comparing is in use or kept for the game -- Hellraiser had "HDR10 frame against a linear scRGB
+    // picture" (from its sessions against DLSS's output): it decoded the copy with the HUD from PQ and compared it with the one
+    // before as it was, two copies in the same encoding -- the mask covered the bright parts of the picture, 96-100% in play
+    if (capPair && ColorView(hlFmt) == hFrameFmt) gc.hudMode = 4;
     gc.hudThr = (linear || (gc.hudMode != 0 && gc.hudMode != 4)) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
