@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t12"
+#define BFI_ADDON_VERSION "1.0.73-t13"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5061,6 +5061,21 @@ static DWORD WINAPI PresenterThread(void *)
         // own BFI flicker (Twelve Minutes, Vulkan layer).
         if (!s.enabled) s.frames = 1;
         userCap = s.gameCap;
+        // 1.0.73: the frame rate cap stands aside while frame generation is active -- the game is then capped as at Refresh
+        // rate (the automatic cap: one presented frame per strobe cycle, the rendered rate worked out from the factor).
+        // A frame rate of rendered frames gave 2 or 3 times that on screen, and one of presented frames moves with the
+        // factor (Directive 8020: 2x and 3x in turn every few seconds).
+        {
+            static bool fgAside = false;
+            const bool aside = userCap == 6 && fgWas;
+            if (aside != fgAside)
+            {
+                fgAside = aside;
+                if (aside) LOGI("BFI Presenter: frame rate cap: frame generation active -- capped as at Refresh rate until it stops");
+                else if (userCap == 6) LOGI("BFI Presenter: frame rate cap: frame generation stopped -- the frame rate cap applies again");
+            }
+            if (aside) { userCap = 1; s.gameCap = 1; }
+        }
         // one game frame per strobe cycle (games with Reflex: Reflex's frame limit does it instead, see below)
         // (held at the frame start instead, without Reflex or frame generation: the presenter stays at Refresh rate)
         if (s.autoCap && userCap == 1 && autoCapDown && !capByReflex && s.frames >= 2 && g_fgPaceKind.load() != 2) s.gameCap = 4;
@@ -17709,6 +17724,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 else if (st.autoCapDown)     n = snprintf(use, sizeof(use), "automatic cap: one game frame per strobe cycle");
                 else                         n = snprintf(use, sizeof(use), "Refresh rate (automatic cap ready)");
             }
+            else if (s.gameCap == 6 && st.fgActive) n = snprintf(use, sizeof(use), "frame rate cap: stands aside with frame generation (capped as at Refresh rate)");
             else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps%s", s.capFps,
                                                   st.rfxLimitUs > 0 ? " (Reflex frame limit)" : ", held at the frame start");
             else n = snprintf(use, sizeof(use), "%s", kCapNames[(s.gameCap >= 0 && s.gameCap <= 5) ? s.gameCap : 0]);
@@ -17754,10 +17770,11 @@ static void draw_overlay(reshade::api::effect_runtime *)
             ImGui::SliderFloat("Frame rate", &s.capFps, 20.0f, 240.0f, "%.0f fps");
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("The game held to this frame rate at the start of each of its frames, like a frame limiter (e.g. 45 or\n"
-                                  "50 fps, between the 40 and 60 the other caps give at 120 Hz). It isn't in step with the flashes,\n"
-                                  "so a new frame comes on some flashes and not others: use frame warp with Even pacing, which\n"
-                                  "places every flash in time. No just-in-time release. With 'Cap with Reflex's frame limit' on in\n"
-                                  "a Reflex game, Reflex holds it instead. CapFps.");
+                                  "50 fps, between the 40 and 60 the other caps give at 120 Hz). At a simple fraction of the strobe\n"
+                                  "cycle (e.g. 30, 40 or 45 fps at 60 Hz) the releases are kept in step with it; a new frame still comes\n"
+                                  "on some flashes and not others, so use frame warp with Even pacing. No just-in-time release. With\n"
+                                  "'Cap with Reflex's frame limit' on in a Reflex game, Reflex holds it instead. While frame generation\n"
+                                  "is active it stands aside and the game is capped as at Refresh rate. CapFps.");
             if (!s.frameWarp || !s.warpEven)
                 ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
             ImGui::Unindent(16.0f);

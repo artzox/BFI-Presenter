@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t10"
+#define BFI_VERSION "1.0.73-t11"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -6534,6 +6534,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
         std::lock_guard<std::mutex> l(g_cfgLock);
         cap = g_shared.gameCap;
         capFpsNow = g_shared.capFps;
+        if (cap == 6 && g_status.fgActive) cap = 1;   // 1.0.73: the frame rate cap stands aside with frame generation (as the DX add-on)
         if (g_shared.autoCap && cap == 1 && sc->autoCapDown.load() && g_shared.enabled && g_shared.frames >= 2) cap = 4;
         pacingLL = g_shared.pacingMode;
         capPer = CapPeriod(cap, g_shared.frames, g_shared.capDivisor);
