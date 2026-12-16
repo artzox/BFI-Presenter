@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-t2"
+#define BFI_ADDON_VERSION "1.0.73-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7475,7 +7475,11 @@ static DWORD WINAPI PresenterThread(void *)
                     repIdx = (repIdx + 1) % 30;
                     if (autoAhead == 1)
                     {
-                        missSecs = (secRepU >= 2 && s.gameCap >= 1 && userCap != 6 && aheadCount) ? missSecs + 1 : 0;
+                        // 1.0.73 t3: at the frame rate cap, flashes without a new frame are expected (45 fps on a 60 Hz strobe: 15 a
+                        // second), so not those: the game falling short of the cap's rate is what counts (Control Resonant at 35 fps
+                        // with Reflex's limit: 34-35 at 2 frames ahead, 20-30 held at 1 by t2 -- its simulation waited 40 ms a frame)
+                        const bool shortOfCap = userCap == 6 && g_status.gameFps > 1.0 && g_status.gameFps < 0.95 * s.capFps;
+                        missSecs = (((secRepU >= 2 && s.gameCap >= 1 && userCap != 6) || shortOfCap) && aheadCount) ? missSecs + 1 : 0;
                         if (missSecs >= 3 || repSum >= 6)
                         {
                             if (missSecs < 3)
@@ -7492,7 +7496,7 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     else
                     {
-                        spareSecs = (!aheadLocked && secRepU == 0 && capWaitMs > 6.0) ? spareSecs + 1 : 0;
+                        spareSecs = (!aheadLocked && (userCap == 6 ? g_status.gameFps >= 0.99 * s.capFps : secRepU == 0) && capWaitMs > 6.0) ? spareSecs + 1 : 0;
                         if (spareSecs >= 10)
                         {
                             autoAhead = 1; spareSecs = 0; missSecs = 0; aheadDropT = t;
@@ -7660,7 +7664,8 @@ static DWORD WINAPI PresenterThread(void *)
                     if (want && !reflexCap)
                     {
                         rcOnT = t; rcStartT = t; fpsAtRc = fpsA; rcBadSecs = 0;
-                        LOGI("BFI Presenter: game frame cap with Reflex's frame limit: %.1f fps (%.0f us)", hzA / rcPer, 1e6 * rcPer / hzA);
+                        LOGI("BFI Presenter: game frame cap with Reflex's frame limit: %.1f fps (%.0f us)", rcPer > 0 ? hzA / rcPer : (double)s.capFps,
+                             rcPer > 0 ? 1e6 * rcPer / hzA : 1e6 / std::max(20.0f, s.capFps));
                     }
                     else if (!want && reflexCap && !autoDown)
                         LOGI("BFI Presenter: game frame cap: the presenter's own cap%s", g_rfxLimitBad.load() ? " (the game collapsed under Reflex's limit)" :
@@ -7668,7 +7673,7 @@ static DWORD WINAPI PresenterThread(void *)
                     reflexCap = want;
                     if (reflexCap)
                     {
-                        const double capFps = hzA / rcPer;
+                        const double capFps = rcPer > 0 ? hzA / rcPer : (double)s.capFps;
                         if (!stallSec && !fgChanging && t - rcOnT >= 1.5 && t - rcOnT < 6.0 && t - rcStartT < 20.0 && fpsAtRc > 0.8 * capFps &&
                             fpsA < 0.3 * capFps)
                         {
@@ -9313,7 +9318,7 @@ static void FgPaceAfterPresent()
     nextT += iv;
     // The automatic frame cap at the frame start: the game waits here instead of in the presenter's cap, so this is its
     // spare time for automatic frames ahead (counted only in the cap before, about 0 here: it stayed at 2 for good).
-    if (g_fgPaceKind.load() == 2)
+    if (g_fgPaceKind.load() >= 2)                           // (1.0.73: the frame rate cap too)
     {
         g_capWaitUs.fetch_add((long long)((Now() - held0) * 1e6));
         g_capWaits.fetch_add(1);
@@ -17814,7 +17819,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
         // ---------------------------------------------------------- below the refresh rate
         ImGui::Spacing();
         ImGui::SeparatorText("At caps below the refresh rate");
-        ImGui::BeginDisabled(per < 2);
+        ImGui::BeginDisabled(per < 2 && s.gameCap != 6);   // 1.0.73: the frame rate cap too (its Reflex option)
         {
             bool cj = s.capJit != 0;
             if (ImGui::Checkbox("Just-in-time release", &cj)) s.capJit = cj ? 1 : 0;
