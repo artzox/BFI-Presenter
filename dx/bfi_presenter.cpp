@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t11"
+#define BFI_ADDON_VERSION "1.0.72-t13"
 
 // ---------------------------------------------------------------- settings
 struct Settings

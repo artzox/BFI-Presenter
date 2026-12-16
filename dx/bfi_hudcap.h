@@ -86,6 +86,16 @@ static std::atomic<long> uiDrawnFrames{0}, uiSinceFirst{0};
 static std::atomic<bool> uiSteadyLogged{false};
 static std::atomic<uint32_t> drawnFrames{0};
 static std::atomic<uint32_t> secCaps{0}, secFrames{0};
+// t13: whether the lists holding this frame's copies had been executed by its Present (the copies on the GPU in this frame's
+// order) -- a list recorded ahead and executed after the Present would leave the presenter reading another frame's copies
+static std::atomic<command_list *> befList{nullptr}, finList{nullptr};
+static std::atomic<bool> befExec{false}, finExec{false}, befNew{false}, finNew{false};
+static std::atomic<uint32_t> secBefExec{0}, secBefLate{0}, secFinExec{0}, secFinLate{0}, secNoBef{0}, secNoFin{0};
+static void on_execute(command_queue *, command_list *cl)
+{
+    if (cl && befList.load() == cl) befExec = true;
+    if (cl && finList.load() == cl) finExec = true;
+}
 static std::atomic<uint32_t> frameCaps{0};
 static double logT = 0.0; static int logs = 0;
 
@@ -294,7 +304,7 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
     else if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
     if (frameCaps.load() >= 4) { if (af) secAfMany++; return; }  // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; befList = cl; befExec = false; befNew = true; }
     else if (af) secAfFail++;
 }
 // t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
@@ -353,7 +363,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                      presents.load(), (void *)c, (unsigned long long)d.Width, d.Height, (int)d.Format, nd, capFinalsN.load(), (unsigned)from[i], (unsigned)to[i]);
             }
             ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-            if (gmo::CaptureHudFinal(n, c)) secFinals++;
+            if (gmo::CaptureHudFinal(n, c)) { secFinals++; finList = cl; finExec = false; finNew = true; }
             return;
         }
 }
@@ -482,6 +492,8 @@ static void AtPresent()
     // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
+    if (befNew.exchange(false)) { if (befExec.load()) secBefExec++; else secBefLate++; } else secNoBef++;
+    if (finNew.exchange(false)) { if (finExec.load()) secFinExec++; else secFinLate++; } else secNoFin++;
     presents++;
     uiCandN = 0; uiRecopies = 0;
     if (g_running.load()) drawnFrames++;
@@ -519,6 +531,11 @@ static void AtPresent()
                      uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfFinalSeen.load(), std::min(finalsI.load(), 4), secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
         }
         secAfFinalSeen = 0; secAfMarks = 0; secAfNoMark = 0; secAfOld = 0; secAfMany = 0; secAfFail = 0;
+        if (secBefExec.load() + secBefLate.load() > 0)
+            LOGI("BFI Presenter: HUD capture: at the Present, the copy before the HUD on the GPU already in %u frames, its list executed later in %u, none "
+                 "made %u; the copy after it: already %u, later %u, none %u", secBefExec.load(), secBefLate.load(), secNoBef.load(), secFinExec.load(),
+                 secFinLate.load(), secNoFin.load());
+        secBefExec = secBefLate = secFinExec = secFinLate = secNoBef = secNoFin = 0;
         secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }
 }
@@ -539,6 +556,7 @@ static void Events(bool on)
         reshade::register_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::register_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::register_event<reshade::addon_event::execute_command_list>(on_execute);
         reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
         reshade::register_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_region);
@@ -551,6 +569,7 @@ static void Events(bool on)
         reshade::unregister_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
+        reshade::unregister_event<reshade::addon_event::execute_command_list>(on_execute);
         reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
         reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
