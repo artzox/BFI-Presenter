@@ -26,6 +26,12 @@ struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full 
 static thread_local TL tl;
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
 static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
+// 1.0.72 t10: targets marked by an indexed full-screen pass, several at once (Hellraiser: its tone mapping marked the target
+// its HUD goes into, then other indexed full-screen passes into other frame-sized targets took the one mark before the
+// HUD's first draw -- copies on only 6-56 of 400 frames, and frames without one used an older frame's: the HUD mask then
+// covered 90-96% of a moving picture)
+static const int kIdxMarks = 4;
+static ID3D12Resource *idxMark[kIdxMarks] = {}; static uint32_t idxMarkAt[kIdxMarks] = {};   // under lk
 static std::atomic<uint32_t> presents{0};
 static std::atomic<ID3D12Resource *> capRes{nullptr};           // copied before its HUD this frame: copied again after it (t7)
 static std::atomic<uint32_t> secFinals{0};
@@ -193,7 +199,7 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
     // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
-        if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }
+        if (g_virt[i] == tl.rt) { if (fullScreen) lastFull = nullptr; return; }   // (indexed marks age out: one frame)
     for (int i = 0; i < 2; i++)
         if (uiCand[i].load() == tl.rt)
         {
@@ -254,12 +260,41 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
     }
     if ((uiPattern.load() && !g_shared.hudCaptureAfter) || drawnFrames.load() < 300) return;
     const bool af = uiPattern.load();                             // t8: HudCaptureAfterHud's way here -- counted for the log
+    if (fullScreen && idxFull)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        int at = -1, old = 0;
+        for (int i = 0; i < kIdxMarks; i++)
+        {
+            if (idxMark[i] == tl.rt) { at = i; break; }
+            if (!idxMark[i] && at < 0) at = i;
+            if (idxMark[i] && idxMarkAt[i] < idxMarkAt[old]) old = i;
+        }
+        if (at < 0) at = old;
+        idxMark[at] = tl.rt; idxMarkAt[at] = presents.load();
+        if (af) secAfMarks++;
+        return;
+    }
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); if (af) secAfMarks++; return; }
     ID3D12Resource *expect = tl.rt;
-    if (!lastFull.compare_exchange_strong(expect, nullptr)) { if (af) secAfNoMark++; return; }
+    if (!lastFull.compare_exchange_strong(expect, nullptr))
+    {
+        bool found = false;
+        {
+            std::lock_guard<std::mutex> l(lk);
+            for (int i = 0; i < kIdxMarks; i++)
+                if (idxMark[i] == tl.rt)
+                {
+                    found = presents.load() - idxMarkAt[i] <= 1;
+                    idxMark[i] = nullptr;
+                    break;
+                }
+        }
+        if (!found) { if (af) secAfNoMark++; return; }
+    }
     // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
     // copy could land long after the pass that marked it (God of War Ragnarok hung once with it)
-    if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
+    else if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
     if (frameCaps.load() >= 4) { if (af) secAfMany++; return; }  // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
     if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
