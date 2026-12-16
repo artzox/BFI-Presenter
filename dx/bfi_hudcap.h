@@ -462,7 +462,7 @@ static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t,
     // indexed triangle with a 380x90 viewport; taken as full-screen in t9-t10, it ended the HUD early or (recorded ahead of
     // the Present) was mistaken for part of it, and the copies after the HUD came from the next frame's scene: the HUD mask
     // covered 96-99% of a moving picture
-    bool full = idx == 3 && inst <= 1;
+    bool full = g_shared.hudCaptureIdx && idx == 3 && inst <= 1;   // t18: only with HudCaptureIndexedPasses (Exodus hung with it)
     if (full && tl.vpCl == cl && tl.rt)
     {
         const D3D12_RESOURCE_DESC d = tl.rt->GetDesc();

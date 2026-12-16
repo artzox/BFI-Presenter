@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t17"
+#define BFI_ADDON_VERSION "1.0.72-t18"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -284,6 +284,7 @@ struct Settings
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
     int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
+    int   hudCaptureIdx = 0;    // HudCaptureIndexedPasses (1.0.72): full-screen passes drawn indexed (3 indices) count as passes (Hellraiser)
     int   hudCaptureAfter = 0;  // HudCaptureAfterHud (1.0.66, test): also what is drawn onto the frame after the HUD texture (the Exodus demo)
     float hudCurve = 0.0f;      // FrameWarpHudCurve (1.0.66, test): the game bends its HUD texture onto the screen (the Exodus demo)
     float hudScaleX = 1.0f, hudScaleY = 1.0f;  // FrameWarpHudScaleX/Y (1.0.66, test): and shrinks or grows it from the middle
@@ -494,6 +495,7 @@ static void LoadSettings(Settings &s)
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
     s.hudCaptureFloat = IniInt("HudCaptureFloat", 0) ? 1 : 0;
     s.hudCaptureAfter = IniInt("HudCaptureAfterHud", 0) ? 1 : 0;
+    s.hudCaptureIdx = IniInt("HudCaptureIndexedPasses", 0) ? 1 : 0;
     s.hudCurve = std::max(-0.5f, std::min(0.5f, IniFloat("FrameWarpHudCurve", 0.0f)));
     s.hudScaleX = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleX", 1.0f)));
     s.hudScaleY = std::max(0.7f, std::min(1.3f, IniFloat("FrameWarpHudScaleY", 1.0f)));
@@ -782,6 +784,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("HudCapture", s.hudCapture);
     IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
     IniWriteInt("HudCaptureAfterHud", s.hudCaptureAfter);
+    IniWriteInt("HudCaptureIndexedPasses", s.hudCaptureIdx);
     if (!s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);   // 1.0.68: off is saved (on lasts for the session)
     IniWriteFloat("FrameWarpHudCurve", s.hudCurve);
     IniWriteFloat("FrameWarpHudScaleX", s.hudScaleX);
@@ -18124,6 +18127,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                   "Remembered per game. Takes effect at once.");
                             if (s.hudCaptureFloat)
                                 ImGui::TextColored(kAmber, "If the game freezes or crashes with this on: HudCaptureFloat=0 in BFIPresenter.ini.");
+                            {
+                                // 1.0.72: off by default -- on in the Exodus demo (its own HUD texture, HudCaptureAfterHud) it made copies
+                                // where 1.0.71 made none, and the GPU hung inside one when DLSS was switched off and on
+                                bool hi = s.hudCaptureIdx != 0;
+                                if (ImGui::Checkbox("Find full-screen passes drawn indexed", &hi)) s.hudCaptureIdx = hi ? 1 : 0;
+                                if (ImGui::IsItemHovered())
+                                    ImGui::SetTooltip("For a game whose HUD capture finds nothing because it draws its full-screen passes as an\n"
+                                                      "indexed triangle (Clive Barker's Hellraiser: Revival). Leave off elsewhere: in the Exodus\n"
+                                                      "demo it hung the GPU when DLSS was switched off and on. HudCaptureIndexedPasses,\n"
+                                                      "remembered per game.");
+                            }
                             // 1.0.69: these only act on the game's own HUD texture -- greyed out while the HUD comes from elsewhere
                             // (God of War Ragnarok: copies of the frame before and after its HUD; the sliders did nothing there)
                             const bool uiTex = hc::UiTexture();
