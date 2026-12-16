@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-vrr1"
+#define BFI_VERSION "1.0.73-vrr2"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4312,7 +4312,9 @@ static void PresenterThread(Swapchain *sc)
                     std::nth_element(tmp, tmp + secReadyN / 10, tmp + secReadyN);
                     rp10 = tmp[secReadyN / 10];
                 }
-                capTight = (s.gameCap == 6 && g_fpsCapGrid.load() > 0 && !hitchPaused && rp10 >= 0.0 && rp10 < 2.5) ? capTight + 1 : 0;   // t6: 2.5 ms (t4-t5: 1 ms; 40 fps frames ready 2-4 ms before the pick still missed it now and then)
+                capTight = 0;   // t7: off -- the ready time is measured to the next refresh's pick (lit or dark), so it spans 0-8 ms whatever the
+                // release does: t6 moved the release 2 ms every 3 s for good (Uncharted, 40 fps), each move a chance to cross the lit pick
+                (void)rp10;   // t6: 2.5 ms (t4-t5: 1 ms; 40 fps frames ready 2-4 ms before the pick still missed it now and then)
                 if (capTight >= 2 && t - capNudgeT >= 3.0)
                 {
                     capTight = 0; capNudgeT = t;
