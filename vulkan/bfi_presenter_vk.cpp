@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73-t7"
+#define BFI_VERSION "1.0.73-t8"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -7279,7 +7279,14 @@ static double FpsCapWait(float fps, Swapchain *g)
             double ph = std::fmod(phase, step);
             if (ph < 0.0) ph += step;
             phase = ph;
-            nextT = cycStart + ph + std::floor((nextT - cycStart - ph) / step + 0.5) * step;
+            // t8: only a release still ahead is placed on the grid, and never more than a quarter step later: a game
+            // running late (Uncharted at 45 fps near its limit) had each late frame rounded up to the next grid point
+            // and held 43 fps with 22 % uneven steps.
+            if (nextT > now)
+            {
+                const double g = cycStart + ph + std::floor((nextT - cycStart - ph) / step + 0.5) * step;
+                if (g - nextT <= 0.25 * step || g < nextT) nextT = std::max(now, g);
+            }
         }
         else steps = 0;
     }
