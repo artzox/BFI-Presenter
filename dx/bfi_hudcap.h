@@ -44,8 +44,7 @@ static std::atomic<uint32_t> secAfMarks{0}, secAfNoMark{0}, secAfOld{0}, secAfMa
 static std::atomic<uint32_t> capDraws{0};                         // t28: draws into it between the two copies (the log)
 static std::atomic<int> capLogLeft{8};
 static std::atomic<uint32_t> capAt{0};                            // t29: the Present count at the copy before the HUD
-static std::atomic<int> capFinalsN{0};
-static std::atomic<bool> capFromIdx{false};                      // t12: the copy before came from an indexed full-screen mark                            // and copies after it since
+static std::atomic<int> capFinalsN{0};                            // and copies after it since
 // t11: Unreal Engine's HUD texture -- a frame-sized target cleared, drawn into (not a full-screen pass), then switched from
 // render target: copied right before that switch
 // t18: up to two a frame (Directive 8020 draws its HUD into one and one more element into a second; both are blended)
@@ -275,7 +274,6 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
     }
     if (fullScreen) { lastFull = tl.rt; lastFullAt = presents.load(); if (af) secAfMarks++; return; }
     ID3D12Resource *expect = tl.rt;
-    bool idxCopy = false;
     if (!lastFull.compare_exchange_strong(expect, nullptr))
     {
         bool found = false;
@@ -290,14 +288,13 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
                 }
         }
         if (!found) { if (af) secAfNoMark++; return; }
-        idxCopy = true;
     }
     // t5: only a mark from this frame or the one before (recorded ahead of its Present) -- t4 kept marks for ever, and a
     // copy could land long after the pass that marked it (God of War Ragnarok hung once with it)
     else if (presents.load() - lastFullAt.load() > 1) { if (af) secAfOld++; return; }
     if (frameCaps.load() >= 4) { if (af) secAfMany++; return; }  // a few a frame at most
     ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
-    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; capFromIdx = idxCopy; }
+    if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; capRes = tl.rt; capList = cl; capDraws = 1; capAt = presents.load(); capFinalsN = 0; }
     else if (af) secAfFail++;
 }
 // t7: the game switches the target from render target to what its last pass reads it as -- the HUD is in it now: copied
@@ -346,20 +343,6 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
             // switches it after the HUD's first 23 draws and draws the rest (its text, 69 more) after switching it back
             const uint32_t nd = capDraws.exchange(0);
             if (nd == 0) return;
-            // t12: one copy after the HUD only, where the copy before came from an indexed full-screen mark (Hellraiser:
-            // a second switch each frame in play, after more draws -- the next frame's scene, not more HUD; with that copy
-            // used, the HUD mask covered all of a moving picture)
-            if (capFromIdx.load() && capFinalsN.load() >= 1)
-            {
-                static std::atomic<int> skipLog{8};
-                if (skipLog.load() > 0 && g_running.load())
-                {
-                    skipLog--;
-                    LOGI("BFI Presenter: HUD capture: frame %u (copied at %u): target %p switched again after %u more draws -- not taken (one copy after the HUD only), usage 0x%x to 0x%x",
-                         presents.load(), capAt.load(), (void *)c, nd, (unsigned)from[i], (unsigned)to[i]);
-                }
-                capRes = nullptr; return;
-            }
             if (presents.load() - capAt.load() > 1 || capFinalsN.load() >= 4) { capRes = nullptr; return; }
             capFinalsN++;
             if (capLogLeft.load() > 0 && g_running.load())
