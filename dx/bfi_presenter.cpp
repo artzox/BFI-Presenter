@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t18"
+#define BFI_ADDON_VERSION "1.0.72"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -18135,7 +18135,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                 if (ImGui::IsItemHovered())
                                     ImGui::SetTooltip("For a game whose HUD capture finds nothing because it draws its full-screen passes as an\n"
                                                       "indexed triangle (Clive Barker's Hellraiser: Revival). Leave off elsewhere: in the Exodus\n"
-                                                      "demo it hung the GPU when DLSS was switched off and on. HudCaptureIndexedPasses,\n"
+                                                      "demo it hung the GPU when DLSS was switched off and on. Restart the game after\n"
+                                                      "switching it on: the HUD is found from the next start. HudCaptureIndexedPasses,\n"
                                                       "remembered per game.");
                             }
                             // 1.0.69: these only act on the game's own HUD texture -- greyed out while the HUD comes from elsewhere
