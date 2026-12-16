@@ -145,6 +145,7 @@ static void CopyAtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static ID3D12Resource *SlotTex(UINT s, int k);
 static bool SlotReady(UINT s);
 static void ReleaseSlots();
+static void NoteStep();
 static const int kBlobN = 2 + kCrtPostN;
 static bool TakeBlobs(UINT *gen, ID3DBlob *out[kBlobN]);
 static bool PostIsGrainRaw(int k);
@@ -210,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72-t7"
+#define BFI_ADDON_VERSION "1.0.72-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5203,6 +5204,7 @@ static DWORD WINAPI PresenterThread(void *)
 
         double tFence = Now();
         PresStage(ST_SUBMIT);
+        crt::NoteStep();                                  // 1.0.72: a recording begun (slot textures retired before it are kept until it is done)
 
         // Which game frame this refresh shows. A new frame is taken only at
         // the start of each strobe cycle (the lit refresh); the rest of the
