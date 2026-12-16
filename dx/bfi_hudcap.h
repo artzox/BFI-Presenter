@@ -187,7 +187,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     }
 }
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
-static void Draw(command_list *cl, bool fullScreen)
+static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
 {
     if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
     // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
@@ -234,6 +234,9 @@ static void Draw(command_list *cl, bool fullScreen)
     }
     if (capRes.load() == tl.rt)
     {
+        // 1.0.72: an indexed full-screen pass into it in the same frame, after its copy, is part of the HUD (Hellraiser: a
+        // blurred box behind the HUD's text, drawn between its quads) -- not a new mark, so the copy before the HUD stays
+        if (idxFull && presents.load() == capAt.load()) { capDraws++; return; }
         // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
         if (fullScreen) capRes = nullptr;
         else
@@ -406,11 +409,15 @@ static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t
     if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
     Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
 }
-static bool on_draw_idx(command_list *cl, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t, int32_t, uint32_t)
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, false); return false; }
-    Draw(cl, false); return false;
+    // 1.0.72: a full-screen triangle drawn indexed (3 indices, one instance) is a full-screen pass too (Hellraiser: its tone
+    // mapping into the frame-sized target, then its HUD as 6-index quads into the same target -- the capture never saw the
+    // pass and made no copy). Quads (6 indices) stay HUD draws.
+    const bool full = idx == 3 && inst <= 1;
+    Draw(cl, full, full); return false;
 }
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
