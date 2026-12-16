@@ -22,7 +22,7 @@ using namespace reshade::api;
 
 static bool enabled = false;
 static std::mutex lk;
-struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; };
+struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; command_list *vpCl = nullptr; float vpW = 0.0f, vpH = 0.0f; };
 static thread_local TL tl;
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
 static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
@@ -240,9 +240,6 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
     }
     if (capRes.load() == tl.rt)
     {
-        // 1.0.72: an indexed full-screen pass into it in the same frame, after its copy, is part of the HUD (Hellraiser: a
-        // blurred box behind the HUD's text, drawn between its quads) -- not a new mark, so the copy before the HUD stays
-        if (idxFull && presents.load() == capAt.load()) { capDraws++; return; }
         // t29: a full-screen pass into it again is the next frame's scene -- the HUD in it is finished
         if (fullScreen) capRes = nullptr;
         else
@@ -451,8 +448,22 @@ static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t,
     // 1.0.72: a full-screen triangle drawn indexed (3 indices, one instance) is a full-screen pass too (Hellraiser: its tone
     // mapping into the frame-sized target, then its HUD as 6-index quads into the same target -- the capture never saw the
     // pass and made no copy). Quads (6 indices) stay HUD draws.
-    const bool full = idx == 3 && inst <= 1;
+    // t11: only where the viewport covers the target -- Hellraiser also draws a blurred box behind its HUD text as one
+    // indexed triangle with a 380x90 viewport; taken as full-screen in t9-t10, it ended the HUD early or (recorded ahead of
+    // the Present) was mistaken for part of it, and the copies after the HUD came from the next frame's scene: the HUD mask
+    // covered 96-99% of a moving picture
+    bool full = idx == 3 && inst <= 1;
+    if (full && tl.vpCl == cl && tl.rt)
+    {
+        const D3D12_RESOURCE_DESC d = tl.rt->GetDesc();
+        full = tl.vpW >= 0.9f * (float)d.Width && tl.vpH >= 0.9f * (float)d.Height;
+    }
     Draw(cl, full, full); return false;
+}
+static void on_viewports(command_list *cl, uint32_t first, uint32_t count, const viewport *vp)
+{
+    if (first != 0 || count == 0 || !vp) return;
+    tl.vpCl = cl; tl.vpW = vp[0].width; tl.vpH = vp[0].height;
 }
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
@@ -525,6 +536,7 @@ static void Events(bool on)
         reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::register_event<reshade::addon_event::draw>(on_draw);
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::register_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::register_event<reshade::addon_event::barrier>(on_barrier);
         reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
@@ -536,6 +548,7 @@ static void Events(bool on)
         reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_rt);
         reshade::unregister_event<reshade::addon_event::draw>(on_draw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_idx);
+        reshade::unregister_event<reshade::addon_event::bind_viewports>(on_viewports);
         reshade::unregister_event<reshade::addon_event::draw_or_dispatch_indirect>(on_indirect);
         reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
         reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
