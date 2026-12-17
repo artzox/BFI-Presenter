@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-hud6"
+#define BFI_ADDON_VERSION "1.0.73-hud7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -12312,8 +12312,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *uiA = nullptr, *uiB = nullptr; DXGI_FORMAT uiAF = DXGI_FORMAT_UNKNOWN, uiBF = DXGI_FORMAT_UNKNOWN;
     {
         std::lock_guard<std::mutex> l(lk);
+        // hud7: redrawn only when it changes -- the newest copy whatever its age, the other only if made with it (within 0.1 s):
+        // a menu's or a fade's texture copied once must not stay over the picture
+        const double newest = std::max(uiCapT[0], uiCapT[1]);
         for (int i = 0; i < 2; i++)
-            if (uiCap[i] && Now() - uiCapT[i] < (uiSparse.load() ? 1.0 : 0.1))
+            if (uiCap[i] && (uiSparse.load() ? uiCapT[i] > 0.0 && newest - uiCapT[i] < 0.1 : Now() - uiCapT[i] < 0.1))
             {
                 if (!uiA) { uiA = uiCap[i]; uiAF = uiCapFmt[i]; } else { uiB = uiCap[i]; uiBF = uiCapFmt[i]; }
             }

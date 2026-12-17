@@ -74,6 +74,7 @@ static std::atomic<int> lateLogLeft{20};
 static std::atomic<int> traceLines{0};
 static std::atomic<uint32_t> traceFrame{0};
 static bool Tracing();
+static std::atomic<bool> uiSparseHc{false};   // hud7: the game redraws its HUD texture only when it changes
 // hud5: per 10 s, which textures were taken as the HUD texture and what became of them (diagnostic)
 static std::atomic<uint32_t> dClr[3] = {}, dSw[4] = {}, dCu[2] = {}, dNoUiFrames{0};
 static std::atomic<bool> dUiThisFrame{false};
@@ -637,13 +638,14 @@ static void AtPresent()
         if (wT == 0.0) wT = tw;
         if (tw - wT >= 5.0)
         {
+            // hud7: kept for the session once seen (Returnal, looking at the ground: 2 redraws in 10 s -- its HUD unchanged)
             const bool sp = wFr >= 100 && wCp * 10 < wFr * 6;
-            if (sp != sparse)
+            if (sp && !sparse)
             {
-                sparse = sp; gmo::SetUiSparse(sp);
+                sparse = true; uiSparseHc = true; gmo::SetUiSparse(true);
                 if (sLogs++ < 10)
-                    LOGI("BFI Presenter: HUD capture: the game redraws its HUD texture in %u of %u frames%s", wCp, wFr,
-                         sp ? " -- only when its HUD changes: its last copy is used up to 1 s old (it is still what's on screen)" : " -- its own copy each frame again");
+                    LOGI("BFI Presenter: HUD capture: the game redraws its HUD texture in %u of %u frames -- only when its HUD changes: its last copy is used until it draws "
+                         "it again or clears it with nothing in it (it is still what's on screen) -- for this session", wCp, wFr);
             }
             wFr = 0; wCp = 0; wT = tw;
         }
@@ -681,7 +683,8 @@ static void AtPresent()
     // while the pattern was on (its HUD moved with the scene from then on). Drawn into again, the pattern is back that frame.
     if (uiDrawnFrames.load() > 0) uiSinceFirst++;
     const bool uiSteady = uiDrawnFrames.load() >= 120 && uiDrawnFrames.load() * 2 >= uiSinceFirst.load();   // Townfall: its menu now and then only
-    if (uiPattern.load() && t - uiDrawnT.load() > 3.0 && uiSteady)
+    if (uiSparseHc.load()) {}   // hud7: not redrawn is not empty -- cleared with nothing drawn in it is (UiEmpty, at the switch)
+    else if (uiPattern.load() && t - uiDrawnT.load() > 3.0 && uiSteady)
     {
         if (!uiSteadyLogged.exchange(true))
             LOGI("BFI Presenter: HUD capture: the game's HUD texture is empty now, but it drew its HUD there in %ld of %ld frames -- no HUD on "
