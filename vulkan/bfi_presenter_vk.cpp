@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.74-t13"
+#define BFI_VERSION "1.0.74-t14"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4372,7 +4372,10 @@ static void PresenterThread(Swapchain *sc)
                                 if (upFrom >= 0 && upFrom < cur && fps >= 0.95 * ladder[upFrom]) k = upFrom;
                                 if (!tryVram) fails[cur] = std::min(fails[cur] + 1, 4);
                                 const bool gpuFell = tryLoad < 0.0 || tryLoad >= 90.0;
-                                if (gpuFell && !tryVram) failWork[cur] = failWork[cur] > 0.0 ? std::min(failWork[cur], upWork) : upWork;
+                                // t14: the last try's frame time (t7-t13: the lowest of all tries -- Riven: 40 tried at 15.9 ms in a light spot and failed
+                                // when the scene got heavy; it then needed under 14.6 ms and stayed at 30 for good), and only until 2 minutes
+                                // after the wait ends: then the waits alone space the tries
+                                if (gpuFell && !tryVram) failWork[cur] = upWork;
                                 blockUntil[cur] = t + (tryVram ? 60.0 : std::min(600.0, 60.0 * (double)(1 << (std::max(fails[cur], 1) - 1))));
                                 if (tryVram) LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold with video memory over the game's budget -- not counted, tried again in 60 s at the earliest", r);
                                 else LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%)", r, blockUntil[cur] - t,
@@ -4383,7 +4386,7 @@ static void PresenterThread(Swapchain *sc)
                         else if (cur + 1 < nL)
                         {
                             const double next = ladder[cur + 1];
-                            const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || workEma < 0.92 * failWork[cur + 1]);
+                            const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
                             const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1] && !vramShort;
                             if (ok) { roomSecs++; roomMiss = 0; }
                             else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // one second off is forgiven
