@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t5"
+#define BFI_ADDON_VERSION "1.0.74-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7558,7 +7558,7 @@ static DWORD WINAPI PresenterThread(void *)
                             setRate(k, "start");
                         }
                         else if (hitchPaused) autoHitchT = t;
-                        else if (t - autoT >= 3.0 && t - autoHitchT >= 5.0)   // 3 s to settle after a switch, 5 after a hitch
+                        else if (t - autoT >= 3.0 && t - autoHitchT >= 3.0)   // 3 s to settle after a switch or a hitch (t4-t5: 5 after a hitch)
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
                             // t2: the game's time per frame from what it actually needs -- Reflex's reports (GPU busy, simulation, submit),
@@ -7578,12 +7578,21 @@ static DWORD WINAPI PresenterThread(void *)
                             // t4: not in the 5 s after a load or a hitch either (Oblivion: 28.8 fps of 40 just after one dropped it to 30)
                             static double unsettledT = -100.0;
                             if (fps < 0.5 * r) unsettledT = t;
-                            shortSecs = (fps >= 0.5 * r && fps < 0.95 * r && t - unsettledT >= 5.0) ? shortSecs + 1 : 0;
+                            // t6: also a small shortfall held for 3 s (the mean of 3 s under 97.5%): at 45 fps Oblivion read 42-47 for 15 s, mostly
+                            // 43-44, never under 95% two seconds in a row -- uneven until "no time to spare" took it down. 3 s after a load (t4-t5: 5)
+                            static double f3[3] = {}, f3T = -100.0; static int f3n = 0;
+                            if (t - f3T > 1.5) f3n = 0;   // seconds not judged in between (a switch, a hitch): start the mean again
+                            f3T = t;
+                            f3[f3n % 3] = fps; f3n++;
+                            const double fMean = f3n >= 3 ? (f3[0] + f3[1] + f3[2]) / 3.0 : r;
+                            const bool settled = t - unsettledT >= 3.0;
+                            shortSecs = (fps >= 0.5 * r && settled && (fps < 0.95 * r || (f3n >= 3 && fMean < 0.975 * r))) ? shortSecs + 1 : 0;
                             edgeSecs = (fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
                             if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
                             {
                                 int k = cur - 1;
-                                if (shortSecs >= 2) while (k > 0 && ladder[k] > 0.98 * fps) k--;   // straight to a rung the game holds
+                                // straight to a rung the game holds -- t6: one it reads at least (t1-t5: 98% of it; 40.3 fps went past 40 to 30)
+                                if (shortSecs >= 2) while (k > 0 && ladder[k] > 1.01 * std::max(fps, fMean)) k--;
                                 if (t - upT < 20.0)   // the step up just made failed: not again for a while
                                 {
                                     // t5: back to the rate it came from, not below what the game reads now (48 failed at 44 fps and it went to 40,
