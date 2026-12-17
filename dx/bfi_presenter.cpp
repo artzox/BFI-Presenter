@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t6"
+#define BFI_ADDON_VERSION "1.0.74-t7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7511,7 +7511,8 @@ static DWORD WINAPI PresenterThread(void *)
                 // blocked for a minute, then 2, 4 ... (at most 10). The new rate goes straight to Even pacing.
                 {
                     static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0, autoHitchT = -100.0;
-                    static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, fails[8] = {}, cur = -1, upFrom = -1;
+                    static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
+                    static double failWork[8] = {}, upWork = 0.0;
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
                     static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
                     double ladder[5]; int nL = 0;
@@ -7536,7 +7537,7 @@ static DWORD WINAPI PresenterThread(void *)
                         {
                             const double from = cur >= 0 ? ladder[cur] : 0.0;
                             char wtxt[24] = "";
-                            cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = 0;
+                            cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0;
                             autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow;
                             // straight to Even pacing: the frames per strobe cycle the new rate gives, for the first 2 s
                             warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;
@@ -7553,7 +7554,7 @@ static DWORD WINAPI PresenterThread(void *)
                         if (cur < 0 || cur >= nL)
                         {
                             const int k = nL - 1;   // the highest rate up to the one set
-                            for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; }
+                            for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; failWork[i] = 0.0; }
                             workEma = 0.0;
                             setRate(k, "start");
                         }
@@ -7580,25 +7581,45 @@ static DWORD WINAPI PresenterThread(void *)
                             if (fps < 0.5 * r) unsettledT = t;
                             // t6: also a small shortfall held for 3 s (the mean of 3 s under 97.5%): at 45 fps Oblivion read 42-47 for 15 s, mostly
                             // 43-44, never under 95% two seconds in a row -- uneven until "no time to spare" took it down. 3 s after a load (t4-t5: 5)
-                            static double f3[3] = {}, f3T = -100.0; static int f3n = 0;
-                            if (t - f3T > 1.5) f3n = 0;   // seconds not judged in between (a switch, a hitch): start the mean again
-                            f3T = t;
-                            f3[f3n % 3] = fps; f3n++;
-                            const double fMean = f3n >= 3 ? (f3[0] + f3[1] + f3[2]) / 3.0 : r;
+                            // t7: judged on the last 5 s, so one stutter isn't a shortfall (Riven: 40 held 12 s, then one second at 34 and
+                            // the next at 27 dropped it to 30, where it read 51 uncapped; Hellraiser, Oblivion after a load):
+                            //  - well short: 3 of the last 4 s under 95% of the rate
+                            //  - a little short: the median of the last 5 s under 97.5% (at 45 fps: 43-44 for 15 s in t5)
+                            static double f5[5] = {}, f5T = -100.0; static int f5n = 0;
+                            if (t - f5T > 1.5) f5n = 0;   // seconds not judged in between (a switch, a hitch): start again
+                            f5T = t;
+                            f5[f5n % 5] = fps; f5n++;
+                            const int have = std::min(f5n, 5);
+                            double srt[5]; for (int i = 0; i < have; i++) srt[i] = f5[i];
+                            std::sort(srt, srt + have);
+                            const double fMed = have >= 5 ? srt[2] : r;
+                            int under = 0;
+                            for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < 0.95 * r) under++;
+                            const double fMean = fMed;
                             const bool settled = t - unsettledT >= 3.0;
-                            shortSecs = (fps >= 0.5 * r && settled && (fps < 0.95 * r || (f3n >= 3 && fMean < 0.975 * r))) ? shortSecs + 1 : 0;
+                            const bool wellShort = under >= 3, littleShort = have >= 5 && fMed < 0.975 * r;
+                            shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
                             edgeSecs = (fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
                             if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
                             {
                                 int k = cur - 1;
                                 // straight to a rung the game holds -- t6: one it reads at least (t1-t5: 98% of it; 40.3 fps went past 40 to 30)
-                                if (shortSecs >= 2) while (k > 0 && ladder[k] > 1.01 * std::max(fps, fMean)) k--;
+                                if (shortSecs >= 2)
+                                {
+                                    double reads = 0.0;   // what the game holds now: the best of the last 4 s that were 3 of them, else the median
+                                    for (int i = 0; i < std::min(f5n, 4); i++) reads = std::max(reads, f5[(f5n - 1 - i) % 5]);
+                                    if (!wellShort) reads = fMed;
+                                    while (k > 0 && ladder[k] > 1.01 * reads) k--;
+                                }
                                 if (t - upT < 20.0)   // the step up just made failed: not again for a while
                                 {
                                     // t5: back to the rate it came from, not below what the game reads now (48 failed at 44 fps and it went to 40,
                                     // though 45 had held for a minute before)
                                     if (upFrom >= 0 && upFrom < cur && fps >= 0.95 * ladder[upFrom]) k = upFrom;
                                     fails[cur] = std::min(fails[cur] + 1, 4);
+                                    // t7: and remembered what its frames took when it was tried: next time they must take 8% less (Witcher 3:
+                                    // 40 tried 6 times at 19.4-22.2 ms, each time 32-34 fps -- its CPU, not in the reports)
+                                    failWork[cur] = failWork[cur] > 0.0 ? std::min(failWork[cur], upWork) : upWork;
                                     blockUntil[cur] = t + std::min(600.0, 60.0 * (double)(1 << (fails[cur] - 1)));
                                     LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s", r, blockUntil[cur] - t);
                                 }
@@ -7610,8 +7631,13 @@ static DWORD WINAPI PresenterThread(void *)
                                 // clocks down at a lower rate, so its busy time per frame grows (Oblivion: 19-21 ms at 40 fps, 22-24.5 at 30):
                                 // at 12% it stayed at 30 for good where 40 held; a step up that fails is blocked for longer each time instead
                                 const double next = ladder[cur + 1];
-                                roomSecs = (fps >= 0.97 * r && work > 0.0 && workEma < 0.95 * 1000.0 / next && t >= blockUntil[cur + 1]) ? roomSecs + 1 : 0;
-                                if (roomSecs >= 15) { upT = t; upFrom = cur; setRate(cur + 1, "room for it"); }
+                                // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
+                                const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || workEma < 0.92 * failWork[cur + 1]);
+                                const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1];
+                                if (ok) { roomSecs++; roomMiss = 0; }
+                                else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // forgiven
+                                else { roomSecs = 0; roomMiss = 0; }
+                                if (roomSecs >= 15) { upT = t; upFrom = cur; upWork = workEma; setRate(cur + 1, "room for it"); }
                             }
                         }
                     }
