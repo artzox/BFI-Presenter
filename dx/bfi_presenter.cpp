@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t10"
+#define BFI_ADDON_VERSION "1.0.74-t11"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7512,7 +7512,8 @@ static DWORD WINAPI PresenterThread(void *)
                 {
                     static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0, autoHitchT = -100.0;
                     static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
-                    static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, tryAct = 0.0;
+                    static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, tryAct = 0.0, vramT = -100.0;
+                    static bool tryVram = false;
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
                     static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
                     double ladder[5]; int nL = 0;
@@ -7562,10 +7563,15 @@ static DWORD WINAPI PresenterThread(void *)
                         else if (t - autoT >= 3.0 && t - autoHitchT >= 3.0)   // 3 s to settle after a switch or a hitch (t4-t5: 5 after a hitch)
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
+                            // t11: video memory over the game's budget (Witcher 3: 14.3 of 14.2 GB, 24-28 fps at 30 while the GPU waited
+                            // on system memory): no step up during it or for 20 s after, and a try it spoils isn't held against the rate
+                            if (g_status.vramOver) vramT = t;
+                            const bool vramShort = t - vramT < 20.0;
                             // t9: how busy the GPU was during a try (a step up just made), to tell what stopped it
                             if (t - upT < 20.0 && cur == upFrom + 1)
                             {
                                 tryLoad = std::max(tryLoad, g_status.gpuLoad);
+                                if (g_status.vramOver) tryVram = true;
                                 if (t - rsLastT < 3.0 && rsLast.frames > 0) tryAct = std::max(tryAct, rsLast.gpuActiveMs);
                             }
                             // t9: a rate held for 2 minutes forgets its failed tries (Witcher 3: 40 failed twice in a town, then
@@ -7634,7 +7640,7 @@ static DWORD WINAPI PresenterThread(void *)
                                     // t5: back to the rate it came from, not below what the game reads now (48 failed at 44 fps and it went to 40,
                                     // though 45 had held for a minute before)
                                     if (upFrom >= 0 && upFrom < cur && fps >= 0.95 * ladder[upFrom]) k = upFrom;
-                                    fails[cur] = std::min(fails[cur] + 1, 4);
+                                    if (!tryVram) fails[cur] = std::min(fails[cur] + 1, 4);
                                     // t7: and remembered what its frames took when it was tried: next time they must take 8% less (Witcher 3:
                                     // 40 tried 6 times at 19.4-22.2 ms, each time 32-34 fps -- its CPU, not in the reports)
                                     // t9: only when the GPU was what fell short (90% busy, or Reflex's GPU time near the rate's). With the
@@ -7644,9 +7650,10 @@ static DWORD WINAPI PresenterThread(void *)
                                     // (Witcher 3 t9: 25-31 ms per frame at 40 fps with the GPU 77-81% busy, the game at 24-31 fps); Reflex's
                                     // time only without the load
                                     const bool gpuFell = tryLoad >= 0.0 ? tryLoad >= 90.0 : (tryAct <= 0.0 || tryAct >= 0.95 * 1000.0 / r);
-                                    if (gpuFell) failWork[cur] = failWork[cur] > 0.0 ? std::min(failWork[cur], upWork) : upWork;
-                                    blockUntil[cur] = t + std::min(600.0, 60.0 * (double)(1 << (fails[cur] - 1)));
-                                    LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%%s)", r, blockUntil[cur] - t,
+                                    if (gpuFell && !tryVram) failWork[cur] = failWork[cur] > 0.0 ? std::min(failWork[cur], upWork) : upWork;
+                                    blockUntil[cur] = t + (tryVram ? 60.0 : std::min(600.0, 60.0 * (double)(1 << (fails[cur] - 1))));
+                                    if (tryVram) LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold with video memory over the game's budget -- not counted, tried again in 60 s at the earliest", r);
+                                    else LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%%s)", r, blockUntil[cur] - t,
                                          gpuFell ? "the GPU was the limit: next time its frames must be lighter" : "the GPU had room: the game was held back elsewhere, tried again by time only",
                                          tryLoad, tryAct > 0.0 ? (snprintf(failTxt, sizeof(failTxt), ", %.1f ms by Reflex's reports", tryAct), failTxt) : "");
                                 }
@@ -7660,11 +7667,11 @@ static DWORD WINAPI PresenterThread(void *)
                                 const double next = ladder[cur + 1];
                                 // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
                                 const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || workEma < 0.92 * failWork[cur + 1]);
-                                const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1];
+                                const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1] && !vramShort;
                                 if (ok) { roomSecs++; roomMiss = 0; }
                                 else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // forgiven
                                 else { roomSecs = 0; roomMiss = 0; }
-                                if (roomSecs >= 15) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryAct = 0.0; setRate(cur + 1, "room for it"); }
+                                if (roomSecs >= 15) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryAct = 0.0; tryVram = false; setRate(cur + 1, "room for it"); }
                             }
                         }
                     }
