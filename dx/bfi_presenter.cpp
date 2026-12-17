@@ -71,8 +71,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy = false);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot);   // t11: the game's own HUD layer (Unreal Engine)
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
+static void SetUiSparse();   // 1.0.73: the game redraws its HUD texture only when it changes (Returnal)
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -107,8 +108,9 @@ static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
-static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int) { return false; }
+static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int, unsigned = 0x4) { return false; }
 static inline void UiEmpty() {}
+static inline void SetUiSparse() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -11216,8 +11218,20 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     hudFinalFresh = true;
     return true;
 }
-static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot)
+// 1.0.73: Returnal redraws its HUD texture only when its HUD changes (twice in 10 s looking at the ground) and blends the same
+// texture over every frame between: its last copy is still what is on screen, and is used until the game draws into the
+// texture again or clears it with nothing drawn in it (its HUD gone) -- with the 0.1 s limit the HUD moved with the scene in
+// most frames
+static std::atomic<bool> uiSparse{false};
+static void SetUiSparse() { uiSparse = true; }
+static void UiEmpty()
+{
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return;
+    hudRealT = Now();   // t30
+    if (uiSparse.load()) { uiCapT[0] = -10.0; uiCapT[1] = -10.0; }
+}
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before)
 {
     if (slot < 0 || slot > 1) return false;
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
@@ -11256,16 +11270,20 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
     EnsureMarkers();
     const uint32_t seq = ++capSeq;
     Mark(cl, 4, seq);
-    D3D12_RESOURCE_BARRIER b[2] = { Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                    Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
-    cl->ResourceBarrier(2, b);
+    // 1.0.73: the copy at the game's copy to the back buffer (a HUD texture redrawn only when it changes) finds it in the state
+    // its last barrier left it in; at its switch it is still a render target
+    const D3D12_RESOURCE_STATES bs = (before & 0x80000000u) ? D3D12_RESOURCE_STATE_COMMON : (D3D12_RESOURCE_STATES)before;
+    const bool needSrc = bs != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_BARRIER b[2] = { Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                                    Transition(src, bs, D3D12_RESOURCE_STATE_COPY_SOURCE) };
+    cl->ResourceBarrier(needSrc ? 2 : 1, b);
     D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
     dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dst.pResource = uiCap[slot]; sl.pResource = src;
     cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
-    b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    b[1] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    cl->ResourceBarrier(2, b);
+    b[0] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    b[1] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, bs);
+    cl->ResourceBarrier(needSrc ? 2 : 1, b);
     Mark(cl, 5, seq);
     uiCapFresh = true; uiCapT[slot] = Now();
     hudRealT = uiCapT[slot];                                    // t12: DLSS's output isn't used as a stand-in meanwhile (its mask by
@@ -12123,8 +12141,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *uiA = nullptr, *uiB = nullptr; DXGI_FORMAT uiAF = DXGI_FORMAT_UNKNOWN, uiBF = DXGI_FORMAT_UNKNOWN;
     {
         std::lock_guard<std::mutex> l(lk);
+        // 1.0.73: redrawn only when it changes -- the newest copy whatever its age, the other only if made with it (a menu's or a
+        // fade's texture copied once never stays over the picture)
+        const double newest = std::max(uiCapT[0], uiCapT[1]);
         for (int i = 0; i < 2; i++)
-            if (uiCap[i] && Now() - uiCapT[i] < 0.1)
+            if (uiCap[i] && (uiSparse.load() ? uiCapT[i] > 0.0 && newest - uiCapT[i] < 0.1 : Now() - uiCapT[i] < 0.1))
             {
                 if (!uiA) { uiA = uiCap[i]; uiAF = uiCapFmt[i]; } else { uiB = uiCap[i]; uiBF = uiCapFmt[i]; }
             }
@@ -12468,7 +12489,10 @@ static void HudBad(double pct)
             // t36: a fade or a menu does this now and then; 5 times in a minute is a scene copy that doesn't match
             static double t0 = -100.0; static int strikes = 0;
             if (Now() - t0 > 60.0) { t0 = Now(); strikes = 0; }
-            if (++strikes >= 5)
+            // 1.0.73: all of it (99.5% or more) counts twice -- a scene copy another add-on left empty (RenoDX's resource
+            // upgrades: the game draws into RenoDX's own copies): the whole picture was held still for 10 s or more
+            strikes += pct >= 99.5 ? 2 : 1;
+            if (strikes >= 5)
             {
                 sceneBad = true;
                 LOGW("BFI Presenter: HUD capture: the game's scene copy doesn't match the frame shown (the HUD mask covered most of the picture "

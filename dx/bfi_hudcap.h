@@ -65,6 +65,29 @@ static std::atomic<bool> uiSceneNext{false};
 static std::atomic<uint32_t> secUiScene{0};
 static std::atomic<int> sceneLogLeft{6};
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
+// 1.0.73: a HUD texture the game redraws only when its HUD changes (Returnal): its last copy is used until it is drawn
+// again or cleared with nothing in it; copied again at the game's copy to the back buffer, in the state its last barrier left it
+static std::atomic<ID3D12Resource *> uiLast[2] = { {nullptr}, {nullptr} };
+static std::atomic<uint32_t> uiLastState[2] = { {0}, {0} };
+static std::atomic<uint32_t> uiLastAt[2] = { {0}, {0} };
+static std::atomic<bool> uiSparseHc{false};
+static std::atomic<bool> uiRedrawn{false};                     // drawn into and switched this frame
+static bool RenoDxLoaded()
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    MODULEENTRY32W me = {}; me.dwSize = sizeof(me);
+    bool found = false;
+    for (BOOL ok = Module32FirstW(snap, &me); ok && !found; ok = Module32NextW(snap, &me))
+    {
+        wchar_t n[MAX_PATH]; size_t i = 0;
+        for (; me.szModule[i] && i < MAX_PATH - 1; i++) n[i] = (wchar_t)towlower(me.szModule[i]);
+        n[i] = 0;
+        if (wcsstr(n, L"renodx")) found = true;
+    }
+    CloseHandle(snap);
+    return found;
+}
 static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
 static std::atomic<int> uiLogLeft{24};                         // t17: the first candidates and copies, logged
 // t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
@@ -315,6 +338,13 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
     if (!On() || !res || !from || !to) return;
     for (int k = 0; k < 2; k++)
     {
+        ID3D12Resource *lst = uiLast[k].load();
+        if (!lst) continue;
+        for (uint32_t i = 0; i < count; i++)
+            if ((ID3D12Resource *)(uintptr_t)res[i].handle == lst) uiLastState[k] = (uint32_t)to[i];
+    }
+    for (int k = 0; k < 2; k++)
+    {
     ID3D12Resource *u = uiCand[k].load();
     if (u)
         for (uint32_t i = 0; i < count; i++)
@@ -338,8 +368,20 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 // capture its HUD needs off for the session (its HUD broken again since t14)
                 if (Now() - uiDrawnT.load() > 0.004) uiDrawnFrames++;   // once a frame
                 uiDrawnT = Now();
-                if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
+                if (!uiPattern.exchange(true))
+                {
+                    LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
+                    // 1.0.73: RenoDX's resource upgrades make the game draw into RenoDX's own copies of its textures -- the HUD
+                    // texture the capture copies stays empty (Returnal: its HUD moved with the scene, and the scene copy held all of it)
+                    static bool renoChecked = false;
+                    if (!renoChecked) { renoChecked = true; if (RenoDxLoaded())
+                        LOGW("BFI Presenter: HUD capture: RenoDX is loaded -- with its resource upgrades on, the game draws into RenoDX's own copies of its "
+                             "textures, and the HUD texture captured here stays empty. If the HUD isn't held still, set RenoDX's B8G8R8A8_TYPELESS upgrade "
+                             "to Off (its Advanced settings, Resource Upgrades; restart the game)"); }
+                }
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
+                uiRedrawn = true;
+                uiLastState[k] = (uint32_t)to[i]; uiLastAt[k] = presents.load(); uiLast[k] = u;
                 break;
             }
     }
@@ -405,6 +447,21 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 static void Copy(command_list *cl, resource src, resource dst)
 {
     if (!GameCmdList(cl)) return;                                    // 1.0.62: another device's list (Riven: a video player's D3D11 copy)
+    // 1.0.73: a HUD texture redrawn only when it changes -- copied again right before the frame goes to the back buffer (what
+    // the game blends in this frame), only once it has been seen redrawn so (Returnal), so other games copy as before
+    if (On() && uiPattern.load() && uiSparseHc.load())
+    {
+        ID3D12Resource *s0 = (ID3D12Resource *)(uintptr_t)src.handle, *d0 = (ID3D12Resource *)(uintptr_t)dst.handle;
+        bool toBB = false;
+        for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == d0) toBB = true;
+        if (toBB && s0 && FrameSized(s0))
+            for (int k = 0; k < 2; k++)
+            {
+                ID3D12Resource *u = uiLast[k].exchange(nullptr);
+                if (!u || presents.load() - uiLastAt[k].load() > 1 || uiCand[k].load() == u) continue;
+                gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k, uiLastState[k].load());
+            }
+    }
     if (On() && g_shared.hudCaptureAfter)                           // 1.0.66 t9: the game's last target, copied to the back buffer
     {
         ID3D12Resource *s0 = (ID3D12Resource *)(uintptr_t)src.handle, *d0 = (ID3D12Resource *)(uintptr_t)dst.handle;
@@ -496,6 +553,36 @@ static void AtPresent()
     if (finNew.exchange(false)) { if (finExec.load()) secFinExec++; else secFinLate++; } else secNoFin++;
     presents++;
     uiCandN = 0; uiRecopies = 0;
+    {
+        // 1.0.73: how often the game redraws its HUD texture -- in fewer than 60% of frames over 5 s, and drawn into again after
+        // a pause of 0.2 s or more 3 times in 30 s (its HUD changing now and then, not a menu opened once): its last copy is used
+        // until it is drawn again or emptied, for the session
+        static uint32_t wFr = 0, wRd = 0; static double wT = 0.0, lastRd = 0.0, resumeT[3] = { -100.0, -100.0, -100.0 }; static int resumeI = 0;
+        const double tn = Now();
+        const bool rd = uiRedrawn.exchange(false);
+        if (uiPattern.load())
+        {
+            wFr++;
+            if (rd)
+            {
+                wRd++;
+                if (lastRd > 0.0 && tn - lastRd >= 0.2) { resumeT[resumeI % 3] = tn; resumeI++; }
+                lastRd = tn;
+            }
+        }
+        if (wT == 0.0) wT = tn;
+        if (tn - wT >= 5.0)
+        {
+            const bool resumes = tn - std::min(resumeT[0], std::min(resumeT[1], resumeT[2])) <= 30.0;
+            if (!uiSparseHc.load() && wFr >= 100 && wRd * 10 < wFr * 6 && resumes)
+            {
+                uiSparseHc = true; gmo::SetUiSparse();
+                LOGI("BFI Presenter: HUD capture: the game redraws its HUD texture in %u of %u frames -- only when its HUD changes: its last copy is used until it draws "
+                     "it again or clears it with nothing in it (it is still what's on screen), for this session", wRd, wFr);
+            }
+            wFr = 0; wRd = 0; wT = tn;
+        }
+    }
     if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();
@@ -504,7 +591,8 @@ static void AtPresent()
     // while the pattern was on (its HUD moved with the scene from then on). Drawn into again, the pattern is back that frame.
     if (uiDrawnFrames.load() > 0) uiSinceFirst++;
     const bool uiSteady = uiDrawnFrames.load() >= 120 && uiDrawnFrames.load() * 2 >= uiSinceFirst.load();   // Townfall: its menu now and then only
-    if (uiPattern.load() && t - uiDrawnT.load() > 3.0 && uiSteady)
+    if (uiSparseHc.load()) {}   // 1.0.73: not redrawn isn't empty there -- cleared with nothing drawn in it is (at the switch)
+    else if (uiPattern.load() && t - uiDrawnT.load() > 3.0 && uiSteady)
     {
         if (!uiSteadyLogged.exchange(true))
             LOGI("BFI Presenter: HUD capture: the game's HUD texture is empty now, but it drew its HUD there in %ld of %ld frames -- no HUD on "
