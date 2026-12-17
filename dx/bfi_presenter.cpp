@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t4"
+#define BFI_ADDON_VERSION "1.0.74-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7511,7 +7511,7 @@ static DWORD WINAPI PresenterThread(void *)
                 // blocked for a minute, then 2, 4 ... (at most 10). The new rate goes straight to Even pacing.
                 {
                     static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0, autoHitchT = -100.0;
-                    static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, fails[8] = {}, cur = -1;
+                    static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, fails[8] = {}, cur = -1, upFrom = -1;
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
                     static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
                     double ladder[5]; int nL = 0;
@@ -7535,12 +7535,14 @@ static DWORD WINAPI PresenterThread(void *)
                         auto setRate = [&](int k, const char *why)
                         {
                             const double from = cur >= 0 ? ladder[cur] : 0.0;
+                            char wtxt[24] = "";
                             cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = 0;
                             autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow;
                             // straight to Even pacing: the frames per strobe cycle the new rate gives, for the first 2 s
                             warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;
-                            if (from > 0.0) LOGI("BFI Presenter: automatic frame rate cap: %.0f -> %.0f fps (%s; game %.1f fps, its frames take %.1f ms%s, %.1f ms for %.0f fps)", from, ladder[k], why,
-                                                 g_status.gameFps, workEma, (t - rsLastT < 3.0 && rsLast.frames > 0) ? " by Reflex's reports" : "", 1000.0 / ladder[k], ladder[k]);
+                            if (from > 0.0) LOGI("BFI Presenter: automatic frame rate cap: %.0f -> %.0f fps (%s; game %.1f fps, its frames take %s%s, %.1f ms for %.0f fps)", from, ladder[k], why,
+                                                 g_status.gameFps, workEma > 0.0 ? (snprintf(wtxt, sizeof(wtxt), "%.1f ms", workEma), wtxt) : "not measured yet",
+                                                 (workEma > 0.0 && t - rsLastT < 3.0 && rsLast.frames > 0) ? " by Reflex's reports" : "", 1000.0 / ladder[k], ladder[k]);
                             else
                             {
                                 char lad[64] = ""; size_t o = 0;
@@ -7584,6 +7586,9 @@ static DWORD WINAPI PresenterThread(void *)
                                 if (shortSecs >= 2) while (k > 0 && ladder[k] > 0.98 * fps) k--;   // straight to a rung the game holds
                                 if (t - upT < 20.0)   // the step up just made failed: not again for a while
                                 {
+                                    // t5: back to the rate it came from, not below what the game reads now (48 failed at 44 fps and it went to 40,
+                                    // though 45 had held for a minute before)
+                                    if (upFrom >= 0 && upFrom < cur && fps >= 0.95 * ladder[upFrom]) k = upFrom;
                                     fails[cur] = std::min(fails[cur] + 1, 4);
                                     blockUntil[cur] = t + std::min(600.0, 60.0 * (double)(1 << (fails[cur] - 1)));
                                     LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s", r, blockUntil[cur] - t);
@@ -7597,7 +7602,7 @@ static DWORD WINAPI PresenterThread(void *)
                                 // at 12% it stayed at 30 for good where 40 held; a step up that fails is blocked for longer each time instead
                                 const double next = ladder[cur + 1];
                                 roomSecs = (fps >= 0.97 * r && work > 0.0 && workEma < 0.95 * 1000.0 / next && t >= blockUntil[cur + 1]) ? roomSecs + 1 : 0;
-                                if (roomSecs >= 15) { upT = t; setRate(cur + 1, "room for it"); }
+                                if (roomSecs >= 15) { upT = t; upFrom = cur; setRate(cur + 1, "room for it"); }
                             }
                         }
                     }
