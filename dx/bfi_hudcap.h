@@ -629,6 +629,25 @@ static void AtPresent()
     uiCandN = 0; uiRecopies = 0;
     { std::lock_guard<std::mutex> l(lk); uiSeenN = 0; }
     gmo::DiagMap();
+    {
+        // hud6: how often the game redraws its HUD texture -- in fewer than 60% of frames for 5 s: its last copy is kept longer
+        static uint32_t wFr = 0, wCp = 0; static double wT = 0.0; static bool sparse = false; static int sLogs = 0;
+        if (uiPattern.load()) { wFr++; if (dUiThisFrame.load()) wCp++; }
+        const double tw = Now();
+        if (wT == 0.0) wT = tw;
+        if (tw - wT >= 5.0)
+        {
+            const bool sp = wFr >= 100 && wCp * 10 < wFr * 6;
+            if (sp != sparse)
+            {
+                sparse = sp; gmo::SetUiSparse(sp);
+                if (sLogs++ < 10)
+                    LOGI("BFI Presenter: HUD capture: the game redraws its HUD texture in %u of %u frames%s", wCp, wFr,
+                         sp ? " -- only when its HUD changes: its last copy is used up to 1 s old (it is still what's on screen)" : " -- its own copy each frame again");
+            }
+            wFr = 0; wCp = 0; wT = tw;
+        }
+    }
     if (uiPattern.load() && !dUiThisFrame.exchange(false)) dNoUiFrames++;
     {
         static double dT = 0.0; static int dLogs = 0;

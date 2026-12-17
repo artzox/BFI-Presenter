@@ -76,6 +76,7 @@ static void DiagMap();
 static void CuFails(uint32_t *o);   // hud5: why the HUD texture copies failed (diagnostic)
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4, bool late = false);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
+static void SetUiSparse(bool on);   // hud6: the game redraws its HUD texture only now and then (Returnal)
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -115,6 +116,7 @@ static inline void DiagRead(ID3D12GraphicsCommandList *, ID3D12Resource *, unsig
 static inline void DiagMap() {}
 static inline void CuFails(uint32_t *o) { for (int i = 0; i < 5; i++) o[i] = 0; }
 static inline void UiEmpty() {}
+static inline void SetUiSparse(bool) {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -217,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-hud5"
+#define BFI_ADDON_VERSION "1.0.73-hud6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11322,7 +11324,18 @@ static void DiagRead(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, unsigne
     if (need) cl->ResourceBarrier(1, &b);
     d.pending = true; d.t = Now(); d.src = src; d.w = (UINT)hd.Width; d.h = hd.Height; d.f = hd.Format; d.draws = draws; d.state = state;
 }
-static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
+// hud6: Returnal redraws its HUD texture only when the HUD changes (31-280 times in 10 s at 55 fps) and blends the same
+// texture over the frames between: its last copy is still what is on screen, so it is used up to 1 s old (else 0.1 s, and
+// the HUD moved with the scene in most frames); cleared with nothing drawn, the HUD is gone and the old copy is dropped
+static std::atomic<bool> uiSparse{false};
+static void SetUiSparse(bool on) { uiSparse = on; }
+static void UiEmpty()
+{
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return;
+    hudRealT = Now();   // t30
+    if (uiSparse.load()) { uiCapT[0] = -10.0; uiCapT[1] = -10.0; }
+}
 static std::atomic<uint32_t> cuFail[5] = {};   // hud5: settings/off, lock busy, paused, remade, made anew too soon
 static void CuFails(uint32_t *o) { for (int i = 0; i < 5; i++) o[i] = cuFail[i].exchange(0); }
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before, bool late)
@@ -12300,7 +12313,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     {
         std::lock_guard<std::mutex> l(lk);
         for (int i = 0; i < 2; i++)
-            if (uiCap[i] && Now() - uiCapT[i] < 0.1)
+            if (uiCap[i] && Now() - uiCapT[i] < (uiSparse.load() ? 1.0 : 0.1))
             {
                 if (!uiA) { uiA = uiCap[i]; uiAF = uiCapFmt[i]; } else { uiB = uiCap[i]; uiBF = uiCapFmt[i]; }
             }
@@ -12644,7 +12657,10 @@ static void HudBad(double pct)
             // t36: a fade or a menu does this now and then; 5 times in a minute is a scene copy that doesn't match
             static double t0 = -100.0; static int strikes = 0;
             if (Now() - t0 > 60.0) { t0 = Now(); strikes = 0; }
-            if (++strikes >= 5)
+            // hud6: all of it (99.5% or more) counts twice -- a scene copy another add-on left empty (RenoDX's resource upgrades
+            // draw into a copy of their own): the whole picture was held still for 10 s before
+            strikes += pct >= 99.5 ? 2 : 1;
+            if (strikes >= 5)
             {
                 sceneBad = true;
                 LOGW("BFI Presenter: HUD capture: the game's scene copy doesn't match the frame shown (the HUD mask covered most of the picture "
