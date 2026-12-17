@@ -71,7 +71,7 @@ static std::atomic<ID3D12Resource *> uiLast[2] = { {nullptr}, {nullptr} };
 static std::atomic<uint32_t> uiLastState[2] = { {0}, {0} };
 static std::atomic<uint32_t> uiLastAt[2] = { {0}, {0} };
 static std::atomic<bool> uiSparseHc{false};
-static std::atomic<bool> uiRedrawn{false};                     // drawn into and switched this frame
+static std::atomic<bool> uiRedrawn{false};                     // the game handled its HUD texture this frame (drawn into or cleared empty)
 static bool RenoDxLoaded()
 {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -362,7 +362,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                          (void *)u, uiDraws.load(), uiDrawn[k].load() ? "copied" : "empty");
                 }
                 const bool again = uiAgain[k].exchange(false);
-                if (!uiDrawn[k].exchange(false)) { if (k == 0 && uiPattern.load() && !again) { gmo::UiEmpty(); secUiEmpty++; } break; }
+                if (!uiDrawn[k].exchange(false)) { uiRedrawn = true; if (k == 0 && uiPattern.load() && !again) { gmo::UiEmpty(); secUiEmpty++; } break; }
                 // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
                 // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
                 // capture its HUD needs off for the session (its HUD broken again since t14)
@@ -554,13 +554,16 @@ static void AtPresent()
     presents++;
     uiCandN = 0; uiRecopies = 0;
     {
-        // 1.0.73: how often the game redraws its HUD texture -- in fewer than 60% of frames over 5 s, and drawn into again after
+        // 1.0.73: how often the game draws into or clears its HUD texture -- in fewer than 60% of frames over 5 s, and again after
         // a pause of 0.2 s or more 3 times in 30 s (its HUD changing now and then, not a menu opened once): its last copy is used
         // until it is drawn again or emptied, for the session
         static uint32_t wFr = 0, wRd = 0; static double wT = 0.0, lastRd = 0.0, resumeT[3] = { -100.0, -100.0, -100.0 }; static int resumeI = 0;
         const double tn = Now();
         const bool rd = uiRedrawn.exchange(false);
-        if (uiPattern.load())
+        // not with frame generation: the presents counted here include its generated frames, and the game handles its HUD
+        // texture once per rendered frame (Directive 8020 with 3x: 183 of 554 -- taken for Returnal's pattern); a texture
+        // cleared empty counts as handled (Oblivion Remastered clears it with nothing in it every other frame out of combat)
+        if (uiPattern.load() && !g_status.fgActive)
         {
             wFr++;
             if (rd)
