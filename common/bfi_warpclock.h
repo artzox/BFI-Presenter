@@ -47,6 +47,7 @@ struct WarpClock
     double   rate = 0.0;         // game frames per strobe cycle (0 = not known yet)
     int      repeats = 0;        // cycles in a row without a new frame
     bool     engaged = false;
+    double   hint = 0.0, hintUntil = 0.0;   // 1.0.74: a rate just set by the automatic frame rate cap, used before it can be measured
 
     void Reset()
     {
@@ -117,7 +118,9 @@ struct WarpClock
         const bool locked = rate > 0.9 && std::fabs(rate - std::floor(rate + 0.5)) < 0.012;
         if (mode == 2)
         {
-            const double r = locked ? std::floor(rate + 0.5) : rate;
+            // 1.0.74: right after the automatic frame rate cap changes its rate the last second's measure is the old one -- the
+            // new rate is used until it has been measured
+            const double r = (now < hintUntil && hint > 0.0) ? hint : locked ? std::floor(rate + 0.5) : rate;
             double a = ahead + r - step;
             a *= locked ? 0.9 : 0.99;                      // settles back toward the frames as rendered (measuring errors)
             if (a < 0.0) a = 0.0;

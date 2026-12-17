@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73"
+#define BFI_ADDON_VERSION "1.0.74-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -346,6 +346,7 @@ struct Settings
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
     int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
+    int   capFpsAuto = 0;     // 1.0.74 (test): the frame rate cap picks its rate itself, from a ladder at simple fractions of the strobe rate
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
     int   learnPerGame = 1;      // LearnPerGame: the automatic frame cap starts from what it found for the game last time
     int   learnReflex = 1;       // LearnReflexStart: the Reflex frame limit starts where its alignment settled last time
@@ -576,6 +577,7 @@ static void LoadSettings(Settings &s)
     s.autoCap = IniInt("AutoFrameCap", 1) ? 1 : 0;
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
     s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
+    s.capFpsAuto = IniInt("CapFpsAuto", 0) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
     s.reflexAlignCoarse = IniInt("ReflexAlignCoarse", 1) ? 1 : 0;
     s.sleepGrid = IniInt("SleepLimitGrid", 1) ? 1 : 0;
@@ -865,6 +867,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("AutoFrameCap", s.autoCap);
     IniWriteInt("CapWithReflex", s.capReflex);
     IniWriteInt("CapFpsWithReflex", s.capFpsReflex);
+    IniWriteInt("CapFpsAuto", s.capFpsAuto);
     IniWriteInt("ReflexAlign", s.reflexAlign);
     IniWriteInt("ReflexAlignCoarse", s.reflexAlignCoarse);
     IniWriteInt("SleepLimitGrid", s.sleepGrid);
@@ -902,6 +905,7 @@ static void SaveSettings(const Settings &s)
 // ---------------------------------------------------------------- status (overlay)
 struct Status
 {
+    float autoFps = 0.0f;        // 1.0.74: the automatic frame rate cap's rate now (0 = not in use)
     char   reason[200] = "Waiting for a swap chain...";
     int    managed = 0;
     int    running = 0;
@@ -4842,6 +4846,7 @@ static DWORD WINAPI PresenterThread(void *)
     LeaveCriticalSection(&g_cfgLock);
 
     Settings s;
+    float autoFpsNow = 0.0f;   // 1.0.74: the automatic frame rate cap's rate (0 = not in use)
     EnterCriticalSection(&g_cfgLock);
     s = g_shared;
     LeaveCriticalSection(&g_cfgLock);
@@ -5069,6 +5074,7 @@ static DWORD WINAPI PresenterThread(void *)
         // 1.0.73: the frame rate cap has its own Reflex choice, on by default (CapFpsWithReflex): Reflex's limit was the quicker
         // of the two in Control: Resonant, Oblivion Remastered and The Witcher 3; Half and Quarter keep CapWithReflex (off)
         if (userCap == 6) s.capReflex = s.capFpsReflex;
+        if (userCap == 6 && s.capFpsAuto && autoFpsNow > 0.0f) s.capFps = autoFpsNow;   // 1.0.74: the automatic frame rate cap's rate
         // 1.0.73: the frame rate cap stands aside while frame generation is active -- the game is then capped as at Refresh
         // rate (the automatic cap: one presented frame per strobe cycle, the rendered rate worked out from the factor).
         // A frame rate of rendered frames gave 2 or 3 times that on screen, and one of presented frames moves with the
@@ -7497,6 +7503,79 @@ static DWORD WINAPI PresenterThread(void *)
                 // than cap waits" never held and the Reflex sleep was never used (Witcher 3: 30.0 fps at 60-70 % GPU stayed at 2)
                 const double capAvgMs = n ? us / 1000.0 / n : 0.0, sleepAvgMs = sN ? sUs / 1000.0 / sN : 0.0;
                 const double capWaitMs = userCap == 6 ? std::max(capAvgMs, sleepAvgMs) : capAvgMs;
+                // 1.0.74 (test): the automatic frame rate cap -- the rate is picked from a ladder at simple fractions of the strobe
+                // rate (30, 40, 45, 48, 60 fps at a 60 Hz strobe), so the releases stay in step with the strobe cycle. Down at
+                // once when the game falls short; up only after 15 s with room for the next rate; a step up that fails is
+                // blocked for a minute, then 2, 4 ... (at most 10). The new rate goes straight to Even pacing.
+                {
+                    static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0;
+                    static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, fails[8] = {}, cur = -1;
+                    const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
+                    static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
+                    double ladder[5]; int nL = 0;
+                    for (int i = 0; i < 5; i++) if (strobe * kFrac[i] >= 20.0 - 1e-6) ladder[nL++] = strobe * kFrac[i];
+                    const bool on = userCap == 6 && s.capFpsAuto && !fgWas && nL > 0;
+                    if (!on)
+                    {
+                        if (cur >= 0) LOGI("BFI Presenter: automatic frame rate cap off");
+                        cur = -1; autoFpsNow = 0.0f; g_status.autoFps = 0.0f;
+                    }
+                    else
+                    {
+                        auto setRate = [&](int k, const char *why)
+                        {
+                            const double from = cur >= 0 ? ladder[cur] : 0.0;
+                            cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = 0;
+                            autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow;
+                            // straight to Even pacing: the frames per strobe cycle the new rate gives, for the first 2 s
+                            warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;
+                            if (from > 0.0) LOGI("BFI Presenter: automatic frame rate cap: %.0f -> %.0f fps (%s; game %.1f fps, %.1f ms spare a frame)", from, ladder[k], why,
+                                                 g_status.gameFps, capWaitMs);
+                            else
+                            {
+                                char lad[64] = ""; size_t o = 0;
+                                for (int i = 0; i < nL && o < sizeof(lad) - 8; i++) o += snprintf(lad + o, sizeof(lad) - o, "%s%.0f", i ? ", " : "", ladder[i]);
+                                LOGI("BFI Presenter: automatic frame rate cap: starts at %.0f fps (rates at a %.0f Hz strobe: %s fps)", ladder[k], strobe, lad);
+                            }
+                        };
+                        if (cur < 0 || cur >= nL)
+                        {
+                            int k = 0;   // the highest rung not above the rate set
+                            for (int i = 0; i < nL; i++) if (ladder[i] <= s.capFps + 0.5) k = i;
+                            for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; }
+                            workEma = 0.0;
+                            setRate(k, "start");
+                        }
+                        else if (!hitchPaused && t - autoT >= 3.0)   // 3 s to settle after a switch
+                        {
+                            const double r = ladder[cur], fps = g_status.gameFps;
+                            const double work = std::max(0.0, 1000.0 / r - capWaitMs);   // the game's own time per frame
+                            workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
+                            // down: short of the rate for 2 s (not a load: above half of it), or 3 s with under 0.5 ms to spare
+                            shortSecs = (fps >= 0.5 * r && fps < 0.95 * r) ? shortSecs + 1 : 0;
+                            edgeSecs = (fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
+                            if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
+                            {
+                                int k = cur - 1;
+                                if (shortSecs >= 2) while (k > 0 && ladder[k] > 0.98 * fps) k--;   // straight to a rung the game holds
+                                if (t - upT < 20.0)   // the step up just made failed: not again for a while
+                                {
+                                    fails[cur] = std::min(fails[cur] + 1, 4);
+                                    blockUntil[cur] = t + std::min(600.0, 60.0 * (double)(1 << (fails[cur] - 1)));
+                                    LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s", r, blockUntil[cur] - t);
+                                }
+                                setRate(k, shortSecs >= 2 ? "the game fell short" : "no time to spare");
+                            }
+                            else if (cur + 1 < nL)
+                            {
+                                // up: the game's time per frame fits the next rate with 15% to spare, for 15 s
+                                const double next = ladder[cur + 1];
+                                roomSecs = (fps >= 0.97 * r && workEma < 0.85 * 1000.0 / next && t >= blockUntil[cur + 1]) ? roomSecs + 1 : 0;
+                                if (roomSecs >= 15) { upT = t; setRate(cur + 1, "room for it"); }
+                            }
+                        }
+                    }
+                }
                 if (s.autoAhead && s.maxAhead != 0)
                 {
                     repSum -= repWin[repIdx];
@@ -17755,7 +17834,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 else                         n = snprintf(use, sizeof(use), "Refresh rate (automatic cap ready)");
             }
             else if (s.gameCap == 6 && st.fgActive) n = snprintf(use, sizeof(use), "frame rate cap: stands aside with frame generation (capped as at Refresh rate)");
-            else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps%s", s.capFps,
+            else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps%s%s", st.autoFps > 0.0f ? (double)st.autoFps : (double)s.capFps, st.autoFps > 0.0f ? " (automatic)" : "",
                                                   st.rfxLimitUs > 0 ? " (Reflex frame limit)" : ", held at the frame start");
             else n = snprintf(use, sizeof(use), "%s", kCapNames[(s.gameCap >= 0 && s.gameCap <= 5) ? s.gameCap : 0]);
             if (n > 0 && n < (int)sizeof(use))
@@ -17798,6 +17877,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
         {
             ImGui::Indent(16.0f);
             ImGui::SliderFloat("Frame rate", &s.capFps, 20.0f, 240.0f, "%.0f fps");
+            {
+                bool au = s.capFpsAuto != 0;
+                if (ImGui::Checkbox("Automatic: the highest rate the game holds now (test)", &au)) s.capFpsAuto = au ? 1 : 0;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The rate is picked from simple fractions of the strobe rate (30, 40, 45, 48 or 60 fps at a 60 Hz\n"
+                                      "strobe), so the flashes keep a steady pattern. It steps down at once when the game falls short and\n"
+                                      "steps up only after 15 s with room for the next rate; a step up that fails isn't tried again for a\n"
+                                      "while. It starts from the rate above (or the next one down). Use it with frame warp's Even pacing.\n"
+                                      "CapFpsAuto.");
+                if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
+            }
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("The game held to this frame rate at the start of each of its frames, like a frame limiter (e.g. 45 or\n"
                                   "50 fps, between the 40 and 60 the other caps give at 120 Hz). At a simple fraction of the strobe\n"
