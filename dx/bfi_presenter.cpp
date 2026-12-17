@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t11"
+#define BFI_ADDON_VERSION "1.0.74-t12"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7616,7 +7616,19 @@ static DWORD WINAPI PresenterThread(void *)
                             for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < 0.95 * r) under++;
                             const double fMean = fMed;
                             const bool settled = t - unsettledT >= 3.0;
-                            const bool wellShort = under >= 3, littleShort = have >= 5 && fMed < 0.975 * r;
+                            // t12: with no stutter in the seconds judged (each at 90% of the rate or more) a small shortfall is judged on
+                            // the median of the last 3 s, as t6 did (t7-t11 waited for 5 every time: slower to settle, Oblivion); a
+                            // second under 90% (a stutter: Riven's 34 and 27 fps at 40) keeps the 5 s
+                            bool stutter = false;
+                            for (int i = 0; i < have; i++) if (f5[(f5n - 1 - i) % 5] < 0.9 * r) stutter = true;
+                            double m3 = r;
+                            if (have >= 3)
+                            {
+                                double q[3] = { f5[(f5n - 1) % 5], f5[(f5n - 2) % 5], f5[(f5n - 3) % 5] };
+                                std::sort(q, q + 3); m3 = q[1];
+                            }
+                            const bool wellShort = under >= 3,
+                                       littleShort = (have >= 5 && fMed < 0.975 * r) || (!stutter && have >= 3 && m3 < 0.975 * r);
                             shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
                             edgeSecs = (fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
                             if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
@@ -7627,7 +7639,7 @@ static DWORD WINAPI PresenterThread(void *)
                                 {
                                     double reads = 0.0;   // what the game holds now: the best of the last 4 s that were 3 of them, else the median
                                     for (int i = 0; i < std::min(f5n, 4); i++) reads = std::max(reads, f5[(f5n - 1 - i) % 5]);
-                                    if (!wellShort) reads = fMed;
+                                    if (!wellShort) reads = have >= 5 && fMed < 0.975 * r ? fMed : m3;
                                     while (k > 0 && ladder[k] > 1.01 * reads) k--;
                                 }
                                 // t8: only the rate just stepped up to can fail its try -- t5-t7 also blamed the rate it went back to (Riven: 45
