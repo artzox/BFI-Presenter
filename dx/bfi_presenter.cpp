@@ -17989,6 +17989,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
         {
             ImGui::Indent(16.0f);
             ImGui::SliderFloat("Frame rate", &s.capFps, 20.0f, 240.0f, "%.0f fps");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The game held to this frame rate at the start of each of its frames, like a frame limiter (e.g. 45 or\n"
+                                  "50 fps, between the 40 and 60 the other caps give at 120 Hz). At a simple fraction of the strobe\n"
+                                  "cycle (e.g. 30, 40 or 45 fps at 60 Hz) the releases are kept in step with it; a new frame still comes\n"
+                                  "on some flashes and not others, so use frame warp with Even pacing. No just-in-time release. While\n"
+                                  "frame generation is active it stands aside and the game is capped as at Refresh rate. CapFps.");
             {
                 bool au = s.capFpsAuto != 0;
                 if (ImGui::Checkbox("Automatic: the highest rate the game holds now (test)", &au)) s.capFpsAuto = au ? 1 : 0;
@@ -18000,12 +18006,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                       "CapFpsAuto.");
                 if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
             }
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("The game held to this frame rate at the start of each of its frames, like a frame limiter (e.g. 45 or\n"
-                                  "50 fps, between the 40 and 60 the other caps give at 120 Hz). At a simple fraction of the strobe\n"
-                                  "cycle (e.g. 30, 40 or 45 fps at 60 Hz) the releases are kept in step with it; a new frame still comes\n"
-                                  "on some flashes and not others, so use frame warp with Even pacing. No just-in-time release. While\n"
-                                  "frame generation is active it stands aside and the game is capped as at Refresh rate. CapFps.");
             {
                 bool fr = s.capFpsReflex != 0;
                 if (ImGui::Checkbox("Hold it with Reflex's frame limit (games with Reflex)", &fr)) s.capFpsReflex = fr ? 1 : 0;
