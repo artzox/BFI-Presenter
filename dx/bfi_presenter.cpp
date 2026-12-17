@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t3"
+#define BFI_ADDON_VERSION "1.0.74-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7510,7 +7510,7 @@ static DWORD WINAPI PresenterThread(void *)
                 // once when the game falls short; up only after 15 s with room for the next rate; a step up that fails is
                 // blocked for a minute, then 2, 4 ... (at most 10). The new rate goes straight to Even pacing.
                 {
-                    static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0;
+                    static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0, autoHitchT = -100.0;
                     static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, fails[8] = {}, cur = -1;
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
                     static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
@@ -7555,7 +7555,8 @@ static DWORD WINAPI PresenterThread(void *)
                             workEma = 0.0;
                             setRate(k, "start");
                         }
-                        else if (!hitchPaused && t - autoT >= 3.0)   // 3 s to settle after a switch
+                        else if (hitchPaused) autoHitchT = t;
+                        else if (t - autoT >= 3.0 && t - autoHitchT >= 5.0)   // 3 s to settle after a switch, 5 after a hitch
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
                             // t2: the game's time per frame from what it actually needs -- Reflex's reports (GPU busy, simulation, submit),
@@ -7572,7 +7573,10 @@ static DWORD WINAPI PresenterThread(void *)
                             }
                             if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;   // not loads or hitches
                             // down: short of the rate for 2 s (not a load: above half of it), or 3 s with under 0.5 ms to spare
-                            shortSecs = (fps >= 0.5 * r && fps < 0.95 * r) ? shortSecs + 1 : 0;
+                            // t4: not in the 5 s after a load or a hitch either (Oblivion: 28.8 fps of 40 just after one dropped it to 30)
+                            static double unsettledT = -100.0;
+                            if (fps < 0.5 * r) unsettledT = t;
+                            shortSecs = (fps >= 0.5 * r && fps < 0.95 * r && t - unsettledT >= 5.0) ? shortSecs + 1 : 0;
                             edgeSecs = (fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
                             if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
                             {
@@ -7588,9 +7592,11 @@ static DWORD WINAPI PresenterThread(void *)
                             }
                             else if (cur + 1 < nL)
                             {
-                                // up: the game's time per frame fits the next rate with 15% to spare, for 15 s
+                                // up: the game's time per frame fits the next rate with 5% to spare, for 15 s. t4: 5% (t2-t3: 12%) -- the GPU
+                                // clocks down at a lower rate, so its busy time per frame grows (Oblivion: 19-21 ms at 40 fps, 22-24.5 at 30):
+                                // at 12% it stayed at 30 for good where 40 held; a step up that fails is blocked for longer each time instead
                                 const double next = ladder[cur + 1];
-                                roomSecs = (fps >= 0.97 * r && work > 0.0 && workEma < 0.88 * 1000.0 / next && t >= blockUntil[cur + 1]) ? roomSecs + 1 : 0;
+                                roomSecs = (fps >= 0.97 * r && work > 0.0 && workEma < 0.95 * 1000.0 / next && t >= blockUntil[cur + 1]) ? roomSecs + 1 : 0;
                                 if (roomSecs >= 15) { upT = t; setRate(cur + 1, "room for it"); }
                             }
                         }
