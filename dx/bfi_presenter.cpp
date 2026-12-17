@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73"
+#define BFI_ADDON_VERSION "1.0.73-hud1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11267,6 +11267,69 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
     b[1] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     cl->ResourceBarrier(2, b);
     Mark(cl, 5, seq);
+    // diag (HUD texture diagnostic build): every 5 s the captured HUD texture is read back and how much of it is covered is
+    // logged -- whether the texture the capture holds has the HUD in it (Returnal: the HUD layer held nothing on screen)
+    {
+        static ID3D12Resource *rb = nullptr; static UINT64 rbBytes = 0; static D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+        static double rbT = 0.0; static bool rbPending = false; static int rbSlot = 0; static DXGI_FORMAT rbFmt = DXGI_FORMAT_UNKNOWN;
+        static UINT rbW = 0, rbH = 0;
+        const DXGI_FORMAT f = hd.Format;
+        const bool eight = f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                           f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        if (rbPending && Now() - rbT > 1.0)
+        {
+            rbPending = false;
+            void *mp = nullptr; D3D12_RANGE rr = { 0, (SIZE_T)rbBytes };
+            if (SUCCEEDED(rb->Map(0, &rr, &mp)) && mp)
+            {
+                UINT64 n = 0, na = 0, nc = 0, nbr = 0, nbrA = 0, nbrC = 0; unsigned maxA = 0;
+                for (UINT y = 0; y < rbH; y += 2)
+                {
+                    const uint8_t *row = (const uint8_t *)mp + fp.Offset + (size_t)y * fp.Footprint.RowPitch;
+                    for (UINT x = 0; x < rbW; x += 2)
+                    {
+                        const uint8_t *t = row + 4 * x;
+                        const bool a = t[3] > 1, c = (t[0] | t[1] | t[2]) > 1;
+                        n++; if (a) na++; if (c) nc++; if (t[3] > maxA) maxA = t[3];
+                        if (x * 2 >= rbW && y * 2 >= rbH) { nbr++; if (a) nbrA++; if (c) nbrC++; }
+                    }
+                }
+                D3D12_RANGE wr = { 0, 0 }; rb->Unmap(0, &wr);
+                static int logs = 0;
+                if (logs++ < 40)
+                    LOGI("BFI Presenter: HUD diag: HUD texture %d copy (%ux%u, format %d): alpha above 0 on %.2f%% of it, colour on %.2f%% (bottom-right quarter: %.2f%% alpha, %.2f%% colour), highest alpha %u",
+                         rbSlot, rbW, rbH, (int)rbFmt, n ? 100.0 * na / n : 0.0, n ? 100.0 * nc / n : 0.0, nbr ? 100.0 * nbrA / nbr : 0.0, nbr ? 100.0 * nbrC / nbr : 0.0, maxA);
+            }
+        }
+        if (eight && !rbPending && Now() - rbT > 5.0)
+        {
+            D3D12_RESOURCE_DESC cd = uiCap[slot]->GetDesc();
+            UINT64 total = 0;
+            g_device->GetCopyableFootprints(&cd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+            if (!rb || rbBytes < total)
+            {
+                if (rb) retired.push_back({ rb, Now() });
+                rb = nullptr;
+                D3D12_HEAP_PROPERTIES rh = {}; rh.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1;
+                bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (FAILED(g_device->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)))) rb = nullptr;
+                rbBytes = rb ? total : 0;
+            }
+            if (rb)
+            {
+                D3D12_RESOURCE_BARRIER rb1 = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                cl->ResourceBarrier(1, &rb1);
+                D3D12_TEXTURE_COPY_LOCATION ds = {}, ss = {};
+                ds.pResource = rb; ds.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; ds.PlacedFootprint = fp;
+                ss.pResource = uiCap[slot]; ss.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; ss.SubresourceIndex = 0;
+                cl->CopyTextureRegion(&ds, 0, 0, 0, &ss, nullptr);
+                rb1 = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                cl->ResourceBarrier(1, &rb1);
+                rbPending = true; rbT = Now(); rbSlot = slot; rbFmt = f; rbW = (UINT)hd.Width; rbH = hd.Height;
+            }
+        }
+    }
     uiCapFresh = true; uiCapT[slot] = Now();
     hudRealT = uiCapT[slot];                                    // t12: DLSS's output isn't used as a stand-in meanwhile (its mask by
                                                           // structure covered up to 82% in Oblivion and switched itself off)

@@ -66,7 +66,7 @@ static std::atomic<uint32_t> secUiScene{0};
 static std::atomic<int> sceneLogLeft{6};
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
 static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
-static std::atomic<int> uiLogLeft{24};                         // t17: the first candidates and copies, logged
+static std::atomic<int> uiLogLeft{120};   // hud1: more (diagnostic)                         // t17: the first candidates and copies, logged
 // t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
 // 5 s without the HUD-texture pattern (Unreal Engine) -- in Directive 8020's menus it copied a target of Unreal's in the
 // first seconds, and the GPU hung in that copy
@@ -387,8 +387,8 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
             if (uiLogLeft.load() > 0 && g_running.load())
             {
                 uiLogLeft--;
-                LOGI("BFI Presenter: HUD capture: frame %u: HUD texture candidate %p cleared (%d this frame so far)", presents.load(),
-                     (void *)r, uiCandN.load());
+                LOGI("BFI Presenter: HUD capture: frame %u: HUD texture candidate %p cleared (%d this frame so far, format %d)", presents.load(),
+                     (void *)r, uiCandN.load(), (int)f);
             }
             // the same texture cleared again: its place; else the next of two this frame
             int k = -1;
