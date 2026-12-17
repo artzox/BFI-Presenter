@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-hud3"
+#define BFI_ADDON_VERSION "1.0.73-hud4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11248,6 +11248,37 @@ static void DiagMap()
                 else { a = t[3] > 1; c = (t[0] | t[1] | t[2]) > 1; if (t[3] > maxA) maxA = t[3]; }
                 n++; if (a) na++; if (c) nc++;
                 if (x * 2 >= d.w && y * 2 >= d.h) { nbr++; if (a || c) nbrA++; }
+            }
+        }
+        // hud4: where in the texture its content is -- a 64x20 map of it (alpha: ' ' none, '.' up to 25%, ':' to 60%, '#' above;
+        // colour only: 'c'), once per texture in 30 s -- tells a screen-placed HUD layer from an atlas of cached widgets
+        static ID3D12Resource *mapped[16] = {}; static double mappedT[16] = {}; static int maps = 0;
+        bool want = !ten && (na || nc) && maps < 60;
+        int mi = -1;
+        for (int j = 0; j < 16 && want; j++) if (mapped[j] == d.src) { mi = j; if (Now() - mappedT[j] < 30.0) want = false; }
+        if (want)
+        {
+            if (mi < 0) for (int j = 0; j < 16; j++) if (!mapped[j]) { mi = j; break; }
+            if (mi < 0) mi = maps % 16;
+            mapped[mi] = d.src; mappedT[mi] = Now(); maps++;
+            const int GW = 64, GH = 20;
+            LOGI("BFI Presenter: HUD diag: map of texture %p (%ux%u, %u draws this frame):", (void *)d.src, d.w, d.h, d.draws);
+            for (int gy = 0; gy < GH; gy++)
+            {
+                char line[GW + 1];
+                for (int gx = 0; gx < GW; gx++)
+                {
+                    const UINT x0 = d.w * gx / GW, x1 = d.w * (gx + 1) / GW, y0 = d.h * gy / GH, y1 = d.h * (gy + 1) / GH;
+                    unsigned ma = 0; bool col = false;
+                    for (UINT y = y0; y < y1; y += 2)
+                    {
+                        const uint8_t *row = (const uint8_t *)mp + d.fp.Offset + (size_t)y * d.fp.Footprint.RowPitch;
+                        for (UINT x = x0; x < x1; x += 2) { const uint8_t *t = row + 4 * x; if (t[3] > ma) ma = t[3]; if ((t[0] | t[1] | t[2]) > 1) col = true; }
+                    }
+                    line[gx] = ma > 153 ? '#' : ma > 64 ? ':' : ma > 1 ? '.' : col ? 'c' : ' ';
+                }
+                line[GW] = 0;
+                LOGI("BFI Presenter: HUD diag: |%s|", line);
             }
         }
         D3D12_RANGE wr = { 0, 0 }; d.rb->Unmap(0, &wr);
