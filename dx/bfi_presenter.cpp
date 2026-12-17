@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t7"
+#define BFI_ADDON_VERSION "1.0.74-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7611,8 +7611,12 @@ static DWORD WINAPI PresenterThread(void *)
                                     if (!wellShort) reads = fMed;
                                     while (k > 0 && ladder[k] > 1.01 * reads) k--;
                                 }
-                                if (t - upT < 20.0)   // the step up just made failed: not again for a while
+                                // t8: only the rate just stepped up to can fail its try -- t5-t7 also blamed the rate it went back to (Riven: 45
+                                // failed, back to 40, 40 short 5 s later in a heavy spot: 40 counted as a failed try with 45's frame time, 15.5 ms,
+                                // so it needed under 14.3 ms to be tried again -- it stayed at 30 where 40 held)
+                                if (t - upT < 20.0 && cur == upFrom + 1)   // the step up just made failed: not again for a while
                                 {
+                                    upT = -100.0;
                                     // t5: back to the rate it came from, not below what the game reads now (48 failed at 44 fps and it went to 40,
                                     // though 45 had held for a minute before)
                                     if (upFrom >= 0 && upFrom < cur && fps >= 0.95 * ladder[upFrom]) k = upFrom;
