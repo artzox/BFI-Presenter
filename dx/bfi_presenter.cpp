@@ -71,7 +71,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy = false);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot);   // t11: the game's own HUD layer (Unreal Engine)
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4, bool late = false);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
@@ -107,7 +107,7 @@ static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
-static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int) { return false; }
+static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int, unsigned = 0x4, bool = false) { return false; }
 static inline void UiEmpty() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
@@ -211,7 +211,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-hud1"
+#define BFI_ADDON_VERSION "1.0.73-hud2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11217,7 +11217,7 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     return true;
 }
 static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot)
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before, bool late)
 {
     if (slot < 0 || slot > 1) return false;
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
@@ -11256,23 +11256,27 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
     EnsureMarkers();
     const uint32_t seq = ++capSeq;
     Mark(cl, 4, seq);
-    D3D12_RESOURCE_BARRIER b[2] = { Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                    Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
-    cl->ResourceBarrier(2, b);
+    // hud2: the late copy (at the game's copy to the back buffer) finds the texture in the state its last barrier left it in
+    const D3D12_RESOURCE_STATES bs = (before & 0x80000000u) ? D3D12_RESOURCE_STATE_COMMON : (D3D12_RESOURCE_STATES)before;
+    const bool needSrc = bs != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_BARRIER b[2] = { Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                                    Transition(src, bs, D3D12_RESOURCE_STATE_COPY_SOURCE) };
+    cl->ResourceBarrier(needSrc ? 2 : 1, b);
     D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
     dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dst.pResource = uiCap[slot]; sl.pResource = src;
     cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
-    b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    b[1] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    cl->ResourceBarrier(2, b);
+    b[0] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    b[1] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, bs);
+    cl->ResourceBarrier(needSrc ? 2 : 1, b);
     Mark(cl, 5, seq);
     // diag (HUD texture diagnostic build): every 5 s the captured HUD texture is read back and how much of it is covered is
     // logged -- whether the texture the capture holds has the HUD in it (Returnal: the HUD layer held nothing on screen)
     {
         static ID3D12Resource *rb = nullptr; static UINT64 rbBytes = 0; static D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
         static double rbT = 0.0; static bool rbPending = false; static int rbSlot = 0; static DXGI_FORMAT rbFmt = DXGI_FORMAT_UNKNOWN;
-        static UINT rbW = 0, rbH = 0;
+        static UINT rbW = 0, rbH = 0; static bool rbLate = false; static double lateT = -100.0;
+        if (late) lateT = Now();
         const DXGI_FORMAT f = hd.Format;
         const bool eight = f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
                            f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
@@ -11296,12 +11300,12 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
                 }
                 D3D12_RANGE wr = { 0, 0 }; rb->Unmap(0, &wr);
                 static int logs = 0;
-                if (logs++ < 40)
-                    LOGI("BFI Presenter: HUD diag: HUD texture %d copy (%ux%u, format %d): alpha above 0 on %.2f%% of it, colour on %.2f%% (bottom-right quarter: %.2f%% alpha, %.2f%% colour), highest alpha %u",
-                         rbSlot, rbW, rbH, (int)rbFmt, n ? 100.0 * na / n : 0.0, n ? 100.0 * nc / n : 0.0, nbr ? 100.0 * nbrA / nbr : 0.0, nbr ? 100.0 * nbrC / nbr : 0.0, maxA);
+                if (logs++ < 60)
+                    LOGI("BFI Presenter: HUD diag: HUD texture %d copy %s (%ux%u, format %d): alpha above 0 on %.2f%% of it, colour on %.2f%% (bottom-right quarter: %.2f%% alpha, %.2f%% colour), highest alpha %u",
+                         rbSlot, rbLate ? "at the copy to the back buffer" : "at its switch", rbW, rbH, (int)rbFmt, n ? 100.0 * na / n : 0.0, n ? 100.0 * nc / n : 0.0, nbr ? 100.0 * nbrA / nbr : 0.0, nbr ? 100.0 * nbrC / nbr : 0.0, maxA);
             }
         }
-        if (eight && !rbPending && Now() - rbT > 5.0)
+        if (eight && !rbPending && Now() - rbT > 5.0 && (late || Now() - lateT > 2.0))
         {
             D3D12_RESOURCE_DESC cd = uiCap[slot]->GetDesc();
             UINT64 total = 0;
@@ -11326,7 +11330,7 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
                 cl->CopyTextureRegion(&ds, 0, 0, 0, &ss, nullptr);
                 rb1 = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
                 cl->ResourceBarrier(1, &rb1);
-                rbPending = true; rbT = Now(); rbSlot = slot; rbFmt = f; rbW = (UINT)hd.Width; rbH = hd.Height;
+                rbPending = true; rbT = Now(); rbLate = late; rbSlot = slot; rbFmt = f; rbW = (UINT)hd.Width; rbH = hd.Height;
             }
         }
     }

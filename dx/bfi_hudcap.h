@@ -65,6 +65,15 @@ static std::atomic<bool> uiSceneNext{false};
 static std::atomic<uint32_t> secUiScene{0};
 static std::atomic<int> sceneLogLeft{6};
 static std::atomic<uint32_t> secUi{0}, secUiEmpty{0};
+// hud2: the HUD texture copied at its switch, copied again at the game's copy to the back buffer (Returnal: its copy at the
+// switch was empty, the HUD drawn into it after) -- the state its last barrier left it in, and a short trace of a few frames
+static std::atomic<ID3D12Resource *> uiLast[2] = { {nullptr}, {nullptr} };
+static std::atomic<uint32_t> uiLastState[2] = { {0}, {0} };
+static std::atomic<uint32_t> uiLastAt[2] = { {0}, {0} };
+static std::atomic<int> lateLogLeft{20};
+static std::atomic<int> traceLines{0};
+static std::atomic<uint32_t> traceFrame{0};
+static bool Tracing();
 static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
 static std::atomic<int> uiLogLeft{120};   // hud1: more (diagnostic)                         // t17: the first candidates and copies, logged
 // t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
@@ -179,6 +188,15 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+    if (Tracing())
+    {
+        ID3D12Resource *r1 = (count > 1 && rv[1].handle) ? hp::ViewRes(rv[1].handle) : nullptr;
+        const D3D12_RESOURCE_DESC d = r ? r->GetDesc() : D3D12_RESOURCE_DESC{};
+        traceLines--;
+        LOGI("BFI Presenter: HUD trace: frame %u list %p: bind %u targets: %p (%llux%u, format %d)%s, second %p%s", presents.load(), (void *)cl, count, (void *)r,
+             (unsigned long long)d.Width, d.Height, (int)d.Format, (r && (r == uiCand[0].load() || r == uiLast[0].load())) ? " = HUD texture" : "",
+             (void *)r1, (r1 && (r1 == uiCand[0].load() || r1 == uiLast[0].load())) ? " = HUD texture" : "");
+    }
     if (tl.full && r && g_running.load())
         for (int k = 0; k < 2; k++)
             if (uiCopied[k].load() == r && uiCand[k].load() == nullptr && presents.load() - uiCopiedAt[k].load() <= 1 && uiRecopies.load() < 8)
@@ -205,6 +223,8 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
 static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
 {
+    if (Tracing() && tl.cl == cl && tl.rt && (tl.rt == uiCand[0].load() || tl.rt == uiLast[0].load()))
+    { traceLines--; LOGI("BFI Presenter: HUD trace: frame %u list %p: draw into the HUD texture%s", presents.load(), (void *)cl, tl.rt == uiCand[0].load() ? "" : " (after its switch)"); }
     if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
     // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
@@ -315,6 +335,22 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
     if (!On() || !res || !from || !to) return;
     for (int k = 0; k < 2; k++)
     {
+        ID3D12Resource *lst = uiLast[k].load();
+        if (!lst) continue;
+        for (uint32_t i = 0; i < count; i++)
+            if ((ID3D12Resource *)(uintptr_t)res[i].handle == lst)
+            {
+                if (Tracing()) { traceLines--; LOGI("BFI Presenter: HUD trace: frame %u list %p: HUD texture %d barrier 0x%x -> 0x%x", presents.load(), (void *)cl, k, (unsigned)from[i], (unsigned)to[i]); }
+                uiLastState[k] = (uint32_t)to[i];
+            }
+    }
+    if (Tracing())
+        for (uint32_t i = 0; i < count; i++)
+            for (int k = 0; k < 2; k++)
+                if (uiCand[k].load() && (ID3D12Resource *)(uintptr_t)res[i].handle == uiCand[k].load())
+                { traceLines--; LOGI("BFI Presenter: HUD trace: frame %u list %p: HUD texture candidate %d barrier 0x%x -> 0x%x", presents.load(), (void *)cl, k, (unsigned)from[i], (unsigned)to[i]); }
+    for (int k = 0; k < 2; k++)
+    {
     ID3D12Resource *u = uiCand[k].load();
     if (u)
         for (uint32_t i = 0; i < count; i++)
@@ -340,6 +376,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 uiDrawnT = Now();
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
                 if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
+                uiLast[k] = u; uiLastState[k] = (uint32_t)to[i]; uiLastAt[k] = presents.load();
                 break;
             }
     }
@@ -405,6 +442,27 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
 static void Copy(command_list *cl, resource src, resource dst)
 {
     if (!GameCmdList(cl)) return;                                    // 1.0.62: another device's list (Riven: a video player's D3D11 copy)
+    if (On() && uiPattern.load())
+    {
+        ID3D12Resource *s0 = (ID3D12Resource *)(uintptr_t)src.handle, *d0 = (ID3D12Resource *)(uintptr_t)dst.handle;
+        bool toBB = false;
+        for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == d0) toBB = true;
+        if (Tracing()) { traceLines--; LOGI("BFI Presenter: HUD trace: frame %u list %p: copy %p -> %p%s", presents.load(), (void *)cl, (void *)s0, (void *)d0, toBB ? " (the back buffer)" : ""); }
+        if (toBB && s0 && FrameSized(s0))
+            for (int k = 0; k < 2; k++)
+            {
+                ID3D12Resource *u = uiLast[k].exchange(nullptr);
+                if (!u || presents.load() - uiLastAt[k].load() > 1 || uiCand[k].load() == u) continue;
+                const uint32_t st = uiLastState[k].load();
+                const bool ok = gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k, st, true);
+                if (lateLogLeft.load() > 0 && g_running.load())
+                {
+                    lateLogLeft--;
+                    LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) copied again at the game's copy to the back buffer (its state 0x%x) -- %s",
+                         presents.load(), k, (void *)u, (unsigned)st, ok ? "copied" : "not copied");
+                }
+            }
+    }
     if (On() && g_shared.hudCaptureAfter)                           // 1.0.66 t9: the game's last target, copied to the back buffer
     {
         ID3D12Resource *s0 = (ID3D12Resource *)(uintptr_t)src.handle, *d0 = (ID3D12Resource *)(uintptr_t)dst.handle;
@@ -485,9 +543,18 @@ static bool on_indirect(command_list *cl, indirect_command type, resource, uint6
 // At the game's Present: a new frame; once in 10 s, how often it was captured.
 static void Sync();
 static bool UiTexture() { return uiPattern.load(); }   // 1.0.69: the HUD is taken from the game's own HUD texture now (the settings window)
+static bool Tracing() { return traceLines.load() > 0 && presents.load() == traceFrame.load(); }
 static void AtPresent()
 {
     Sync();
+    {
+        // hud2: a trace of what touches the HUD texture in three frames (about 10, 30 and 60 s after the HUD is first seen)
+        static uint32_t first = 0; static int n = 0;
+        if (uiPattern.load() && !first) first = presents.load();
+        const uint32_t at[3] = { 600, 1800, 3600 };
+        if (first && n < 3 && presents.load() + 1 == first + at[n]) { traceFrame = presents.load() + 1; traceLines = 150; n++;
+            LOGI("BFI Presenter: HUD trace: frame %u traced", presents.load() + 1); }
+    }
     if (!enabled) return;
     // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
