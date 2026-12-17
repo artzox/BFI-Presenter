@@ -172,6 +172,7 @@ Limits how fast the game runs so it stays in step with the flashing.
 - **Quarter** (a quarter of the refresh rate, e.g. 30 fps at 120 Hz): for very heavy games; each image is flashed twice, evenly.
 - **One game frame per strobe cycle**: the refresh rate divided by Frames per cycle. Made for fast displays with longer cycles: 60 fps at 360 Hz with 6 frames, 90 fps at 360 Hz with 4, 80 fps at 240 Hz with 3. Each game image gets exactly one flash.
 - **Custom** (`CapDivisor`): a new game image every N refreshes (1–8). Pick a multiple of Frames per cycle, or some images start on a dark refresh and motion judders; the overlay warns when it doesn't fit.
+- **Frame rate** (`CapFps`, v1.0.73): the game held to a frame rate of its own, like a frame limiter (20–240 fps), e.g. 45 or 50 fps between the 40 and 60 the other caps give at 120 Hz. A new image then comes on some flashes and not others, so use it with frame warp's **Even pacing**, which places each flash's picture where the motion is at that moment (the overlay warns without it). Details below.
 - **Off**: no limit (not recommended).
 
 *When to change it:* leave it at Refresh and let the automatic frame cap (below) step down when the game can't keep up. Pick Half yourself if you'd rather it stays at 60 fps. With frame generation (DLSS FG, FSR FG, XeSS FG) use Refresh with the automatic frame cap: in Reflex games it steps down with Reflex's frame limit, quicker than Half refresh since v1.0.19 even when the output is only about the strobe rate (Alan Wake 2 with 3×: about 42 ms from frame start to the GPU against about 140 ms). Without Reflex, when the output is only about the strobe rate (e.g. 60 at 120 Hz: 2× at about 30 rendered fps, 3× at about 20), Half refresh + Smooth shows every generated frame.
@@ -179,6 +180,21 @@ Limits how fast the game runs so it stays in step with the flashing.
 In the overlay, the rest of this section is grouped by the cap: what applies **at the Refresh rate cap**, what applies **at caps below the refresh rate** (Half, Quarter, one frame per strobe cycle, Custom), and what applies to **every cap**. Options that don't apply to the cap you chose are greyed out, and so are those that only tune the presenter's own limiter while NVIDIA Reflex's frame limit paces the game (Hold at the frame start, Later release, the frame limit for frame generation without Reflex): tick **Presenter's own cap without frame generation** to use them in a Reflex game. That checkbox is itself greyed out in games without Reflex, where the presenter's own cap is the only one. The **In use** line at the top says what is in effect right now, e.g. "automatic cap: one game frame per strobe cycle, held at the frame start, lowest latency pacing, 1 frame ahead, release -> flash 19.2 ms". The fine-tuning options (later release, the just-in-time margin, lining Reflex's limit up) are under **Advanced**.
 
 If the **In use** line turns amber, the game has stayed below the cap's frame rate for 5 s (e.g. 28 fps under a 60 fps cap). The presenter isn't holding it back: something else is -- usually graphics settings the GPU can't keep up with after a change, the game's own fps limit, or video memory running out. Lower the game's settings (a restart of the game helps after video memory runs out), or choose a lower cap, e.g. Quarter refresh for a steady 30 fps at 120 Hz.
+
+### The frame rate cap (v1.0.73)
+
+**Frame rate** · `CapFps` · default: 45 fps · with Game frame cap **Frame rate** (`CapGameToRefresh=6`)\
+The game is held to this frame rate:
+
+- **DirectX:** at the start of each of its frames, like the automatic frame cap's hold. With **Apply the cap with Reflex's frame limit** on in a game with NVIDIA Reflex, Reflex's frame limit holds it instead. That is usually the quicker of the two: in Control: Resonant at 35 fps, 11–27 ms from the game's simulation to its present with Reflex's limit against about 85 ms with the presenter's hold, at the same frame rate. Where Reflex's limit stutters (Hellraiser: Revival), keep the presenter's hold.
+- **Vulkan:** right after the game's present.
+- **On the strobe cycle:** where the rate is a simple fraction of the strobe cycle (e.g. 30, 40, 45 or 48 fps with a 60 Hz strobe), the releases are kept in step with the strobe, so the pattern of flashes with and without a new image doesn't drift (e.g. 1-2-1-2 at 40 fps). Other rates run on the PC's clock. The log says which.
+- **Frame warp:** at this cap Even pacing may move a picture up to one whole game frame ahead, whatever **Furthest ahead** is set to (at 45 fps on a 60 Hz strobe the last flash before a new frame needs up to about 0.99 of a frame).
+- **Frames ahead:** the automatic setting goes to 2 when the game stays more than 10% short of the cap for 5 s (not below half of it, e.g. while a level loads), and back to 1 once it holds 97% of the cap with more than 6 ms to spare per frame for 10 s. The time the game waits in Reflex's sleep counts as spare time. Changing the cap or its rate lets it try 1 again.
+- **Frame generation:** while frame generation is active the frame rate cap stands aside and the game is capped as at Refresh rate (the automatic frame cap gives one presented frame per strobe cycle). A rate of rendered frames gave two or three times that on screen, and a rate of presented frames moves with the factor.
+- No just-in-time release at this cap.
+
+*When to use it:* when the game can't hold the strobe rate but has room for more than the next cap down, e.g. 45 fps where 60 drops frames and 40 leaves headroom. Pick a rate the game holds with some headroom: where it falls short, frames ahead goes to 2. With the GPU at its limit or a game limited by the CPU (Oblivion Remastered outdoors), go lower, e.g. 30.
 
 ### At the Refresh rate cap
 
@@ -234,9 +250,9 @@ With any cap below the refresh rate (Half, Quarter, one frame per strobe cycle, 
 *When to change it:* leave on.
 
 **Apply the cap with Reflex's frame limit** · `CapWithReflex` · default: off · DirectX games with NVIDIA Reflex\
-With Half, Quarter or another cap below the refresh rate, the cap is applied by Reflex's own frame limit (what a game's own Reflex fps limit does) instead of just-in-time release. A few engines hand their frames over so irregularly that just-in-time release keeps switching itself off and motion stutters even at a steady 60 fps; Reflex then paces the game evenly where it starts each frame (The Midnight Walk at Half: 1.7% of flashes off-cadence with it, 15.6% without).\
+With Half, Quarter or another cap below the refresh rate, and with the frame rate cap (v1.0.73), the cap is applied by Reflex's own frame limit (what a game's own Reflex fps limit does) instead of just-in-time release. A few engines hand their frames over so irregularly that just-in-time release keeps switching itself off and motion stutters even at a steady 60 fps; Reflex then paces the game evenly where it starts each frame (The Midnight Walk at Half: 1.7% of flashes off-cadence with it, 15.6% without).\
 It costs latency: about 10–20 ms more than just-in-time release (Silent Hill 2 at Half: 34 ms against 25 ms from release to flash; Alan Wake 2 at Quarter: 56 ms against 35 ms), and in games where just-in-time release works it is no smoother. Games without Reflex keep the presenter's cap; the overlay shows whether the limit is in use.\
-*When to change it:* leave off. Turn on only for a game that still stutters at Half or Quarter while the overlay shows just-in-time release switching off, and compare.
+*When to change it:* leave off. Turn on only for a game that still stutters at Half or Quarter while the overlay shows just-in-time release switching off, and compare. With the frame rate cap it is worth trying first in any Reflex game: there it replaces the presenter's hold at the frame start, not just-in-time release, and was quicker in Control: Resonant, Oblivion Remastered and The Witcher 3.
 
 ### Every cap
 

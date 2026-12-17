@@ -7,6 +7,19 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.73] — 2026-12-17
+
+**A frame rate cap of your own: the game held to e.g. 45 fps, between the steps the other caps give, for frame warp's Even pacing.**
+
+- **[DX] [Vulkan] Game frame cap: Frame rate.** `CapGameToRefresh=6` with `CapFps` (20–240 fps, default 45): the game is held to that frame rate, like a frame limiter, e.g. 45 or 50 fps where 60 drops frames and 40 leaves headroom. DX holds it at the game's frame start; Vulkan right after the game's present. A new image then comes on some flashes and not others, so use it with frame warp's **Even pacing** (the overlay warns without it).
+  - **On the strobe cycle:** where the rate is a simple fraction of the strobe cycle (e.g. 30, 40, 45 or 48 fps with a 60 Hz strobe), the releases are kept in step with it, so the pattern of flashes doesn't drift; on the PC's clock alone, frames crossed the lit refresh's pick every so often (at 40 fps the 1-2-1-2 pattern broke for 16% of frames in a Vulkan test). A late frame is never held back for the next step.
+  - **Even pacing goes as far as the rate needs:** at this cap a picture may be moved up to one whole game frame ahead, whatever **Furthest ahead** is set to; a lower limit cut short the last flash before a new frame and the motion stepped unevenly.
+  - **With Reflex:** **Apply the cap with Reflex's frame limit** (`CapWithReflex`) holds it with Reflex's frame limit instead, usually the quicker of the two (Control: Resonant at 35 fps: 11–27 ms from simulation to present against about 85 ms with the presenter's hold).
+  - **Frames ahead:** the automatic setting goes to 2 when the game stays more than 10% short of the cap for 5 s (not below half of it, e.g. during a load), and back to 1 once it holds 97% of the cap with more than 6 ms to spare per frame for 10 s; the time in Reflex's sleep counts as spare time.
+  - **Frame generation:** while it is active the frame rate cap stands aside and the game is capped as at Refresh rate (the automatic frame cap: one presented frame per strobe cycle).
+- **[DX] [Vulkan] Automatic frames ahead: a cap change lets it try 1 again.** Once it had needed 2 twice within a minute it stayed at 2 for the session, also after a change to a cap the game holds easily (Oblivion Remastered: locked at Refresh rate, then 32 and 40 fps at 63–81% GPU stayed at 2). Changing the cap or its rate now clears that.
+- **[Docs]** Settings guide and example ini: the frame rate cap. Tested games: Control: Resonant (35 fps with Reflex's frame limit), Clive Barker's Hellraiser: Revival (45 fps with the presenter's hold), The Elder Scrolls IV: Oblivion Remastered (30 fps outdoors, 40 indoors, with Reflex's frame limit) and The Witcher 3 (30 fps with Reflex's frame limit, without frame generation).
+
 ## [1.0.72] — 2026-12-16
 
 **The HUD capture works in Clive Barker's Hellraiser: Revival, and a crash with the CRT hand-off after closing ReShade's window is fixed.**
