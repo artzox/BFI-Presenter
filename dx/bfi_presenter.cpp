@@ -343,6 +343,7 @@ struct Settings
     int   sleepGrid = 1;         // SleepLimitGrid: the limit at the game's Reflex sleep keeps its place in the strobe cycle (test)
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
+    int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
     int   learnPerGame = 1;      // LearnPerGame: the automatic frame cap starts from what it found for the game last time
     int   learnReflex = 1;       // LearnReflexStart: the Reflex frame limit starts where its alignment settled last time
@@ -572,6 +573,7 @@ static void LoadSettings(Settings &s)
     s.capJit = IniInt("CapJustInTime", 1) ? 1 : 0;
     s.autoCap = IniInt("AutoFrameCap", 1) ? 1 : 0;
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
+    s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
     s.reflexAlignCoarse = IniInt("ReflexAlignCoarse", 1) ? 1 : 0;
     s.sleepGrid = IniInt("SleepLimitGrid", 1) ? 1 : 0;
@@ -860,6 +862,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("CapJustInTime", s.capJit);
     IniWriteInt("AutoFrameCap", s.autoCap);
     IniWriteInt("CapWithReflex", s.capReflex);
+    IniWriteInt("CapFpsWithReflex", s.capFpsReflex);
     IniWriteInt("ReflexAlign", s.reflexAlign);
     IniWriteInt("ReflexAlignCoarse", s.reflexAlignCoarse);
     IniWriteInt("SleepLimitGrid", s.sleepGrid);
@@ -5061,6 +5064,9 @@ static DWORD WINAPI PresenterThread(void *)
         // own BFI flicker (Twelve Minutes, Vulkan layer).
         if (!s.enabled) s.frames = 1;
         userCap = s.gameCap;
+        // 1.0.73: the frame rate cap has its own Reflex choice, on by default (CapFpsWithReflex): Reflex's limit was the quicker
+        // of the two in Control: Resonant, Oblivion Remastered and The Witcher 3; Half and Quarter keep CapWithReflex (off)
+        if (userCap == 6) s.capReflex = s.capFpsReflex;
         // 1.0.73: the frame rate cap stands aside while frame generation is active -- the game is then capped as at Refresh
         // rate (the automatic cap: one presented frame per strobe cycle, the rendered rate worked out from the factor).
         // A frame rate of rendered frames gave 2 or 3 times that on screen, and one of presented frames moves with the
@@ -17772,9 +17778,24 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::SetTooltip("The game held to this frame rate at the start of each of its frames, like a frame limiter (e.g. 45 or\n"
                                   "50 fps, between the 40 and 60 the other caps give at 120 Hz). At a simple fraction of the strobe\n"
                                   "cycle (e.g. 30, 40 or 45 fps at 60 Hz) the releases are kept in step with it; a new frame still comes\n"
-                                  "on some flashes and not others, so use frame warp with Even pacing. No just-in-time release. With\n"
-                                  "'Cap with Reflex's frame limit' on in a Reflex game, Reflex holds it instead. While frame generation\n"
-                                  "is active it stands aside and the game is capped as at Refresh rate. CapFps.");
+                                  "on some flashes and not others, so use frame warp with Even pacing. No just-in-time release. While\n"
+                                  "frame generation is active it stands aside and the game is capped as at Refresh rate. CapFps.");
+            {
+                bool fr = s.capFpsReflex != 0;
+                if (ImGui::Checkbox("Hold it with Reflex's frame limit (games with Reflex)", &fr)) s.capFpsReflex = fr ? 1 : 0;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("In games with NVIDIA Reflex the frame rate is held by Reflex's own frame limit instead of the\n"
+                                      "presenter's hold at the frame start. Usually much quicker to respond (Control: Resonant at 35 fps:\n"
+                                      "11-27 ms from the game's simulation to its present, against about 85 ms with the presenter's hold).\n"
+                                      "Turn it off if motion stutters with it (Clive Barker's Hellraiser: Revival). Games without Reflex\n"
+                                      "use the presenter's hold either way. On by default. CapFpsWithReflex.");
+                if (s.capFpsReflex)
+                {
+                    ImGui::SameLine();
+                    if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use)");
+                    else ImGui::TextDisabled("(not in use: no Reflex in this game)");
+                }
+            }
             if (!s.frameWarp || !s.warpEven)
                 ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
             ImGui::Unindent(16.0f);
@@ -17891,7 +17912,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
         // ---------------------------------------------------------- below the refresh rate
         ImGui::Spacing();
         ImGui::SeparatorText("At caps below the refresh rate");
-        ImGui::BeginDisabled(per < 2 && s.gameCap != 6);   // 1.0.73: the frame rate cap too (its Reflex option)
+        ImGui::BeginDisabled(per < 2);   // (the frame rate cap has its own Reflex choice under its slider)
         {
             bool cj = s.capJit != 0;
             if (ImGui::Checkbox("Just-in-time release", &cj)) s.capJit = cj ? 1 : 0;

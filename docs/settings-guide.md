@@ -186,7 +186,7 @@ If the **In use** line turns amber, the game has stayed below the cap's frame ra
 **Frame rate** · `CapFps` · default: 45 fps · with Game frame cap **Frame rate** (`CapGameToRefresh=6`)\
 The game is held to this frame rate:
 
-- **DirectX:** at the start of each of its frames, like the automatic frame cap's hold. With **Apply the cap with Reflex's frame limit** on in a game with NVIDIA Reflex, Reflex's frame limit holds it instead. That is usually the quicker of the two: in Control: Resonant at 35 fps, 11–27 ms from the game's simulation to its present with Reflex's limit against about 85 ms with the presenter's hold, at the same frame rate. Where Reflex's limit stutters (Hellraiser: Revival), keep the presenter's hold.
+- **DirectX:** in games with NVIDIA Reflex, by Reflex's frame limit (**Hold it with Reflex's frame limit**, `CapFpsWithReflex`, on by default); elsewhere, or with that off, at the start of each of the game's frames, like the automatic frame cap's hold. Reflex's limit is usually the quicker of the two: in Control: Resonant at 35 fps, 11–27 ms from the game's simulation to its present with Reflex's limit against about 85 ms with the presenter's hold, at the same frame rate. Where Reflex's limit stutters (Hellraiser: Revival), turn it off to use the presenter's hold.
 - **Vulkan:** right after the game's present.
 - **On the strobe cycle:** where the rate is a simple fraction of the strobe cycle (e.g. 30, 40, 45 or 48 fps with a 60 Hz strobe), the releases are kept in step with the strobe, so the pattern of flashes with and without a new image doesn't drift (e.g. 1-2-1-2 at 40 fps). Other rates run on the PC's clock. The log says which.
 - **Frame warp:** at this cap Even pacing may move a picture up to one whole game frame ahead, whatever **Furthest ahead** is set to (at 45 fps on a 60 Hz strobe the last flash before a new frame needs up to about 0.99 of a frame).
@@ -250,9 +250,9 @@ With any cap below the refresh rate (Half, Quarter, one frame per strobe cycle, 
 *When to change it:* leave on.
 
 **Apply the cap with Reflex's frame limit** · `CapWithReflex` · default: off · DirectX games with NVIDIA Reflex\
-With Half, Quarter or another cap below the refresh rate, and with the frame rate cap (v1.0.73), the cap is applied by Reflex's own frame limit (what a game's own Reflex fps limit does) instead of just-in-time release. A few engines hand their frames over so irregularly that just-in-time release keeps switching itself off and motion stutters even at a steady 60 fps; Reflex then paces the game evenly where it starts each frame (The Midnight Walk at Half: 1.7% of flashes off-cadence with it, 15.6% without).\
+With Half, Quarter or another cap below the refresh rate, the cap is applied by Reflex's own frame limit (what a game's own Reflex fps limit does) instead of just-in-time release. A few engines hand their frames over so irregularly that just-in-time release keeps switching itself off and motion stutters even at a steady 60 fps; Reflex then paces the game evenly where it starts each frame (The Midnight Walk at Half: 1.7% of flashes off-cadence with it, 15.6% without).\
 It costs latency: about 10–20 ms more than just-in-time release (Silent Hill 2 at Half: 34 ms against 25 ms from release to flash; Alan Wake 2 at Quarter: 56 ms against 35 ms), and in games where just-in-time release works it is no smoother. Games without Reflex keep the presenter's cap; the overlay shows whether the limit is in use.\
-*When to change it:* leave off. Turn on only for a game that still stutters at Half or Quarter while the overlay shows just-in-time release switching off, and compare. With the frame rate cap it is worth trying first in any Reflex game: there it replaces the presenter's hold at the frame start, not just-in-time release, and was quicker in Control: Resonant, Oblivion Remastered and The Witcher 3.
+*When to change it:* leave off. Turn on only for a game that still stutters at Half or Quarter while the overlay shows just-in-time release switching off, and compare. The frame rate cap has its own choice, on by default: **Hold it with Reflex's frame limit** (above).
 
 ### Every cap
 
