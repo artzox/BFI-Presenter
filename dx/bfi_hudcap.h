@@ -74,6 +74,17 @@ static std::atomic<int> lateLogLeft{20};
 static std::atomic<int> traceLines{0};
 static std::atomic<uint32_t> traceFrame{0};
 static bool Tracing();
+// hud5: per 10 s, which textures were taken as the HUD texture and what became of them (diagnostic)
+static std::atomic<uint32_t> dClr[3] = {}, dSw[4] = {}, dCu[2] = {}, dNoUiFrames{0};
+static std::atomic<bool> dUiThisFrame{false};
+struct DPtr { ID3D12Resource *r; uint32_t clears, draws; UINT64 w; UINT h; int f; };
+static DPtr dPtr[6] = {}; static int dPtrN = 0;
+static void DNote(ID3D12Resource *r, bool clear)
+{
+    std::lock_guard<std::mutex> l(lk);
+    for (int i = 0; i < dPtrN; i++) if (dPtr[i].r == r) { if (clear) dPtr[i].clears++; return; }
+    if (dPtrN < 6) { const D3D12_RESOURCE_DESC d = r->GetDesc(); dPtr[dPtrN++] = { r, clear ? 1u : 0u, 0u, d.Width, d.Height, (int)d.Format }; }
+}
 // hud3: every 8-bit RGBA/BGRA target at least 960 wide the game draws into in a frame (any size: Returnal's HUD may be drawn
 // at its render size), its draws and the state its last barrier left it in -- read back at the copy to the back buffer
 struct UiSeen { ID3D12Resource *r; uint32_t draws; uint32_t state; uint32_t at; };
@@ -275,7 +286,9 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
                 uiFloat[i] = false;
                 return;
             }
-            uiDrawn[i] = true; uiDraws++; return;
+            uiDrawn[i] = true; uiDraws++;
+            { std::lock_guard<std::mutex> l(lk); for (int j = 0; j < dPtrN; j++) if (dPtr[j].r == tl.rt) dPtr[j].draws++; }
+            return;
         }
     // 1.0.66 t9, HudCaptureAfterHud: the game's last target, the one it copies to the back buffer (the Exodus demo: three in
     // turn) -- copied before the first draw a list makes into it, so what the frame's last list draws there is held too; t6-t8
@@ -404,6 +417,7 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                          (void *)u, uiDraws.load(), uiDrawn[k].load() ? "copied" : "empty");
                 }
                 const bool again = uiAgain[k].exchange(false);
+                dSw[k * 2 + (uiDrawn[k].load() ? 0 : 1)]++;
                 if (!uiDrawn[k].exchange(false)) { if (k == 0 && uiPattern.load() && !again) { gmo::UiEmpty(); secUiEmpty++; } break; }
                 // t25: the pattern only once something was drawn into such a texture -- God of War Ragnarok clears an 8-bit
                 // target the frame's size once and switches it with nothing drawn: taken as the pattern, it switched the
@@ -411,7 +425,8 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 if (Now() - uiDrawnT.load() > 0.004) uiDrawnFrames++;   // once a frame
                 uiDrawnT = Now();
                 if (!uiPattern.exchange(true)) LOGI("BFI Presenter: HUD capture: the game draws its HUD into a texture of its own (Unreal Engine's way) -- that is captured");
-                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
+                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); dCu[0]++; dUiThisFrame = true; }
+                else dCu[1]++;
                 uiLast[k] = u; uiLastState[k] = (uint32_t)to[i]; uiLastAt[k] = presents.load();
                 break;
             }
@@ -464,9 +479,11 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_
                      (void *)r, uiCandN.load(), (int)f);
             }
             // the same texture cleared again: its place; else the next of two this frame
+            DNote(r, true);
             int k = -1;
             for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) k = i;
-            if (k < 0) { k = uiCandN.load(); if (k > 1) return false; uiCandN = k + 1; }
+            if (k < 0) { k = uiCandN.load(); if (k > 1) { dClr[2]++; return false; } uiCandN = k + 1; }
+            dClr[k]++;
             uiCand[k] = r; uiDrawn[k] = false; uiFloat[k] = false; uiDraws = 0; uiAgain[k] = false;
             uiSceneNext = true;
         }
@@ -612,6 +629,31 @@ static void AtPresent()
     uiCandN = 0; uiRecopies = 0;
     { std::lock_guard<std::mutex> l(lk); uiSeenN = 0; }
     gmo::DiagMap();
+    if (uiPattern.load() && !dUiThisFrame.exchange(false)) dNoUiFrames++;
+    {
+        static double dT = 0.0; static int dLogs = 0;
+        const double tn = Now();
+        if (dT == 0.0) dT = tn;
+        if (tn - dT >= 10.0)
+        {
+            dT = tn;
+            uint32_t f[5]; gmo::CuFails(f);
+            if (dLogs++ < 40)
+            {
+                LOGI("BFI Presenter: HUD diag, last 10 s: HUD texture clears taken as 0: %u, as 1: %u, past two: %u; switched with draws 0: %u, 1: %u, empty 0: %u, 1: %u; copies made %u, refused %u (off %u, busy %u, paused %u, remade %u, too soon %u); frames with the HUD pattern and no copy %u",
+                     dClr[0].exchange(0), dClr[1].exchange(0), dClr[2].exchange(0), dSw[0].exchange(0), dSw[2].exchange(0), dSw[1].exchange(0), dSw[3].exchange(0),
+                     dCu[0].exchange(0), dCu[1].exchange(0), f[0], f[1], f[2], f[3], f[4], dNoUiFrames.exchange(0));
+                std::lock_guard<std::mutex> l(lk);
+                for (int i = 0; i < dPtrN; i++)
+                {
+                    LOGI("BFI Presenter: HUD diag:   texture %p (%llux%u, format %d): cleared %u times, %u draws while it was the HUD texture", (void *)dPtr[i].r,
+                         (unsigned long long)dPtr[i].w, dPtr[i].h, dPtr[i].f, dPtr[i].clears, dPtr[i].draws);
+                }
+            }
+            std::lock_guard<std::mutex> l(lk);
+            dPtrN = 0;
+        }
+    }
     if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();

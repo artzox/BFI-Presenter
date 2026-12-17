@@ -73,6 +73,7 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
 static void DiagRead(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, unsigned state, int slot, uint32_t draws);   // hud3: a texture read back (diagnostic)
 static void DiagMap();
+static void CuFails(uint32_t *o);   // hud5: why the HUD texture copies failed (diagnostic)
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4, bool late = false);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
 static void Published(UINT s, UINT64 id);
@@ -112,6 +113,7 @@ static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
 static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int, unsigned = 0x4, bool = false) { return false; }
 static inline void DiagRead(ID3D12GraphicsCommandList *, ID3D12Resource *, unsigned, int, uint32_t) {}
 static inline void DiagMap() {}
+static inline void CuFails(uint32_t *o) { for (int i = 0; i < 5; i++) o[i] = 0; }
 static inline void UiEmpty() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
@@ -215,7 +217,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-hud4"
+#define BFI_ADDON_VERSION "1.0.73-hud5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11321,14 +11323,17 @@ static void DiagRead(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, unsigne
     d.pending = true; d.t = Now(); d.src = src; d.w = (UINT)hd.Width; d.h = hd.Height; d.f = hd.Format; d.draws = draws; d.state = state;
 }
 static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
+static std::atomic<uint32_t> cuFail[5] = {};   // hud5: settings/off, lock busy, paused, remade, made anew too soon
+static void CuFails(uint32_t *o) { for (int i = 0; i < 5; i++) o[i] = cuFail[i].exchange(0); }
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before, bool late)
 {
     if (slot < 0 || slot > 1) return false;
-    if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
+    if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) { cuFail[0]++; return false; }
     // t30: never waits -- these run inside the game's (and ReShade's) calls: the presenter's own copy of DLSS's output, made
     // through ReShade with lk held, came back here as a copy event and the thread waited on itself (Witcher 3 froze)
     std::unique_lock<std::mutex> l(lk, std::try_to_lock);
-    if (!l.owns_lock() || capPaused) return false;
+    if (!l.owns_lock()) { cuFail[1]++; return false; }
+    if (capPaused) { cuFail[2]++; return false; }
     // (t15: also while the game tags a HUD-less picture -- Directive 8020 with frame generation tags one that matches its frame
     // only by structure, and a HUD colour and transparency with no texture; its own HUD texture's alpha is better than both.
     // A real HUD colour and transparency from the game still comes first, see AtPresent)
@@ -11339,9 +11344,9 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
         if (fd.Width != hd.Width || fd.Height != hd.Height || fd.Format != hd.Format)
         {
             static double madeT = -10.0;                  // t16: made anew at most once a second
-            if (Now() - madeT < 1.0) return false;
+            if (Now() - madeT < 1.0) { cuFail[4]++; return false; }
             madeT = Now();
-            if (CapRemade()) return false;
+            if (CapRemade()) { cuFail[3]++; return false; }
             retired.push_back({ uiCap[slot], Now() }); uiCap[slot] = nullptr;
         }
     }
