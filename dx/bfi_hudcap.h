@@ -83,7 +83,8 @@ static bool RenoDxLoaded()
         wchar_t n[MAX_PATH]; size_t i = 0;
         for (; me.szModule[i] && i < MAX_PATH - 1; i++) n[i] = (wchar_t)towlower(me.szModule[i]);
         n[i] = 0;
-        if (wcsstr(n, L"renodx")) found = true;
+        // RenoDX DLSS (renodx-dlss) only hooks DLSS and upgrades no textures -- not the one this is about
+        if (wcsstr(n, L"renodx") && !wcsstr(n, L"dlss")) found = true;
     }
     CloseHandle(snap);
     return found;
