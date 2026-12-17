@@ -21,6 +21,19 @@
 #include <cmath>
 #include <cstdint>
 
+// 1.0.73: how far ahead Even pacing has to go at a steady rate below the strobe's (r game frames per cycle). With r = p/q
+// (lowest terms) the cycles between two frames step through q places, the furthest 1 - 1/q ahead: 0.667 at 40 fps on a
+// 60 Hz strobe (2/3), 0.75 at 45 (3/4), 0.917 at 35 (7/12); a rate that is no simple fraction comes close to 1. A lower
+// Furthest ahead clipped it and the steps on screen went uneven (Vulkan t4-t5, 40 and 35 fps: judder). At the frame
+// rate cap the limit is raised to this (at most 1 frame).
+static inline double WarpEvenNeed(double r)
+{
+    // t9 (Vulkan) / t9 (DX): 1 - 1/q holds only when the repeated cycle falls on the frame shown as rendered; it can fall
+    // on any of the q places, and then needs up to one frame less a step (Uncharted at 45 fps: a frame shown 0.24 ahead
+    // repeated, needing 0.99, clipped at 0.77 -- steps of 0.53 then 0.75). So at the frame rate cap: up to one frame.
+    return (r > 0.05 && r < 1.0) ? 1.0 : 0.0;
+}
+
 struct WarpClock
 {
     // --- state

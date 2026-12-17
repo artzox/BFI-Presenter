@@ -71,8 +71,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy = false);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot);   // t11: the game's own HUD layer (Unreal Engine)
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
+static void SetUiSparse();   // 1.0.73: the game redraws its HUD texture only when it changes (Returnal)
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
@@ -107,8 +108,9 @@ static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
-static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int) { return false; }
+static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int, unsigned = 0x4) { return false; }
 static inline void UiEmpty() {}
+static inline void SetUiSparse() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
@@ -211,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.72"
+#define BFI_ADDON_VERSION "1.0.73"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -326,6 +328,7 @@ struct Settings
     int   gameCap  = 1;       // 0 off, 1 = refresh rate, 2 = half refresh, 3 = quarter refresh (30 fps at 120 Hz),
                               // 4 = one game frame per strobe cycle (refresh / Frames), 5 = refresh / CapDivisor
     int   capDivisor = 3;    // cap 5: release the game every this many refreshes (1-8)
+    float capFps = 45.0f;    // cap 6 (1.0.73): a frame rate of its own, held at the game's frame start (20-240)
     int   ownQueue = 1;       // present on the add-on's own queue (read when a swap chain is set up)
     int   pacingMode = 1;     // 0 = smooth (every game frame shown once, in order), 1 = lowest latency (newest)
     int   maxAhead = 1;       // game may run this many frames ahead of the GPU (0 = no limit)
@@ -342,6 +345,7 @@ struct Settings
     int   sleepGrid = 1;         // SleepLimitGrid: the limit at the game's Reflex sleep keeps its place in the strobe cycle (test)
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
+    int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
     int   learnPerGame = 1;      // LearnPerGame: the automatic frame cap starts from what it found for the game last time
     int   learnReflex = 1;       // LearnReflexStart: the Reflex frame limit starts where its alignment settled last time
@@ -412,7 +416,7 @@ static std::atomic<int> g_capPer{1};          // refreshes per game frame for th
 // per strobe cycle = Frames, custom = CapDivisor.
 static int CapPeriod(int cap, int frames, int divisor)
 {
-    return cap == 1 ? 1 : cap == 2 ? 2 : cap == 3 ? 4 : cap == 4 ? frames : cap == 5 ? divisor : 0;
+    return cap == 1 ? 1 : cap == 2 ? 2 : cap == 3 ? 4 : cap == 4 ? frames : cap == 5 ? divisor : 0;   // cap 6 (a frame rate): 0, held elsewhere
 }
 static std::atomic<UINT64> g_tickCount{0};             // refreshes presented, for the game frame cap
 static std::atomic<int> g_tickSlot{0};        // strobe slot of the refresh about to be drawn at the last tick
@@ -420,6 +424,8 @@ static std::atomic<int> g_strobeFrames{2};
 static std::atomic<int> g_maxAhead{1};          // in effect for the game (set by settings or the automatic mode)
 static std::atomic<long long> g_capWaitUs{0};    // game time spent waiting in the frame cap (for the automatic mode)
 static std::atomic<int> g_capWaits{0};
+static std::atomic<long long> g_sleepWaitUs{0};  // 1.0.73 t5: the same at the game's Reflex sleep (the frame limit there)
+static std::atomic<int> g_sleepWaits{0};
 // Later release (Lowest latency + Refresh cap). The cap normally lets the game
 // go at the vblank, a full refresh before the pick that shows its frame; a
 // light game (118 fps, frames finished ~1 ms after release) then waited ~7 ms
@@ -552,7 +558,8 @@ static void LoadSettings(Settings &s)
     if (s.peakNits < 50.0f) s.peakNits = 50.0f;
     if (s.peakNits > 10000.0f) s.peakNits = 10000.0f;
     s.gameCap  = IniInt("CapGameToRefresh", 1);
-    if (s.gameCap < 0 || s.gameCap > 5) s.gameCap = 1;
+    if (s.gameCap < 0 || s.gameCap > 6) s.gameCap = 1;
+    s.capFps = std::max(20.0f, std::min(240.0f, IniFloat("CapFps", 45.0f)));
     s.capDivisor = IniInt("CapDivisor", 3);
     if (s.capDivisor < 1) s.capDivisor = 1;
     if (s.capDivisor > 8) s.capDivisor = 8;
@@ -568,6 +575,7 @@ static void LoadSettings(Settings &s)
     s.capJit = IniInt("CapJustInTime", 1) ? 1 : 0;
     s.autoCap = IniInt("AutoFrameCap", 1) ? 1 : 0;
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
+    s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
     s.reflexAlignCoarse = IniInt("ReflexAlignCoarse", 1) ? 1 : 0;
     s.sleepGrid = IniInt("SleepLimitGrid", 1) ? 1 : 0;
@@ -842,6 +850,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("SdrBoostAplLimiter", s.sdrBoostApl);
     IniWriteFloat("SdrGamutExpansion", s.sdrGamut);
     IniWriteInt("CapGameToRefresh", s.gameCap);
+    IniWriteFloat("CapFps", s.capFps);
     IniWriteInt("CapDivisor", s.capDivisor);
     IniWriteInt("PresentOnOwnQueue", s.ownQueue);
     IniWriteInt("FramePacing", s.pacingMode);
@@ -855,6 +864,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("CapJustInTime", s.capJit);
     IniWriteInt("AutoFrameCap", s.autoCap);
     IniWriteInt("CapWithReflex", s.capReflex);
+    IniWriteInt("CapFpsWithReflex", s.capFpsReflex);
     IniWriteInt("ReflexAlign", s.reflexAlign);
     IniWriteInt("ReflexAlignCoarse", s.reflexAlignCoarse);
     IniWriteInt("SleepLimitGrid", s.sleepGrid);
@@ -5056,6 +5066,24 @@ static DWORD WINAPI PresenterThread(void *)
         // own BFI flicker (Twelve Minutes, Vulkan layer).
         if (!s.enabled) s.frames = 1;
         userCap = s.gameCap;
+        // 1.0.73: the frame rate cap has its own Reflex choice, on by default (CapFpsWithReflex): Reflex's limit was the quicker
+        // of the two in Control: Resonant, Oblivion Remastered and The Witcher 3; Half and Quarter keep CapWithReflex (off)
+        if (userCap == 6) s.capReflex = s.capFpsReflex;
+        // 1.0.73: the frame rate cap stands aside while frame generation is active -- the game is then capped as at Refresh
+        // rate (the automatic cap: one presented frame per strobe cycle, the rendered rate worked out from the factor).
+        // A frame rate of rendered frames gave 2 or 3 times that on screen, and one of presented frames moves with the
+        // factor (Directive 8020: 2x and 3x in turn every few seconds).
+        {
+            static bool fgAside = false;
+            const bool aside = userCap == 6 && fgWas;
+            if (aside != fgAside)
+            {
+                fgAside = aside;
+                if (aside) LOGI("BFI Presenter: frame rate cap: frame generation active -- capped as at Refresh rate until it stops");
+                else if (userCap == 6) LOGI("BFI Presenter: frame rate cap: frame generation stopped -- the frame rate cap applies again");
+            }
+            if (aside) { userCap = 1; s.gameCap = 1; }
+        }
         // one game frame per strobe cycle (games with Reflex: Reflex's frame limit does it instead, see below)
         // (held at the frame start instead, without Reflex or frame generation: the presenter stays at Refresh rate)
         if (s.autoCap && userCap == 1 && autoCapDown && !capByReflex && s.frames >= 2 && g_fgPaceKind.load() != 2) s.gameCap = 4;
@@ -5080,7 +5108,7 @@ static DWORD WINAPI PresenterThread(void *)
         {
             const int per = std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
             const bool capOk = s.capJit && per >= 2 && s.frames >= 2 && per % s.frames == 0;
-            const bool llOk  = s.laterRelease && s.pacingMode == 1 && per == 1 && s.gameCap >= 1 && g_fgPaceKind.load() != 2 &&
+            const bool llOk  = s.laterRelease && s.pacingMode == 1 && per == 1 && s.gameCap >= 1 && s.gameCap != 6 && g_fgPaceKind.load() < 2 &&
                                  !(autoCapDown && capByReflex);
             g_lrAllowed.store((capOk || llOk) && s.pacing && !vsyncOverridden && output);
             g_lrWindow.store(per / (modeHz > 0.0 ? modeHz : 120.0));
@@ -5590,7 +5618,8 @@ static DWORD WINAPI PresenterThread(void *)
         }
         else if (cycleStart)
             warpAhead = warpClock.Cycle((s.warpEven && s.warpGame && gmo::StateFast() > 0 && (!g_status.fgActive || s.warpGameFg)) ? 2 : 1, pickId, pickTime, tVb, (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0),
-                                        (double)s.warpMax, (double)s.warpMinRate / 100.0);
+                                        s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
+                                        (double)s.warpMinRate / 100.0);
         pickNew = cycleStart && pickId != lastShownId;
         pickRelT = (pickNew && g_relId[pickId % kRel] == pickId) ? g_relT[pickId % kRel] : 0.0;
         // Measured from when the frame's copy finished on the GPU, not from its Present: in God of War Ragnarok
@@ -7057,9 +7086,35 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     feWas = feWant;
                 }
-                g_fgGameTid.store(want == 0 && feWant > 0 ? feTid : gtid);
-                g_fgPaceKind.store(want > 0 ? 1 : feWant > 0 ? 2 : 0);
-                g_fgPaceUs.store(want > 0 ? want : feWant);
+                // 1.0.73: the frame rate cap (cap 6) -- a frame rate of its own, held at the game's frame start like the automatic
+                // cap's hold, but not on the strobe cycle's grid: 45 or 50 fps against a 60 Hz strobe can't be, and frame warp's
+                // Even pacing places each flash in time instead. Not with Reflex's frame limit chosen for the cap (CapWithReflex),
+                // nor with frame generation.
+                int fpsWant = 0;
+                if (want == 0 && feWant == 0 && userCap == 6 && !(reflexCap && s.capReflex) && !fgWas && fgFact <= 1 && feTid != 0)
+                    fpsWant = (int)(1e6 / std::max(20.0f, s.capFps) + 0.5);
+                {
+                    static int fpsWas = 0;
+                    static int fpsRfxWas = -1;
+                    const int fpsRfx = (userCap == 6 && reflexCap && s.capReflex) ? 1 : 0;
+                    if (fpsRfx != fpsRfxWas)
+                    {
+                        if (fpsRfx) LOGI("BFI Presenter: frame rate cap %.1f fps held by Reflex's frame limit (Cap with Reflex's frame limit is on)", (double)s.capFps);
+                        fpsRfxWas = fpsRfx;
+                    }
+                    if (fpsWant != fpsWas)
+                    {
+                        if (fpsWant > 0) LOGI("BFI Presenter: frame rate cap %.1f fps (%d us per game frame), held at the frame start, game thread %lu",
+                                              1e6 / fpsWant, fpsWant, (unsigned long)feTid);
+                        else if (fpsWas > 0) LOGI("BFI Presenter: frame rate cap off%s", userCap != 6 ? " (another cap chosen)" :
+                                                  (reflexCap && s.capReflex) ? " (Reflex's frame limit holds the game)" :
+                                                  (fgWas || fgFact > 1) ? " (frame generation)" : " (the game's present thread isn't known)");
+                        fpsWas = fpsWant;
+                    }
+                }
+                g_fgGameTid.store(want == 0 && (feWant > 0 || fpsWant > 0) ? feTid : gtid);
+                g_fgPaceKind.store(want > 0 ? 1 : feWant > 0 ? 2 : fpsWant > 0 ? 3 : 0);
+                g_fgPaceUs.store(want > 0 ? want : feWant > 0 ? feWant : fpsWant);
                 g_status.feLimitUs = feWant;
                 static int fgWasOn = 0;
                 const int was = fgWasOn; fgWasOn = want;
@@ -7434,20 +7489,34 @@ static DWORD WINAPI PresenterThread(void *)
             {
                 const long long us = g_capWaitUs.exchange(0);
                 const int n = g_capWaits.exchange(0);
-                const double capWaitMs = n ? us / 1000.0 / n : 0.0;
+                const long long sUs = g_sleepWaitUs.exchange(0);
+                const int sN = g_sleepWaits.exchange(0);
+                // 1.0.73 t5: at the frame rate cap held by Reflex's frame limit the game waits in its Reflex sleep, not in the
+                // presenter's cap (Control Resonant stayed at 2 frames ahead for the session after a level load: no cap wait seen)
+                // t12: the larger of the two -- the presenter's cap counts each game frame even when it holds nothing, so "more sleeps
+                // than cap waits" never held and the Reflex sleep was never used (Witcher 3: 30.0 fps at 60-70 % GPU stayed at 2)
+                const double capAvgMs = n ? us / 1000.0 / n : 0.0, sleepAvgMs = sN ? sUs / 1000.0 / sN : 0.0;
+                const double capWaitMs = userCap == 6 ? std::max(capAvgMs, sleepAvgMs) : capAvgMs;
                 if (s.autoAhead && s.maxAhead != 0)
                 {
                     repSum -= repWin[repIdx];
                     // Not in the first 8 s after the cap changes (the switch itself and the frame-start hold coming on make uneven
                     // cycles: Shadow of the Tomb Raider went to 2 frames ahead 6 s after the remembered cap came on, for good).
                     const bool aheadCount = !hitchPaused && !learnHoldAhead && !swSearching && t - capSwitchT > 8.0;
-                    repWin[repIdx] = (s.gameCap >= 1 && autoAhead == 1 && aheadCount && ++repSecsRun > 5) ? secRepU : 0;   // only what happened at 1 frame ahead, not while paused (loading)
+                    repWin[repIdx] = (s.gameCap >= 1 && userCap != 6 && autoAhead == 1 && aheadCount && ++repSecsRun > 5) ? secRepU : 0;   // only what happened at 1 frame ahead, not while paused (loading)
                     repSum += repWin[repIdx];
                     repIdx = (repIdx + 1) % 30;
                     if (autoAhead == 1)
                     {
-                        missSecs = (secRepU >= 2 && s.gameCap >= 1 && aheadCount) ? missSecs + 1 : 0;
-                        if (missSecs >= 3 || repSum >= 6)
+                        // 1.0.73 t3: at the frame rate cap, flashes without a new frame are expected (45 fps on a 60 Hz strobe: 15 a
+                        // second), so not those: the game falling short of the cap's rate is what counts (Control Resonant at 35 fps
+                        // with Reflex's limit: 34-35 at 2 frames ahead, 20-30 held at 1 by t2 -- its simulation waited 40 ms a frame)
+                        // t4: 10% short for 5 s (t3: 5% for 3 -- Control Resonant's dips to 32 of 35 fps with Reflex's limit went to 2
+                        // frames ahead and stayed: about 50-70 ms from its simulation to the present against 15-27 at 1, at the same 35 fps)
+                        // t5: not below half the cap (a level load: Control Resonant at 12 of 35 fps while loading went to 2 for good)
+                        const bool shortOfCap = userCap == 6 && g_status.gameFps >= 0.5 * s.capFps && g_status.gameFps < 0.9 * s.capFps;
+                        missSecs = (((secRepU >= 2 && s.gameCap >= 1 && userCap != 6) || shortOfCap) && aheadCount) ? missSecs + 1 : 0;
+                        if (missSecs >= (userCap == 6 ? 5 : 3) || repSum >= 6)
                         {
                             if (missSecs < 3)
                                 LOGI("BFI Presenter: %d uneven strobe cycles in the last 30 s at 1 frame ahead", repSum);
@@ -7463,7 +7532,17 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     else
                     {
-                        spareSecs = (!aheadLocked && secRepU == 0 && capWaitMs > 6.0) ? spareSecs + 1 : 0;
+                        {
+                            // t11 (DX) / t10 (Vulkan): a new cap or rate lets frames ahead try 1 again: the lock was set under the cap before
+                            // (Oblivion: locked at 2 under Refresh rate, then 32 and 40 fps with Reflex's limit at 63-81 % GPU stayed at 2)
+                            static int lockCap = -1; static float lockFps = 0.0f;
+                            if (userCap != lockCap || (userCap == 6 && s.capFps != lockFps))
+                            {
+                                if (aheadLocked && lockCap >= 0) LOGI("BFI Presenter: automatic frames ahead: the cap changed -- may try 1 again");
+                                aheadLocked = false; aheadDropT = -1.0; lockCap = userCap; lockFps = s.capFps;
+                            }
+                        }
+                        spareSecs = (!aheadLocked && (userCap == 6 ? g_status.gameFps >= 0.97 * s.capFps : secRepU == 0) && capWaitMs > 6.0) ? spareSecs + 1 : 0;
                         if (spareSecs >= 10)
                         {
                             autoAhead = 1; spareSecs = 0; missSecs = 0; aheadDropT = t;
@@ -7631,7 +7710,8 @@ static DWORD WINAPI PresenterThread(void *)
                     if (want && !reflexCap)
                     {
                         rcOnT = t; rcStartT = t; fpsAtRc = fpsA; rcBadSecs = 0;
-                        LOGI("BFI Presenter: game frame cap with Reflex's frame limit: %.1f fps (%.0f us)", hzA / rcPer, 1e6 * rcPer / hzA);
+                        LOGI("BFI Presenter: game frame cap with Reflex's frame limit: %.1f fps (%.0f us)", rcPer > 0 ? hzA / rcPer : (double)s.capFps,
+                             rcPer > 0 ? 1e6 * rcPer / hzA : 1e6 / std::max(20.0f, s.capFps));
                     }
                     else if (!want && reflexCap && !autoDown)
                         LOGI("BFI Presenter: game frame cap: the presenter's own cap%s", g_rfxLimitBad.load() ? " (the game collapsed under Reflex's limit)" :
@@ -7639,7 +7719,7 @@ static DWORD WINAPI PresenterThread(void *)
                     reflexCap = want;
                     if (reflexCap)
                     {
-                        const double capFps = hzA / rcPer;
+                        const double capFps = rcPer > 0 ? hzA / rcPer : (double)s.capFps;
                         if (!stallSec && !fgChanging && t - rcOnT >= 1.5 && t - rcOnT < 6.0 && t - rcStartT < 20.0 && fpsAtRc > 0.8 * capFps &&
                             fpsA < 0.3 * capFps)
                         {
@@ -7678,9 +7758,9 @@ static DWORD WINAPI PresenterThread(void *)
                     static double offSince = -1.0;
                     if (userCap != prevUserCap)
                     {
-                        static const char *kCapLog[] = { "Off", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom" };
+                        static const char *kCapLog[] = { "Off", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom", "Frame rate" };
                         LOGI("BFI Presenter: game frame cap %s %s (automatic frame cap %s)", prevUserCap >= 0 ? "set to" : "at the start:",
-                             kCapLog[(userCap >= 0 && userCap <= 5) ? userCap : 0], s.autoCap ? "on" : "off");
+                             kCapLog[(userCap >= 0 && userCap <= 6) ? userCap : 0], s.autoCap ? "on" : "off");
                         prevUserCap = userCap;
                     }
                     if ((capOn ? 1 : 0) != prevCapOn)
@@ -7928,8 +8008,10 @@ static DWORD WINAPI PresenterThread(void *)
                 const double hzL = modeHz > 0.0 ? modeHz : peakHz;
                 int limitUs = (s.autoCap && userCap == 1 && s.enabled && s.frames >= 2 && stNow.autoCapDown && capByReflex && hzL > 0.0)
                                   ? (int)(1e6 * s.frames / hzL + 0.5) : 0;
-                if (limitUs == 0 && reflexCap && s.capReflex && userCap >= 2 && s.enabled && hzL > 0.0)
+                if (limitUs == 0 && reflexCap && s.capReflex && userCap >= 2 && userCap != 6 && s.enabled && hzL > 0.0)
                     limitUs = (int)(1e6 * CapPeriod(userCap, s.frames, s.capDivisor) / hzL + 0.5);
+                if (limitUs == 0 && reflexCap && s.capReflex && userCap == 6 && s.enabled)
+                    limitUs = (int)(1e6 / std::max(20.0f, s.capFps) + 0.5);   // 1.0.73: the frame rate cap with Reflex's frame limit
                 {
                     // 1.0.72: the frame limit wanted going off, with the state behind it (see the automatic frame cap above)
                     static int prevLim = 0;
@@ -9268,12 +9350,41 @@ static void FgPaceAfterPresent()
         const double per = g_lrPeriod.load();
         const int frames = std::max(1, g_strobeFrames.load());
         const double cyc = per * frames;
-        if (tick > 0.0 && per > 0.0 && now - tick < 0.1)
+        if (tick > 0.0 && per > 0.0 && now - tick < 0.1 && g_fgPaceKind.load() != 3)   // 1.0.73: the frame rate cap isn't on the grid
         {
             const double cycStart = tick - sl * per;
             double ph = std::fmod(phase, cyc);
             if (ph < 0.0) ph += cyc;
             nextT = cycStart + ph + std::floor((nextT - cycStart - ph) / cyc + 0.5) * cyc;
+        }
+        // t10: the frame rate cap on a fraction of the strobe cycle when its rate is a simple one (30, 40 or 45 fps on a
+        // 60 Hz strobe: 2, 1.5 and 1.33 cycles), as in the Vulkan layer since its t4. On the PC's clock alone the release
+        // drifted through the cycle and frames crossed the lit refresh's pick (Hellraiser at 45 fps, t9: the 1-1-2
+        // pattern broke into 1-1-1 or 2-2 up to 2 times a second). Only a release still ahead is placed, never more than
+        // a quarter step later; other rates stay on the PC's clock.
+        else if (tick > 0.0 && per > 0.0 && now - tick < 0.1 && g_fgPaceKind.load() == 3 && nextT > now)
+        {
+            static double phase3 = -1.0;
+            static int steps3 = 0;
+            const double k = iv / cyc;
+            int steps = 0;
+            for (int m = 1; m <= 4 && k >= 0.9; m++)
+                if (std::fabs(k * m - std::floor(k * m + 0.5)) * cyc < 0.0003) { steps = m; break; }
+            if (steps)
+            {
+                const double step = cyc / steps, cycStart = tick - sl * per;
+                if (phase3 < 0.0 || steps3 != steps) phase3 = std::fmod(nextT - cycStart, step);
+                if (phase3 < 0.0) phase3 += step;
+                const double g = cycStart + phase3 + std::floor((nextT - cycStart - phase3) / step + 0.5) * step;
+                if (g - nextT <= 0.25 * step || g < nextT) nextT = std::max(now, g);
+            }
+            else phase3 = -1.0;
+            if (steps != steps3)
+            {
+                steps3 = steps;
+                LOGI("BFI Presenter: frame rate cap: %s", steps ? "releases placed on the strobe cycle"
+                     : "on the PC's clock (the rate isn't a simple fraction of the strobe cycle)");
+            }
         }
     }
     const double held0 = Now();
@@ -9282,7 +9393,7 @@ static void FgPaceAfterPresent()
     nextT += iv;
     // The automatic frame cap at the frame start: the game waits here instead of in the presenter's cap, so this is its
     // spare time for automatic frames ahead (counted only in the cap before, about 0 here: it stayed at 2 for good).
-    if (g_fgPaceKind.load() == 2)
+    if (g_fgPaceKind.load() >= 2)                           // (1.0.73: the frame rate cap too)
     {
         g_capWaitUs.fetch_add((long long)((Now() - held0) * 1e6));
         g_capWaits.fetch_add(1);
@@ -10052,8 +10163,11 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
                 g_sleepPhaseT.store(now);
             }
         }
+        const double w0 = Now();
         while (nextT - Now() > 0.015) SleepUntil(Now() + 0.015, timer);
         SleepUntil(nextT, timer);
+        g_sleepWaitUs.fetch_add((long long)((Now() - w0) * 1e6));
+        g_sleepWaits.fetch_add(1);
         nextT += iv;
     }
     return o_NvSleep(dev);
@@ -11104,8 +11218,20 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     hudFinalFresh = true;
     return true;
 }
-static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
-static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot)
+// 1.0.73: Returnal redraws its HUD texture only when its HUD changes (twice in 10 s looking at the ground) and blends the same
+// texture over every frame between: its last copy is still what is on screen, and is used until the game draws into the
+// texture again or clears it with nothing drawn in it (its HUD gone) -- with the 0.1 s limit the HUD moved with the scene in
+// most frames
+static std::atomic<bool> uiSparse{false};
+static void SetUiSparse() { uiSparse = true; }
+static void UiEmpty()
+{
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return;
+    hudRealT = Now();   // t30
+    if (uiSparse.load()) { uiCapT[0] = -10.0; uiCapT[1] = -10.0; }
+}
+static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before)
 {
     if (slot < 0 || slot > 1) return false;
     if (!cl || !src || !g_device || !g_shared.warpGameHud || !g_shared.hudLayer || FgUnused()) return false;
@@ -11144,16 +11270,20 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
     EnsureMarkers();
     const uint32_t seq = ++capSeq;
     Mark(cl, 4, seq);
-    D3D12_RESOURCE_BARRIER b[2] = { Transition(src, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                                    Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
-    cl->ResourceBarrier(2, b);
+    // 1.0.73: the copy at the game's copy to the back buffer (a HUD texture redrawn only when it changes) finds it in the state
+    // its last barrier left it in; at its switch it is still a render target
+    const D3D12_RESOURCE_STATES bs = (before & 0x80000000u) ? D3D12_RESOURCE_STATE_COMMON : (D3D12_RESOURCE_STATES)before;
+    const bool needSrc = bs != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_BARRIER b[2] = { Transition(uiCap[slot], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                                    Transition(src, bs, D3D12_RESOURCE_STATE_COPY_SOURCE) };
+    cl->ResourceBarrier(needSrc ? 2 : 1, b);
     D3D12_TEXTURE_COPY_LOCATION dst = {}, sl = {};
     dst.Type = sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dst.pResource = uiCap[slot]; sl.pResource = src;
     cl->CopyTextureRegion(&dst, 0, 0, 0, &sl, nullptr);
-    b[0] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    b[1] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-    cl->ResourceBarrier(2, b);
+    b[0] = Transition(uiCap[slot], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    b[1] = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, bs);
+    cl->ResourceBarrier(needSrc ? 2 : 1, b);
     Mark(cl, 5, seq);
     uiCapFresh = true; uiCapT[slot] = Now();
     hudRealT = uiCapT[slot];                                    // t12: DLSS's output isn't used as a stand-in meanwhile (its mask by
@@ -12011,8 +12141,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *uiA = nullptr, *uiB = nullptr; DXGI_FORMAT uiAF = DXGI_FORMAT_UNKNOWN, uiBF = DXGI_FORMAT_UNKNOWN;
     {
         std::lock_guard<std::mutex> l(lk);
+        // 1.0.73: redrawn only when it changes -- the newest copy whatever its age, the other only if made with it (a menu's or a
+        // fade's texture copied once never stays over the picture)
+        const double newest = std::max(uiCapT[0], uiCapT[1]);
         for (int i = 0; i < 2; i++)
-            if (uiCap[i] && Now() - uiCapT[i] < 0.1)
+            if (uiCap[i] && (uiSparse.load() ? uiCapT[i] > 0.0 && newest - uiCapT[i] < 0.1 : Now() - uiCapT[i] < 0.1))
             {
                 if (!uiA) { uiA = uiCap[i]; uiAF = uiCapFmt[i]; } else { uiB = uiCap[i]; uiBF = uiCapFmt[i]; }
             }
@@ -12356,7 +12489,10 @@ static void HudBad(double pct)
             // t36: a fade or a menu does this now and then; 5 times in a minute is a scene copy that doesn't match
             static double t0 = -100.0; static int strikes = 0;
             if (Now() - t0 > 60.0) { t0 = Now(); strikes = 0; }
-            if (++strikes >= 5)
+            // 1.0.73: all of it (99.5% or more) counts twice -- a scene copy another add-on left empty (RenoDX's resource
+            // upgrades: the game draws into RenoDX's own copies): the whole picture was held still for 10 s or more
+            strikes += pct >= 99.5 ? 2 : 1;
+            if (strikes >= 5)
             {
                 sceneBad = true;
                 LOGW("BFI Presenter: HUD capture: the game's scene copy doesn't match the frame shown (the HUD mask covered most of the picture "
@@ -17367,7 +17503,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
             // "below 120" at 60 fps, the rate the automatic cap had chosen).
             const bool autoDown = s.gameCap == 1 && s.autoCap && st.autoCapDown && !st.autoCapProbe;
             const double capRate = autoDown ? st.refreshHz / std::max(1, s.frames)
-                                            : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
+                                 : s.gameCap == 6 ? (double)s.capFps
+                                 : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
             if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate)
             {
                 char gp[48] = "";
@@ -17604,7 +17741,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
         const int per = CapPeriod(s.gameCap, s.frames, s.capDivisor);
         // What is in effect right now, in one line.
         {
-            static const char *kCapNames[] = { "no cap", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom cap" };
+            static const char *kCapNames[] = { "no cap", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom cap", "frame rate cap" };
             char use[320];
             int n = 0;
             if (s.gameCap == 1 && st.fgLimitUs > 0)   // works with the automatic frame cap on or off
@@ -17617,6 +17754,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 else if (st.autoCapDown)     n = snprintf(use, sizeof(use), "automatic cap: one game frame per strobe cycle");
                 else                         n = snprintf(use, sizeof(use), "Refresh rate (automatic cap ready)");
             }
+            else if (s.gameCap == 6 && st.fgActive) n = snprintf(use, sizeof(use), "frame rate cap: stands aside with frame generation (capped as at Refresh rate)");
+            else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps%s", s.capFps,
+                                                  st.rfxLimitUs > 0 ? " (Reflex frame limit)" : ", held at the frame start");
             else n = snprintf(use, sizeof(use), "%s", kCapNames[(s.gameCap >= 0 && s.gameCap <= 5) ? s.gameCap : 0]);
             if (n > 0 && n < (int)sizeof(use))
                 n += snprintf(use + n, sizeof(use) - n, ", %s pacing, %d frame%s ahead", s.pacingMode == 1 ? "lowest latency" : "smooth",
@@ -17629,6 +17769,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             {
                 if (s.gameCap == 1 && s.autoCap && st.autoCapDown) capFps = st.refreshHz / std::max(1, s.frames);
                 else if (per >= 2) capFps = st.refreshHz / per;
+                else if (s.gameCap == 6) capFps = s.capFps;
             }
             static double belowT = -1.0;
             const double tNow = Now();
@@ -17645,12 +17786,42 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             else ImGui::TextWrapped("In use: %s", use);
         }
-        ImGui::Combo("Game frame cap", &s.gameCap, "Off\0Refresh rate\0Half refresh (one game frame per lit + dark pair)\0Quarter refresh (one game frame per two lit + dark pairs)\0One game frame per strobe cycle (refresh / Frames)\0Custom (refresh / divisor)\0");
+        ImGui::Combo("Game frame cap", &s.gameCap, "Off\0Refresh rate\0Half refresh (one game frame per lit + dark pair)\0Quarter refresh (one game frame per two lit + dark pairs)\0One game frame per strobe cycle (refresh / Frames)\0Custom (refresh / divisor)\0Frame rate (any fps, for frame warp's Even pacing)\0");
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Refresh rate: lowest latency when the game holds it; with the automatic frame cap below it also\nsteps down to one game frame per strobe cycle when the game can't (the usual choice).\nHalf refresh = 60 fps at 120 Hz: every game frame is shown once lit, the smoothest motion\nwith 2-frame BFI. With frame generation use Refresh rate: Half throws away half the generated frames.\nOne game frame per strobe cycle: refresh / Frames per cycle -- 60 fps at 360 Hz with 6 frames,\n90 fps at 360 Hz with 4, 80 fps at 240 Hz with 3.\nCustom: the game gets a new frame every N refreshes.");
         if (s.gameCap == 5)
         {
             ImGui::Indent(16.0f);
             ImGui::SliderInt("Refreshes per game frame", &s.capDivisor, 1, 8);
+            ImGui::Unindent(16.0f);
+        }
+        if (s.gameCap == 6)
+        {
+            ImGui::Indent(16.0f);
+            ImGui::SliderFloat("Frame rate", &s.capFps, 20.0f, 240.0f, "%.0f fps");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The game held to this frame rate at the start of each of its frames, like a frame limiter (e.g. 45 or\n"
+                                  "50 fps, between the 40 and 60 the other caps give at 120 Hz). At a simple fraction of the strobe\n"
+                                  "cycle (e.g. 30, 40 or 45 fps at 60 Hz) the releases are kept in step with it; a new frame still comes\n"
+                                  "on some flashes and not others, so use frame warp with Even pacing. No just-in-time release. While\n"
+                                  "frame generation is active it stands aside and the game is capped as at Refresh rate. CapFps.");
+            {
+                bool fr = s.capFpsReflex != 0;
+                if (ImGui::Checkbox("Hold it with Reflex's frame limit (games with Reflex)", &fr)) s.capFpsReflex = fr ? 1 : 0;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("In games with NVIDIA Reflex the frame rate is held by Reflex's own frame limit instead of the\n"
+                                      "presenter's hold at the frame start. Usually much quicker to respond (Control: Resonant at 35 fps:\n"
+                                      "11-27 ms from the game's simulation to its present, against about 85 ms with the presenter's hold).\n"
+                                      "Turn it off if motion stutters with it (Clive Barker's Hellraiser: Revival). Games without Reflex\n"
+                                      "use the presenter's hold either way. On by default. CapFpsWithReflex.");
+                if (s.capFpsReflex)
+                {
+                    ImGui::SameLine();
+                    if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use)");
+                    else ImGui::TextDisabled("(not in use: no Reflex in this game)");
+                }
+            }
+            if (!s.frameWarp || !s.warpEven)
+                ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
             ImGui::Unindent(16.0f);
         }
         if (per >= 1)
@@ -17765,7 +17936,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
         // ---------------------------------------------------------- below the refresh rate
         ImGui::Spacing();
         ImGui::SeparatorText("At caps below the refresh rate");
-        ImGui::BeginDisabled(per < 2);
+        ImGui::BeginDisabled(per < 2);   // (the frame rate cap has its own Reflex choice under its slider)
         {
             bool cj = s.capJit != 0;
             if (ImGui::Checkbox("Just-in-time release", &cj)) s.capJit = cj ? 1 : 0;
