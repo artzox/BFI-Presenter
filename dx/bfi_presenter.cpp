@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t9"
+#define BFI_ADDON_VERSION "1.0.74-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7640,8 +7640,10 @@ static DWORD WINAPI PresenterThread(void *)
                                     // t9: only when the GPU was what fell short (90% busy, or Reflex's GPU time near the rate's). With the
                                     // GPU under that the game was held back elsewhere (Witcher 3: 34 fps of 40 with the GPU 62-78% busy, a town):
                                     // its frame time says nothing about the next try, so that one waits only by time
-                                    const bool gpuKnown = tryLoad >= 0.0 || tryAct > 0.0;
-                                    const bool gpuFell = !gpuKnown || tryLoad >= 90.0 || tryAct >= 0.95 * 1000.0 / r;
+                                    // t10: by the GPU load when Windows reports it -- Reflex's GPU time counts the GPU's waits inside a frame too
+                                    // (Witcher 3 t9: 25-31 ms per frame at 40 fps with the GPU 77-81% busy, the game at 24-31 fps); Reflex's
+                                    // time only without the load
+                                    const bool gpuFell = tryLoad >= 0.0 ? tryLoad >= 90.0 : (tryAct <= 0.0 || tryAct >= 0.95 * 1000.0 / r);
                                     if (gpuFell) failWork[cur] = failWork[cur] > 0.0 ? std::min(failWork[cur], upWork) : upWork;
                                     blockUntil[cur] = t + std::min(600.0, 60.0 * (double)(1 << (fails[cur] - 1)));
                                     LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%%s)", r, blockUntil[cur] - t,
