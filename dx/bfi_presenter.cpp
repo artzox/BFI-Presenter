@@ -71,6 +71,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s);
 static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, bool fromCopy = false);   // HUD capture (1.0.60 test)
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
+static void DiagRead(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, unsigned state, int slot, uint32_t draws);   // hud3: a texture read back (diagnostic)
+static void DiagMap();
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4, bool late = false);   // t11: the game's own HUD layer (Unreal Engine)
 static void UiEmpty();                                                              // t13: and that it is empty this frame
 static void Published(UINT s, UINT64 id);
@@ -108,6 +110,8 @@ static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *,
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
 static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int, unsigned = 0x4, bool = false) { return false; }
+static inline void DiagRead(ID3D12GraphicsCommandList *, ID3D12Resource *, unsigned, int, uint32_t) {}
+static inline void DiagMap() {}
 static inline void UiEmpty() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
@@ -211,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.73-hud2"
+#define BFI_ADDON_VERSION "1.0.73-hud3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11215,6 +11219,75 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     Mark(cl, 3, seq);
     hudFinalFresh = true;
     return true;
+}
+// hud3 (diagnostic): a game texture read back as it is at the game's copy to the back buffer -- how much of it is covered
+static struct DiagRb { ID3D12Resource *rb = nullptr; UINT64 bytes = 0; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; bool pending = false; double t = 0.0;
+                       ID3D12Resource *src = nullptr; UINT w = 0, h = 0; DXGI_FORMAT f = DXGI_FORMAT_UNKNOWN; uint32_t draws = 0; unsigned state = 0; } diagRb[8];
+static void DiagMap()
+{
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return;
+    static int logs = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        DiagRb &d = diagRb[i];
+        if (!d.pending || Now() - d.t < 1.0) continue;
+        d.pending = false;
+        void *mp = nullptr; D3D12_RANGE rr = { 0, (SIZE_T)d.bytes };
+        if (FAILED(d.rb->Map(0, &rr, &mp)) || !mp) continue;
+        const bool ten = d.f == DXGI_FORMAT_R10G10B10A2_TYPELESS || d.f == DXGI_FORMAT_R10G10B10A2_UNORM;
+        UINT64 n = 0, na = 0, nc = 0, nbr = 0, nbrA = 0; unsigned maxA = 0;
+        for (UINT y = 0; y < d.h; y += 2)
+        {
+            const uint8_t *row = (const uint8_t *)mp + d.fp.Offset + (size_t)y * d.fp.Footprint.RowPitch;
+            for (UINT x = 0; x < d.w; x += 2)
+            {
+                const uint8_t *t = row + 4 * x;
+                bool a, c;
+                if (ten) { const uint32_t v = *(const uint32_t *)t; c = (v & 0x3FFFFFFFu) > 0x3000; a = (v >> 30) != 0; }
+                else { a = t[3] > 1; c = (t[0] | t[1] | t[2]) > 1; if (t[3] > maxA) maxA = t[3]; }
+                n++; if (a) na++; if (c) nc++;
+                if (x * 2 >= d.w && y * 2 >= d.h) { nbr++; if (a || c) nbrA++; }
+            }
+        }
+        D3D12_RANGE wr = { 0, 0 }; d.rb->Unmap(0, &wr);
+        if (logs++ < 200)
+            LOGI("BFI Presenter: HUD diag: texture %p (%ux%u, format %d, %u draws into it this frame, state 0x%x) at the copy to the back buffer: alpha on %.2f%%, colour on %.2f%% (bottom-right quarter covered %.2f%%), highest alpha %u",
+                 (void *)d.src, d.w, d.h, (int)d.f, d.draws, d.state, n ? 100.0 * na / n : 0.0, n ? 100.0 * nc / n : 0.0, nbr ? 100.0 * nbrA / nbr : 0.0, maxA);
+    }
+}
+static void DiagRead(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, unsigned state, int slot, uint32_t draws)
+{
+    if (!cl || !src || !g_device || slot < 0 || slot > 7) return;
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock()) return;
+    DiagRb &d = diagRb[slot];
+    if (d.pending) return;
+    const D3D12_RESOURCE_DESC hd = src->GetDesc();
+    if (hd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || hd.MipLevels != 1 || hd.DepthOrArraySize != 1 || hd.SampleDesc.Count != 1) return;
+    UINT64 total = 0;
+    g_device->GetCopyableFootprints(&hd, 0, 1, 0, &d.fp, nullptr, nullptr, &total);
+    if (!d.rb || d.bytes < total)
+    {
+        if (d.rb) retired.push_back({ d.rb, Now() });
+        d.rb = nullptr; d.bytes = 0;
+        D3D12_HEAP_PROPERTIES rh = {}; rh.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1;
+        bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_device->CreateCommittedResource(&rh, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&d.rb)))) { d.rb = nullptr; return; }
+        d.bytes = total;
+    }
+    const D3D12_RESOURCE_STATES bs = (state & 0x80000000u) ? D3D12_RESOURCE_STATE_COMMON : (D3D12_RESOURCE_STATES)state;
+    const bool need = bs != D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_BARRIER b = Transition(src, bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (need) cl->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION ds = {}, ss = {};
+    ds.pResource = d.rb; ds.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; ds.PlacedFootprint = d.fp;
+    ss.pResource = src; ss.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; ss.SubresourceIndex = 0;
+    cl->CopyTextureRegion(&ds, 0, 0, 0, &ss, nullptr);
+    b = Transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, bs);
+    if (need) cl->ResourceBarrier(1, &b);
+    d.pending = true; d.t = Now(); d.src = src; d.w = (UINT)hd.Width; d.h = hd.Height; d.f = hd.Format; d.draws = draws; d.state = state;
 }
 static void UiEmpty() { std::unique_lock<std::mutex> l(lk, std::try_to_lock); if (l.owns_lock()) hudRealT = Now(); }   // t30
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before, bool late)

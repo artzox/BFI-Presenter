@@ -74,6 +74,34 @@ static std::atomic<int> lateLogLeft{20};
 static std::atomic<int> traceLines{0};
 static std::atomic<uint32_t> traceFrame{0};
 static bool Tracing();
+// hud3: every 8-bit RGBA/BGRA target at least 960 wide the game draws into in a frame (any size: Returnal's HUD may be drawn
+// at its render size), its draws and the state its last barrier left it in -- read back at the copy to the back buffer
+struct UiSeen { ID3D12Resource *r; uint32_t draws; uint32_t state; uint32_t at; };
+static UiSeen uiSeen[8] = {};
+static int uiSeenN = 0;
+static double diagT = 0.0;
+static bool Rgba8(DXGI_FORMAT f)
+{
+    return f == DXGI_FORMAT_B8G8R8A8_TYPELESS || f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+           f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+static thread_local bool seenRt = false;
+static void SeenBind(ID3D12Resource *r)
+{
+    seenRt = false;
+    if (!r) return;
+    std::lock_guard<std::mutex> l(lk);
+    for (int i = 0; i < uiSeenN; i++) if (uiSeen[i].r == r) { uiSeen[i].state = 0x4; seenRt = true; return; }
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width < 960 || !Rgba8(d.Format) || uiSeenN >= 8) return;
+    uiSeen[uiSeenN++] = { r, 0, 0x4, presents.load() }; seenRt = true;
+}
+static void SeenDraw(command_list *cl)
+{
+    if (!seenRt || tl.cl != cl || !tl.rt) return;
+    std::lock_guard<std::mutex> l(lk);
+    for (int i = 0; i < uiSeenN; i++) if (uiSeen[i].r == tl.rt) { uiSeen[i].draws++; return; }
+}
 static std::atomic<uint32_t> uiDraws{0};                       // t17: draws into the candidate (the log)
 static std::atomic<int> uiLogLeft{120};   // hud1: more (diagnostic)                         // t17: the first candidates and copies, logged
 // t14: the "full-screen pass, then the HUD in the same target" rule (God of War Ragnarok) only once the game has drawn for
@@ -188,6 +216,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+    if (g_running.load()) SeenBind(r); else seenRt = false;
     if (Tracing())
     {
         ID3D12Resource *r1 = (count > 1 && rv[1].handle) ? hp::ViewRes(rv[1].handle) : nullptr;
@@ -344,6 +373,13 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                 uiLastState[k] = (uint32_t)to[i];
             }
     }
+    if (uiSeenN)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        for (uint32_t i = 0; i < count; i++)
+            for (int j = 0; j < uiSeenN; j++)
+                if ((ID3D12Resource *)(uintptr_t)res[i].handle == uiSeen[j].r) uiSeen[j].state = (uint32_t)to[i];
+    }
     if (Tracing())
         for (uint32_t i = 0; i < count; i++)
             for (int k = 0; k < 2; k++)
@@ -448,6 +484,15 @@ static void Copy(command_list *cl, resource src, resource dst)
         bool toBB = false;
         for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == d0) toBB = true;
         if (Tracing()) { traceLines--; LOGI("BFI Presenter: HUD trace: frame %u list %p: copy %p -> %p%s", presents.load(), (void *)cl, (void *)s0, (void *)d0, toBB ? " (the back buffer)" : ""); }
+        if (toBB && s0 && Now() - diagT > 5.0)
+        {
+            diagT = Now();
+            ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
+            UiSeen copy[8]; int cn;
+            { std::lock_guard<std::mutex> l(lk); cn = uiSeenN; for (int i = 0; i < cn; i++) copy[i] = uiSeen[i]; }
+            for (int i = 0; i < cn && i < 7; i++) gmo::DiagRead(n, copy[i].r, copy[i].state, i, copy[i].draws);
+            gmo::DiagRead(n, s0, 0x800, 7, 0);       // the game's last target, already a copy source (the check that reading back works)
+        }
         if (toBB && s0 && FrameSized(s0))
             for (int k = 0; k < 2; k++)
             {
@@ -507,12 +552,14 @@ static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
+    SeenDraw(cl);
     Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
 }
 static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t, int32_t, uint32_t)
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, false); return false; }
+    SeenDraw(cl);
     // 1.0.72: a full-screen triangle drawn indexed (3 indices, one instance) is a full-screen pass too (Hellraiser: its tone
     // mapping into the frame-sized target, then its HUD as 6-index quads into the same target -- the capture never saw the
     // pass and made no copy). Quads (6 indices) stay HUD draws.
@@ -563,6 +610,8 @@ static void AtPresent()
     if (finNew.exchange(false)) { if (finExec.load()) secFinExec++; else secFinLate++; } else secNoFin++;
     presents++;
     uiCandN = 0; uiRecopies = 0;
+    { std::lock_guard<std::mutex> l(lk); uiSeenN = 0; }
+    gmo::DiagMap();
     if (g_running.load()) drawnFrames++;
     frameCaps = 0;
     const double t = Now();
