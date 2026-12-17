@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t2"
+#define BFI_ADDON_VERSION "1.0.74-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4847,6 +4847,7 @@ static DWORD WINAPI PresenterThread(void *)
 
     Settings s;
     float autoFpsNow = 0.0f;   // 1.0.74: the automatic frame rate cap's rate (0 = not in use)
+    float userCapFps = 45.0f;
     EnterCriticalSection(&g_cfgLock);
     s = g_shared;
     LeaveCriticalSection(&g_cfgLock);
@@ -5074,6 +5075,7 @@ static DWORD WINAPI PresenterThread(void *)
         // 1.0.73: the frame rate cap has its own Reflex choice, on by default (CapFpsWithReflex): Reflex's limit was the quicker
         // of the two in Control: Resonant, Oblivion Remastered and The Witcher 3; Half and Quarter keep CapWithReflex (off)
         if (userCap == 6) s.capReflex = s.capFpsReflex;
+        userCapFps = s.capFps;   // 1.0.74: the rate set (with Automatic: the highest it goes)
         if (userCap == 6 && s.capFpsAuto && autoFpsNow > 0.0f) s.capFps = autoFpsNow;   // 1.0.74: the automatic frame rate cap's rate
         // 1.0.73: the frame rate cap stands aside while frame generation is active -- the game is then capped as at Refresh
         // rate (the automatic cap: one presented frame per strobe cycle, the rendered rate worked out from the factor).
@@ -7513,7 +7515,15 @@ static DWORD WINAPI PresenterThread(void *)
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
                     static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
                     double ladder[5]; int nL = 0;
-                    for (int i = 0; i < 5; i++) if (strobe * kFrac[i] >= 20.0 - 1e-6) ladder[nL++] = strobe * kFrac[i];
+                    // t3: up to the rate set on the slider (t1-t2 went up to the strobe rate whatever it was set to); at least the lowest rate
+                    for (int i = 0; i < 5; i++)
+                    {
+                        const double v = strobe * kFrac[i];
+                        if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
+                    }
+                    static float ceilWas = 0.0f;
+                    if (cur >= 0 && userCapFps != ceilWas) cur = -1;   // the slider moved: start again from it
+                    ceilWas = userCapFps;
                     const bool on = userCap == 6 && s.capFpsAuto && !fgWas && nL > 0;
                     if (!on)
                     {
@@ -7535,13 +7545,12 @@ static DWORD WINAPI PresenterThread(void *)
                             {
                                 char lad[64] = ""; size_t o = 0;
                                 for (int i = 0; i < nL && o < sizeof(lad) - 8; i++) o += snprintf(lad + o, sizeof(lad) - o, "%s%.0f", i ? ", " : "", ladder[i]);
-                                LOGI("BFI Presenter: automatic frame rate cap: starts at %.0f fps (rates at a %.0f Hz strobe: %s fps)", ladder[k], strobe, lad);
+                                LOGI("BFI Presenter: automatic frame rate cap: starts at %.0f fps (rates at a %.0f Hz strobe up to the %.0f fps set: %s fps)", ladder[k], strobe, (double)userCapFps, lad);
                             }
                         };
                         if (cur < 0 || cur >= nL)
                         {
-                            int k = 0;   // the highest rung not above the rate set
-                            for (int i = 0; i < nL; i++) if (ladder[i] <= s.capFps + 0.5) k = i;
+                            const int k = nL - 1;   // the highest rate up to the one set
                             for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; }
                             workEma = 0.0;
                             setRate(k, "start");
@@ -17895,7 +17904,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     ImGui::SetTooltip("The rate is picked from simple fractions of the strobe rate (30, 40, 45, 48 or 60 fps at a 60 Hz\n"
                                       "strobe), so the flashes keep a steady pattern. It steps down at once when the game falls short and\n"
                                       "steps up only after 15 s with room for the next rate; a step up that fails isn't tried again for a\n"
-                                      "while. It starts from the rate above (or the next one down). Use it with frame warp's Even pacing.\n"
+                                      "while. The rate above is the highest it goes, and where it starts. Use it with frame warp's Even pacing.\n"
                                       "CapFpsAuto.");
                 if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
             }
