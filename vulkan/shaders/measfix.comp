@@ -8,7 +8,8 @@
 //        it; walls, ground and fog keep the game's vectors (t5: wavy stone). Blended half with the pair before, so a
 //        cell fades in and out instead of switching (t6 decided per cell, every pixel at once: blocks at his edges)
 //   w  = how near that farther thing is (w is nearness): the BFI shader gives the measured motion only to pixels clearly
-//        nearer than it, so the switch follows his outline in the game's depth, not the cells
+//        nearer than it, so the switch follows his outline in the game's depth, not the cells.
+//        -1: the two disagree here but nothing is in front (the game's kept; FrameWarpVectorsDebug tints it yellow)
 // ta = the measured motion at 1/8 (z = how sure), tb = the game's motion texture (half size; w = nearness, -1 the HUD),
 // dst = this map (read and written: the pair before's values are blended in).
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -93,6 +94,7 @@ void main()
                     if (gn.z > 0.5 && gn.w >= -0.5 && abs(gn.w - g.w) < 0.15 * g.w) { same++; if (o) offN++; }
                 }
         if (farW < 1e8 && same >= 3 && float(offN) >= 0.6 * float(same)) { raw = 1.0; far = max(farW, 1e-6); }
+        else if (farW >= 1e8) far = -1.0;   // they disagree, nothing in front: the game's kept (FrameWarpVectorsDebug: yellow)
     }
     imageStore(dst, q, vec4(f, mix(oz, raw, 0.5), far));
 }

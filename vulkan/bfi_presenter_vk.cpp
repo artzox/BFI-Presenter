@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.75-t13"
+#define BFI_VERSION "1.0.75"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -331,9 +331,8 @@ struct Settings
     float warpZoom = 0.0f;    // FrameWarpZoom (as DX 1.0.75): the picture zoomed in by this many percent (0 = off) on every flash
     int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test): with the game's motion, where it and the motion measured
                               // from the picture disagree, whichever lands on the same colours in the frame before is used
-    int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test): with the game's motion, the motion is also measured from the
-                              // picture and where the two disagree is tinted -- red: the picture moves, the vectors say it stands
-                              // still; yellow: both move, differently
+    int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test, as DX): with FrameWarpMeasuredWhereWrong, tinted -- orange where
+                              // the measured motion is used, yellow where the two disagree and the game's is kept
     int   warpEaseNoFg = 1;   // FrameWarpGameMotionEaseNoFG (as DX 1.0.45): the ease without frame generation too
     int   warpEase = 1;       // FrameWarpGameMotionEase (ini only, as DX): moves past the rendered frame ease off as the motion slows
     float warpEaseStr = 1.0f; // FrameWarpGameMotionEaseStrength (as DX 1.0.49): how hard, 0-3 (1 = as before)
@@ -3445,13 +3444,13 @@ static void PresenterThread(Swapchain *sc)
                         R.warp.RecordLuma(d, cb, (uint32_t)pick, pickId, pickTime, (c.flags & 1024u) != 0);
                         warpTouched = true;
                     }
-                    if (c.warp != 0.0f && (c.warpSrc == 0 || s.warpVecDebug || s.warpMeasFix) && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld))
+                    if (c.warp != 0.0f && (c.warpSrc == 0 || s.warpMeasFix) && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld))
                     {
                         R.warp.RecordFlow(d, cb, s.warpMatch != 0);
                         if (s.warpMeasFix && c.warpSrc != 0) R.warp.RecordFix(d, cb, (uint32_t)pick);   // 1.0.75 test: where the measured motion replaces the game's
                         warpTouched = true;
                     }
-                    if (s.warpVecDebug && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 512u;
+                    if (s.warpVecDebug && s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 512u;
                     if (s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 1024u;   // 1.0.75 test: FrameWarpMeasuredWhereWrong (t8: frame interpolation too)   // 1.0.75 test: FrameWarpVectorsDebug (no flag bits left)
                     // frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown
                     if ((c.flags & 65536u) && c.warp < 0.0f && s.warpInterpSplat && R.warp.ipOk && sc->gSlotDepth[pick])
@@ -9713,19 +9712,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             {
-                bool vd = s.warpVecDebug != 0;
                 bool mf = s.warpMeasFix != 0;
                 if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the motion is also measured from the picture, and where the two\n"
-                                                              "disagree, each is followed back into the frame before -- the one that lands on the same\n"
-                                                              "colours is used. For a character whose vectors don't fit his movement on screen (he\n"
-                                                              "stutters while the scene moves smoothly). Frame warp and frame interpolation. Costs the measuring.\n"
-                                                              "FrameWarpMeasuredWhereWrong, 1.0.75 test.");
-                if (ImGui::Checkbox("Show where the game's vectors are wrong (test)", &vd)) s.warpVecDebug = vd ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("A look at the game's motion vectors, nothing else changes. With the game's motion, the motion\n"
-                                                              "is also measured from the picture, and where the two disagree on moved flashes it is tinted:\n"
-                                                              "red where the picture moves but the vectors say it stands still (no vectors), yellow where\n"
-                                                              "both move, but differently (wrong or late vectors). Costs the measuring. FrameWarpVectorsDebug, 1.0.75 test.");
+                                                              "disagree on the whole of something in front of what lies behind it (a character), the\n"
+                                                              "measured motion is used. Only for a game whose character stutters while the scene moves\n"
+                                                              "smoothly (his vectors don't fit his movement on screen); leave it off otherwise. Walls,\n"
+                                                              "ground and fog keep the game's vectors. Frame warp and frame interpolation; Edge dilation\n"
+                                                              "helps (e.g. 5). Costs the measuring. FrameWarpMeasuredWhereWrong, 1.0.75 test.");
+                if (s.warpMeasFix)
+                {
+                    bool vd = s.warpVecDebug != 0;
+                    if (ImGui::Checkbox("Show where it is used (test)", &vd)) s.warpVecDebug = vd ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes: orange where the measured motion is used, yellow where the two motions\n"
+                                                                  "disagree but the game's is kept (nothing in front). Only for looking. FrameWarpVectorsDebug.");
+                }
             }
             {
                 bool da = s.warpDilAuto != 0;

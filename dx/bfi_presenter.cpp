@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.75-t13"
+#define BFI_ADDON_VERSION "1.0.75"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -18742,10 +18742,11 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 bool mf = s.warpMeasFix != 0;
                 if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the motion is also measured from the picture, and where the two\n"
-                                                              "disagree on something in front of what lies behind it (a character), the measured motion is\n"
-                                                              "used -- for a character whose vectors don't fit his movement on screen (he stutters while\n"
-                                                              "the scene moves smoothly). Walls, ground and fog keep the game's vectors. Frame warp and frame\n"
-                                                              "interpolation; Edge dilation helps (e.g. 5). Costs the measuring. FrameWarpMeasuredWhereWrong, 1.0.75 test.");
+                                                              "disagree on the whole of something in front of what lies behind it (a character), the\n"
+                                                              "measured motion is used. Only for a game whose character stutters while the scene moves\n"
+                                                              "smoothly (his vectors don't fit his movement on screen); leave it off otherwise. Walls,\n"
+                                                              "ground and fog keep the game's vectors. Frame warp and frame interpolation; Edge dilation\n"
+                                                              "helps (e.g. 5). Costs the measuring. FrameWarpMeasuredWhereWrong, 1.0.75 test.");
                 if (s.warpMeasFix)
                 {
                     bool vd = s.warpVecDebug != 0;

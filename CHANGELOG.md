@@ -7,6 +7,20 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.75] — 2026-12-18 (Manager 1.3.23)
+
+**Zoom in for the screen edges, and the motion measured from the picture where a game's vectors move a character like the scenery.**
+
+- **[DX] [Vulkan] Frame warp: Zoom in (screen edges).** `FrameWarpZoom` (**Zoom in (screen edges)**, under **Screen edges**, 0–8%, off by default): every flash is zoomed in a little, moved or not, so a margin around the screen is hidden and a moved flash takes what a pan brings in from there -- real picture instead of the fade, mirror or repeat (those still cover a pan wider than the margin). 2–3% to start; more costs a little sharpness (the zoomed picture is read like a moved flash, Catmull-Rom). The whole picture is zoomed, HUD included, so HUD at the screen's corners is cut a little. With CRT-Standalone in ReShade, use its geometry zoom instead (zooming here would scale its mask and scanlines too); with the CRT hand-off the mask is drawn after the zoom.
+- **[DX] [Vulkan] Frame warp: Measured motion where the game's is wrong (test).** `FrameWarpMeasuredWhereWrong` (off by default): with the game's motion, the motion is also measured from the picture, and where the two disagree on the whole of something in front of what lies behind it, the measured motion is used. For a game whose character stutters while the scene moves smoothly: in a Vulkan test the character's vectors moved him like the scenery, so each moved flash put him in the wrong place and the next real frame put him back.
+  - **Decided in a pass of its own:** once per pair of frames, at 1/8 of the frame, where the two motions disagree, something clearly farther lies within 160 px (the game's depth), and most of the thing in front disagrees too (at least 60% of the points on it out to 64 px) -- a swinging skirt or a leg, where the game's vectors hold the animation, doesn't count (The Witcher 3, Oblivion Remastered: left on the game's vectors). Faded in and out over frames.
+  - **Per pixel by depth:** only pixels clearly nearer than what lies behind take it, so the switch follows the outline in the game's depth, not the pass's cells; walls, ground and fog keep the game's vectors.
+  - Frame warp and frame interpolation; **Edge dilation** at 5 helps. Leave it off where characters move as smoothly as the scene.
+  - `FrameWarpVectorsDebug` (**Show where it is used**, under it): moved flashes tinted orange where the measured motion is used, yellow where the two disagree and the game's is kept.
+- **[Manager] The DX zip found by its name in either form.** From 1.0.72 the release's DX zip was named `BFIPresenter-1.0.7x-DX.zip`, and the Manager only looked for `BFIPresenter-DX`: it showed "add-on -" and didn't update DX games. It now finds "-dx" anywhere in the file name. The release zips are named `BFIPresenter-DX-vX.zip` and `BFIPresenter-Vulkan-vX.zip` again.
+- **[Manager] A release kept here is used only if it has every part.** A release downloaded while its DX zip wasn't found was kept with the Vulkan layer only, and used from then on (its version matched the release), so the DX add-on never came. A kept release now counts only if it has every part the release on GitHub has; otherwise it is downloaded again.
+- **[Docs]** Settings guide and example ini: Zoom in (screen edges); Measured motion where the game's is wrong and its tint.
+
 ## [1.0.74] — 2026-12-18
 
 **The frame rate cap can pick its rate by itself: the highest rate on the strobe cycle the game holds right now.**
