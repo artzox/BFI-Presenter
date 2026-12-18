@@ -376,7 +376,7 @@ function analyse(s){
     out.segments.push(sg);
   }
   out.segments.sort((a,b)=>b.secs-a.secs);
-  const ranked=out.segments.filter(s=>s.secs>=8 && !isNaN(s.m.uneven) && !(s.m.cap===6 && !s.m.fr));   // 1.0.74: not the frame rate cap's seconds while it stood aside
+  const ranked=out.segments.filter(s=>s.secs>=8 && !isNaN(s.m.uneven) && !(s.m.cap===6 && !s.m.fr) && !(s.m.cap===6 && s.m.au===1));   // the automatic cap's rates are its own choice, not settings to compare: they get their own finding   // 1.0.74: not the frame rate cap's seconds while it stood aside
   ranked.sort((a,b)=>{const d=a.m.uneven-b.m.uneven; if(Math.abs(d)>1) return d; const la=isNaN(a.m.i2f)?a.m.r2f:a.m.i2f, lb=isNaN(b.m.i2f)?b.m.r2f:b.m.i2f; return (la||1e9)-(lb||1e9);});
   out.best=ranked[0]||null;
   // timeline
@@ -472,7 +472,10 @@ function grade(u){return isNaN(u)?null:u<1?["good","Even"]:u<4?["warn","Minor"]:
 function findings(out,hz,frames){
   const F=out.findings, add=(lvl,t)=>F.push({lvl,t});
   const ev=out.allEv||[];
-  if(out.best){const b=out.best, lat=isNaN(b.m.i2f)?(isNaN(b.m.r2f)?"":` at about ${f0(b.m.r2f)} ms from release to flash`):` at about ${f0(b.m.i2f)} ms from input to flash`;
+  { const au=out.segments.filter(s=>s.m.cap===6 && s.m.au===1 && s.secs>=8); const auT=au.reduce((t,s)=>t+s.secs,0), allT=out.segments.reduce((t,s)=>t+s.secs,0);
+    if(auT && (!out.best || auT>=0.5*allT)){ const u=au.reduce((t,s)=>t+(isNaN(s.m.uneven)?0:s.m.uneven*s.secs),0)/auT;
+      out.bestText=`Automatic frame rate cap for ${auT} s: ${fp(u)} of flashes off-cadence across its rates (see the Automatic frame rate cap finding for the time at each rate).`; out.autoVerdict=true; } }
+  if(out.best && !out.autoVerdict){const b=out.best, lat=isNaN(b.m.i2f)?(isNaN(b.m.r2f)?"":` at about ${f0(b.m.r2f)} ms from release to flash`):` at about ${f0(b.m.i2f)} ms from input to flash`;
     out.bestText=`${b.label.main}${b.label.sub?" ("+b.label.sub+")":""}: ${fp(b.m.uneven)} of flashes off-cadence${lat}.`;}
   for(const s of out.segments){ const m=s.m, nm=s.label.main+(s.label.sub?` (${s.label.sub})`:"");
     if(s.secs<5) continue;
@@ -645,7 +648,7 @@ function render(results,isExample){
     const when=r.stamp?r.stamp.replace(/^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)$/,"$1-$2-$3 $4:$5:$6"):"";
     sec.innerHTML=`<div class="s-head"><h2>${isExample?'<span class="example">Example</span> ':""}${esc(name)}</h2><span class="sub">${esc(when)}${r.facts.version?" · v"+esc(r.facts.version):""}</span></div>
     <div class="facts"><span>Display <b>${isNaN(r.facts.hz)?"–":f0(r.facts.hz)+" Hz"}</b></span><span>Frames per cycle <b>${r.facts.frames}</b></span><span>Strobe <b>${f0(r.facts.hz/r.facts.frames)} Hz</b></span>${r.facts.game?`<span>Game frame time <b>${f1(r.facts.game.p50)}</b> ms median, <b>${f1(r.facts.game.p99)}</b> ms p99</span><span>Presenter time per frame <b>${f1(r.facts.game.pres)}</b> ms</span>`:""}${r.facts.warp&&r.facts.warp.on?`<span>Frame warp <b>${r.facts.warp.filled}</b> of <b>${r.facts.warp.repOn}</b> repeats filled${isNaN(r.facts.warp.pass)?"":`, <b>${r.facts.warp.pass.toFixed(2)}</b> ms GPU per frame`}</span>`:""}${r.facts.interp&&r.facts.interp.on?`<span>Frame interpolation <b>${r.facts.interp.on}</b> s, <b>${r.facts.interp.between}</b> cycles drawn between frames</span>`:""}</div>
-    <div class="verdict"><h3>Verdict</h3><div class="best">${r.best?`Best here: <em>${esc(r.bestText)}</em>`:"Not enough data to rank the settings (each needs 8 seconds or more)."}</div>
+    <div class="verdict"><h3>Verdict</h3><div class="best">${r.autoVerdict?`Overall: <em>${esc(r.bestText)}</em>`:r.best?`Best here: <em>${esc(r.bestText)}</em>`:"Not enough data to rank the settings (each needs 8 seconds or more)."}</div>
       <ul class="find">${r.findings.map(f=>`<li><span class="tag ${f.lvl}">${{good:"OK",warn:"Check",bad:"Problem",info:"Note"}[f.lvl]}</span><span>${esc(f.t)}</span></li>`).join("")}</ul></div>
     ${r.timeline.length?`<div class="chart"><div class="legend"><span><i style="background:var(--s1)"></i>Presented fps</span><span><i style="background:var(--s2)"></i>New frames shown per second</span><span class="note">Shaded bands: the setting in use</span></div>${chart(r.timeline,r.segments)}</div>`:""}
     <div class="tablebox"><table>${THEAD}<tbody>${r.segments.filter(sg=>sg.secs>=3).map(sg=>segRow(sg,r.best===sg)).join("")}</tbody></table></div>${r.segments.some(sg=>sg.secs<3)?`<p class="note">${r.segments.filter(sg=>sg.secs<3).length} settings used for under 3 seconds (switching between modes) are left out.</p>`:""}
@@ -668,7 +671,7 @@ function summaryText(){
   let t="";
   for(const r of LAST){
     t+=`## ${r.facts.exe||"Session"} ${r.stamp||""}${r.facts.version?" (v"+r.facts.version+")":""}\n`;
-    if(r.bestText) t+=`Best: ${r.bestText}\n`;
+    if(r.bestText) t+=`${r.autoVerdict?"Overall":"Best"}: ${r.bestText}\n`;
     t+=`\n| Mode | Time | Presented | Rendered | New frames/s | Repeated | After warp | Skipped | Off-cadence | Release→flash | Input→flash |\n|---|---|---|---|---|---|---|---|---|---|---|\n`;
     for(const sg of r.segments){if(sg.secs<3) continue; const m=sg.m; t+=`| ${sg.label.main}${sg.label.sub?" ("+sg.label.sub+")":""} | ${sg.secs}s | ${f0(m.presented)} | ${f0(m.rendered)} | ${isNaN(m.shown)?"–":f1(m.shown)+"/"+f0(m.ideal)} | ${fp(m.rep)} | ${fp(m.repAfter)} | ${fp(m.skip)} | ${fp(m.uneven)} | ${f0(m.r2f)} | ${f0(m.i2f)} |\n`;}
     for(const f of r.findings) t+=`- ${f.t}\n`;
