@@ -453,7 +453,9 @@ static void StartFetch(bool getRelease = true)
             // "v1.0.4", "v.1.0.4", "1.0.4": skip everything before the first digit
             while (!tagV.empty() && !isdigit((unsigned char)tagV[0])) tagV.erase(0, 1);
             Source cached = CachedRelease();
-            if (cached.ok() && CompareVersions(cached.dxVersion.empty() ? cached.vkVersion : cached.dxVersion, tagV) >= 0)
+            // the cached copy counts only with every part the release has (a release whose DX zip wasn't found left a
+            // Vulkan-only copy, and it was used ever after)
+            if (cached.ok() && (rr.dxUrl.empty() || !cached.dxVersion.empty()) && (rr.vkUrl.empty() || !cached.vkVersion.empty()) && CompareVersions(cached.dxVersion.empty() ? cached.vkVersion : cached.dxVersion, tagV) >= 0)
                 s = cached;
             else
                 err = DownloadRelease(rr, s, [](const std::string &p) {

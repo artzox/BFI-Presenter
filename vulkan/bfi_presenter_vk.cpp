@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.74"
+#define BFI_VERSION "1.0.75"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -328,6 +328,11 @@ struct Settings
     int   warpInputEase = 0;  // FrameWarpInputEase (as DX 1.0.64, test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly
     int   warpWholePx = 0;    // FrameWarpWholePixels (as DX 1.0.64, test): a moved pixel taken whole from the frame
+    float warpZoom = 0.0f;    // FrameWarpZoom (as DX 1.0.75): the picture zoomed in by this many percent (0 = off) on every flash
+    int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test): with the game's motion, where it and the motion measured
+                              // from the picture disagree, whichever lands on the same colours in the frame before is used
+    int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test, as DX): with FrameWarpMeasuredWhereWrong, tinted -- orange where
+                              // the measured motion is used, yellow where the two disagree and the game's is kept
     int   warpEaseNoFg = 1;   // FrameWarpGameMotionEaseNoFG (as DX 1.0.45): the ease without frame generation too
     int   warpEase = 1;       // FrameWarpGameMotionEase (ini only, as DX): moves past the rendered frame ease off as the motion slows
     float warpEaseStr = 1.0f; // FrameWarpGameMotionEaseStrength (as DX 1.0.49): how hard, 0-3 (1 = as before)
@@ -479,6 +484,9 @@ static void LoadSettings(Settings &s)
     s.warpInputEase = KvInt(kv, "FrameWarpInputEase", 0) ? 1 : 0;
     s.warpInputEaseMs = Clamp(KvFloat(kv, "FrameWarpInputEaseMs", 60.0f), 20.0f, 300.0f);
     s.warpWholePx = KvInt(kv, "FrameWarpWholePixels", 0) ? 1 : 0;
+    s.warpVecDebug = KvInt(kv, "FrameWarpVectorsDebug", 0) ? 1 : 0;
+    s.warpMeasFix = KvInt(kv, "FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
+    s.warpZoom = std::max(0.0f, std::min(8.0f, KvFloat(kv, "FrameWarpZoom", 0.0f)));
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, KvFloat(kv, "FrameWarpGameMotionEaseStrength", 1.0f)));
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = KvInt(kv, "FrameWarpGameDilateAuto", 0) ? 1 : 0;
@@ -570,7 +578,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -3436,7 +3444,14 @@ static void PresenterThread(Swapchain *sc)
                         R.warp.RecordLuma(d, cb, (uint32_t)pick, pickId, pickTime, (c.flags & 1024u) != 0);
                         warpTouched = true;
                     }
-                    if (c.warp != 0.0f && c.warpSrc == 0 && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld)) { R.warp.RecordFlow(d, cb, s.warpMatch != 0); warpTouched = true; }
+                    if (c.warp != 0.0f && (c.warpSrc == 0 || s.warpMeasFix) && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld))
+                    {
+                        R.warp.RecordFlow(d, cb, s.warpMatch != 0);
+                        if (s.warpMeasFix && c.warpSrc != 0) R.warp.RecordFix(d, cb, (uint32_t)pick);   // 1.0.75 test: where the measured motion replaces the game's
+                        warpTouched = true;
+                    }
+                    if (s.warpVecDebug && s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 512u;
+                    if (s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 1024u;   // 1.0.75 test: FrameWarpMeasuredWhereWrong (t8: frame interpolation too)   // 1.0.75 test: FrameWarpVectorsDebug (no flag bits left)
                     // frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown
                     if ((c.flags & 65536u) && c.warp < 0.0f && s.warpInterpSplat && R.warp.ipOk && sc->gSlotDepth[pick])
                     {
@@ -3465,6 +3480,7 @@ static void PresenterThread(Swapchain *sc)
                 R.crt.tsPool = VK_NULL_HANDLE;
             }
             if (tsOn) d->CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, R.tsPool, 4 * idx + 1);
+            c.warpSrc |= (uint32_t)std::lround(std::max(0.0f, std::min(8.0f, s.warpZoom)) * 10.0f) << 16;   // 1.0.75: FrameWarpZoom (bits 16-23, every flash)
             VkDescriptorSet warpSet = R.warp.ready ? R.warp.dsW[pick][c.warp != 0.0f ? warpPrev : pick] : VK_NULL_HANDLE;
             if (copyMode)
             {
@@ -9696,6 +9712,23 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             {
+                bool mf = s.warpMeasFix != 0;
+                if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the motion is also measured from the picture, and where the two\n"
+                                                              "disagree on the whole of something in front of what lies behind it (a character), the\n"
+                                                              "measured motion is used. Only for a game whose character stutters while the scene moves\n"
+                                                              "smoothly (his vectors don't fit his movement on screen); leave it off otherwise. Walls,\n"
+                                                              "ground and fog keep the game's vectors. Frame warp and frame interpolation; Edge dilation\n"
+                                                              "helps (e.g. 5). Costs the measuring. FrameWarpMeasuredWhereWrong, 1.0.75 test.");
+                if (s.warpMeasFix)
+                {
+                    bool vd = s.warpVecDebug != 0;
+                    if (ImGui::Checkbox("Show where it is used (test)", &vd)) s.warpVecDebug = vd ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes: orange where the measured motion is used, yellow where the two motions\n"
+                                                                  "disagree but the game's is kept (nothing in front). Only for looking. FrameWarpVectorsDebug.");
+                }
+            }
+            {
                 bool da = s.warpDilAuto != 0;
                 if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
@@ -9712,6 +9745,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "strip moves a little less than the rest). Mirror: the picture next to the edge is reflected\n"
                                                               "into it. Repeat: the edge's last pixels are stretched over the strip, a smear as wide as the\n"
                                                               "move (before 1.0.45).");
+                ImGui::SliderFloat("Zoom in (screen edges)", &s.warpZoom, 0.0f, 8.0f, s.warpZoom > 0.0f ? "%.1f %%" : "off");
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The picture is zoomed in by this much on every flash, so a margin around the screen is hidden\n"
+                                                              "and a moved flash takes what a pan brings in from there: real picture instead of the fade,\n"
+                                                              "mirror or repeat above (those still cover a pan wider than the margin). 2-3 %% to start;\n"
+                                                              "more costs a little sharpness. The whole picture is zoomed, HUD included, so HUD at the\n"
+                                                              "screen's corners is cut a little. With CRT-Standalone in ReShade, use its geometry zoom\n"
+                                                              "instead: zooming here would scale its mask and scanlines too (moire). With the CRT hand-off\n"
+                                                              "the mask is drawn after the zoom, so this one is fine. 0 = off. FrameWarpZoom.");
             }
             if (s.warpGame)
             {
