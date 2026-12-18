@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74"
+#define BFI_ADDON_VERSION "1.0.75 t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -277,6 +277,10 @@ struct Settings
     int   crtTexState = 0xC0; // CrtTextureState (ini only): the state ReShade's effect textures are in after its effects
     int   warpStillPre = 1;   // FrameWarpStillBeforeEffects (1.0.48): what stands still (a HUD) is found in the frame from
                               // before ReShade's effects, while an effect is on (dx/bfi_prefx.h)
+    int   warpEdgePic = 0;    // FrameWarpEdgesFromPicture (1.0.75 test): with the game's motion, where its vectors are coarser
+                              // than the frame, each pixel at an edge takes the vector of the side its colour belongs to (the
+                              // picture's own outline) instead of the nearest vector texel's -- no staircase around characters.
+                              // Edge dilation is not used while it is on (it gives the background beside an edge the front's vector)
     float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
                               // nearest point's vector within this many depth texels (0 off; half steps up to 5 since 1.0.56)
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
@@ -519,6 +523,7 @@ static void LoadSettings(Settings &s)
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
+    s.warpEdgePic = IniInt("FrameWarpEdgesFromPicture", 0) ? 1 : 0;
     s.warpSoftFill = std::max(0.0f, std::min(1.0f, IniFloat("FrameWarpSoftFill", 0.0f)));
     s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
     s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
@@ -813,6 +818,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
     IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
+    IniWriteInt("FrameWarpEdgesFromPicture", s.warpEdgePic);
     IniWriteFloat("FrameWarpSoftFill", s.warpSoftFill);
     IniWriteInt("FrameWarpInputEase", s.warpInputEase);
     IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
@@ -2079,7 +2085,8 @@ cbuffer C : register(b0)
                       // kept up from the frame before (z - 1 of the motion texture): no overshoot when the camera slows down
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
-    float pad69a, pad69b, pad69c;
+    float warpEdgePic;   // 1.0.75 test, FrameWarpEdgesFromPicture: 1 = the game's vectors follow the picture's edges (GameFlow)
+    float pad69b, pad69c;
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2097,13 +2104,46 @@ SamplerState linClamp : register(s0);
 // Frame warp (dx/bfi_warp.h): how far back along its motion the picture shown at uv is taken from, in uv. The vector
 // is read where the picture comes from (second step), so a moving area's own motion is used rather than what it
 // moves across; at most 8% of the screen.
+// 1.0.75 test (FrameWarpEdgesFromPicture, warpEdgePic): the game's vectors are coarser than the frame (its render size, or
+// half the frame), so where something moves against what is behind it, the switch from one vector to the other fell on
+// the vector texels' grid, not on the thing's outline: a staircase of the background moving with it, or of its own edge
+// left behind. At an edge (a vector or a depth among the 3x3 texels around differs), each pixel takes the vector of the
+// texel whose colour in this frame is closest to its own -- the outline the picture shows. The texel's colour is read at
+// its centre, where the game made its vector. Its own texel wins a near tie, then the nearer ones.
+float EdgeColDist(float3 a, float3 b) { const float3 d = abs(a - b) / (max(a, b) + 0.05); return d.r + d.g + d.b; }
 float4 GameFlow(float2 uv)
 {
     uint w, h;
     flowTex.GetDimensions(w, h);
     int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
     const float4 g = flowTex.Load(int3(q, 0));
-    return g;
+    if (warpEdgePic < 0.5 || g.z < 0.5 || g.w < -0.5) return g;   // off, no valid vector here, or the HUD
+    uint sw, sh;
+    src.GetDimensions(sw, sh);
+    if (sw <= w) return g;                                         // the vectors are as fine as the frame
+    const float2 fsz = float2(sw, sh), tsz = float2(w, h);
+    float4 c[9];
+    bool edge = false;
+    [unroll] for (int k = 0; k < 9; k++)
+    {
+        c[k] = flowTex.Load(int3(clamp(q + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(w, h) - 1), 0));
+        if (k != 4 && c[k].z > 0.5 && c[k].w >= -0.5
+            && (length((c[k].xy - g.xy) * fsz) > 0.5 || abs(c[k].w - g.w) > 0.03 * max(g.w, 1e-4))) edge = true;
+    }
+    if (!edge) return g;
+    const float3 here = src.Load(int3(clamp(int2(uv * fsz), int2(0, 0), int2(sw, sh) - 1), 0)).rgb;
+    float4 best = g;
+    float bestD = 1e9;
+    [unroll] for (int j = 0; j < 9; j++)
+    {
+        if (j != 4 && !(c[j].z > 0.5 && c[j].w >= -0.5)) continue;
+        const int2 o = int2(j % 3 - 1, j / 3 - 1);
+        const float2 tc = (float2(clamp(q + o, int2(0, 0), int2(w, h) - 1)) + 0.5) / tsz;
+        const float3 col = src.SampleLevel(linClamp, tc, 0).rgb;
+        const float d = EdgeColDist(here, col) * (j == 4 ? 0.7 : 1.0) + 0.01 * float(abs(o.x) + abs(o.y));
+        if (d < bestD) { bestD = d; best = c[j]; }
+    }
+    return best;
 }
 // With the game's own motion (one vector per pixel of the game's vectors, per game frame, with how near each point is): the place
 // the output pixel comes from is found in up to three steps along the motion, and each step checked -- does the
@@ -3104,7 +3144,7 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
-    float    warpSoft, pad69[3];          // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1)
+    float    warpSoft, warpEdgePic, pad69[2];   // warpEdgePic: 1.0.75 test, FrameWarpEdgesFromPicture          // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
@@ -5854,6 +5894,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
+            c.warpEdgePic = (s.warpEdgePic && c.warpSrc != 0) ? 1.0f : 0.0f;   // 1.0.75 test: edges from the picture
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -12213,7 +12254,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround((g_shared.warpEdgePic ? 0.0f : g_shared.warpDilate) * 2.0f) << 16)
              | (g_shared.warpDilAuto ? 1048576u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
@@ -12983,7 +13024,7 @@ static void AtPresent11(UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround((g_shared.warpEdgePic ? 0.0f : g_shared.warpDilate) * 2.0f) << 16)
              | (g_shared.warpDilAuto ? 1048576u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
@@ -18642,6 +18683,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
+            {
+                bool ep = s.warpEdgePic != 0;
+                if (ImGui::Checkbox("Edges from the picture (test)", &ep)) s.warpEdgePic = ep ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the game's vectors are coarser than the picture, so around a moving\n"
+                                                              "character the switch from its motion to the background's falls on a grid of little steps\n"
+                                                              "(a stepped outline). With this on, each pixel at such an edge takes the motion of the side\n"
+                                                              "its colour belongs to, so the edge follows the character's real outline. Edge dilation\n"
+                                                              "isn't used while it is on. Costs a little GPU time at edges only. FrameWarpEdgesFromPicture, 1.0.75 test.");
+            }
             {
                 bool da = s.warpDilAuto != 0;
                 if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
