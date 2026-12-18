@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.74-t14"
+#define BFI_VERSION "1.0.74-t15"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -167,7 +167,8 @@ static void Log(const char *lvl, const char *fmt, ...)
 namespace Osd { inline void FramePush(double tNowSec); inline void AddSecond(int, int, int, double); inline void ResetTotals(double);
                 inline float drawnRect[4] = {}; inline std::atomic<double> drawnT{0.0}; }   // common/bfi_osd.h (included with ImGui further down)
 static SysCheck g_sysCheck;      // power plan, GPUs, displays (checked on the window watch thread)
-static std::atomic<float> g_autoFps{0.0f};   // 1.0.74: the automatic frame rate cap's rate, held on the game's thread (0: the slider's)
+static std::atomic<float> g_autoFps{0.0f};
+static std::atomic<bool> g_autoTop{false};   // t15: the automatic frame rate cap is at the strobe rate -- the game is capped as one frame per strobe cycle   // 1.0.74: the automatic frame rate cap's rate, held on the game's thread (0: the slider's)
 static GpuLoad  g_gpuLoad;       // how busy the GPU is (1.0.57, as DX; read on the window watch thread)
 #endif
 #define LOGE(...) Log("ERROR", __VA_ARGS__)
@@ -2623,6 +2624,10 @@ static void PresenterThread(Swapchain *sc)
         if (s.autoCap && userCap == 1 && sc->autoCapDown.load() && s.frames >= 2) s.gameCap = 4;
         userCapFps = s.capFps;
         if (userCap == 6 && s.capFpsAuto && autoFpsNow > 0.0f) s.capFps = autoFpsNow;
+        // t15: at the top rate (the strobe rate) the game is capped as one frame per strobe cycle, the cap counted on the presenter's
+        // refreshes -- the frame rate cap at 60 fps held after the present on the PC's clock read 53-56 fps and stepped down to 48 where
+        // Refresh rate held a straight 60 (DriveClub-PC)
+        if (userCap == 6 && s.capFpsAuto && g_autoTop.load()) s.gameCap = 4;
 
         // timing log: a new time-stamped file each time it is switched on
         if (s.log && !logf)
@@ -4281,7 +4286,7 @@ static void PresenterThread(Swapchain *sc)
                 if (!on)
                 {
                     if (cur >= 0) LOGI("BFI Presenter: automatic frame rate cap off");
-                    cur = -1; autoFpsNow = 0.0f; g_status.autoFps = 0.0f; g_autoFps.store(0.0f);
+                    cur = -1; autoFpsNow = 0.0f; g_status.autoFps = 0.0f; g_autoFps.store(0.0f); g_autoTop.store(false);
                 }
                 else
                 {
@@ -4291,6 +4296,7 @@ static void PresenterThread(Swapchain *sc)
                         char wtxt[24] = "";
                         cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0;
                         autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow; g_autoFps.store(autoFpsNow);
+                        g_autoTop.store(ladder[k] >= strobe - 0.5);
                         warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;   // straight to Even pacing for 2 s
                         if (from > 0.0) LOGI("BFI Presenter: automatic frame rate cap: %.0f -> %.0f fps (%s; game %.1f fps, its frames take %s, %.1f ms for %.0f fps)", from, ladder[k], why,
                                              g_status.gameFps, workEma > 0.0 ? (snprintf(wtxt, sizeof(wtxt), "%.1f ms", workEma), wtxt) : "not measured yet", 1000.0 / ladder[k], ladder[k]);
@@ -6684,6 +6690,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
         cap = g_shared.gameCap;
         capFpsNow = g_shared.capFps;
         if (g_shared.capFpsAuto && g_autoFps.load() > 0.0f) capFpsNow = g_autoFps.load();
+        if (cap == 6 && g_shared.capFpsAuto && g_autoTop.load()) cap = 4;   // t15: at the strobe rate, the cap that is in step with it
         if (cap == 6 && g_status.fgActive) cap = 1;   // 1.0.73: the frame rate cap stands aside with frame generation (as the DX add-on)
         if (g_shared.autoCap && cap == 1 && sc->autoCapDown.load() && g_shared.enabled && g_shared.frames >= 2) cap = 4;
         pacingLL = g_shared.pacingMode;
