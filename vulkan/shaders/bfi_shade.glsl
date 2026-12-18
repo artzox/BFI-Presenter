@@ -263,6 +263,23 @@ vec3 FetchT(vec2 fc)
     vec3 r = Fetch(fc);
     if ((pc.flags & 4194304u) != 0u && pc.warp != 0.0 && pc.warpSrc != 0u && GameFlow(fc / vec2(textureSize(src, 0))).w < -0.5)
         r = mix(r, vec3(0.0, 1.0, 0.0), 0.5);
+    // FrameWarpVectorsDebug (1.0.75 test, warpSrc & 512): the game's motion against the motion measured from the picture
+    // (both per game frame, in pixels), where the measuring is sure of it: red -- the picture moves (over 2 px) but the
+    // game's vectors say it stands still or barely moves; yellow -- both move, apart by over half the larger move
+    if ((pc.warpSrc & 512u) != 0u && pc.warp != 0.0)
+    {
+        vec2 size = vec2(textureSize(src, 0));
+        vec2 uv = fc / size;
+        vec4 g = GameFlow(uv);
+        vec4 f = textureLod(flowTex, uv, 0.0);
+        if (g.w >= -0.5 && f.z > 0.5)
+        {
+            vec2 gm = g.z > 0.5 ? g.xy * size : vec2(0.0), fm = f.xy * size;
+            float lf = length(fm), lg = length(gm), dd = length(fm - gm);
+            if (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) r = mix(r, vec3(1.0, 0.0, 0.0), 0.5);
+            else if (dd > max(2.0, 0.5 * max(lf, lg))) r = mix(r, vec3(1.0, 1.0, 0.0), 0.5);
+        }
+    }
     return r;
 }
 
