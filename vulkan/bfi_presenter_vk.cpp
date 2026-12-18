@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.74-t15"
+#define BFI_VERSION "1.0.74-t16"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -9040,14 +9040,20 @@ static void draw_overlay(reshade::api::effect_runtime *)
             // The cap in effect: one game frame per strobe cycle while the automatic frame cap is down (it warned
             // "below 120" at 60 fps, the rate the automatic cap had chosen).
             const bool autoDown = s.gameCap == 1 && s.autoCap && st.autoCapDown && !st.autoCapProbe;
+            // 1.0.74 t16: at the frame rate cap, the rate in use (the automatic one's, not the slider's: it warned "30 of 60 fps"
+            // with the automatic cap at 30); with Automatic only at its lowest rate (above it the cap steps down by itself)
+            const bool fpsCapUi = s.gameCap == 6, autoUi = fpsCapUi && st.autoFps > 0.0f;
+            const double strobeUi = st.refreshHz / std::max(1, s.frames);
+            const bool autoLowest = autoUi && st.autoFps <= std::max(20.0, 0.5 * strobeUi) + 0.5;
             const double capRate = autoDown ? st.refreshHz / std::max(1, s.frames)
-                                            : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
+                                 : fpsCapUi ? (autoUi ? (double)st.autoFps : (double)s.capFps)
+                                 : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
             char gp[48] = "";
             if (st.gpuLoad >= 0.0) snprintf(gp, sizeof(gp), " (GPU %.0f %%)", st.gpuLoad);
-            if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate)
+            if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate && (!autoUi || autoLowest))
                 ImGui::TextColored(kAmber, "The game is below the cap's frame rate (%.0f of %.0f fps%s): motion stutters.\n"
                                    "Lower its settings or resolution, or use a lower cap (Half refresh).", st.gameFps, capRate, gp);
-            else
+            else if (!fpsCapUi)   // t16: at the frame rate cap a flash without a new frame is expected (frame warp fills it)
                 ImGui::TextColored(kAmber, "%s", st.fgActive && s.pacingMode == 1
                     ? "Game frames reach the strobe unevenly: frame generation is handing frames over in bunches,\n"
                       "and Lowest latency shows only the newest of each. Use Smooth pacing (every frame once, in order)."
@@ -9289,7 +9295,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
             {
                 if (s.gameCap == 1 && s.autoCap && st.autoCapDown) capFps = st.refreshHz / std::max(1, s.frames);
                 else if (per >= 2) capFps = st.refreshHz / per;
-                else if (s.gameCap == 6) capFps = st.autoFps > 0.0f ? st.autoFps : s.capFps;
+                else if (s.gameCap == 6 && st.autoFps > 0.0f) capFps = st.autoFps <= std::max(20.0, 0.5 * st.refreshHz / std::max(1, s.frames)) + 0.5 ? st.autoFps : 0.0;   // t16: Automatic: only at its lowest rate
+                else if (s.gameCap == 6) capFps = s.capFps;
             }
             static double belowT = -1.0;
             const double tNow = Now();
