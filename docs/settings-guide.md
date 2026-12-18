@@ -281,6 +281,24 @@ The motion is measured on the GPU between the last two frames, from the finished
   <img src="img/frame-warp-light.png" alt="Three strobe flashes of a game at 57 fps on a 60 Hz strobe, the middle one without a new game frame, while the camera pans and a character runs across. Without frame warp the middle flash repeats the last frame: the picture stands still, then jumps. With frame warp and the motion measured from the picture, the background is moved to the right place but the character is carried with it, away from where it belongs. With the game's own motion vectors, the background and the character are both moved to where they belong." width="760">
 </picture>
 
+**Which flashes are moved, and what it costs in latency.** The three pictures below follow one camera pan flash by flash. Each box is a lit flash and shows the game frame it is drawn from (as rendered, repeated, moved ahead by frame warp, or drawn between two frames by frame interpolation), and the line under each row shows where the motion is on screen against even steps. First frame warp with and without **Even pacing**; then frame warp against **frame interpolation**, both in their fill-only and Even pacing modes; then what they do with the **frame rate cap** and its **Automatic** rate.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/frame-warp-even-dark.png">
+  <img src="img/frame-warp-even-light.png" alt="A game at 50 fps on a 60 Hz strobe, eight flashes, one without a new game frame. Without frame warp that flash repeats the last frame and the motion stops for a flash. Frame warp filling missing frames moves only that flash ahead; every step is still a whole game frame. With Even pacing every flash is moved to its own moment, so every step on screen is the same. None of them adds latency." width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/frame-interpolation-dark.png">
+  <img src="img/frame-interpolation-light.png" alt="The same 50 fps game: frame warp moves the newest frame ahead with no added latency, filling only missing frames or every flash with Even pacing. Frame interpolation shows the game one frame later (20 ms) and draws pictures between two finished frames: only the missing frames (half way between the two around it) or every flash with Even pacing." width="760">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/frame-rate-cap-warp-dark.png">
+  <img src="img/frame-rate-cap-warp-light.png" alt="The frame rate cap at 45 fps on a 60 Hz strobe gives a new frame on three flashes of four. Without frame warp motion goes step, step, step, stop. With frame warp's Even pacing every step is even. With Automatic, the cap moves to 40 fps (a new frame on two flashes of three) and Even pacing follows the new rate at once, so the steps on screen stay even." width="760">
+</picture>
+
+
 It is **not frame generation**. Frame generation holds each frame back until the next one exists and shows a picture in between, which costs a frame of latency. Frame warp never waits: it only carries the newest frame on, so latency is the same as without it. It also doesn't bring your input in sooner (as Reflex 2's Frame Warp does with the game's camera); it continues the motion of the last two frames.
 
 **When it can help**
