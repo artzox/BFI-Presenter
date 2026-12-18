@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.74-t16"
+#define BFI_ADDON_VERSION "1.0.74-t17"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -18019,6 +18019,20 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                       "while. The rate above is the highest it goes, and where it starts. Use it with frame warp's Even pacing.\n"
                                       "CapFpsAuto.");
                 if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
+                // t17: a rate set above the strobe rate -- Automatic never goes above it; a fixed rate above it makes frames
+                // that are never shown (e.g. 180 fps with a 120 Hz strobe at 240 Hz, 2 frames per cycle)
+                {
+                    const double strobeUi = st.refreshHz > 1.0 ? st.refreshHz / std::max(1, s.frames) : 0.0;
+                    if (strobeUi > 1.0 && s.capFps > strobeUi + 0.5)
+                    {
+                        if (s.capFpsAuto)
+                            ImGui::TextDisabled("The rate set (%.0f fps) is above the strobe rate (%.0f Hz): Automatic goes up to %.0f fps.",
+                                                (double)s.capFps, strobeUi, strobeUi);
+                        else
+                            ImGui::TextColored(kAmber, "The rate set (%.0f fps) is above the strobe rate (%.0f Hz): frames beyond %.0f a second are\n"
+                                               "never shown -- set %.0f fps or lower (or Refresh rate).", (double)s.capFps, strobeUi, strobeUi, strobeUi);
+                    }
+                }
             }
             {
                 bool fr = s.capFpsReflex != 0;

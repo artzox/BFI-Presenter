@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.74-t16"
+#define BFI_VERSION "1.0.74-t17"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -9340,6 +9340,20 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                       "while. The rate above is the highest it goes, and where it starts. Use it with frame warp's Even pacing.\n"
                                       "CapFpsAuto.");
                 if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
+                // t17: a rate set above the strobe rate -- Automatic never goes above it; a fixed rate above it makes frames
+                // that are never shown (e.g. 180 fps with a 120 Hz strobe at 240 Hz, 2 frames per cycle)
+                {
+                    const double strobeUi = st.refreshHz > 1.0 ? st.refreshHz / std::max(1, s.frames) : 0.0;
+                    if (strobeUi > 1.0 && s.capFps > strobeUi + 0.5)
+                    {
+                        if (s.capFpsAuto)
+                            ImGui::TextDisabled("The rate set (%.0f fps) is above the strobe rate (%.0f Hz): Automatic goes up to %.0f fps.",
+                                                (double)s.capFps, strobeUi, strobeUi);
+                        else
+                            ImGui::TextColored(kAmber, "The rate set (%.0f fps) is above the strobe rate (%.0f Hz): frames beyond %.0f a second are\n"
+                                               "never shown -- set %.0f fps or lower (or Refresh rate).", (double)s.capFps, strobeUi, strobeUi, strobeUi);
+                    }
+                }
             }
             if (!s.frameWarp || !s.warpEven)
                 ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
