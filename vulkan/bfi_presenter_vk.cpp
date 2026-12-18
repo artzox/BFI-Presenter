@@ -328,7 +328,6 @@ struct Settings
     int   warpInputEase = 0;  // FrameWarpInputEase (as DX 1.0.64, test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly
     int   warpWholePx = 0;    // FrameWarpWholePixels (as DX 1.0.64, test): a moved pixel taken whole from the frame
-    int   warpFillAround = 0; // FrameWarpFillAround (as DX 1.0.75 test): uncovered background filled from around it
     int   warpEaseNoFg = 1;   // FrameWarpGameMotionEaseNoFG (as DX 1.0.45): the ease without frame generation too
     int   warpEase = 1;       // FrameWarpGameMotionEase (ini only, as DX): moves past the rendered frame ease off as the motion slows
     float warpEaseStr = 1.0f; // FrameWarpGameMotionEaseStrength (as DX 1.0.49): how hard, 0-3 (1 = as before)
@@ -480,7 +479,6 @@ static void LoadSettings(Settings &s)
     s.warpInputEase = KvInt(kv, "FrameWarpInputEase", 0) ? 1 : 0;
     s.warpInputEaseMs = Clamp(KvFloat(kv, "FrameWarpInputEaseMs", 60.0f), 20.0f, 300.0f);
     s.warpWholePx = KvInt(kv, "FrameWarpWholePixels", 0) ? 1 : 0;
-    s.warpFillAround = KvInt(kv, "FrameWarpFillAround", 0) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, KvFloat(kv, "FrameWarpGameMotionEaseStrength", 1.0f)));
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = KvInt(kv, "FrameWarpGameDilateAuto", 0) ? 1 : 0;
@@ -572,7 +570,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpFillAround", s.warpFillAround); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -3302,7 +3300,6 @@ static void PresenterThread(Swapchain *sc)
         if (s.warpInputEase && c.warp > 0.0f) c.warp = (float)(std::floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
 #endif
         if (s.warpWholePx) c.flags |= 2097152u;   // FrameWarpWholePixels: a moved pixel taken whole
-        if (s.warpFillAround && c.warpSrc != 0) c.warpSrc |= 256u;   // 1.0.75 test, FrameWarpFillAround (no flag bits left)
         if (cycleStartW && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame += c.warpSrc != 0 ? 1 : 0; }
         if (c.warpSrc != 0 && std::fabs(c.warp) > secDilAhead) secDilAhead = std::fabs(c.warp);
         if (sc->format == VK_FORMAT_R16G16B16A16_SFLOAT) c.flags |= 1024u;   // linear frames (frame warp's comparisons)
@@ -9698,14 +9695,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
-            {
-                bool fa = s.warpFillAround != 0;
-                if (ImGui::Checkbox("Fill uncovered from around (test)", &fa)) s.warpFillAround = fa ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: background coming out from behind something moving (a character\n"
-                                                              "walking past) was hidden in every frame so far, so no frame shows it. With this on it is\n"
-                                                              "filled with an even blend of the background around it, nearest first, instead of stretched\n"
-                                                              "stripes or copies of the moving edge. Frame warp only. FrameWarpFillAround, 1.0.75 test.");
-            }
             {
                 bool da = s.warpDilAuto != 0;
                 if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
