@@ -138,10 +138,10 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Stray | Standard setup |
 | The Callisto Protocol | Standard setup. Frame generation off: Refresh cap + automatic frame cap holds 60 of 60 with just-in-time release, about 25 ms from release to flash. FSR frame generation through OptiScaler (v1.0.26, Async on, HUD fix off, `FramerateLimit = 0`): 60 of 60, about 28–34 ms, no flicker (peak highlights look slightly doubled with Variable MPRT). XeSS frame generation: bright lights flicker under BFI as in Returnal |
 | The Dark Pictures Anthology: Directive 8020 | Works with DLSS 5 and FG 2× (Refresh cap) |
-| The Elder Scrolls IV: Oblivion Remastered | Works with DLSS 5; frame generation off (artifacts). 2 frames per cycle at Half refresh + Smooth + Apply the cap with Reflex's frame limit (see the notes below). Or the frame rate cap (v1.0.73) with Reflex's frame limit (the default): 30 fps outdoors (the game is CPU-limited there), 40 indoors |
+| The Elder Scrolls IV: Oblivion Remastered | Works with DLSS 5; frame generation off (artifacts). 2 frames per cycle at Half refresh + Smooth + Apply the cap with Reflex's frame limit (see the notes below). Or the frame rate cap (v1.0.73) with Reflex's frame limit (the default): 30 fps outdoors (the game is CPU-limited there), 40 indoors; or the automatic frame rate cap (v1.0.74) at 45, which moves between 40 and 45 by itself (see the notes) |
 | The Last of Us Part I | Works with DLSS 5. Needs `TypedBackBufferDesc=1` (the default; it crashed without it) |
 | The Vanishing of Ethan Carter Redux | Standard setup |
-| The Witcher 3: Wild Hunt (patch 4.04, DirectX 12) | Works with DLSS 5 and FG 2× (v1.0.19): Refresh cap with the automatic frame cap, or Half refresh + Apply the cap with Reflex's frame limit (60 of 60). Without frame generation (v1.0.73): the frame rate cap at 30 fps with Reflex's frame limit (the default) held 29.5–30.5 fps at 60–75% GPU; 40 fell to 32–33 in heavier areas |
+| The Witcher 3: Wild Hunt (patch 4.04, DirectX 12) | Works with DLSS 5 and FG 2× (v1.0.19): Refresh cap with the automatic frame cap, or Half refresh + Apply the cap with Reflex's frame limit (60 of 60). Without frame generation (v1.0.73): the frame rate cap at 30 fps with Reflex's frame limit (the default) held 29.5–30.5 fps at 60–75% GPU; 40 fell to 32–33 in heavier areas. The automatic frame rate cap (v1.0.74) moves between 30 and 40 by itself; lower the textures if the frame rate collapses after about 6–7 minutes (video memory) |
 | Thief (2014) | Half refresh + Smooth; with catch-up on (before v1.0.3) Smooth repeated and then skipped a frame about once a second |
 | Tony Hawk's Pro Skater 1 + 2 | Standard setup |
 | Trine 5 | Standard setup |
@@ -223,6 +223,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Riven (2023)
 
+- **Automatic frame rate cap (v1.0.74), Frame rate at 45:** moved between 30, 40 and 45 by itself (about 55% of a 10-minute run at 40, 13% at 45). At 40 the graphics card is at 85–99% in the heavier areas; short dips to 38–39 fps are borne at 40 rather than dropping to 30. Turning XeSS frame generation on makes it stand aside; off again, it carries on at the rate it had.
 - Motion stutters whenever the frame rate isn't a steady 60 (it ran at 45–77 fps). Half refresh plus settings that hold 60 give smooth motion; DLSS 5 off helps reach it.
 - **With DLSS 5 at 4K (v1.0.18):** the game renders about 45 fps even at DLSS Performance, so it needs frame generation for a steady 60. The game has no DLSS frame generation of its own, and OptiScaler can't add it; **XeSS frame generation through [OptiScaler](https://github.com/optiscaler/OptiScaler) works**, limited to exactly 60 output frames. Very playable for a slow-paced game: 60 of 60 flashes, about 3% repeated, about 43 ms from release to flash. FSR frame generation through OptiScaler ran too, but XeSS frame generation felt quicker (it brings XeLL, Intel's low-latency mode) and had fewer artifacts, especially around the HUD. OptiScaler's HUD fix for FSR frame generation removes the HUD artifacts, but makes the game feel even more sluggish.
   - `OptiScaler.ini`:
@@ -365,6 +366,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 ### The Elder Scrolls IV: Oblivion Remastered
 
 - **Frame generation off.** It is very buggy in this game and shows a lot of artifacts.
+- **Automatic frame rate cap (v1.0.74), Frame rate at 45:** moved between 40 and 45 by itself (about a third of the time at 45 in a 7-minute run), now and then trying 48 and going back. 45 is at the edge here (42–47 fps with the graphics card at 77–85%: the game's CPU side), so it steps down to 40 in heavier spots and up again after 15 s with room. Frequent hitches in this game don't drop the rate on their own.
 - **Frame rate cap (v1.0.73) with Reflex's frame limit (the default):** 10–24 ms from the game's simulation to its present. Outdoors and in towns the game is limited by the CPU (29–37 fps under a 40 fps cap with the graphics card at 63–78%), so use 30 there; 40 holds in lighter areas.
 - **Recommended (v1.0.17): 2 frames per cycle with Half refresh + Frame pacing Smooth + Apply the cap with Reflex's frame limit**, especially with DLSS 5. Just-in-time release is at its limit most of the time here: the game's frames take nearly the whole cap interval, so there is no room left to release them later, and Reflex's own frame limit paces them more evenly.
 
@@ -543,6 +545,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### DriveClub-PC
 
+- **Not the automatic frame rate cap (v1.0.74).** Below 60 its frame times break up (40, 45 and 48 fps looked uneven, 30 unplayable); keep it at 60 as below, with frame warp filling the odd missing frame. In Vulkan the presenter's images sometimes come back late from Windows after a few minutes ("presentation slowed" in the log, a flicker, and a swap chain rebuild), also at Refresh rate and without the HUD capture; not solved yet.
 - **Motion vector scale 0.667 (v1.0.60).** Its motion vectors are in screen pixels while it tells DLSS they are at its render size (2560×1440), 1.5 times too much: with the game's own motion, moved and in-between frames shrank and grew as the car drove forward, the car and HUD bouncing toward the screen's edges. Set **Motion vector scale** (`FrameWarpGameMotionScale=0.667`) in its `BFIPresenter.ini`. With **Keep the HUD still (HUD capture)** only the speedometer and route arrow are held still.
 - **Game frame cap Off (1.0.55).** With the presenter's frame cap on, the game fell to 30 fps after a while and stayed there: with the automatic frame cap, with the Refresh rate cap on top of the game's own 60 fps limit, and with the game unlocked (it then slowed down and broke). With the cap off and the game's own 60 fps limit it runs with no dropped frames or slowdowns, frame warp on. Only this game has shown it so far.
 

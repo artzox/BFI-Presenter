@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.73"
+#define BFI_VERSION "1.0.74"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -167,6 +167,8 @@ static void Log(const char *lvl, const char *fmt, ...)
 namespace Osd { inline void FramePush(double tNowSec); inline void AddSecond(int, int, int, double); inline void ResetTotals(double);
                 inline float drawnRect[4] = {}; inline std::atomic<double> drawnT{0.0}; }   // common/bfi_osd.h (included with ImGui further down)
 static SysCheck g_sysCheck;      // power plan, GPUs, displays (checked on the window watch thread)
+static std::atomic<float> g_autoFps{0.0f};
+static std::atomic<bool> g_autoTop{false};   // t15: the automatic frame rate cap is at the strobe rate -- the game is capped as one frame per strobe cycle   // 1.0.74: the automatic frame rate cap's rate, held on the game's thread (0: the slider's)
 static GpuLoad  g_gpuLoad;       // how busy the GPU is (1.0.57, as DX; read on the window watch thread)
 #endif
 #define LOGE(...) Log("ERROR", __VA_ARGS__)
@@ -361,6 +363,7 @@ struct Settings
                               // 4 one game frame per strobe cycle (refresh / Frames), 5 refresh / CapDivisor
     int   capDivisor = 3;    // cap 5: release the game every this many refreshes (1-8)
     float capFps = 45.0f;    // cap 6 (1.0.73): a frame rate of its own, held after the game's present (20-240)
+    int   capFpsAuto = 0;    // CapFpsAuto (1.0.74, as DX): the highest rate on the strobe's ladder up to capFps that the game holds now
     int   pacingMode = 1;     // 0 smooth (every game frame once, in order), 1 lowest latency (newest)
     int   capJit   = 1;       // Half / Quarter cap: release just in time for the lit refresh
     int   laterRelease = 0;   // Refresh cap + Lowest latency: release just in time for the pick
@@ -501,6 +504,7 @@ static void LoadSettings(Settings &s)
     s.gameCap  = KvInt(kv, "CapGameToRefresh", 1);
     if (s.gameCap < 0 || s.gameCap > 6) s.gameCap = 1;
     s.capFps = Clamp(KvFloat(kv, "CapFps", 45.0f), 20.0f, 240.0f);
+    s.capFpsAuto = KvInt(kv, "CapFpsAuto", 0) ? 1 : 0;
     s.capDivisor = Clamp(KvInt(kv, "CapDivisor", 3), 1, 8);
     s.pacingMode = KvInt(kv, "FramePacing", 1) ? 1 : 0;
     s.capJit = KvInt(kv, "CapJustInTime", 1) ? 1 : 0;
@@ -570,7 +574,7 @@ static void LoadSettings(Settings &s)
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
-    I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); F("CapFps", s.capFps); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
+    I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); F("CapFps", s.capFps); I("CapFpsAuto", s.capFpsAuto); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
     I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard); I("AblGuardColor", s.ablColor);
     I("AblGuardBudgetNits", s.ablBudget); k.push_back({"AblCurve", s.ablCurve}); I("HitchGuard", s.hitchGuard); I("HitchGuardLoadingMs", s.hitchGapMs); I("FlashHints", s.flashHints);
     I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("Log", s.log); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
@@ -632,6 +636,7 @@ struct Status
     int    autoCapProbe = 0;                // automatic frame cap: trying the Refresh rate again
     int    fsState = 0;                     // frame start timing: 0 off, 1 checking, 2 searching, 3 in use, 4 not needed
     double fsLeadMs = 0.0;                  // frame start timing: release this long before the lit refresh
+    float  autoFps = 0.0f;                  // the automatic frame rate cap's rate now (0: not in use)
     int    fgActive = 0;                    // a frame-generation DLL is loaded (the automatic cap stays at Refresh)
     int    rfxLimitUs = 0;                  // Reflex frame limit at the game's sleep (frame generation), per rendered frame
     double rawAvg = -1.0, litAvg = -1.0, ceilInUse = 0.0;
@@ -2512,6 +2517,7 @@ static void PresenterThread(Swapchain *sc)
     // strobe cycle while the game can't hold the refresh rate. Back to Refresh after a
     // short try that holds the refresh rate (tries 30 s, 60 s, then every 120 s).
     int capDownSecs = 0, probeSecs = 0, probeGood = 0, userCap = 1;
+    float autoFpsNow = 0.0f, userCapFps = 45.0f;   // 1.0.74: the automatic frame rate cap's rate; the slider's (its ceiling)
     double capSwitchT = -100.0, probeWait = 30.0, capUpT = -100.0;
     bool capProbe = false, fgWas = false, rfxFgKnown = false;   // rfxFgKnown: the Reflex frame counts have agreed for 3 s
     bool kb = false, km = false, kr = false, krs = false, ksp = false, kosd = false, kwarp = false;
@@ -2616,6 +2622,12 @@ static void PresenterThread(Swapchain *sc)
         if (!s.enabled) s.frames = 1;
         userCap = s.gameCap;
         if (s.autoCap && userCap == 1 && sc->autoCapDown.load() && s.frames >= 2) s.gameCap = 4;
+        userCapFps = s.capFps;
+        if (userCap == 6 && s.capFpsAuto && autoFpsNow > 0.0f) s.capFps = autoFpsNow;
+        // t15: at the top rate (the strobe rate) the game is capped as one frame per strobe cycle, the cap counted on the presenter's
+        // refreshes -- the frame rate cap at 60 fps held after the present on the PC's clock read 53-56 fps and stepped down to 48 where
+        // Refresh rate held a straight 60 (DriveClub-PC)
+        if (userCap == 6 && s.capFpsAuto && g_autoTop.load()) s.gameCap = 4;
 
         // timing log: a new time-stamped file each time it is switched on
         if (s.log && !logf)
@@ -2637,7 +2649,7 @@ static void PresenterThread(Swapchain *sc)
                 fprintf(logf, "time_ms,present,slot,frame_id,frame_age_ms,interval_ms,bfi,method,frames,gain,floor,rolloff,"
                               "pacing,cap,ahead,vblank,wait_vblank_ms,acquire_ms,wait_gpu_ms,submit_ms,present_ms,reused,"
                               "hitch_paused,ceiling_nits,lit_avg_nits,raw_avg_nits,lr_state,lr_lead_ms,lr_est_ms,lr_margin_ms,queue_ahead,smooth_catchup,"
-                              "release_to_flash_ms,ready_before_pick_ms,warp_ahead,warp_pass_gpu_ms,draw_gpu_ms,draw_was_warped,ip,pic_rep,ip_pos,gpu_load,gpu_stalls_10s,queue_ahead_auto,crt_gpu_ms\n");
+                              "release_to_flash_ms,ready_before_pick_ms,warp_ahead,warp_pass_gpu_ms,draw_gpu_ms,draw_was_warped,ip,pic_rep,ip_pos,gpu_load,gpu_stalls_10s,queue_ahead_auto,crt_gpu_ms,cap_fps,cap_fps_auto\n");
                 LOGI("BFI Presenter: timing log started: %s", path.c_str());
             }
         }
@@ -3209,7 +3221,9 @@ static void PresenterThread(Swapchain *sc)
             warpAhead = warpClock.Cycle((s.warpEven && s.warpGame && gvk::State() > 0 && (std::max(1, g_vkFgFactor.load()) <= 1 || s.warpGameFg)) ? 2 : 1,
                                         pickId, pickTime, Now(), (double)s.frames * sc->period.load(),
                                         s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * s.frames * sc->period.load())) : (double)s.warpMax,
-                                        (double)s.warpMinRate / 100.0);
+                                        // 1.0.74 (as DX): at the frame rate cap Only from gives way to the rate set
+                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0, 0.9 * (s.capFpsAuto ? 0.5 : s.capFps * s.frames * sc->period.load()))
+                                                       : (double)s.warpMinRate / 100.0);
         uint64_t warpOld = 0;
         c.warp = 0.0f; c.warpSrc = 0; c.warpPrevN = 0.0f; c.warpLag = 0.0f;
         c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
@@ -4247,6 +4261,149 @@ static void PresenterThread(Swapchain *sc)
                     gridLogged = gridNow;
                 }
             }
+            // 1.0.74 (as the DX add-on, t12): the automatic frame rate cap -- the highest rate on the strobe's ladder (strobe x 1/2,
+            // 2/3, 3/4, 4/5, 1) up to the slider's that the game holds now. Down when it falls short (3 of 4 s under 95%, or the
+            // median of 3 s -- 5 s with a stutter in them -- under 97.5%, or 3 s with no time to spare), straight to a rate it reads;
+            // up after 15 s with room for the next rate. Without Reflex's reports here the game's time per frame comes from the
+            // GPU load and the presenter's hold. A failed try is blocked 1, 2, 4 ... (at most 10) minutes; only one the GPU was
+            // the limit of (90% busy) needs lighter frames next time; one with video memory over the budget isn't counted; a
+            // rate held 2 minutes forgets its failures. The new rate goes straight to Even pacing.
+            {
+                static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0, autoHitchT = -100.0;
+                static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
+                static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, vramT = -100.0;
+                static bool tryVram = false;
+                const double strobe = (vb.modeHz > 1.0 ? vb.modeHz : 120.0) / std::max(1, s.frames);
+                static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
+                double ladder[5]; int nL = 0;
+                for (int i = 0; i < 5; i++)
+                {
+                    const double v = strobe * kFrac[i];
+                    if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
+                }
+                static float ceilWas = 0.0f;
+                if (cur >= 0 && userCapFps != ceilWas) cur = -1;   // the slider moved: start again from it
+                ceilWas = userCapFps;
+                const bool on = userCap == 6 && s.capFpsAuto && !g_status.fgActive && nL > 0;
+                if (!on)
+                {
+                    if (cur >= 0) LOGI("BFI Presenter: automatic frame rate cap off");
+                    cur = -1; autoFpsNow = 0.0f; g_status.autoFps = 0.0f; g_autoFps.store(0.0f); g_autoTop.store(false);
+                }
+                else
+                {
+                    auto setRate = [&](int k, const char *why)
+                    {
+                        const double from = cur >= 0 ? ladder[cur] : 0.0;
+                        char wtxt[24] = "";
+                        cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0;
+                        autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow; g_autoFps.store(autoFpsNow);
+                        g_autoTop.store(ladder[k] >= strobe - 0.5);
+                        warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;   // straight to Even pacing for 2 s
+                        if (from > 0.0) LOGI("BFI Presenter: automatic frame rate cap: %.0f -> %.0f fps (%s; game %.1f fps, its frames take %s, %.1f ms for %.0f fps)", from, ladder[k], why,
+                                             g_status.gameFps, workEma > 0.0 ? (snprintf(wtxt, sizeof(wtxt), "%.1f ms", workEma), wtxt) : "not measured yet", 1000.0 / ladder[k], ladder[k]);
+                        else
+                        {
+                            char lad[64] = ""; size_t o = 0;
+                            for (int i = 0; i < nL && o < sizeof(lad) - 8; i++) o += snprintf(lad + o, sizeof(lad) - o, "%s%.0f", i ? ", " : "", ladder[i]);
+                            LOGI("BFI Presenter: automatic frame rate cap: starts at %.0f fps (rates at a %.0f Hz strobe up to the %.0f fps set: %s fps)", ladder[k], strobe, (double)userCapFps, lad);
+                        }
+                    };
+                    if (cur < 0 || cur >= nL)
+                    {
+                        for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; failWork[i] = 0.0; }
+                        workEma = 0.0;
+                        setRate(nL - 1, "start");
+                    }
+                    else if (hitchPaused) autoHitchT = t;
+                    else if (t - autoT >= 3.0 && t - autoHitchT >= 3.0)
+                    {
+                        const double r = ladder[cur], fps = g_status.gameFps;
+                        if (t - upT < 20.0 && cur == upFrom + 1)
+                        {
+                            tryLoad = std::max(tryLoad, g_status.gpuLoad);
+                            if (g_status.vramOver) tryVram = true;
+                        }
+                        if (g_status.vramOver) vramT = t;
+                        const bool vramShort = t - vramT < 20.0;
+                        if (t - autoT >= 120.0 && fails[cur] > 0)
+                        {
+                            fails[cur] = 0; failWork[cur] = 0.0; blockUntil[cur] = 0.0;
+                            LOGI("BFI Presenter: automatic frame rate cap: %.0f fps held for 2 minutes -- its failed tries are forgotten", r);
+                        }
+                        double work = -1.0;   // the game's time per frame: its GPU share of the period, at least the period less the presenter's hold
+                        if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
+                        else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r;
+                        if (n > 0) work = std::max(work, 1000.0 / r - capWaitMs);
+                        if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
+                        static double unsettledT = -100.0;
+                        if (fps < 0.5 * r) unsettledT = t;
+                        static double f5[5] = {}, f5T = -100.0; static int f5n = 0;
+                        if (t - f5T > 1.5) f5n = 0;
+                        f5T = t;
+                        f5[f5n % 5] = fps; f5n++;
+                        const int have = std::min(f5n, 5);
+                        double srt[5]; for (int i = 0; i < have; i++) srt[i] = f5[(f5n - 1 - i) % 5];
+                        std::sort(srt, srt + have);
+                        const double fMed = have >= 5 ? srt[2] : r;
+                        int under = 0;
+                        for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < 0.95 * r) under++;
+                        bool stutter = false;
+                        for (int i = 0; i < have; i++) if (f5[(f5n - 1 - i) % 5] < 0.9 * r) stutter = true;
+                        double m3 = r;
+                        if (have >= 3)
+                        {
+                            double q[3] = { f5[(f5n - 1) % 5], f5[(f5n - 2) % 5], f5[(f5n - 3) % 5] };
+                            std::sort(q, q + 3); m3 = q[1];
+                        }
+                        const bool settled = t - unsettledT >= 3.0;
+                        // t13 (as DX): where the rate below is far (40 -> 30), only under 95% counts and "no time to spare" doesn't step down
+                        const bool farBelow = cur > 0 && ladder[cur - 1] < 0.85 * r;
+                        const double lsF = farBelow ? 0.95 : 0.975;
+                        const bool wellShort = under >= 3, med5Short = have >= 5 && fMed < lsF * r,
+                                   littleShort = med5Short || (!stutter && have >= 3 && m3 < lsF * r);
+                        shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
+                        edgeSecs = (!farBelow && fps >= 0.95 * r && n > 0 && capWaitMs < 0.5) ? edgeSecs + 1 : 0;
+                        if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
+                        {
+                            int k = cur - 1;
+                            if (shortSecs >= 2)
+                            {
+                                double reads = 0.0;
+                                for (int i = 0; i < std::min(f5n, 4); i++) reads = std::max(reads, f5[(f5n - 1 - i) % 5]);
+                                if (!wellShort) reads = med5Short ? fMed : m3;
+                                while (k > 0 && ladder[k] > 1.01 * reads) k--;
+                            }
+                            if (t - upT < 20.0 && cur == upFrom + 1)   // the step up just made failed
+                            {
+                                upT = -100.0;
+                                if (upFrom >= 0 && upFrom < cur && fps >= 0.95 * ladder[upFrom]) k = upFrom;
+                                if (!tryVram) fails[cur] = std::min(fails[cur] + 1, 4);
+                                const bool gpuFell = tryLoad < 0.0 || tryLoad >= 90.0;
+                                // t14: the last try's frame time (t7-t13: the lowest of all tries -- Riven: 40 tried at 15.9 ms in a light spot and failed
+                                // when the scene got heavy; it then needed under 14.6 ms and stayed at 30 for good), and only until 2 minutes
+                                // after the wait ends: then the waits alone space the tries
+                                if (gpuFell && !tryVram) failWork[cur] = upWork;
+                                blockUntil[cur] = t + (tryVram ? 60.0 : std::min(600.0, 60.0 * (double)(1 << (std::max(fails[cur], 1) - 1))));
+                                if (tryVram) LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold with video memory over the game's budget -- not counted, tried again in 60 s at the earliest", r);
+                                else LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%)", r, blockUntil[cur] - t,
+                                          gpuFell ? "the GPU was the limit: next time its frames must be lighter" : "the GPU had room: the game was held back elsewhere, tried again by time only", tryLoad);
+                            }
+                            setRate(k, shortSecs >= 2 ? "the game fell short" : "no time to spare");
+                        }
+                        else if (cur + 1 < nL)
+                        {
+                            const double next = ladder[cur + 1];
+                            const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
+                            const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1] && !vramShort;
+                            if (ok) { roomSecs++; roomMiss = 0; }
+                            else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // one second off is forgiven
+                            else { roomSecs = 0; roomMiss = 0; }
+                            if (roomSecs >= 15) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryVram = false; setRate(cur + 1, "room for it"); }
+                        }
+                    }
+                }
+            }
             if (s.autoAhead && s.maxAhead != 0)
             {
                 repSum -= repWin[repIdx];
@@ -5126,7 +5283,7 @@ static void PresenterThread(Swapchain *sc)
                 std::lock_guard<std::mutex> l(g_cfgLock);
                 lrSt = g_status.lrState; lrE = g_status.lrEst; lrM = g_status.lrMargin;
             }
-            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.1f,%d,%d,%.3f\n",
+            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.1f,%d,%d,%.3f,%.1f,%d\n",
                     t * 1000.0, (unsigned long long)presents, c.slot, (unsigned long long)pickId, (t - pickTime) * 1000.0,
                     (t - lastT) * 1000.0, s.enabled, s.method, s.frames, s.gain, s.dfloor, s.rolloff, s.pacingMode, s.gameCap,
                     sc->maxAhead.load(), vblank ? 1 : 0, (tVb - tLoop0) * 1000.0, (tAcq - tVb) * 1000.0, (tFence - tAcq) * 1000.0,
@@ -5134,7 +5291,8 @@ static void PresenterThread(Swapchain *sc)
                     litAvg, rawAvg, lrSt, sc->lrLead.load() * 1000.0, lrE, lrM, qa ? (primeIter ? 2 : qaPrimed ? 1 : 0) : -1, s.smoothCatchUp,
                     relFlashMs, pickReadyMs, c.warp != 0.0f ? warpAhead : 0.0, tsPassMs, tsDrawMs, tsDrawWarped,
                     ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), cycPicRep, ipOn ? ipP : -1.0,
-                    g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1, tsCrtMs);   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
+                    g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1, tsCrtMs,
+                    g_shared.gameCap == 6 && !g_status.fgActive ? (g_autoFps.load() > 0.0f ? (double)g_autoFps.load() : (double)g_shared.capFps) : 0.0, g_autoFps.load() > 0.0f ? 1 : 0);   // 1.0.74: the frame rate cap's rate in use; automatic   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
             tsPassMs = tsDrawMs = tsCrtMs = -1.0;
             if ((presents % 120) == 0) fflush(logf);
         }
@@ -6534,6 +6692,8 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
         std::lock_guard<std::mutex> l(g_cfgLock);
         cap = g_shared.gameCap;
         capFpsNow = g_shared.capFps;
+        if (g_shared.capFpsAuto && g_autoFps.load() > 0.0f) capFpsNow = g_autoFps.load();
+        if (cap == 6 && g_shared.capFpsAuto && g_autoTop.load()) cap = 4;   // t15: at the strobe rate, the cap that is in step with it
         if (cap == 6 && g_status.fgActive) cap = 1;   // 1.0.73: the frame rate cap stands aside with frame generation (as the DX add-on)
         if (g_shared.autoCap && cap == 1 && sc->autoCapDown.load() && g_shared.enabled && g_shared.frames >= 2) cap = 4;
         pacingLL = g_shared.pacingMode;
@@ -8883,14 +9043,20 @@ static void draw_overlay(reshade::api::effect_runtime *)
             // The cap in effect: one game frame per strobe cycle while the automatic frame cap is down (it warned
             // "below 120" at 60 fps, the rate the automatic cap had chosen).
             const bool autoDown = s.gameCap == 1 && s.autoCap && st.autoCapDown && !st.autoCapProbe;
+            // 1.0.74 t16: at the frame rate cap, the rate in use (the automatic one's, not the slider's: it warned "30 of 60 fps"
+            // with the automatic cap at 30); with Automatic only at its lowest rate (above it the cap steps down by itself)
+            const bool fpsCapUi = s.gameCap == 6, autoUi = fpsCapUi && st.autoFps > 0.0f;
+            const double strobeUi = st.refreshHz / std::max(1, s.frames);
+            const bool autoLowest = autoUi && st.autoFps <= std::max(20.0, 0.5 * strobeUi) + 0.5;
             const double capRate = autoDown ? st.refreshHz / std::max(1, s.frames)
-                                            : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
+                                 : fpsCapUi ? (autoUi ? (double)st.autoFps : (double)s.capFps)
+                                 : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
             char gp[48] = "";
             if (st.gpuLoad >= 0.0) snprintf(gp, sizeof(gp), " (GPU %.0f %%)", st.gpuLoad);
-            if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate)
+            if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate && (!autoUi || autoLowest))
                 ImGui::TextColored(kAmber, "The game is below the cap's frame rate (%.0f of %.0f fps%s): motion stutters.\n"
                                    "Lower its settings or resolution, or use a lower cap (Half refresh).", st.gameFps, capRate, gp);
-            else
+            else if (!fpsCapUi)   // t16: at the frame rate cap a flash without a new frame is expected (frame warp fills it)
                 ImGui::TextColored(kAmber, "%s", st.fgActive && s.pacingMode == 1
                     ? "Game frames reach the strobe unevenly: frame generation is handing frames over in bunches,\n"
                       "and Lowest latency shows only the newest of each. Use Smooth pacing (every frame once, in order)."
@@ -9121,7 +9287,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 else if (st.autoCapDown)     n = snprintf(use, sizeof(use), "automatic cap: one game frame per strobe cycle");
                 else                         n = snprintf(use, sizeof(use), "Refresh rate (automatic cap ready)");
             }
-            else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps, held after the game's present", s.capFps);
+            else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps%s, held after the game's present", st.autoFps > 0.0f ? (double)st.autoFps : (double)s.capFps, st.autoFps > 0.0f ? " (automatic)" : "");
             else n = snprintf(use, sizeof(use), "%s", kCapNames[(s.gameCap >= 0 && s.gameCap <= 5) ? s.gameCap : 0]);
             if (n > 0 && n < (int)sizeof(use))
                 snprintf(use + n, sizeof(use) - n, ", %s pacing, %d frame%s ahead", s.pacingMode == 1 ? "lowest latency" : "smooth",
@@ -9132,6 +9298,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             {
                 if (s.gameCap == 1 && s.autoCap && st.autoCapDown) capFps = st.refreshHz / std::max(1, s.frames);
                 else if (per >= 2) capFps = st.refreshHz / per;
+                else if (s.gameCap == 6 && st.autoFps > 0.0f) capFps = st.autoFps <= std::max(20.0, 0.5 * st.refreshHz / std::max(1, s.frames)) + 0.5 ? st.autoFps : 0.0;   // t16: Automatic: only at its lowest rate
                 else if (s.gameCap == 6) capFps = s.capFps;
             }
             static double belowT = -1.0;
@@ -9166,6 +9333,32 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                   "50 fps, between the 40 and 60 the other caps give at 120 Hz). It isn't in step with the flashes,\n"
                                   "so a new frame comes on some flashes and not others: use frame warp with Even pacing, which\n"
                                   "places every flash in time. No just-in-time release. CapFps.");
+            {
+                bool au = s.capFpsAuto != 0;
+                if (ImGui::Checkbox("Automatic: the highest rate the game holds now", &au)) s.capFpsAuto = au ? 1 : 0;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The rate is picked from simple fractions of the strobe rate (30, 40, 45, 48 or 60 fps at a 60 Hz\n"
+                                      "strobe), so the flashes keep a steady pattern. It steps down at once when the game falls short and\n"
+                                      "steps up only after 15 s with room for the next rate; a step up that fails isn't tried again for a\n"
+                                      "while. The rate above is the highest it goes, and where it starts (raise it to e.g. 60 for games that sometimes\n"
+                                      "hold the strobe rate). Use it with frame warp's Even pacing. For games whose frame rate varies by area;\n"
+                                      "a game that holds close to 60 is better at Refresh rate with frame warp filling. CapFpsAuto.");
+                if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
+                // t17: a rate set above the strobe rate -- Automatic never goes above it; a fixed rate above it makes frames
+                // that are never shown (e.g. 180 fps with a 120 Hz strobe at 240 Hz, 2 frames per cycle)
+                {
+                    const double strobeUi = st.refreshHz > 1.0 ? st.refreshHz / std::max(1, s.frames) : 0.0;
+                    if (strobeUi > 1.0 && s.capFps > strobeUi + 0.5)
+                    {
+                        if (s.capFpsAuto)
+                            ImGui::TextDisabled("The rate set (%.0f fps) is above the strobe rate (%.0f Hz): Automatic goes up to %.0f fps.",
+                                                (double)s.capFps, strobeUi, strobeUi);
+                        else
+                            ImGui::TextColored(kAmber, "The rate set (%.0f fps) is above the strobe rate (%.0f Hz): frames beyond %.0f a second are\n"
+                                               "never shown -- set %.0f fps or lower (or Refresh rate).", (double)s.capFps, strobeUi, strobeUi, strobeUi);
+                    }
+                }
+            }
             if (!s.frameWarp || !s.warpEven)
                 ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
             ImGui::Unindent(16.0f);
@@ -9275,7 +9468,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
         ImGui::SeparatorText("Every cap");
         bool fw = s.frameWarp != 0;
         if (ImGui::Checkbox("Frame warp: fill missing frames (Ctrl+Shift+W)", &fw)) s.frameWarp = fw ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("For games that run just under the strobe rate (50-59 fps against a 60 Hz strobe). A strobe\n"
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("For games just under the strobe rate (50-59 fps against a 60 Hz strobe), and with Even pacing\n"
+                                                      "for a steady lower rate held by the frame rate cap (e.g. 40 or 45 fps, or Automatic). A strobe\n"
                                                       "cycle without a new game frame normally lights the last one again: the picture stands\n"
                                                       "still for a flash, then jumps. Frame warp shows that frame moved part of the way along the\n"
                                                       "camera's motion instead. Frames that arrive in time are shown exactly as rendered, and no\n"
@@ -9416,8 +9610,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion only: every strobe cycle shows the picture where the game's motion\n"
                                                                   "is at that moment, not just the cycles without a new frame, so every step on screen is the same.\n"
                                                                   "Frames are moved a little all the time: any error shows on every flash, and the further the\n"
-                                                                  "game is from the strobe rate, the further frames are moved. Best just under it (e.g. 55-59 fps on\n"
-                                                                  "a 60 Hz strobe). Games without the game's motion fill missing frames as usual. Off by default.\n"
+                                                                  "game is from the strobe rate, the further frames are moved. Made for the frame rate cap (e.g. 40\n"
+                                                                  "or 45 fps, or Automatic), and good just under the strobe rate (55-59 fps on a 60 Hz strobe). Games\n"
+                                                              "without the game's motion fill missing frames as usual. Off by default.\n"
                                                                   "Every flash is drawn moved: more GPU time than filling missing frames (see the settings guide).");
                     bool en = s.warpEaseNoFg != 0;
                     if (ImGui::Checkbox("Ease off as the motion slows", &en)) s.warpEaseNoFg = en ? 1 : 0;

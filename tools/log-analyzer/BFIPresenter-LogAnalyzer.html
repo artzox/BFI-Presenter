@@ -122,14 +122,14 @@ footer{color:var(--ink-3);font-size:12.5px;max-width:80ch}
   <div id="out" style="display:flex;flex-direction:column;gap:22px"></div>
 
   <footer>
-    How it reads the logs: a flash is a lit refresh. At the cap in use the presenter expects a set number of new game frames per flash (one at Half, two at Refresh with 2 frames per cycle). <b>Repeated</b> counts flashes that showed the previous frame again, <b>skipped</b> counts flashes where a frame was dropped. <b>Repeated after warp</b> (DX 1.0.41, Vulkan 1.0.42) takes off the repeats frame warp filled with the frame moved on, and the cadence counts what was left on screen (hover it for the figure before); seconds where frame warp waited, because the frame rate was outside its range (menus, loading), get a row of their own. Seconds below 3 fps (loading) and hitch-guard pauses are left out. Input to flash is the game's Reflex time from input to present plus the presenter's release-to-flash time, so it needs a Reflex game. Rows under 8 seconds are shown but not ranked.
+    How it reads the logs: a flash is a lit refresh. At the cap in use the presenter expects a set number of new game frames per flash (one at Half, two at Refresh with 2 frames per cycle). <b>Repeated</b> counts flashes that showed the previous frame again, <b>skipped</b> counts flashes where a frame was dropped. <b>Repeated after warp</b> (DX 1.0.41, Vulkan 1.0.42) takes off the repeats frame warp filled with the frame moved on, and the cadence counts what was left on screen (hover it for the figure before); seconds where frame warp waited, because the frame rate was outside its range (menus, loading), get a row of their own. Seconds below 3 fps (loading) and hitch-guard pauses are left out. Input to flash is the game's Reflex time from input to present plus the presenter's release-to-flash time, so it needs a Reflex game. Rows under 8 seconds are shown but not ranked. At the frame rate cap (1.0.74) each rate is its own row, and a flash without a new frame is expected where the rate's pattern has one (one in four at 45 fps on a 60 Hz strobe): only repeats beyond that, and skips, count against the cadence.
   </footer>
 </div>
 
 <script>
 "use strict";
 const $=s=>document.querySelector(s);
-const CAP_NAMES={0:"Cap off",1:"Refresh rate",2:"Half refresh",3:"Quarter refresh",4:"One frame per strobe cycle",5:"Custom cap"};
+const CAP_NAMES={0:"Cap off",1:"Refresh rate",2:"Half refresh",3:"Quarter refresh",4:"One frame per strobe cycle",5:"Custom cap",6:"Frame rate cap"};
 const PACING={0:"Smooth",1:"Lowest latency"};
 let FILES=[]; // {name,text}
 
@@ -194,6 +194,10 @@ function parseRsLog(text){
 }
 function pct(a,q){if(!a.length)return NaN;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.floor(q*s.length))]}
 function mean(a){return a.length?a.reduce((x,y)=>x+y,0)/a.length:NaN}
+// 1.0.74: logs before the cap_fps column: the frame rate cap's rate taken from the game's frame rate, snapped to the
+// automatic cap's rates (strobe x 1/2, 2/3, 3/4, 4/5, 1): the lowest one the game's frame rate doesn't exceed
+function snapRate(fps,strobe){ if(!(fps>0) || fps>1.05*strobe) return 0;   // above the strobe rate: the cap stood aside (frame generation)
+  for(const k of [0.5,2/3,0.75,0.8,1]){ const v=strobe*k; if(v>=0.97*fps) return Math.round(v); } return Math.round(fps); }   // a dip reads as the rate above it
 function capPeriod(cap,frames){return cap==1?1:cap==2?2:cap==3?4:cap==4?frames:0}
 
 // ---------- session assembly ----------
@@ -254,6 +258,11 @@ function analyse(s){
       // Refresh (cap_period 1) and holds the game before its next frame -- one game frame per strobe cycle.
       const hold=!rl && !r.fg_active && r.cap_set===1 && r.auto_cap===1 && per<=1 ? 1 : 0;
       if(hold) per=frames;
+      // 1.0.74: the frame rate cap (cap_set 6): its rate in use (cap_fps, with cap_fps_auto 1 when the automatic one picked
+      // it) sets a fractional cadence -- a new frame on rate/strobe of the flashes by design. Logs before 1.0.74 don't
+      // have the rate: it is taken from the game's frame rate. While frame generation is active the cap stands aside.
+      let fr=0, au=0;
+      if(r.cap_set===6 && !r.fg_active){ fr=r.cap_fps>0?r.cap_fps:snapRate(r.game_fps,strobe); au=r.cap_fps_auto===1?1:0; if(fr>0) per=hz/fr; }
       // 1.0.41: seconds while frame warp waited (frame rate outside its range: menus, loading, a game far below the
       // strobe rate) get a row of their own, so their repeats aren't read as frame warp failing in play.
       // 1.0.53: frame interpolation in use (ip_state 1 only the missing frames, 2 even pacing): a row of its own, and
@@ -261,7 +270,7 @@ function analyse(s){
       const ip=r.ip_state>0?r.ip_state:0;
       // frame warp's own state (1.0.53: 2 moving the last frame, 1 waiting, 0 off; not while interpolation draws)
       const wwait=ip?0:r.warp_state===2?2:r.warp_state===1?1:0;
-      const key=[r.cap_set,per,r.pacing,r.fg_active?1:0,rl?1:0,hold,wwait,ip].join("|");
+      const key=[r.cap_set,fr>0?+per.toFixed(3):per,r.pacing,r.fg_active?1:0,rl?1:0,hold,wwait,ip,Math.round(fr),au].join("|");
       secRows.push({t:r.time_s,key,r,per,rl});
     }
   }
@@ -297,7 +306,9 @@ function analyse(s){
       if(sr){ if(sr.r.game_fps<3) continue; key=sr.key; per=sr.per; }
       else { per=capPeriod(a.cap,a.frames); const lu=vkLimitAt(b.time_ms); if(lu>0 && hz>0) per=Math.max(1,Math.round(lu*hz/1e6));
         const vip=b.ip>=1?3:0, vst=vkState(b.time_ms);   // Vulkan: interpolation from the log CSV's ip column (mode not logged per refresh)
-        key=[a.cap,per,a.pacing,lu>0?vkFgAt(b.time_ms):-1,lu>0?1:-1,0,vip?0:vst,vip].join("|"); }
+        let vfr=0, vau=0;   // 1.0.74: the frame rate cap's rate in use (cap 6; cap 4 at the automatic cap's top rate)
+        if(b.cap_fps>0){ vfr=b.cap_fps; vau=b.cap_fps_auto===1?1:0; if(a.cap===6) per=hz/vfr; }
+        key=[a.cap,a.cap===6&&vfr>0?+per.toFixed(3):per,a.pacing,lu>0?vkFgAt(b.time_ms):-1,lu>0?1:-1,0,vip?0:vst,vip,a.cap===6?Math.round(vfr):0,vau].join("|"); }
       const st=litStats[key]||(litStats[key]={n:0,rep:0,skip:0,off:0,per,frames:a.frames,secs:0,runFrames:0,runOff:0,run:0,last:null});
       st.n++; st.secs+=dt/1000;
       if(b.release_to_flash_ms>0){st.r2fSum=(st.r2fSum||0)+b.release_to_flash_ms; st.r2fN=(st.r2fN||0)+1;}
@@ -305,13 +316,17 @@ function analyse(s){
       const d=b.frame_id-a.frame_id;
       const E=per>0?a.frames/per:0;
       if(vkW){ st.vkW=1; if(d===0 && b.warp_ahead>0) st.wfill=(st.wfill||0)+1; if("pic_rep" in b){ st.hasPic=1; if(b.pic_rep===1) st.prep=(st.prep||0)+1; } }
-      if(E>=1){ const e=Math.round(E); if(d!==e) st.off++; if(d===0) st.rep++; else if(d>e) st.skip++; }
+      if(E>0 && E<1 && Math.abs(1/E-Math.round(1/E))>0.02){ // 1.0.74: the frame rate cap's fractional cadence (e.g. 3 of 4 flashes at 45 fps on a 60 Hz strobe): a flash without a new frame is expected; skips are not
+        st.frac=E; if(d===0) st.rep++; else if(d>1){ st.skip++; st.off++; } st.fracN=(st.fracN||0)+1;
+      }
+      else if(E>=1){ const e=Math.round(E); if(d!==e) st.off++; if(d===0) st.rep++; else if(d>e) st.skip++; }
       else if(E>0){ // several flashes per game frame expected
         const K=Math.round(1/E);
         if(d===0) st.run++; else { if(st.last!==null){ st.runFrames++; const len=st.run+1; if(len!==K){ st.runOff++; st.off++; if(len>K) st.rep++; else st.skip++; } } st.run=0; st.last=b.frame_id; }
       } else { if(d===0){ st.rep++; st.off++; } }
     }
-    for(const k in litStats){const st=litStats[k]; if(st.runFrames){ st.n=st.runFrames; }}
+    for(const k in litStats){const st=litStats[k]; if(st.runFrames){ st.n=st.runFrames; }
+      if(st.frac){ st.expRep=(1-st.frac)*st.n; st.off+=Math.max(0,st.rep-st.expRep*1.05); }}   // repeats beyond the cap's own pattern
   }
   // build segments (aggregated by key)
   const segs={};
@@ -322,13 +337,13 @@ function analyse(s){
     for(const k in litStats){ const sg=pushSeg(k); sg.secs=Math.round(litStats[k].secs); }
   }
   for(const key in segs){
-    const sg=segs[key]; const [cap,per,pac,fg,rl,hold,wwait,ip]=key.split("|").map(Number);
+    const sg=segs[key]; const [cap,per,pac,fg,rl,hold,wwait,ip,fr,au]=key.split("|").map(Number);
     const rows=sg.rows;
     const m=(c,f=v=>v>=0)=>mean(rows.map(r=>r[c]).filter(f));
     const presented=rows.length?m("game_fps"):NaN;
     const rendered=rows.length?m("rendered_fps",v=>v>0):NaN;
     const shown=rows.length?m("frames_shown"):NaN;
-    const ideal = per>0 ? (per<=frames ? strobe : hz/per) : strobe;
+    const ideal = cap===6&&fr>0 ? fr : per>0 ? (per<=frames ? strobe : hz/per) : strobe;
     const ls0=litStats[key];
     let r2f=rows.length?m("release_to_flash_ms",v=>v>0):NaN;
     if(isNaN(r2f) && ls0 && ls0.r2fN) r2f=ls0.r2fSum/ls0.r2fN;
@@ -353,14 +368,15 @@ function analyse(s){
       // repeats (the same picture lit again) are pic_repeats from 1.0.53-t2; before that, not known
       if(ip>0) repAfter="pic_repeats" in rows[0] && strobe>0 ? mean(rows.map(r=>r.pic_repeats>=0?r.pic_repeats:0))/strobe*100 : NaN;
     } else if(ls && ls.vkW && ls.n && !isNaN(rep)) repAfter=ip>0 ? (ls.hasPic ? (ls.prep||0)/ls.n*100 : NaN) : Math.max(0,(ls.rep-(ls.wfill||0))/ls.n*100);   // Vulkan, per refresh (interpolation: real repeats, pic_rep)
-    sg.m={cap,per,pac,fg,rl,hold,wwait,ip,repAfter,startMs,ready,presented,rendered,shown,ideal,r2f,s2p,i2f:(s2p>0&&r2f>0)?s2p+r2f:NaN,submit,gpu,autoCap,jitLimit,rep,skip,uneven,target:per>0?hz/per:hz};
+    sg.m={cap,per,pac,fg,rl,hold,wwait,ip,fr:fr||0,au:au||0,expRep:ls&&ls.frac?(1-ls.frac)*100:NaN,repAfter,startMs,ready,presented,rendered,shown,ideal,r2f,s2p,i2f:(s2p>0&&r2f>0)?s2p+r2f:NaN,submit,gpu,autoCap,jitLimit,rep,skip,uneven,target:cap===6&&fr>0?fr:per>0?hz/per:hz};
     // Cadence as shown on screen: repeats frame warp filled no longer count (unevenRaw keeps the figure before it).
     if(!isNaN(repAfter) && !isNaN(uneven) && !isNaN(rep) && rep>repAfter){ sg.m.unevenRaw=uneven; sg.m.uneven=Math.max(0,uneven-(rep-repAfter)); }
+    if(cap===6 && !fr){ sg.m.uneven=NaN; sg.m.rep=NaN; sg.m.skip=NaN; sg.m.repAfter=NaN; }   // 1.0.74: the frame rate cap's cadence isn't known without its rate
     sg.label=modeLabel(sg.m,hz,frames);
     out.segments.push(sg);
   }
   out.segments.sort((a,b)=>b.secs-a.secs);
-  const ranked=out.segments.filter(s=>s.secs>=8 && !isNaN(s.m.uneven));
+  const ranked=out.segments.filter(s=>s.secs>=8 && !isNaN(s.m.uneven) && !(s.m.cap===6 && !s.m.fr) && !(s.m.cap===6 && s.m.au===1));   // the automatic cap's rates are its own choice, not settings to compare: they get their own finding   // 1.0.74: not the frame rate cap's seconds while it stood aside
   ranked.sort((a,b)=>{const d=a.m.uneven-b.m.uneven; if(Math.abs(d)>1) return d; const la=isNaN(a.m.i2f)?a.m.r2f:a.m.i2f, lb=isNaN(b.m.i2f)?b.m.r2f:b.m.i2f; return (la||1e9)-(lb||1e9);});
   out.best=ranked[0]||null;
   // timeline
@@ -428,7 +444,7 @@ function analyse(s){
     out.facts.exe=s.rs.exe; out.facts.version=s.rs.version;
     const w=stampSec(s.stamp); const dur=(s.t1-s.t0)/1000;
     const inWin=e=> w==null || (e.sec>=w-120 && e.sec<=w+dur+5);
-    const keep=/automatic frame cap|frame start|learned for this game|remembered data|automatic frames ahead|slower than the strobe|against the strobe|vblank pacing|frame generation (active|not active)|Reflex frame limit|fell to|hitch guard: BFI paused|just-in-time release (off|at its limit)|WATCHDOG|swap chain recreated|waiting for the game's first resize|BFI starts|not elevated|frame limiter|presents\/s|collapsed|game frame cap with Reflex|frame warp/;
+    const keep=/automatic frame cap|frame start|learned for this game|remembered data|automatic frames ahead|slower than the strobe|against the strobe|vblank pacing|frame generation (active|not active)|Reflex frame limit|fell to|hitch guard: BFI paused|just-in-time release (off|at its limit)|WATCHDOG|swap chain recreated|waiting for the game's first resize|BFI starts|not elevated|frame limiter|presents\/s|collapsed|game frame cap with Reflex|frame warp|frame rate cap/;
     for(const e of s.rs.ev) if(inWin(e) && keep.test(e.text)) out.events.push(e);
     out.allEv=s.rs.ev;
   }
@@ -438,6 +454,8 @@ function analyse(s){
 function modeLabel(m,hz,frames){
   let name=CAP_NAMES[m.cap]||("Cap "+m.cap);
   const parts=[];
+  if(m.cap===6 && m.fr>0){ name+=" "+m.fr+" fps"+(m.au?" (automatic)":""); if(!isNaN(m.expRep)) parts.push("no new frame on "+fp(m.expRep)+" of flashes by design"); }
+  else if(m.cap===6) parts.push(m.fg===1?"stood aside: frame generation":"rate not in this log (before 1.0.74), or the cap stood aside");
   if(m.hold===1) parts.push("auto cap → "+Math.round(hz/m.per)+" fps, held at the frame start"+(m.startMs>0?" +"+m.startMs.toFixed(1)+" ms into the cycle":""));
   else if(m.cap===1 && m.per>1) parts.push((m.rl===1?"Reflex limit":"auto cap")+" → "+Math.round(hz/m.per)+" fps"+(m.rl===1?"":", held at the present"));
   else if(m.rl===1) parts.push("Reflex frame limit");
@@ -454,11 +472,16 @@ function grade(u){return isNaN(u)?null:u<1?["good","Even"]:u<4?["warn","Minor"]:
 function findings(out,hz,frames){
   const F=out.findings, add=(lvl,t)=>F.push({lvl,t});
   const ev=out.allEv||[];
-  if(out.best){const b=out.best, lat=isNaN(b.m.i2f)?(isNaN(b.m.r2f)?"":` at about ${f0(b.m.r2f)} ms from release to flash`):` at about ${f0(b.m.i2f)} ms from input to flash`;
+  { const au=out.segments.filter(s=>s.m.cap===6 && s.m.au===1 && s.secs>=8); const auT=au.reduce((t,s)=>t+s.secs,0), allT=out.segments.reduce((t,s)=>t+s.secs,0);
+    if(auT && (!out.best || auT>=0.5*allT)){ const u=au.reduce((t,s)=>t+(isNaN(s.m.uneven)?0:s.m.uneven*s.secs),0)/auT;
+      out.bestText=`Automatic frame rate cap for ${auT} s: ${fp(u)} of flashes off-cadence across its rates (see the Automatic frame rate cap finding for the time at each rate).`; out.autoVerdict=true; } }
+  if(out.best && !out.autoVerdict){const b=out.best, lat=isNaN(b.m.i2f)?(isNaN(b.m.r2f)?"":` at about ${f0(b.m.r2f)} ms from release to flash`):` at about ${f0(b.m.i2f)} ms from input to flash`;
     out.bestText=`${b.label.main}${b.label.sub?" ("+b.label.sub+")":""}: ${fp(b.m.uneven)} of flashes off-cadence${lat}.`;}
   for(const s of out.segments){ const m=s.m, nm=s.label.main+(s.label.sub?` (${s.label.sub})`:"");
     if(s.secs<5) continue;
-    if(m.per>0 && !isNaN(m.presented) && m.presented<0.93*m.target && !(m.fg===1&&m.cap===1&&!m.rl))
+    if(m.cap===6 && m.fr>0 && !isNaN(m.presented) && m.presented<0.93*m.target){
+      add(m.au?"info":"warn",`${nm}: the game ran ${f0(m.presented)} fps against the frame rate cap's ${f0(m.target)}${m.au?" -- seconds before the automatic cap stepped down, or at its lowest rate.":". Set a rate it holds, or turn on Automatic."}`); }
+    else if(m.per>0 && !isNaN(m.presented) && m.presented<0.93*m.target && !(m.fg===1&&m.cap===1&&!m.rl))
       if(m.ip>0) add("info",`${nm}: the game ran ${f0(m.presented)} fps against the cap's ${f0(m.target)}; frame interpolation drew the gaps between frames.`); else add(m.wwait===1?"info":"warn",`${nm}: the game ran ${f0(m.presented)} fps against the cap's ${f0(m.target)}, so frames miss their flash${m.wwait===1?" (frame warp waits this far below the strobe rate). If this was a menu, loading or a cutscene, it can be ignored; in play, a lower cap or lighter settings even it out.":". "+(m.cap===1?"Turn on the automatic frame cap or use Half refresh.":"A lower cap or lighter game settings even it out.")}`);
     if(m.fg===1 && m.cap===1 && !m.rl && m.presented>0.55*hz && m.presented<0.93*hz)
       add("bad",`${nm}: frame generation ran uncapped at ${f0(m.presented)} fps, between the strobe rate and the refresh rate, which judders. No Reflex limit was in use${ev.some(e=>/fell to/.test(e.text))?" (the game collapsed under it earlier)":""}. If ${f0(m.rendered)} rendered fps × the frame-generation factor lands near ${f0(hz/frames)}, try Half refresh + Smooth.`);
@@ -474,6 +497,20 @@ function findings(out,hz,frames){
   if(col.length) add("warn",`The game collapsed under a Reflex frame limit (${col[0].text.match(/fell to \d+ fps \(\d+ before\)/)?.[0]||"fell under it"}), so the presenter stopped using it for the session. With frame generation the presenter then can't cap at Refresh.`);
   if(has(/not elevated/)) add("info","The game isn't running as administrator, so the presenter queue has high rather than realtime priority. Starting the launcher (e.g. Steam) as administrator helps GPU-heavy games.");
   if(has(/frame limiter is acting|held to \d+ presents/)) add("bad","Something limits the presenter's own presents (RivaTuner or NVIDIA's Max Frame Rate). Turn every external frame limiter off for this game.");
+  // 1.0.74: the automatic frame rate cap -- its switches (ReShade.log) and the time at each rate (timing log)
+  {
+    const sw=ev.filter(e=>/automatic frame rate cap: \d+ -> \d+ fps/.test(e.text)), fail=ev.filter(e=>/automatic frame rate cap: \d+ fps didn't hold/.test(e.text));
+    const at={}; let tot=0;
+    for(const s of out.segments){ if(s.m.cap===6 && s.m.au===1 && s.m.fr>0){ at[s.m.fr]=(at[s.m.fr]||0)+s.secs; tot+=s.secs; } }
+    if(sw.length || tot){
+      const dn=sw.filter(e=>/fell short|no time to spare/.test(e.text)).length, up=sw.filter(e=>/room for it/.test(e.text)).length;
+      const room=fail.filter(e=>/GPU had room/.test(e.text)).length, gpuL=fail.filter(e=>/GPU was the limit/.test(e.text)).length, vram=fail.filter(e=>/video memory/.test(e.text)).length;
+      const rates=Object.keys(at).map(Number).sort((a,b)=>a-b).map(r=>`${r} fps ${Math.round(at[r]/tot*100)}%`).join(", ");
+      add("info",`Automatic frame rate cap: ${sw.length} change${sw.length===1?"":"s"} of rate (${dn} down, ${up} up)${rates?"; time at each rate: "+rates:""}.`+
+        (fail.length?` ${fail.length} step${fail.length===1?"":"s"} up didn't hold (${[gpuL?gpuL+" with the GPU at its limit":null,room?room+" with the GPU having room: the game held back elsewhere":null,vram?vram+" with video memory over budget":null].filter(Boolean).join(", ")||"see the log"}); each waits longer before the next try.`:"")+
+        (sw.length>=20 && tot>0 && sw.length/(tot/60)>2?" It changed rate often: the game sits right at a rate's edge here; a fixed rate (Automatic off) or Refresh rate with frame warp filling may look steadier.":""));
+    }
+  }
   const hp=ev.filter(e=>/hitch guard: BFI paused/.test(e.text)).length;
   if(hp>=10) add("info",`The hitch guard paused BFI ${hp} times (stalls, loading or missed refreshes). Many pauses in play point at a GPU or video memory at its limit.`);
   if(has(/waiting for the game's first resize|swap chain recreated by the game/) && !has(/BFI starts/)) add("warn","BFI never started: the game didn't resize its swap chain. Change the resolution (or display mode) once in the game's settings.");
@@ -516,7 +553,8 @@ function findings(out,hz,frames){
     if(w.na && !w.on) add("warn","Frame warp was on but not available (its shaders or textures couldn't be created; see ReShade.log).");
     else if(w.on){
       const share=w.repOn?w.filled/w.repOn*100:NaN;
-      add(w.repOn?"good":"info",`Frame warp was at work for ${w.on} s${isNaN(w.fpsOn)?"":" (game at "+f0(w.fpsOn)+" fps)"}: it filled ${w.filled} of ${w.repOn} repeated strobe cycles${isNaN(share)?"":" ("+(share>=99&&share<100?share.toFixed(1)+"%":fp(share))+")"}${isNaN(w.ahead)?"":", "+w.ahead.toFixed(2)+" frames ahead on average"}${w.repOn?" (Repeated counts them before filling, Repeated after warp what was left)":""}.${w.repOn?"":" The game held the strobe rate, so there was nothing to fill."}`);
+      if(w.filled>1.2*w.repOn && w.on>0) add("good",`Frame warp was at work for ${w.on} s${isNaN(w.fpsOn)?"":" (game at "+f0(w.fpsOn)+" fps)"} with Even pacing: it moved ${w.filled} flashes (${f0(w.filled/w.on)} a second), every flash that wasn't already at its own moment, ${isNaN(w.ahead)?"":f1(w.ahead)+" frames ahead on average, "}so the steps on screen were even. Of the ${w.repOn} strobe cycles without a new game frame, none was left standing still.`);
+      else add(w.repOn?"good":"info",`Frame warp was at work for ${w.on} s${isNaN(w.fpsOn)?"":" (game at "+f0(w.fpsOn)+" fps)"}: it filled ${w.filled} of ${w.repOn} repeated strobe cycles${isNaN(share)?"":" ("+(share>=99&&share<100?share.toFixed(1)+"%":fp(share))+")"}${isNaN(w.ahead)?"":", "+w.ahead.toFixed(2)+" frames ahead on average"}${w.repOn?" (Repeated counts them before filling, Repeated after warp what was left)":""}.${w.repOn?"":" The game held the strobe rate, so there was nothing to fill."}`);
       if(!isNaN(w.pass)) add("info",`Frame warp's GPU time: ${w.pass.toFixed(3)} ms per new game frame (${f0(w.passes)} a second)${isNaN(w.drawW)||isNaN(w.draw)?"":(w.drawW-w.draw<0.01?`; a filled flash's draw took no measurable extra (${w.drawW.toFixed(3)} against ${w.draw.toFixed(3)} ms)`:`, and ${(w.drawW-w.draw).toFixed(3)} ms more for a filled flash's draw (${w.drawW.toFixed(3)} against ${w.draw.toFixed(3)} ms)`)}: about ${w.share<0.1?"0.1":w.share.toFixed(1)}% of the GPU. It adds no latency.`);
     }
     if(w.wait>=10 && w.wait>w.on) add("info",`Frame warp waited ${w.wait} s: the game's frame rate was outside its range (below Only from, or above the strobe rate), or there was no steady frame rate (loading).`);
@@ -559,16 +597,24 @@ function chart(tl,segments){
   const X=x=>ml+(W-ml-mr)*x/x1, Y=y=>mt+(H-mt-mb)*(1-Math.min(y,yTop)/yTop);
   let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Presented fps and new frames shown per second over the session">`;
   // mode bands
-  let start=0;
+  let start=0; const lab=[];
   for(let i=1;i<=tl.length;i++){
     if(i===tl.length || tl[i].key!==tl[start].key){
       const seg=segments.find(sg=>sg.key===tl[start].key); const xa=X(tl[start].x), xb=X(i<tl.length?tl[i].x:x1);
       s+=`<rect x="${xa}" y="${mt}" width="${Math.max(0,xb-xa)}" height="${H-mt-mb}" fill="var(--tint)" opacity="${(start/1)%2?0.55:1}"/>`;
-      if(xb-xa>70 && seg) s+=`<text x="${xa+4}" y="${mt-8}" font-size="11" fill="var(--ink-3)" font-family="var(--f-body)">${esc(seg.label.main.replace(" refresh","").replace("Lowest latency","LL"))}${seg.m.fg===1?" · FG":""}</text>`;
       s+=`<line x1="${xa}" x2="${xa}" y1="${mt}" y2="${H-mb}" stroke="var(--line)"/>`;
+      if(seg){ const t=seg.label.main.replace(" refresh","").replace("Lowest latency","LL").replace(/^Frame rate cap (\d+) fps \(automatic\)/,"$1 fps auto").replace(/^Frame rate cap (\d+) fps/,"$1 fps cap")+(seg.m.fg===1?" · FG":"");
+        // 1.0.74: neighbouring bands with the same label share it (the frame rate cap's rates switch often)
+        if(lab.length && lab[lab.length-1].t===t) lab[lab.length-1].xb=xb; else lab.push({t,xa,xb}); }
       start=i;
     }
   }
+  // labels only where they fit, never over the one before (1.0.74: they overlapped with many short bands)
+  { const cw=6.1; let lastEnd=-1e9;
+    for(const L of lab){ const room=L.xb-L.xa-6; if(room<40 || L.xa<lastEnd+8) continue;
+      let t=L.t; if(t.length*cw>room){ const n=Math.floor(room/cw)-1; if(n<6) continue; t=t.slice(0,n)+"…"; }
+      s+=`<text x="${L.xa+4}" y="${mt-8}" font-size="11" fill="var(--ink-3)" font-family="var(--f-body)">${esc(t)}</text>`;
+      lastEnd=L.xa+4+t.length*cw; } }
   for(let v=0;v<=yTop;v+=30){s+=`<line x1="${ml}" x2="${W-mr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="${v?0.6:1}"/><text x="${ml-6}" y="${Y(v)+4}" font-size="11" text-anchor="end" fill="var(--ink-3)" font-family="var(--f-mono)">${v}</text>`;}
   const step=x1>600?120:x1>240?60:30;
   for(let t=0;t<=x1;t+=step) s+=`<text x="${X(t)}" y="${H-8}" font-size="11" text-anchor="middle" fill="var(--ink-3)" font-family="var(--f-mono)">${t}s</text>`;
@@ -602,7 +648,7 @@ function render(results,isExample){
     const when=r.stamp?r.stamp.replace(/^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)$/,"$1-$2-$3 $4:$5:$6"):"";
     sec.innerHTML=`<div class="s-head"><h2>${isExample?'<span class="example">Example</span> ':""}${esc(name)}</h2><span class="sub">${esc(when)}${r.facts.version?" · v"+esc(r.facts.version):""}</span></div>
     <div class="facts"><span>Display <b>${isNaN(r.facts.hz)?"–":f0(r.facts.hz)+" Hz"}</b></span><span>Frames per cycle <b>${r.facts.frames}</b></span><span>Strobe <b>${f0(r.facts.hz/r.facts.frames)} Hz</b></span>${r.facts.game?`<span>Game frame time <b>${f1(r.facts.game.p50)}</b> ms median, <b>${f1(r.facts.game.p99)}</b> ms p99</span><span>Presenter time per frame <b>${f1(r.facts.game.pres)}</b> ms</span>`:""}${r.facts.warp&&r.facts.warp.on?`<span>Frame warp <b>${r.facts.warp.filled}</b> of <b>${r.facts.warp.repOn}</b> repeats filled${isNaN(r.facts.warp.pass)?"":`, <b>${r.facts.warp.pass.toFixed(2)}</b> ms GPU per frame`}</span>`:""}${r.facts.interp&&r.facts.interp.on?`<span>Frame interpolation <b>${r.facts.interp.on}</b> s, <b>${r.facts.interp.between}</b> cycles drawn between frames</span>`:""}</div>
-    <div class="verdict"><h3>Verdict</h3><div class="best">${r.best?`Best here: <em>${esc(r.bestText)}</em>`:"Not enough data to rank the settings (each needs 8 seconds or more)."}</div>
+    <div class="verdict"><h3>Verdict</h3><div class="best">${r.autoVerdict?`Overall: <em>${esc(r.bestText)}</em>`:r.best?`Best here: <em>${esc(r.bestText)}</em>`:"Not enough data to rank the settings (each needs 8 seconds or more)."}</div>
       <ul class="find">${r.findings.map(f=>`<li><span class="tag ${f.lvl}">${{good:"OK",warn:"Check",bad:"Problem",info:"Note"}[f.lvl]}</span><span>${esc(f.t)}</span></li>`).join("")}</ul></div>
     ${r.timeline.length?`<div class="chart"><div class="legend"><span><i style="background:var(--s1)"></i>Presented fps</span><span><i style="background:var(--s2)"></i>New frames shown per second</span><span class="note">Shaded bands: the setting in use</span></div>${chart(r.timeline,r.segments)}</div>`:""}
     <div class="tablebox"><table>${THEAD}<tbody>${r.segments.filter(sg=>sg.secs>=3).map(sg=>segRow(sg,r.best===sg)).join("")}</tbody></table></div>${r.segments.some(sg=>sg.secs<3)?`<p class="note">${r.segments.filter(sg=>sg.secs<3).length} settings used for under 3 seconds (switching between modes) are left out.</p>`:""}
@@ -625,7 +671,7 @@ function summaryText(){
   let t="";
   for(const r of LAST){
     t+=`## ${r.facts.exe||"Session"} ${r.stamp||""}${r.facts.version?" (v"+r.facts.version+")":""}\n`;
-    if(r.bestText) t+=`Best: ${r.bestText}\n`;
+    if(r.bestText) t+=`${r.autoVerdict?"Overall":"Best"}: ${r.bestText}\n`;
     t+=`\n| Mode | Time | Presented | Rendered | New frames/s | Repeated | After warp | Skipped | Off-cadence | Release→flash | Input→flash |\n|---|---|---|---|---|---|---|---|---|---|---|\n`;
     for(const sg of r.segments){if(sg.secs<3) continue; const m=sg.m; t+=`| ${sg.label.main}${sg.label.sub?" ("+sg.label.sub+")":""} | ${sg.secs}s | ${f0(m.presented)} | ${f0(m.rendered)} | ${isNaN(m.shown)?"–":f1(m.shown)+"/"+f0(m.ideal)} | ${fp(m.rep)} | ${fp(m.repAfter)} | ${fp(m.skip)} | ${fp(m.uneven)} | ${f0(m.r2f)} | ${f0(m.i2f)} |\n`;}
     for(const f of r.findings) t+=`- ${f.t}\n`;
