@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.75-t1"
+#define BFI_ADDON_VERSION "1.0.75-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2105,11 +2105,11 @@ SamplerState linClamp : register(s0);
 // is read where the picture comes from (second step), so a moving area's own motion is used rather than what it
 // moves across; at most 8% of the screen.
 // 1.0.75 test (FrameWarpEdgesFromPicture, warpEdgePic): the game's vectors are coarser than the frame (its render size, or
-// half the frame), so where something moves against what is behind it, the switch from one vector to the other fell on
-// the vector texels' grid, not on the thing's outline: a staircase of the background moving with it, or of its own edge
-// left behind. At an edge (a vector or a depth among the 3x3 texels around differs), each pixel takes the vector of the
-// texel whose colour in this frame is closest to its own -- the outline the picture shows. The texel's colour is read at
-// its centre, where the game made its vector. Its own texel wins a near tie, then the nearer ones.
+// half the frame), so at a moving thing's outline the switch from its vector to the one behind falls on the vector texels'
+// grid: a staircase. Only at a real outline -- a depth jump with a clear motion difference, or without depth a large motion
+// difference -- a pixel may take the vector of the most different of the 4 neighbouring texels, and only if its colour is
+// clearly (about twice) closer to that texel's colour (read at the texel's centre, where the game made the vector) than to
+// its own texel's. Motion differences inside a character (limbs, cloth) are not outlines, so nothing else changes. (t2)
 float EdgeColDist(float3 a, float3 b) { const float3 d = abs(a - b) / (max(a, b) + 0.05); return d.r + d.g + d.b; }
 float4 GameFlow(float2 uv)
 {
@@ -2121,29 +2121,26 @@ float4 GameFlow(float2 uv)
     uint sw, sh;
     src.GetDimensions(sw, sh);
     if (sw <= w) return g;                                         // the vectors are as fine as the frame
-    const float2 fsz = float2(sw, sh), tsz = float2(w, h);
-    float4 c[9];
-    bool edge = false;
-    [unroll] for (int k = 0; k < 9; k++)
+    const float2 fsz = float2(sw, sh);
+    const float gm = length(g.xy * fsz);
+    float4 o = g;
+    int2 oq = q;
+    float best = 0.0;
+    [loop] for (int k = 0; k < 4; k++)
     {
-        c[k] = flowTex.Load(int3(clamp(q + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(w, h) - 1), 0));
-        if (k != 4 && c[k].z > 0.5 && c[k].w >= -0.5
-            && (length((c[k].xy - g.xy) * fsz) > 0.5 || abs(c[k].w - g.w) > 0.03 * max(g.w, 1e-4))) edge = true;
+        const int2 nq = clamp(q + int2(k == 0 ? -1 : k == 1 ? 1 : 0, k == 2 ? -1 : k == 3 ? 1 : 0), int2(0, 0), int2(w, h) - 1);
+        const float4 n = flowTex.Load(int3(nq, 0));
+        if (n.z < 0.5 || n.w < -0.5) continue;
+        const float dm = length((n.xy - g.xy) * fsz);
+        const float dz = abs(n.w - g.w) / max(max(n.w, g.w), 1e-4);
+        const bool outline = dm > 1.5 && (dz > 0.1 || dm > max(4.0, 0.4 * max(gm, length(n.xy * fsz))));
+        if (outline && dm > best) { best = dm; o = n; oq = nq; }
     }
-    if (!edge) return g;
+    if (best == 0.0) return g;
     const float3 here = src.Load(int3(clamp(int2(uv * fsz), int2(0, 0), int2(sw, sh) - 1), 0)).rgb;
-    float4 best = g;
-    float bestD = 1e9;
-    [unroll] for (int j = 0; j < 9; j++)
-    {
-        if (j != 4 && !(c[j].z > 0.5 && c[j].w >= -0.5)) continue;
-        const int2 o = int2(j % 3 - 1, j / 3 - 1);
-        const float2 tc = (float2(clamp(q + o, int2(0, 0), int2(w, h) - 1)) + 0.5) / tsz;
-        const float3 col = src.SampleLevel(linClamp, tc, 0).rgb;
-        const float d = EdgeColDist(here, col) * (j == 4 ? 0.7 : 1.0) + 0.01 * float(abs(o.x) + abs(o.y));
-        if (d < bestD) { bestD = d; best = c[j]; }
-    }
-    return best;
+    const float dOwn = EdgeColDist(here, src.SampleLevel(linClamp, (float2(q) + 0.5) / float2(w, h), 0).rgb);
+    const float dOth = EdgeColDist(here, src.SampleLevel(linClamp, (float2(oq) + 0.5) / float2(w, h), 0).rgb);
+    return dOth < 0.5 * dOwn ? o : g;
 }
 // With the game's own motion (one vector per pixel of the game's vectors, per game frame, with how near each point is): the place
 // the output pixel comes from is found in up to three steps along the motion, and each step checked -- does the
