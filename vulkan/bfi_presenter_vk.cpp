@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.74-t17"
+#define BFI_VERSION "1.0.74"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -9332,13 +9332,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                   "places every flash in time. No just-in-time release. CapFps.");
             {
                 bool au = s.capFpsAuto != 0;
-                if (ImGui::Checkbox("Automatic: the highest rate the game holds now (test)", &au)) s.capFpsAuto = au ? 1 : 0;
+                if (ImGui::Checkbox("Automatic: the highest rate the game holds now", &au)) s.capFpsAuto = au ? 1 : 0;
                 if (ImGui::IsItemHovered())
                     ImGui::SetTooltip("The rate is picked from simple fractions of the strobe rate (30, 40, 45, 48 or 60 fps at a 60 Hz\n"
                                       "strobe), so the flashes keep a steady pattern. It steps down at once when the game falls short and\n"
                                       "steps up only after 15 s with room for the next rate; a step up that fails isn't tried again for a\n"
-                                      "while. The rate above is the highest it goes, and where it starts. Use it with frame warp's Even pacing.\n"
-                                      "CapFpsAuto.");
+                                      "while. The rate above is the highest it goes, and where it starts (raise it to e.g. 60 for games that sometimes\n"
+                                      "hold the strobe rate). Use it with frame warp's Even pacing. For games whose frame rate varies by area;\n"
+                                      "a game that holds close to 60 is better at Refresh rate with frame warp filling. CapFpsAuto.");
                 if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
                 // t17: a rate set above the strobe rate -- Automatic never goes above it; a fixed rate above it makes frames
                 // that are never shown (e.g. 180 fps with a 120 Hz strobe at 240 Hz, 2 frames per cycle)

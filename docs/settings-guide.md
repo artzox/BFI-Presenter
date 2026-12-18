@@ -172,7 +172,7 @@ Limits how fast the game runs so it stays in step with the flashing.
 - **Quarter** (a quarter of the refresh rate, e.g. 30 fps at 120 Hz): for very heavy games; each image is flashed twice, evenly.
 - **One game frame per strobe cycle**: the refresh rate divided by Frames per cycle. Made for fast displays with longer cycles: 60 fps at 360 Hz with 6 frames, 90 fps at 360 Hz with 4, 80 fps at 240 Hz with 3. Each game image gets exactly one flash.
 - **Custom** (`CapDivisor`): a new game image every N refreshes (1–8). Pick a multiple of Frames per cycle, or some images start on a dark refresh and motion judders; the overlay warns when it doesn't fit.
-- **Frame rate** (`CapFps`, v1.0.73): the game held to a frame rate of its own, like a frame limiter (20–240 fps), e.g. 45 or 50 fps between the 40 and 60 the other caps give at 120 Hz. A new image then comes on some flashes and not others, so use it with frame warp's **Even pacing**, which places each flash's picture where the motion is at that moment (the overlay warns without it). Details below.
+- **Frame rate** (`CapFps`, v1.0.73): the game held to a frame rate of its own, like a frame limiter (20–240 fps), e.g. 45 or 50 fps between the 40 and 60 the other caps give at 120 Hz. A new image then comes on some flashes and not others, so use it with frame warp's **Even pacing**, which places each flash's picture where the motion is at that moment (the overlay warns without it). With **Automatic** (v1.0.74) it picks the rate itself. Details below.
 - **Off**: no limit (not recommended).
 
 *When to change it:* leave it at Refresh and let the automatic frame cap (below) step down when the game can't keep up. Pick Half yourself if you'd rather it stays at 60 fps. With frame generation (DLSS FG, FSR FG, XeSS FG) use Refresh with the automatic frame cap: in Reflex games it steps down with Reflex's frame limit, quicker than Half refresh since v1.0.19 even when the output is only about the strobe rate (Alan Wake 2 with 3×: about 42 ms from frame start to the GPU against about 140 ms). Without Reflex, when the output is only about the strobe rate (e.g. 60 at 120 Hz: 2× at about 30 rendered fps, 3× at about 20), Half refresh + Smooth shows every generated frame.
@@ -195,6 +195,21 @@ The game is held to this frame rate:
 - No just-in-time release at this cap.
 
 *When to use it:* when the game can't hold the strobe rate but has room for more than the next cap down, e.g. 45 fps where 60 drops frames and 40 leaves headroom. Pick a rate the game holds with some headroom: where it falls short, frames ahead goes to 2. With the GPU at its limit or a game limited by the CPU (Oblivion Remastered outdoors), go lower, e.g. 30.
+
+### The automatic frame rate cap (v1.0.74)
+
+**Automatic: the highest rate the game holds now** · `CapFpsAuto` · default: off · with the frame rate cap\
+The frame rate cap picks its rate by itself, and changes it as the game gets lighter or heavier:
+
+- **Its rates:** simple fractions of the strobe rate -- ½, ⅔, ¾, ⅘ and the whole of it -- so the pattern of flashes stays steady: 30, 40, 45, 48 and 60 fps with a 60 Hz strobe (120 Hz, 2 frames per cycle); 60, 80, 90, 96 and 120 with a 120 Hz strobe (240 Hz, 2 frames). **Frame rate** above is the highest it goes, and where it starts; it never goes above the strobe rate (the overlay says so when **Frame rate** is set higher). Moving **Frame rate** starts it again from the top.
+- **Down:** when the game falls short -- 3 of the last 4 seconds under 95% of the rate, or the median of the last 3 seconds under 97.5% (5 seconds when a stutter is among them, so a single hitch doesn't drop the rate) -- straight to a rate the game reads. Where the rate below is far (40 to 30 fps), only under 95% counts. Not in the 3 seconds after a load or a hitch.
+- **Up:** after 15 seconds with the game's frames fitting the next rate with 5% to spare, judged by NVIDIA Reflex's reports where the game has them, else by the GPU load and the presenter's hold.
+- **A step up that fails** goes back to the rate it came from and isn't tried again for 1 minute, then 2, 4, 8 (at most 10). Where the GPU was the limit, the next try also needs lighter frames for a while; where the GPU had room (the game held back by its CPU), only the wait applies. A rate held for 2 minutes forgets its failed tries. While the game is over its video memory budget it doesn't step up.
+- **Each new rate goes straight to frame warp's Even pacing**, which is what makes 40 or 45 fps look even. Use it with frame warp.
+- **Vulkan:** at the strobe rate the game is capped as one frame per strobe cycle, as Refresh rate does when it steps down.
+- **Frame generation:** it stands aside, as the frame rate cap does.
+
+*When to use it:* games whose frame rate varies by area and still pace well at 40–45 fps: Oblivion Remastered, The Witcher 3, Riven moved between 30, 40 and 45. Leave **Frame rate** at 45 for those; raise it to 60 for a game that holds the strobe rate in some areas. *When not to:* a game that holds close to 60 and falls apart below it is better at Refresh rate with frame warp filling the odd missing frame (DriveClub-PC); a game whose stutters come from the game itself is better at a fixed rate (Hellraiser: Revival at 45); and no cap helps a game that runs out of video memory -- lower its textures.
 
 ### At the Refresh rate cap
 

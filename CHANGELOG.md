@@ -7,6 +7,22 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.74] — 2026-12-18
+
+**The frame rate cap can pick its rate by itself: the highest rate on the strobe cycle the game holds right now.**
+
+- **[DX] [Vulkan] Frame rate cap: Automatic.** `CapFpsAuto` (**Automatic: the highest rate the game holds now**, under the frame rate cap, off by default): the rate is picked from simple fractions of the strobe rate (½, ⅔, ¾, ⅘ and 1×: 30, 40, 45, 48 and 60 fps with a 60 Hz strobe), up to the **Frame rate** set, so the flashes keep a steady pattern and each new rate goes straight to frame warp's Even pacing. **Frame rate** becomes the highest it goes, and where it starts. The overlay shows the rate in use ("now 40 fps", and "(automatic)" in the **In use** line).
+  - **Down:** when the game falls short (3 of the last 4 s under 95% of the rate, or the median of the last 3 s under 97.5% -- 5 s when a stutter is among them), straight to a rate the game reads. Where the rate below is far (40 to 30 fps), only under 95% counts. Not within 3 s of a load or a hitch.
+  - **Up:** after 15 s with the game's frames fitting the next rate with 5% to spare (by Reflex's reports where the game has them, else by the GPU load and the presenter's hold); one second off in the 15 is forgiven.
+  - **A step up that fails** goes back to the rate it came from and isn't tried again for 1 minute, then 2, 4, 8 (at most 10). Where the GPU was the limit (90% busy or more), the next try also needs lighter frames, for 2 minutes after that wait; where it had room (Witcher 3 in towns: 34 fps of 40 with the GPU at 62–78%), only the wait applies. A rate held for 2 minutes forgets its failed tries. With the game over its video memory budget it doesn't step up, and a try spoiled by it isn't counted.
+  - **[Vulkan] At the strobe rate** the game is capped as one frame per strobe cycle (the cap Refresh rate steps down to), counted on the presenter's refreshes: at 60 fps the frame rate cap, held after the present, read 53–56 fps and stepped down to 48 in DriveClub-PC, where Refresh rate holds a straight 60.
+  - Frame generation makes it stand aside, as the frame rate cap does.
+  - Made for games whose frame rate varies by area and that still pace well at 40–45 fps (Oblivion Remastered, The Witcher 3, Riven). A game that holds close to 60 and falls apart below it is better at Refresh rate with frame warp filling (DriveClub-PC); a game limited by stutters at a fixed rate (Hellraiser: Revival at 45).
+- **[DX] [Vulkan] Frame rate cap: the warnings use the rate in use.** "The game is below the cap's frame rate" and the amber **In use** line compared the game with the **Frame rate** slider (30 of 60 fps with the automatic cap at 30). They now use the rate in use; with Automatic only at its lowest rate, as above it the cap steps down itself. "Game frames reach the strobe unevenly" is no longer shown at the frame rate cap, where a flash without a new frame is expected and frame warp fills it.
+- **[DX] [Vulkan] Frame rate cap: a note when the rate is above the strobe rate.** A **Frame rate** above the strobe rate (e.g. 180 fps with a 120 Hz strobe at 240 Hz, 2 frames per cycle) makes frames that are never shown; the overlay now says so, and with Automatic that it goes up to the strobe rate.
+- **[DX]** The **Frame rate** slider's tooltip shows on the slider again (it showed on the checkbox below it).
+- **[Docs]** Settings guide and example ini: the automatic frame rate cap. Tested games: The Elder Scrolls IV: Oblivion Remastered, The Witcher 3 (the automatic cap, and its video memory filling up after about 6–7 minutes in some areas), Riven (2023) and DriveClub-PC (Refresh rate rather than the automatic cap).
+
 ## [1.0.73] — 2026-12-17
 
 **A frame rate cap of your own: the game held to e.g. 45 fps, between the steps the other caps give, for frame warp's Even pacing.**
