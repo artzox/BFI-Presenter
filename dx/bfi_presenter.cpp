@@ -5159,7 +5159,7 @@ static DWORD WINAPI PresenterThread(void *)
                               "rfx_gpu_active_ms,rfx_sim_ms,rfx_submit_ms,rfx_queue_ms,rendered_fps,align_slack_p10_ms,align_shift_ms,"
                               "frame_repeats,warp_state,warp_filled,warp_ahead,warp_pass_gpu_ms,warp_passes,draw_gpu_ms,draw_warped_gpu_ms,"
                               "sec_block_ms,rfx_tick_ms,vram_ms,stats_max_ms,ip_state,ip_between,ip_asis,pic_repeats,"
-                              "gpu_load,gpu_game,gpu_stalls_10s,gpu_wait_max_ms,queue_ahead_auto\n");
+                              "gpu_load,gpu_game,gpu_stalls_10s,gpu_wait_max_ms,queue_ahead_auto,cap_fps,cap_fps_auto\n");
         }
         else if (!s.log && logf)
         {
@@ -8735,7 +8735,7 @@ static DWORD WINAPI PresenterThread(void *)
                 LeaveCriticalSection(&g_cfgLock);
                 if (rfxf)
                 {
-                    fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d\n",
+                    fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d\n",
                             t, stNow.gameFps, userCap, perNow, stNow.autoCapDown, stNow.autoCapProbe, stNow.fgActive, s.pacingMode,
                             s.capJit, stNow.lrState, stNow.lrEst, stNow.aheadInUse, rs.limitUs,
                             relN ? relSum / relN : -1.0, relN ? relMax : -1.0, relN, rs.frames, rs.simGpuMs, rs.simPresentMs,
@@ -8748,7 +8748,8 @@ static DWORD WINAPI PresenterThread(void *)
                             secDrawWarpN ? secDrawWarpMs / secDrawWarpN : -1.0,
                             (Now() - t) * 1000.0, g_rtMs.load(), secVramMs, secStatsMs,
                             !s.warpInterp ? -3 : stNow.ipNow, secIpBetween, secIpAsIs, stNow.picRepeats,
-                            stNow.gpuLoad, stNow.gpuGame, stNow.gpuStalls, stNow.gpuWaitMax, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1);
+                            stNow.gpuLoad, stNow.gpuGame, stNow.gpuStalls, stNow.gpuWaitMax, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1,
+                            userCap == 6 && !stNow.fgActive ? (double)s.capFps : 0.0, autoFpsNow > 0.0f ? 1 : 0);   // 1.0.74: the frame rate cap's rate in use, and whether it is the automatic one's
                     secWarpPassMs = secDrawWarpMs = secDrawPlainMs = 0.0;
                     secWarpPassN = secDrawWarpN = secDrawPlainN = 0;
                     fflush(rfxf);

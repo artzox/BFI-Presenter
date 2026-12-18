@@ -2649,7 +2649,7 @@ static void PresenterThread(Swapchain *sc)
                 fprintf(logf, "time_ms,present,slot,frame_id,frame_age_ms,interval_ms,bfi,method,frames,gain,floor,rolloff,"
                               "pacing,cap,ahead,vblank,wait_vblank_ms,acquire_ms,wait_gpu_ms,submit_ms,present_ms,reused,"
                               "hitch_paused,ceiling_nits,lit_avg_nits,raw_avg_nits,lr_state,lr_lead_ms,lr_est_ms,lr_margin_ms,queue_ahead,smooth_catchup,"
-                              "release_to_flash_ms,ready_before_pick_ms,warp_ahead,warp_pass_gpu_ms,draw_gpu_ms,draw_was_warped,ip,pic_rep,ip_pos,gpu_load,gpu_stalls_10s,queue_ahead_auto,crt_gpu_ms\n");
+                              "release_to_flash_ms,ready_before_pick_ms,warp_ahead,warp_pass_gpu_ms,draw_gpu_ms,draw_was_warped,ip,pic_rep,ip_pos,gpu_load,gpu_stalls_10s,queue_ahead_auto,crt_gpu_ms,cap_fps,cap_fps_auto\n");
                 LOGI("BFI Presenter: timing log started: %s", path.c_str());
             }
         }
@@ -5283,7 +5283,7 @@ static void PresenterThread(Swapchain *sc)
                 std::lock_guard<std::mutex> l(g_cfgLock);
                 lrSt = g_status.lrState; lrE = g_status.lrEst; lrM = g_status.lrMargin;
             }
-            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.1f,%d,%d,%.3f\n",
+            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.1f,%d,%d,%.3f,%.1f,%d\n",
                     t * 1000.0, (unsigned long long)presents, c.slot, (unsigned long long)pickId, (t - pickTime) * 1000.0,
                     (t - lastT) * 1000.0, s.enabled, s.method, s.frames, s.gain, s.dfloor, s.rolloff, s.pacingMode, s.gameCap,
                     sc->maxAhead.load(), vblank ? 1 : 0, (tVb - tLoop0) * 1000.0, (tAcq - tVb) * 1000.0, (tFence - tAcq) * 1000.0,
@@ -5291,7 +5291,8 @@ static void PresenterThread(Swapchain *sc)
                     litAvg, rawAvg, lrSt, sc->lrLead.load() * 1000.0, lrE, lrM, qa ? (primeIter ? 2 : qaPrimed ? 1 : 0) : -1, s.smoothCatchUp,
                     relFlashMs, pickReadyMs, c.warp != 0.0f ? warpAhead : 0.0, tsPassMs, tsDrawMs, tsDrawWarped,
                     ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), cycPicRep, ipOn ? ipP : -1.0,
-                    g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1, tsCrtMs);   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
+                    g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1, tsCrtMs,
+                    g_shared.gameCap == 6 && !g_status.fgActive ? (g_autoFps.load() > 0.0f ? (double)g_autoFps.load() : (double)g_shared.capFps) : 0.0, g_autoFps.load() > 0.0f ? 1 : 0);   // 1.0.74: the frame rate cap's rate in use; automatic   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
             tsPassMs = tsDrawMs = tsCrtMs = -1.0;
             if ((presents % 120) == 0) fflush(logf);
         }
