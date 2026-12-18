@@ -34,38 +34,10 @@ vec3 StillPrevAt(vec2 uv) { return gStillPre ? textureLod(prePrev, uv, 0.0).rgb 
 // to three steps along the motion, and each step checked -- does the point found really move onto this pixel? Of the
 // steps that do, the nearest point wins; where none does, the background's motion (the farthest point) fills it.
 // With frame generation, the vectors are read warpLag shown frames further along each point's motion.
-// 1.0.75 test (FrameWarpEdgesFromPicture, warpSrc & 256; as DX t2): only at a real outline (a depth jump with a clear
-// motion difference, or without depth a large one), a pixel may take the vector of the most different of the 4 neighbouring
-// texels, if its colour is clearly (about twice) closer to that texel's centre colour than to its own texel's.
-float EdgeColDist(vec3 a, vec3 b) { vec3 d = abs(a - b) / (max(a, b) + 0.05); return d.r + d.g + d.b; }
 vec4 GameFlow(vec2 uv)
 {
     ivec2 s = textureSize(gameFlow, 0);
-    ivec2 q = clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1);
-    vec4 g = texelFetch(gameFlow, q, 0);
-    if ((pc.warpSrc & 256u) == 0u || g.z < 0.5 || g.w < -0.5) return g;
-    ivec2 fs = textureSize(src, 0);
-    if (fs.x <= s.x) return g;
-    vec2 fsz = vec2(fs);
-    float gm = length(g.xy * fsz);
-    vec4 o = g;
-    ivec2 oq = q;
-    float best = 0.0;
-    for (int k = 0; k < 4; k++)
-    {
-        ivec2 nq = clamp(q + ivec2(k == 0 ? -1 : k == 1 ? 1 : 0, k == 2 ? -1 : k == 3 ? 1 : 0), ivec2(0), s - 1);
-        vec4 n = texelFetch(gameFlow, nq, 0);
-        if (n.z < 0.5 || n.w < -0.5) continue;
-        float dm = length((n.xy - g.xy) * fsz);
-        float dz = abs(n.w - g.w) / max(max(n.w, g.w), 1e-4);
-        bool outline = dm > 1.5 && (dz > 0.1 || dm > max(4.0, 0.4 * max(gm, length(n.xy * fsz))));
-        if (outline && dm > best) { best = dm; o = n; oq = nq; }
-    }
-    if (best == 0.0) return g;
-    vec3 here = texelFetch(src, clamp(ivec2(uv * fsz), ivec2(0), fs - 1), 0).rgb;
-    float dOwn = EdgeColDist(here, textureLod(srcLin, (vec2(q) + 0.5) / vec2(s), 0.0).rgb);
-    float dOth = EdgeColDist(here, textureLod(srcLin, (vec2(oq) + 0.5) / vec2(s), 0.0).rgb);
-    return dOth < 0.5 * dOwn ? o : g;
+    return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
