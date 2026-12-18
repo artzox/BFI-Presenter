@@ -28,6 +28,7 @@ layout(push_constant) uniform C
     float warp;       // frame warp: the frame is shown this share of its measured motion further on (0 = as rendered);
                       // with the game's own motion (warpSrc != 0): this many game frames further on
     uint  warpSrc;    // 0 motion measured from the picture; 1 the game's motion vectors and depth; 2 its motion vectors only;
+                      // + 1024 (1.0.75 test, FrameWarpMeasuredWhereWrong): where they and the measured motion disagree, the better fit
                       // + 512 (1.0.75 test, FrameWarpVectorsDebug): where they disagree with the motion measured from the picture, tinted
     float warpPrevN;  // the game's own motion: game frames between this frame and the one shown before
     float warpSnapX;  // moves rounded to whole steps of this many game-frame pixels (0 = off)

@@ -34,10 +34,38 @@ vec3 StillPrevAt(vec2 uv) { return gStillPre ? textureLod(prePrev, uv, 0.0).rgb 
 // to three steps along the motion, and each step checked -- does the point found really move onto this pixel? Of the
 // steps that do, the nearest point wins; where none does, the background's motion (the farthest point) fills it.
 // With frame generation, the vectors are read warpLag shown frames further along each point's motion.
+// 1.0.75 test (FrameWarpMeasuredWhereWrong, warpSrc & 1024): where the game's motion and the motion measured from the
+// picture disagree (as FrameWarpVectorsDebug tints them), each is followed back into the frame before (srcPrev, the game
+// frame shown before this one): the one whose 5 taps (here and 3 px around) land on the closer colours wins, by a clear
+// margin (0.7). Uncharted's character: his vectors don't fit his movement on screen, the measured motion does; where the
+// measuring is wrong (fog, repeating stone) the game's vectors fit the picture and stay. Depth and the HUD stay the game's.
+float MatchErr(vec2 uv, vec2 m, vec2 px)
+{
+    float e = 0.0;
+    for (int k = 0; k < 5; k++)
+    {
+        vec2 o = (k == 0 ? vec2(0.0) : vec2(k == 1 ? 3.0 : k == 2 ? -3.0 : 0.0, k == 3 ? 3.0 : k == 4 ? -3.0 : 0.0)) * px;
+        vec3 a = textureLod(srcLin, uv + o, 0.0).rgb, b = textureLod(srcPrev, uv + o - m, 0.0).rgb;
+        vec3 d = abs(a - b) / (max(a, b) + 0.05);
+        e += d.r + d.g + d.b;
+    }
+    return e;
+}
 vec4 GameFlow(vec2 uv)
 {
     ivec2 s = textureSize(gameFlow, 0);
-    return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+    vec4 g = texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+    if ((pc.warpSrc & 1024u) == 0u || g.w < -0.5) return g;
+    vec4 f = textureLod(flowTex, uv, 0.0);
+    if (f.z <= 0.5) return g;
+    vec2 size = vec2(textureSize(src, 0));
+    vec2 gm = g.z > 0.5 ? g.xy * size : vec2(0.0), fm = f.xy * size;
+    float lf = length(fm), lg = length(gm), dd = length(fm - gm);
+    bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
+    if (!off) return g;
+    vec2 px = 1.0 / size;
+    if (MatchErr(uv, f.xy, px) < 0.7 * MatchErr(uv, g.z > 0.5 ? g.xy : vec2(0.0), px)) return vec4(f.xy, max(g.z, 1.0), g.w);
+    return g;
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
