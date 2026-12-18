@@ -692,9 +692,72 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     const float a = saturate((d - t0) / (t1 - t0));
     return float4(max(f - (1.0 - a) * h, 0.0), a);
 }
+
+// 1.0.75 test (FrameWarpMeasuredWhereWrong; as the Vulkan layer's measfix.comp): where the game's motion doesn't fit what
+// moves on the screen (a character whose vectors move him like the scenery), which parts take the motion measured from
+// the picture instead. Once per pair of frames, at the measured motion's 1/8 size, after it is measured.
+//   xy = the measured motion here (uv per game frame), its 3x3 neighbours weighted by how sure the measuring is of each
+//   z  = how much to use it, 0..1: 1 where the game's motion and the measured motion disagree and something clearly
+//        farther lies within 160 px (the game's depth) -- a thing in front of what is behind it; walls, ground and fog
+//        keep the game's vectors. Blended half with the pair before (tc), so a cell fades in and out.
+//   w  = how near that farther thing is (nearness): the per-refresh shader gives the measured motion only to pixels
+//        clearly nearer than it, so the switch follows the outline in the game's depth, not the cells.
+//        -1: the two disagree here but nothing is in front (the game's kept; FrameWarpVectorsDebug tints it)
+// ta = the measured motion at 1/8 (z = how sure), tb = the game's motion texture (w = nearness, -1 the HUD), tc = the
+// map of the pair before. texel = 1 / this map's size, texel2 = 1 / the game frame's size.
+float4 WFixGame(float2 uv)
+{
+    uint gw, gh;
+    tb.GetDimensions(gw, gh);
+    return tb.Load(int3(clamp(int2(uv * float2(gw, gh)), int2(0, 0), int2(gw, gh) - 1), 0));
+}
+float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
+{
+    const int2 q = int2(pos.xy);
+    const float2 uv = pos.xy * texel;
+    const float2 fsz = 1.0 / texel2;
+    uint tw, th;
+    ta.GetDimensions(tw, th);
+    float2 fm = float2(0.0, 0.0);
+    float fw = 0.0;
+    [unroll] for (int k = 0; k < 9; k++)
+    {
+        const float4 t = ta.Load(int3(clamp(q + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(tw, th) - 1), 0));
+        const float c = saturate(t.z) * (k == 4 ? 2.0 : 1.0);
+        fm += t.xy * c;
+        fw += c;
+    }
+    const float4 old = tc.Load(int3(q, 0));
+    const float oz = (old.z >= 0.0 && old.z <= 1.0) ? old.z : 0.0;    // undefined at first: none
+    const float ow = (old.w > 0.0 && old.w < 1e4) ? old.w : 0.0;
+    const float2 oxy = (abs(old.x) < 1.0 && abs(old.y) < 1.0) ? old.xy : float2(0.0, 0.0);
+    float raw = 0.0, far = ow;
+    const float2 f = fw > 1e-3 ? fm / fw : oxy;
+    const float4 g = WFixGame(uv);
+    if (fw > 3.0 && g.w >= -0.5)
+    {
+        const float2 gm = g.z > 0.5 ? g.xy * fsz : float2(0.0, 0.0), mm = f * fsz;
+        const float lf = length(mm), lg = length(gm), dd = length(mm - gm);
+        const bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
+        if (off)
+        {
+            float farW = 1e9;
+            [unroll] for (int k = 0; k < 8; k++)
+            {
+                const float a = (float)k * 0.7853982;
+                const float4 n = WFixGame(uv + float2(cos(a), sin(a)) * 160.0 * texel2);
+                if (n.z > 0.5 && n.w >= -0.5 && n.w < g.w * 0.8) farW = min(farW, n.w);
+            }
+            if (farW < 1e8) { raw = 1.0; far = max(farW, 1e-6); }
+            else far = -1.0;
+        }
+    }
+    return float4(f, lerp(oz, raw, 0.5), far);
+}
 )HLSL";
 
 static const char *const kWarpEntry[] = { "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud" };
+// PSWarpFix (1.0.75 test) is compiled with them too, handed to WarpGpu::Init on its own (kShWarpFix)
 // PSWarpHudLayer (1.0.59) is compiled with them but used only by the game's-motion pass (kShWarpHudLayer)
 static const int kWarpShN = 6;
 
@@ -712,6 +775,11 @@ struct WarpGpu
     ID3D12Resource       *flowOut[kLevels] = {};        // the last level's motion evened out, one for each level that can
                                                         // be the last: what the per-refresh shader reads
     ID3D12PipelineState  *psoLuma = nullptr, *psoDown = nullptr, *psoFlow = nullptr, *psoSmooth = nullptr;
+    // 1.0.75 test (FrameWarpMeasuredWhereWrong, PSWarpFix): where the measured motion replaces the game's, at 1/8, two in
+    // turn (each pass reads the one before); the per-refresh shader reads fix[fixCur] as t15
+    ID3D12Resource       *fix[2] = {};
+    ID3D12PipelineState  *psoFix = nullptr;
+    int   fixCur = 0;
     ID3D12Device         *device = nullptr;             // the presenter's (not owned)
     ID3D12DescriptorHeap *rtvHeap = nullptr;
     ID3D12DescriptorHeap *srvHeap = nullptr;            // the presenter's (not owned)
@@ -725,7 +793,7 @@ struct WarpGpu
     UINT64 outNew = 0;                                  // 1.0.62: the newer frame of the pair flowOut[Out()] holds
     bool  ok = false;
 
-    static const UINT kSrvCount = 4 * kLevels;      // descriptors it takes in the presenter's SRV heap
+    static const UINT kSrvCount = 4 * kLevels + 2;  // descriptors it takes in the presenter's SRV heap (+ 2: the fix maps, 1.0.75)
 
     static D3D12_RESOURCE_BARRIER Tr(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
     {
@@ -751,6 +819,8 @@ struct WarpGpu
     static int Last() { return 1; }                     // the level the motion is refined down to (1/8)
     static int Out() { return 3; }                      // the size of the texture the per-refresh shader reads (1/32)
     D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + Out())); }
+    D3D12_GPU_DESCRIPTOR_HANDLE FixSrv() const { return Srv((UINT)(4 * kLevels + fixCur)); }   // 1.0.75 test
+    bool FixOk() const { return ok && psoFix && fix[0] && fix[1]; }
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT i) const
     {
         D3D12_CPU_DESCRIPTOR_HANDLE hnd = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -760,7 +830,7 @@ struct WarpGpu
 
     // psBlobs: PSWarpLuma, PSWarpDown, PSWarpFlow, PSWarpSmooth. heap/base: kSrvCount free descriptors in the presenter's SRV heap.
     bool Init(ID3D12Device *dev, ID3D12RootSignature *rootSig, ID3DBlob *vs, ID3DBlob *const *psBlobs,
-              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH)
+              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr)
     {
         ok = false;
         if (!dev || !rootSig || !vs || !psBlobs[0] || !psBlobs[1] || !psBlobs[2] || !psBlobs[3] || !heap || frameW < 64 || frameH < 64) return false;
@@ -793,10 +863,15 @@ struct WarpGpu
         m = m && SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoFlow)));
         pd.PS = { psBlobs[3]->GetBufferPointer(), psBlobs[3]->GetBufferSize() };
         m = m && SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoSmooth)));
+        if (m && psFixBlob)   // optional (1.0.75 test)
+        {
+            pd.PS = { psFixBlob->GetBufferPointer(), psFixBlob->GetBufferSize() };
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoFix)))) psoFix = nullptr;
+        }
 
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 4 * kLevels;
+        hd.NumDescriptors = 4 * kLevels + 2;   // + 2: the fix maps (1.0.75)
         m = m && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
 
         D3D12_HEAP_PROPERTIES hp = {};
@@ -830,6 +905,37 @@ struct WarpGpu
         }
         for (int l = 0; m && l < kLevels - 1; l++) m = MakeOut(l);
         if (!m) { Release(); return false; }
+        for (int i = 0; psoFix && i < 2; i++)   // optional: without them FrameWarpMeasuredWhereWrong does nothing
+        {
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = w[Last()]; rd.Height = h[Last()]; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            D3D12_CLEAR_VALUE cv = {};
+            cv.Format = rd.Format;
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                                    &cv, IID_PPV_ARGS(&fix[i])))) { fix[i] = nullptr; break; }
+            fix[i]->SetName(L"BFI frame warp: where the measured motion replaces the game's");
+            dev->CreateRenderTargetView(fix[i], nullptr, Rtv((UINT)(4 * kLevels + i)));
+            sv.Format = rd.Format;
+            D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
+            sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + (UINT)i) * srvStride;
+            dev->CreateShaderResourceView(fix[i], &sv, sh);
+        }
+        if (!(fix[0] && fix[1]))   // the per-refresh shader still reads t15: both views on the evened-out motion
+        {
+            for (int i = 0; i < 2; i++) if (fix[i]) { fix[i]->Release(); fix[i] = nullptr; }
+            if (psoFix) { psoFix->Release(); psoFix = nullptr; }
+            for (int i = 0; i < 2; i++)
+            {
+                sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
+                sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + (UINT)i) * srvStride;
+                dev->CreateShaderResourceView(flowOut[Out()], &sv, sh);
+            }
+        }
+        fixCur = 0;
         cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; outNew = 0;
         ok = true;
         return true;
@@ -865,6 +971,8 @@ struct WarpGpu
 
     void Release()
     {
+        for (int i = 0; i < 2; i++) if (fix[i]) { fix[i]->Release(); fix[i] = nullptr; }
+        if (psoFix) { psoFix->Release(); psoFix = nullptr; }
         for (int i = 0; i < kLevels; i++) if (flowOut[i]) { flowOut[i]->Release(); flowOut[i] = nullptr; }
         if (psoSmooth) { psoSmooth->Release(); psoSmooth = nullptr; }
         for (int p = 0; p < 2; p++)
@@ -962,5 +1070,21 @@ struct WarpGpu
             Pass(list, psoSmooth, flowOut[o], (UINT)(3 * kLevels + o), w[o], h[o], wc);
         }
         flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
+    }
+
+    // 1.0.75 test (FrameWarpMeasuredWhereWrong): after RecordFlow, which parts take the measured motion (PSWarpFix), with
+    // the game's motion texture of the frame shown (gameSrv). Sets t0-t2; the caller sets its own again after.
+    void RecordFix(ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE gameSrv)
+    {
+        if (!FixOk()) return;
+        const int prev = fixCur;
+        fixCur = 1 - fixCur;
+        WarpConstants wc = {};
+        wc.texelX = 1.0f / (float)w[Last()]; wc.texelY = 1.0f / (float)h[Last()];
+        wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH;
+        list->SetGraphicsRootDescriptorTable(1, FlowSrvAt(Last()));
+        list->SetGraphicsRootDescriptorTable(2, gameSrv);
+        list->SetGraphicsRootDescriptorTable(3, Srv((UINT)(4 * kLevels + prev)));
+        Pass(list, psoFix, fix[fixCur], (UINT)(4 * kLevels + fixCur), w[Last()], h[Last()], wc);
     }
 };
