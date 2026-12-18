@@ -35,36 +35,57 @@ vec3 StillPrevAt(vec2 uv) { return gStillPre ? textureLod(prePrev, uv, 0.0).rgb 
 // steps that do, the nearest point wins; where none does, the background's motion (the farthest point) fills it.
 // With frame generation, the vectors are read warpLag shown frames further along each point's motion.
 // 1.0.75 test (FrameWarpMeasuredWhereWrong, warpSrc & 1024): where the game's motion and the motion measured from the
-// picture disagree (as FrameWarpVectorsDebug tints them), each is followed back into the frame before (srcPrev, the game
-// frame shown before this one): the one whose 5 taps (here and 3 px around) land on the closer colours wins, by a clear
-// margin (0.7). Uncharted's character: his vectors don't fit his movement on screen, the measured motion does; where the
-// measuring is wrong (fog, repeating stone) the game's vectors fit the picture and stay. Depth and the HUD stay the game's.
+// picture disagree (as FrameWarpVectorsDebug tints them), the measured motion is used if
+//  - something clearly farther lies within 160 px (the game's depth): a thing in front of what is behind it, like a
+//    character -- walls, ground and fog keep the game's vectors (t5 let wrong measurements through there: wavy stone),
+//  - followed back into the frame before (srcPrev), it lands on the same colours at least twice as well as the game's
+//    motion, and the game's motion lands clearly off.
+// The test is made once per cell of the measured motion, at its centre, on 9 taps 4 px apart, so every pixel of a cell
+// makes the same choice (t5 chose per pixel: speckled, jagged edges). Depth and the HUD stay the game's.
 float MatchErr(vec2 uv, vec2 m, vec2 px)
 {
     float e = 0.0;
-    for (int k = 0; k < 5; k++)
+    for (int k = 0; k < 9; k++)
     {
-        vec2 o = (k == 0 ? vec2(0.0) : vec2(k == 1 ? 3.0 : k == 2 ? -3.0 : 0.0, k == 3 ? 3.0 : k == 4 ? -3.0 : 0.0)) * px;
+        vec2 o = vec2(float(k % 3 - 1), float(k / 3 - 1)) * 4.0 * px;
         vec3 a = textureLod(srcLin, uv + o, 0.0).rgb, b = textureLod(srcPrev, uv + o - m, 0.0).rgb;
         vec3 d = abs(a - b) / (max(a, b) + 0.05);
         e += d.r + d.g + d.b;
     }
-    return e;
+    return e / 9.0;
+}
+vec4 GameFlowRaw(vec2 uv)
+{
+    ivec2 s = textureSize(gameFlow, 0);
+    return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
 vec4 GameFlow(vec2 uv)
 {
-    ivec2 s = textureSize(gameFlow, 0);
-    vec4 g = texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+    vec4 g = GameFlowRaw(uv);
     if ((pc.warpSrc & 1024u) == 0u || g.w < -0.5) return g;
-    vec4 f = textureLod(flowTex, uv, 0.0);
+    ivec2 fsz = textureSize(flowTex, 0);
+    vec2 cuv = (vec2(clamp(ivec2(uv * vec2(fsz)), ivec2(0), fsz - 1)) + 0.5) / vec2(fsz);   // the measured cell's centre
+    vec4 f = texelFetch(flowTex, clamp(ivec2(uv * vec2(fsz)), ivec2(0), fsz - 1), 0);
     if (f.z <= 0.5) return g;
+    vec4 gc = GameFlowRaw(cuv);
+    if (gc.w < -0.5) return g;
     vec2 size = vec2(textureSize(src, 0));
-    vec2 gm = g.z > 0.5 ? g.xy * size : vec2(0.0), fm = f.xy * size;
+    vec2 gm = gc.z > 0.5 ? gc.xy * size : vec2(0.0), fm = f.xy * size;
     float lf = length(fm), lg = length(gm), dd = length(fm - gm);
     bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
     if (!off) return g;
+    // in front: something within 160 px is clearly farther (w is nearness, 1 / distance)
     vec2 px = 1.0 / size;
-    if (MatchErr(uv, f.xy, px) < 0.7 * MatchErr(uv, g.z > 0.5 ? g.xy : vec2(0.0), px)) return vec4(f.xy, max(g.z, 1.0), g.w);
+    bool front = false;
+    for (int k = 0; k < 8 && !front; k++)
+    {
+        float a = float(k) * 0.7853982;
+        vec4 n = GameFlowRaw(cuv + vec2(cos(a), sin(a)) * 160.0 * px);
+        if (n.z > 0.5 && n.w >= -0.5 && n.w < gc.w * 0.8) front = true;
+    }
+    if (!front) return g;
+    float eg = MatchErr(cuv, gc.z > 0.5 ? gc.xy : vec2(0.0), px), ef = MatchErr(cuv, f.xy, px);
+    if (eg > 0.15 && ef < 0.5 * eg) return vec4(f.xy, max(g.z, 1.0), g.w);
     return g;
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
