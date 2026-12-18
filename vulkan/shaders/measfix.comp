@@ -29,6 +29,28 @@ vec4 G(vec2 uv)
     return texelFetch(tb, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
 
+// t13: the measured motion of cell c (its 3x3, weighted by how sure), and whether it disagrees with the game's there
+bool OffAt(ivec2 c, vec2 fsz, out vec4 gOut, out vec2 fOut, out float fwOut)
+{
+    ivec2 ts = textureSize(ta, 0);
+    vec2 fm = vec2(0.0);
+    float fw = 0.0;
+    for (int k = 0; k < 9; k++)
+    {
+        vec4 t = texelFetch(ta, clamp(c + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), ts - 1), 0);
+        float w = clamp(t.z, 0.0, 1.0) * (k == 4 ? 2.0 : 1.0);
+        fm += t.xy * w;
+        fw += w;
+    }
+    vec2 f = fw > 1e-3 ? fm / fw : vec2(0.0);
+    vec4 g = G((vec2(c) + 0.5) * wc.texel);
+    gOut = g; fOut = f; fwOut = fw;
+    if (!(fw > 3.0 && g.w >= -0.5)) return false;
+    vec2 gm = g.z > 0.5 ? g.xy * fsz : vec2(0.0), mm = f * fsz;
+    float lf = length(mm), lg = length(gm), dd = length(mm - gm);
+    return (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
+}
+
 void main()
 {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -36,40 +58,41 @@ void main()
     if (q.x >= sz.x || q.y >= sz.y) return;
     vec2 uv = (vec2(q) + 0.5) * wc.texel;
     vec2 fsz = 1.0 / wc.texel2;
-    ivec2 ts = textureSize(ta, 0);
-    vec2 fm = vec2(0.0);
-    float fw = 0.0;
-    for (int k = 0; k < 9; k++)
-    {
-        vec4 t = texelFetch(ta, clamp(q + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), ts - 1), 0);
-        float c = clamp(t.z, 0.0, 1.0) * (k == 4 ? 2.0 : 1.0);
-        fm += t.xy * c;
-        fw += c;
-    }
     vec4 old = imageLoad(dst, q);
     float oz = (old.z >= 0.0 && old.z <= 1.0) ? old.z : 0.0;       // undefined at first: none
     float ow = (old.w > 0.0 && old.w < 1e4) ? old.w : 0.0;
     vec2 oxy = (abs(old.x) < 1.0 && abs(old.y) < 1.0) ? old.xy : vec2(0.0);
     float raw = 0.0;
     float far = ow;
-    vec2 f = fw > 1e-3 ? fm / fw : oxy;
-    vec4 g = G(uv);
-    if (fw > 3.0 && g.w >= -0.5)
+    vec4 g;
+    vec2 f;
+    float fw;
+    bool off = OffAt(q, fsz, g, f, fw);
+    if (!(fw > 1e-3)) f = oxy;
+    if (off)
     {
-        vec2 gm = g.z > 0.5 ? g.xy * fsz : vec2(0.0), mm = f * fsz;
-        float lf = length(mm), lg = length(gm), dd = length(mm - gm);
-        bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
-        if (off)
+        float farW = 1e9;
+        for (int k = 0; k < 8; k++)
         {
-            float farW = 1e9;
-            for (int k = 0; k < 8; k++)
-            {
-                float a = float(k) * 0.7853982;
-                vec4 n = G(uv + vec2(cos(a), sin(a)) * 160.0 * wc.texel2);
-                if (n.z > 0.5 && n.w >= -0.5 && n.w < g.w * 0.8) farW = min(farW, n.w);
-            }
-            if (farW < 1e8) { raw = 1.0; far = max(farW, 1e-6); }
+            float a = float(k) * 0.7853982;
+            vec4 n = G(uv + vec2(cos(a), sin(a)) * 160.0 * wc.texel2);
+            if (n.z > 0.5 && n.w >= -0.5 && n.w < g.w * 0.8) farW = min(farW, n.w);
         }
+        // t13: the whole thing must disagree, not parts of it -- of the cells on the same thing (nearness within 15%) in
+        // 16 directions out to 8 cells (64 px), at least 60% (a character whose vectors are all wrong; not a swinging skirt
+        // or a leg, where the game's vectors hold the animation and the coarse measured motion blurs it)
+        int same = 0, offN = 0;
+        if (farW < 1e8)
+            for (int r = 4; r <= 8; r += 4)
+                for (int k = 0; k < 8; k++)
+                {
+                    float a = (float(k) + (r == 8 ? 0.5 : 0.0)) * 0.7853982;
+                    ivec2 c = q + ivec2(round(vec2(cos(a), sin(a)) * float(r)));
+                    vec4 gn; vec2 fn; float fwn;
+                    bool o = OffAt(c, fsz, gn, fn, fwn);
+                    if (gn.z > 0.5 && gn.w >= -0.5 && abs(gn.w - g.w) < 0.15 * g.w) { same++; if (o) offN++; }
+                }
+        if (farW < 1e8 && same >= 3 && float(offN) >= 0.6 * float(same)) { raw = 1.0; far = max(farW, 1e-6); }
     }
     imageStore(dst, q, vec4(f, mix(oz, raw, 0.5), far));
 }

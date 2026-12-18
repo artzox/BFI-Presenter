@@ -711,46 +711,68 @@ float4 WFixGame(float2 uv)
     tb.GetDimensions(gw, gh);
     return tb.Load(int3(clamp(int2(uv * float2(gw, gh)), int2(0, 0), int2(gw, gh) - 1), 0));
 }
-float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
+// t13: the measured motion of cell c (its 3x3, weighted by how sure), and whether it disagrees with the game's there
+bool WFixOff(int2 c, float2 fsz, out float4 gOut, out float2 fOut, out float fwOut)
 {
-    const int2 q = int2(pos.xy);
-    const float2 uv = pos.xy * texel;
-    const float2 fsz = 1.0 / texel2;
     uint tw, th;
     ta.GetDimensions(tw, th);
     float2 fm = float2(0.0, 0.0);
     float fw = 0.0;
     [unroll] for (int k = 0; k < 9; k++)
     {
-        const float4 t = ta.Load(int3(clamp(q + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(tw, th) - 1), 0));
-        const float c = saturate(t.z) * (k == 4 ? 2.0 : 1.0);
-        fm += t.xy * c;
-        fw += c;
+        const float4 t = ta.Load(int3(clamp(c + int2(k % 3 - 1, k / 3 - 1), int2(0, 0), int2(tw, th) - 1), 0));
+        const float w = saturate(t.z) * (k == 4 ? 2.0 : 1.0);
+        fm += t.xy * w;
+        fw += w;
     }
+    const float2 f = fw > 1e-3 ? fm / fw : float2(0.0, 0.0);
+    const float4 g = WFixGame((float2(c) + 0.5) * texel);
+    gOut = g; fOut = f; fwOut = fw;
+    if (!(fw > 3.0 && g.w >= -0.5)) return false;
+    const float2 gm = g.z > 0.5 ? g.xy * fsz : float2(0.0, 0.0), mm = f * fsz;
+    const float lf = length(mm), lg = length(gm), dd = length(mm - gm);
+    return (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
+}
+float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
+{
+    const int2 q = int2(pos.xy);
+    const float2 uv = pos.xy * texel;
+    const float2 fsz = 1.0 / texel2;
     const float4 old = tc.Load(int3(q, 0));
     const float oz = (old.z >= 0.0 && old.z <= 1.0) ? old.z : 0.0;    // undefined at first: none
     const float ow = (old.w > 0.0 && old.w < 1e4) ? old.w : 0.0;
     const float2 oxy = (abs(old.x) < 1.0 && abs(old.y) < 1.0) ? old.xy : float2(0.0, 0.0);
     float raw = 0.0, far = ow;
-    const float2 f = fw > 1e-3 ? fm / fw : oxy;
-    const float4 g = WFixGame(uv);
-    if (fw > 3.0 && g.w >= -0.5)
+    float4 g;
+    float2 f;
+    float fw;
+    const bool off = WFixOff(q, fsz, g, f, fw);
+    if (!(fw > 1e-3)) f = oxy;
+    if (off)
     {
-        const float2 gm = g.z > 0.5 ? g.xy * fsz : float2(0.0, 0.0), mm = f * fsz;
-        const float lf = length(mm), lg = length(gm), dd = length(mm - gm);
-        const bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
-        if (off)
+        float farW = 1e9;
+        [unroll] for (int k = 0; k < 8; k++)
         {
-            float farW = 1e9;
-            [unroll] for (int k = 0; k < 8; k++)
-            {
-                const float a = (float)k * 0.7853982;
-                const float4 n = WFixGame(uv + float2(cos(a), sin(a)) * 160.0 * texel2);
-                if (n.z > 0.5 && n.w >= -0.5 && n.w < g.w * 0.8) farW = min(farW, n.w);
-            }
-            if (farW < 1e8) { raw = 1.0; far = max(farW, 1e-6); }
-            else far = -1.0;
+            const float a = (float)k * 0.7853982;
+            const float4 n = WFixGame(uv + float2(cos(a), sin(a)) * 160.0 * texel2);
+            if (n.z > 0.5 && n.w >= -0.5 && n.w < g.w * 0.8) farW = min(farW, n.w);
         }
+        // t13: the whole thing must disagree, not parts of it -- of the cells on the same thing (nearness within 15%) in
+        // 16 directions out to 8 cells (64 px), at least 60% (a character whose vectors are all wrong; not a swinging
+        // skirt or a leg, where the game's vectors hold the animation and the coarse measured motion blurs it)
+        int same = 0, offN = 0;
+        if (farW < 1e8)
+            [loop] for (int r = 4; r <= 8; r += 4)
+                [loop] for (int k = 0; k < 8; k++)
+                {
+                    const float a = ((float)k + (r == 8 ? 0.5 : 0.0)) * 0.7853982;
+                    const int2 c = q + int2(round(float2(cos(a), sin(a)) * (float)r));
+                    float4 gn; float2 fn; float fwn;
+                    const bool o = WFixOff(c, fsz, gn, fn, fwn);
+                    if (gn.z > 0.5 && gn.w >= -0.5 && abs(gn.w - g.w) < 0.15 * g.w) { same++; if (o) offN++; }
+                }
+        if (farW < 1e8 && same >= 3 && (float)offN >= 0.6 * (float)same) { raw = 1.0; far = max(farW, 1e-6); }
+        else if (farW >= 1e8) far = -1.0;
     }
     return float4(f, lerp(oz, raw, 0.5), far);
 }
