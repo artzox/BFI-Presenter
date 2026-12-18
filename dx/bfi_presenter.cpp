@@ -258,6 +258,9 @@ struct Settings
     int   warpInputEase = 0;    // FrameWarpInputEase (1.0.64 test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly (the time it takes to fall to about a third)
     int   warpWholePx = 0;
+    int   warpFillAround = 0;  // FrameWarpFillAround (1.0.75 test): with the game's motion, what a moving thing uncovers (which no
+                               // frame showed yet) is filled from the background around it, nearest first, in rings that double
+                               // in size (a push-pull fill) -- an even blend instead of stretched stripes or copies of its edge
     float warpSoftFill = 0.0f;    // FrameWarpSoftFill (1.0.69): uncovered background taken softly (frame warp), 0..1      // FrameWarpWholePixels (1.0.64 test): a moved pixel taken whole from the frame, not blended from its neighbours
     float warpSnapX = 0.0f, warpSnapY = 0.0f;   // FrameWarpSnapX / FrameWarpSnapY: moves rounded to whole steps of this many
                               // pixels of the game frame (0 = off) -- a CRT shader's scanlines and mask stay in place
@@ -520,6 +523,7 @@ static void LoadSettings(Settings &s)
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
     s.warpSoftFill = std::max(0.0f, std::min(1.0f, IniFloat("FrameWarpSoftFill", 0.0f)));
+    s.warpFillAround = IniInt("FrameWarpFillAround", 0) ? 1 : 0;
     s.warpInputEase = IniInt("FrameWarpInputEase", 0) ? 1 : 0;
     s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
@@ -814,6 +818,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
     IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
     IniWriteFloat("FrameWarpSoftFill", s.warpSoftFill);
+    IniWriteInt("FrameWarpFillAround", s.warpFillAround);
     IniWriteInt("FrameWarpInputEase", s.warpInputEase);
     IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
     IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
@@ -2079,7 +2084,8 @@ cbuffer C : register(b0)
                       // kept up from the frame before (z - 1 of the motion texture): no overshoot when the camera slows down
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
-    float pad69a, pad69b, pad69c;
+    float warpFillAround;   // 1.0.75 test, FrameWarpFillAround: 1 = uncovered background filled from around it (FillAround)
+    float pad69b, pad69c;
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2116,6 +2122,37 @@ float4 GameFlow(float2 uv)
 static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 2 uncovered, nothing in front to fill past (cyan), 3 searched, no background found (yellow)
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
 static float2 gSoftAxis = float2(0.0, 0.0);   // FrameWarpSoftFill (1.0.70 t1): the front's move against the background, game-frame pixels
+// 1.0.75 test (FrameWarpFillAround): what a moving thing uncovers was hidden in this frame and, for steady motion, in
+// every frame before it, so nothing shows it. It is filled from the background around it: rings of 8 taps at 2, 4, 8 ... 64
+// pixels (each ring turned half a step against the one before), only taps as far as the background (not the thing in
+// front, never the HUD), each ring weighted by 1 / its radius, until 6 taps were found -- the nearest background first,
+// blended wider where there is little of it (what a push-pull fill gives, in one pass). Brightness-weighted (a Karis
+// average) so a bright speck (a CRT shader's mask) doesn't spread.
+float3 FillAround(float2 p, float2 size, float2 inv, float back)
+{
+    float3 sum = float3(0.0, 0.0, 0.0);
+    float wsum = 0.0;
+    int found = 0;
+    [loop] for (int r = 0; r < 6 && found < 6; r++)
+    {
+        const float rad = 2.0 * exp2((float)r);
+        [loop] for (int k = 0; k < 8; k++)
+        {
+            const float a = ((float)k + 0.5 * (float)(r & 1)) * 0.7853982;
+            const float2 q = clamp(p + float2(cos(a), sin(a)) * rad, float2(0.5, 0.5), size - 0.5);
+            const float td = GameFlow(q * inv).w;
+            if (td < -0.5 || td > back * 1.03) continue;
+            float3 tc = src.SampleLevel(linClamp, q * inv, 0).rgb;
+            const float tl = tc.r + tc.g + tc.b;
+            if (!(tl > -1.0 && tl < 3000.0)) continue;
+            const float wt = 1.0 / (rad * (1.0 + max(dot(max(tc, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0)));
+            sum += tc * wt;
+            wsum += wt;
+            found++;
+        }
+    }
+    return wsum > 0.0 ? sum / wsum : src.SampleLevel(linClamp, p * inv, 0).rgb;
+}
 static float gSoftBack = 2.0;                 // and how near the background is (GameFlow w)
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
@@ -2401,6 +2438,12 @@ bool FetchWarped(float2 pos, out float3 c)
     // along the front's move against the background, both ways, from what is as far as the background only (the front's
     // own edge is what was copied; 1.0.69 took a round blur of everything there). The strip a pan brings in at the screen's
     // edge (taken from outside the frame, kept at its edge before): smeared inward, faded in over a few pixels.
+    if (warpFillAround > 0.5 && warpSrc != 0 && gFillSeen == 2 && gSoftBack <= 1.0 && (flags & 16384) == 0 && (flags & 262144) == 0)
+    {
+        c = FillAround(p, size, inv, gSoftBack);   // 1.0.75 test: uncovered background from around it
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+        return true;
+    }
     if ((flags & 268435456u) != 0 && warpSoft > 0.0 && (flags & 16384) == 0 && (flags & 262144) == 0)
     {
         const float2 mv = pRaw - cp;
@@ -3104,7 +3147,7 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
-    float    warpSoft, pad69[3];          // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1)
+    float    warpSoft, warpFillAround, pad69[2];   // warpFillAround: 1.0.75 test, FrameWarpFillAround          // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
@@ -5854,6 +5897,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
+            c.warpFillAround = s.warpFillAround ? 1.0f : 0.0f;   // 1.0.75 test
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -18437,6 +18481,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "filled with a smear along the motion, from the background only, instead of sharp copies of the\n"
                                                               "moving edge (repeated outlines, torn streaks); with Screen edges at repeat, the strip a pan\n"
                                                               "brings in too. Higher = a longer smear; 0.5 to start. Frame warp only. 0 = off. FrameWarpSoftFill.");
+                {
+                    bool fa = s.warpFillAround != 0;
+                    if (ImGui::Checkbox("Fill uncovered from around (test)", &fa)) s.warpFillAround = fa ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: background coming out from behind something moving (a character\n"
+                                                                  "walking past) was hidden in every frame so far, so no frame shows it. With this on it is\n"
+                                                                  "filled with an even blend of the background around it, nearest first, instead of stretched\n"
+                                                                  "stripes or copies of the moving edge. Used before Soften uncertain fill where both are on.\n"
+                                                                  "Frame warp only. FrameWarpFillAround, 1.0.75 test.");
+                }
                 ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader (e.g.\n"
                                                               "CRT-Standalone), set it to the mask's width so the mask stays in place. 0 = off.");

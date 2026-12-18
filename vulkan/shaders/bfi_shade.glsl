@@ -40,6 +40,7 @@ vec4 GameFlow(vec2 uv)
     return texelFetch(gameFlow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
+float gBackNear = 2.0;    // 1.0.75 test (FillAround): how near the background found by the search is
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
 {
@@ -83,6 +84,7 @@ vec2 WarpShiftGame(vec2 uv)
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
     gUncov = bestNear < 0.0;
+    gBackNear = backNear;
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
     // still shows it, moved on by f along the background's own motion (pushed forward: the farthest point landed nearby,
@@ -107,6 +109,34 @@ vec2 WarpShiftGame(vec2 uv)
     return clamp(best * (known + (pc.warp - known) * k), -0.08, 0.08);
 }
 
+// 1.0.75 test (FrameWarpFillAround, warpSrc & 256; as DX): what a moving thing uncovers, which no frame showed yet, is filled
+// from the background around it -- rings of 8 taps at 2, 4 ... 64 pixels, only taps as far as the background (never the HUD),
+// each ring weighted by 1 / its radius, until 6 taps were found (a push-pull fill in one pass), brightness-weighted.
+vec3 FillAround(vec2 p, vec2 size, vec2 inv, float back)
+{
+    vec3 sum = vec3(0.0);
+    float wsum = 0.0;
+    int found = 0;
+    for (int r = 0; r < 6 && found < 6; r++)
+    {
+        float rad = 2.0 * exp2(float(r));
+        for (int k = 0; k < 8; k++)
+        {
+            float a = (float(k) + 0.5 * float(r & 1)) * 0.7853982;
+            vec2 q = clamp(p + vec2(cos(a), sin(a)) * rad, vec2(0.5), size - 0.5);
+            float td = GameFlow(q * inv).w;
+            if (td < -0.5 || td > back * 1.03) continue;
+            vec3 tc = textureLod(srcLin, q * inv, 0.0).rgb;
+            float tl = tc.r + tc.g + tc.b;
+            if (!(tl > -1.0 && tl < 3000.0)) continue;
+            float wt = 1.0 / (rad * (1.0 + max(dot(max(tc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0)));
+            sum += tc * wt;
+            wsum += wt;
+            found++;
+        }
+    }
+    return wsum > 0.0 ? sum / wsum : textureLod(srcLin, p * inv, 0.0).rgb;
+}
 // How far back along its motion the picture shown at uv is taken from, in uv (read where the picture comes from, so a
 // moving area's own motion is used); at most 8% of the screen.
 vec2 WarpShift(vec2 uv)
@@ -220,6 +250,11 @@ bool FetchWarped(vec2 fc, out vec3 c)
         c = whole ? texelFetch(srcPrev, pw, 0).rgb : textureLod(srcPrev, p * inv, 0.0).rgb;
         if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) != 0u && (gIpDbg == 2 || gIpDbg == 3)) c = mix(c, gIpDbg == 2 ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0), 0.5);
         else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(1.0, 0.0, 1.0), 0.5);   // 1.0.56: from the frame before
+        return true;
+    }
+    if ((pc.warpSrc & 256u) != 0u && gUncov && gBackNear <= 1.0 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    {
+        c = FillAround(p, size, inv, gBackNear);   // 1.0.75 test: uncovered background from around it
         return true;
     }
     if (whole) { c = texelFetch(srcLin, pw, 0).rgb; return true; }
