@@ -129,7 +129,7 @@ vec2 WarpShiftGame(vec2 uv)
 // moving area's own motion is used); at most 8% of the screen.
 vec2 WarpShift(vec2 uv)
 {
-    if (pc.warpSrc != 0u) return WarpShiftGame(uv);
+    if ((pc.warpSrc & 255u) != 0u) return WarpShiftGame(uv);
     vec4 f = textureLod(flowTex, uv, 0.0);
     vec2 d = f.xy * (f.z * pc.warp);
     f = textureLod(flowTex, uv - d, 0.0);
@@ -172,8 +172,8 @@ bool StillIn(ivec2 q, vec2 size)
                 if (any(notEqual(StillCur(nq), StillPrev(nq)))) return false;
             }
     vec2 c = vec2(q) + 0.5;
-    vec4 f = pc.warpSrc != 0u ? textureLod(gameFlow, c / size, 0.0) : textureLod(flowTex, c / size, 0.0);
-    vec2 step = f.xy * size * (pc.warpSrc != 0u ? min(f.z, 1.0) * pc.warpPrevN : f.z);
+    vec4 f = (pc.warpSrc & 255u) != 0u ? textureLod(gameFlow, c / size, 0.0) : textureLod(flowTex, c / size, 0.0);
+    vec2 step = f.xy * size * ((pc.warpSrc & 255u) != 0u ? min(f.z, 1.0) * pc.warpPrevN : f.z);
     if (dot(step, step) < 2.25) return true;
     vec3 a = StillCur(q);
     vec3 d = abs(a - StillPrevAt((c - step) / size));
@@ -227,7 +227,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     p = clamp(p, vec2(0.5), size - 0.5);
     // 1.0.60, the HUD capture (as DX's HUD mask): the game's motion marks its HUD (w = -1) -- a HUD pixel is never moved,
     // and no moved pixel is taken from the HUD
-    if (pc.warpSrc != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
+    if ((pc.warpSrc & 255u) != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
     if (Still(ivec2(p), size)) return false;
     gSrcPos = p;
     // 1.0.64, FrameWarpWholePixels (as DX): each pixel taken whole, not blended from its neighbours
@@ -263,23 +263,57 @@ bool FetchWarped(vec2 fc, out vec3 c)
     else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gUncov) c = mix(c, vec3(0.0, 1.0, 1.0), 0.5);
     return true;
 }
+// 1.0.75 (FrameWarpZoom, as DX): the frame read between its pixels, Catmull-Rom as a moved flash is (9 bilinear taps)
+vec3 SampleCR(vec2 p)
+{
+    vec2 inv = 1.0 / vec2(textureSize(srcLin, 0));
+    vec2 tc = floor(p - 0.5) + 0.5;
+    vec2 f = p - tc;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 t0 = (tc - 1.0) * inv, t3 = (tc + 2.0) * inv, t12 = (tc + w2 / w12) * inv;
+    vec3 c = vec3(0.0);
+    c += textureLod(srcLin, vec2(t0.x,  t0.y),  0.0).rgb * (w0.x  * w0.y);
+    c += textureLod(srcLin, vec2(t12.x, t0.y),  0.0).rgb * (w12.x * w0.y);
+    c += textureLod(srcLin, vec2(t3.x,  t0.y),  0.0).rgb * (w3.x  * w0.y);
+    c += textureLod(srcLin, vec2(t0.x,  t12.y), 0.0).rgb * (w0.x  * w12.y);
+    c += textureLod(srcLin, vec2(t12.x, t12.y), 0.0).rgb * (w12.x * w12.y);
+    c += textureLod(srcLin, vec2(t3.x,  t12.y), 0.0).rgb * (w3.x  * w12.y);
+    c += textureLod(srcLin, vec2(t0.x,  t3.y),  0.0).rgb * (w0.x  * w3.y);
+    c += textureLod(srcLin, vec2(t12.x, t3.y),  0.0).rgb * (w12.x * w3.y);
+    c += textureLod(srcLin, vec2(t3.x,  t3.y),  0.0).rgb * (w3.x  * w3.y);
+    return c;
+}
 // The game's frame at output pixel fc (same size), moved ahead on a filled strobe cycle.
+// 1.0.75 (FrameWarpZoom, as DX; warpSrc bits 16-23: tenths of a percent, no room left in the constants): zoomed in about
+// the screen's centre on every flash, so a moved flash takes what a pan brings in from the hidden margin. The CRT
+// hand-off's picture is zoomed already (its pass reads the frame through here).
 vec3 Fetch(vec2 fc)
 {
     if ((pc.flags & 524288u) != 0u) return texelFetch(crtFinal, ivec2(fc), 0).rgb;   // the CRT hand-off's picture
+    float zoom = 1.0 + float((pc.warpSrc >> 16) & 255u) / 1000.0;
+    if (zoom > 1.0001)
+    {
+        vec2 osz = vec2(textureSize(src, 0));
+        fc = osz * 0.5 + (fc - osz * 0.5) / zoom;
+    }
     if (pc.warp != 0.0)
     {
         vec3 m;
         if (FetchWarped(fc, m)) return m;
     }
     gSrcPos = fc;
+    if (zoom > 1.0001) return SampleCR(fc);
     return texelFetch(src, ivec2(fc), 0).rgb;
 }
 // FrameWarpHudLayerDebug (1.0.60 test, flags & 4194304): what the HUD capture holds still, tinted green
 vec3 FetchT(vec2 fc)
 {
     vec3 r = Fetch(fc);
-    if ((pc.flags & 4194304u) != 0u && pc.warp != 0.0 && pc.warpSrc != 0u && GameFlow(fc / vec2(textureSize(src, 0))).w < -0.5)
+    if ((pc.flags & 4194304u) != 0u && pc.warp != 0.0 && (pc.warpSrc & 255u) != 0u && GameFlow(fc / vec2(textureSize(src, 0))).w < -0.5)
         r = mix(r, vec3(0.0, 1.0, 0.0), 0.5);
     // FrameWarpVectorsDebug (1.0.75 test, warpSrc & 512): the game's motion against the motion measured from the picture
     // (both per game frame, in pixels), where the measuring is sure of it: red -- the picture moves (over 2 px) but the

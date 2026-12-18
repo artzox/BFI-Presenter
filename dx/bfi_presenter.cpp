@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.75-t10"
+#define BFI_ADDON_VERSION "1.0.75-t11"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2526,6 +2526,29 @@ bool FetchWarped(float2 pos, out float3 c)
     return true;
 }
 
+// 1.0.75 (FrameWarpZoom): the frame read between its pixels, Catmull-Rom as a moved flash is (9 bilinear taps; t9-t10
+// read it bilinear, a little softer than the moved flashes)
+float3 SampleCR(float2 p, float2 inv)
+{
+    float2 tc = floor(p - 0.5) + 0.5;
+    float2 f = p - tc;
+    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    float2 w3 = f * f * (-0.5 + 0.5 * f);
+    float2 w12 = w1 + w2;
+    float2 t0 = (tc - 1.0) * inv, t3 = (tc + 2.0) * inv, t12 = (tc + w2 / w12) * inv;
+    float3 c = src.SampleLevel(linClamp, float2(t0.x,  t0.y),  0).rgb * (w0.x  * w0.y);
+    c += src.SampleLevel(linClamp, float2(t12.x, t0.y),  0).rgb * (w12.x * w0.y);
+    c += src.SampleLevel(linClamp, float2(t3.x,  t0.y),  0).rgb * (w3.x  * w0.y);
+    c += src.SampleLevel(linClamp, float2(t0.x,  t12.y), 0).rgb * (w0.x  * w12.y);
+    c += src.SampleLevel(linClamp, float2(t12.x, t12.y), 0).rgb * (w12.x * w12.y);
+    c += src.SampleLevel(linClamp, float2(t3.x,  t12.y), 0).rgb * (w3.x  * w12.y);
+    c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
+    c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
+    c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
+    return c;
+}
 // The game's frame at output pixel pos. Same size: the pixel itself. Larger (a 5K frame in a 4K window): four bilinear
 // taps across the output pixel's footprint, an area filter for up to 2x.
 float3 FetchIn(float2 pos)
@@ -2554,7 +2577,7 @@ float3 FetchIn(float2 pos)
     src.GetDimensions(w, h);
     float2 inv = 1.0 / float2(w, h);
     float2 cp = pos * srcPerOut;
-    if (srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001) return src.SampleLevel(linClamp, cp * inv, 0).rgb;   // zoomed: bilinear
+    if (srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001) return SampleCR(cp, inv);   // zoomed: Catmull-Rom, as a moved flash
     float2 o = 0.25 * srcPerOut;
     return 0.25 * (src.SampleLevel(linClamp, (cp + float2(-o.x, -o.y)) * inv, 0).rgb +
                    src.SampleLevel(linClamp, (cp + float2( o.x, -o.y)) * inv, 0).rgb +
@@ -18679,11 +18702,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::SliderFloat("Zoom in (screen edges)", &s.warpZoom, 0.0f, 8.0f, s.warpZoom > 0.0f ? "%.1f %%" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The picture is zoomed in by this much on every flash, so a margin around the screen is hidden\n"
                                                               "and a moved flash takes what a pan brings in from there: real picture instead of the fade,\n"
-                                                              "mirror or repeat above (those still cover a pan wider than the margin). 2-3 %% to start.\n"
-                                                              "The whole picture is zoomed, HUD included, so HUD at the screen's corners is cut a little.\n"
+                                                              "mirror or repeat above (those still cover a pan wider than the margin). 2-3 %% to start;\n"
+                                                              "more costs a little sharpness. The whole picture is zoomed, HUD included, so HUD at the\n"
+                                                              "screen's corners is cut a little.\n"
                                                               "With CRT-Standalone in ReShade, use its geometry zoom instead: zooming here would scale its\n"
                                                               "mask and scanlines too (moire). With the CRT hand-off the mask is drawn after the zoom, so\n"
-                                                              "this one is fine. 0 = off. FrameWarpZoom, 1.0.75 test.");
+                                                              "this one is fine. 0 = off. FrameWarpZoom.");
             }
             bool pl = s.warpPauseLb != 0;
             if (ImGui::Checkbox("Pause in letterboxed cutscenes", &pl)) s.warpPauseLb = pl ? 1 : 0;
