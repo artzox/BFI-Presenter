@@ -3405,7 +3405,8 @@ RemoteRelease ParseRelease(const std::string &body)
             const size_t v = l.rfind("-v");
             if (v != std::string::npos) rr.toolsVersion = u.substr(v + 2, u.size() - 4 - (v + 2));
         }
-        else if (l.find("bfipresenter-dx") != std::string::npos) rr.dxUrl = u;
+        // by the file name: BFIPresenter-DX-v1.0.71.zip up to 1.0.71, BFIPresenter-1.0.72-DX.zip since (the DX zip was missed)
+        else if (const std::string f = l.substr(l.find_last_of('/') + 1); f.find("-dx") != std::string::npos) rr.dxUrl = u;
         else if (l.find("vulkan") != std::string::npos) rr.vkUrl = u;
     }
     rr.ok = !rr.tag.empty() && (!rr.dxUrl.empty() || !rr.vkUrl.empty());
