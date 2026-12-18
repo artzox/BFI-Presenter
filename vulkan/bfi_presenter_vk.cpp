@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.75-t6"
+#define BFI_VERSION "1.0.75-t7"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3443,7 +3443,12 @@ static void PresenterThread(Swapchain *sc)
                         R.warp.RecordLuma(d, cb, (uint32_t)pick, pickId, pickTime, (c.flags & 1024u) != 0);
                         warpTouched = true;
                     }
-                    if (c.warp != 0.0f && (c.warpSrc == 0 || s.warpVecDebug || s.warpMeasFix) && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld)) { R.warp.RecordFlow(d, cb, s.warpMatch != 0); warpTouched = true; }
+                    if (c.warp != 0.0f && (c.warpSrc == 0 || s.warpVecDebug || s.warpMeasFix) && (R.warp.flowNew != pickId || R.warp.flowOld != warpOld))
+                    {
+                        R.warp.RecordFlow(d, cb, s.warpMatch != 0);
+                        if (s.warpMeasFix && c.warpSrc != 0) R.warp.RecordFix(d, cb, (uint32_t)pick);   // 1.0.75 test: where the measured motion replaces the game's
+                        warpTouched = true;
+                    }
                     if (s.warpVecDebug && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 512u;
                     if (s.warpMeasFix && c.warp > 0.0f && c.warpSrc != 0 && !(c.flags & 65536u)) c.warpSrc |= 1024u;   // 1.0.75 test: FrameWarpMeasuredWhereWrong (frame warp, not interpolation)   // 1.0.75 test: FrameWarpVectorsDebug (no flag bits left)
                     // frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown

@@ -21,6 +21,7 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // CRT hand-off (CrtStandaloneHandoff, 1.0.54 test; flags & 524288): CRT-Standalone's pattern and the passes after it,
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
+layout(set = 2, binding = 8) uniform sampler2D fixTex;   // 1.0.75 test, FrameWarpMeasuredWhereWrong (measfix.comp): xy measured motion, z how much, w the farther thing's nearness
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
 // 1.0.49 (as DX): and, while ReShade's window is open (flags & 32768), where it stands still in the finished frames too
@@ -34,26 +35,11 @@ vec3 StillPrevAt(vec2 uv) { return gStillPre ? textureLod(prePrev, uv, 0.0).rgb 
 // to three steps along the motion, and each step checked -- does the point found really move onto this pixel? Of the
 // steps that do, the nearest point wins; where none does, the background's motion (the farthest point) fills it.
 // With frame generation, the vectors are read warpLag shown frames further along each point's motion.
-// 1.0.75 test (FrameWarpMeasuredWhereWrong, warpSrc & 1024): where the game's motion and the motion measured from the
-// picture disagree (as FrameWarpVectorsDebug tints them), the measured motion is used if
-//  - something clearly farther lies within 160 px (the game's depth): a thing in front of what is behind it, like a
-//    character -- walls, ground and fog keep the game's vectors (t5 let wrong measurements through there: wavy stone),
-//  - followed back into the frame before (srcPrev), it lands on the same colours at least twice as well as the game's
-//    motion, and the game's motion lands clearly off.
-// The test is made once per cell of the measured motion, at its centre, on 9 taps 4 px apart, so every pixel of a cell
-// makes the same choice (t5 chose per pixel: speckled, jagged edges). Depth and the HUD stay the game's.
-float MatchErr(vec2 uv, vec2 m, vec2 px)
-{
-    float e = 0.0;
-    for (int k = 0; k < 9; k++)
-    {
-        vec2 o = vec2(float(k % 3 - 1), float(k / 3 - 1)) * 4.0 * px;
-        vec3 a = textureLod(srcLin, uv + o, 0.0).rgb, b = textureLod(srcPrev, uv + o - m, 0.0).rgb;
-        vec3 d = abs(a - b) / (max(a, b) + 0.05);
-        e += d.r + d.g + d.b;
-    }
-    return e / 9.0;
-}
+// 1.0.75 test (FrameWarpMeasuredWhereWrong, warpSrc & 1024): where the game's motion doesn't fit what moves on the
+// screen, the measured motion replaces it -- decided once per pair of frames in its own pass (measfix.comp: a thing in
+// front of what is behind it whose game motion and measured motion disagree, faded in and out over frames). Here the map
+// is read smoothly (no cells), and only pixels clearly nearer than what lies behind (their own depth) take it, so the
+// switch follows the outline in the game's depth. t5 decided per pixel (speckled), t6 per cell (blocks).
 vec4 GameFlowRaw(vec2 uv)
 {
     ivec2 s = textureSize(gameFlow, 0);
@@ -63,30 +49,13 @@ vec4 GameFlow(vec2 uv)
 {
     vec4 g = GameFlowRaw(uv);
     if ((pc.warpSrc & 1024u) == 0u || g.w < -0.5) return g;
-    ivec2 fsz = textureSize(flowTex, 0);
-    vec2 cuv = (vec2(clamp(ivec2(uv * vec2(fsz)), ivec2(0), fsz - 1)) + 0.5) / vec2(fsz);   // the measured cell's centre
-    vec4 f = texelFetch(flowTex, clamp(ivec2(uv * vec2(fsz)), ivec2(0), fsz - 1), 0);
-    if (f.z <= 0.5) return g;
-    vec4 gc = GameFlowRaw(cuv);
-    if (gc.w < -0.5) return g;
-    vec2 size = vec2(textureSize(src, 0));
-    vec2 gm = gc.z > 0.5 ? gc.xy * size : vec2(0.0), fm = f.xy * size;
-    float lf = length(fm), lg = length(gm), dd = length(fm - gm);
-    bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
-    if (!off) return g;
-    // in front: something within 160 px is clearly farther (w is nearness, 1 / distance)
-    vec2 px = 1.0 / size;
-    bool front = false;
-    for (int k = 0; k < 8 && !front; k++)
-    {
-        float a = float(k) * 0.7853982;
-        vec4 n = GameFlowRaw(cuv + vec2(cos(a), sin(a)) * 160.0 * px);
-        if (n.z > 0.5 && n.w >= -0.5 && n.w < gc.w * 0.8) front = true;
-    }
-    if (!front) return g;
-    float eg = MatchErr(cuv, gc.z > 0.5 ? gc.xy : vec2(0.0), px), ef = MatchErr(cuv, f.xy, px);
-    if (eg > 0.15 && ef < 0.5 * eg) return vec4(f.xy, max(g.z, 1.0), g.w);
-    return g;
+    vec4 m = textureLod(fixTex, uv, 0.0);
+    if (!(m.z > 0.02)) return g;
+    ivec2 fs = textureSize(fixTex, 0);
+    float far = texelFetch(fixTex, clamp(ivec2(uv * vec2(fs)), ivec2(0), fs - 1), 0).w;
+    float k = min(m.z, 1.0) * (far > 0.0 ? smoothstep(1.1, 1.3, g.w / far) : 1.0);
+    if (k <= 0.0) return g;
+    return vec4(mix(g.z > 0.5 ? g.xy : vec2(0.0), m.xy, k), max(g.z, 1.0), g.w);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)

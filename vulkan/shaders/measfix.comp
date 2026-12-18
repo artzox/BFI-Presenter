@@ -1,0 +1,75 @@
+#version 450
+// Frame warp, Vulkan layer, 1.0.75 test (FrameWarpMeasuredWhereWrong): where the game's motion doesn't fit what moves on
+// the screen (Uncharted's character), which parts take the motion measured from the picture instead. Once per pair of
+// frames, at the measured motion's 1/8 size, after it is measured:
+//   xy = the measured motion here (uv per game frame), its 3x3 neighbours weighted by how sure the measuring is of each
+//   z  = how much to use it, 0..1: 1 where the game's motion and the measured motion disagree (as FrameWarpVectorsDebug
+//        tints) and something clearly farther lies within 160 px (the game's depth) -- a thing in front of what is behind
+//        it; walls, ground and fog keep the game's vectors (t5: wavy stone). Blended half with the pair before, so a
+//        cell fades in and out instead of switching (t6 decided per cell, every pixel at once: blocks at his edges)
+//   w  = how near that farther thing is (w is nearness): the BFI shader gives the measured motion only to pixels clearly
+//        nearer than it, so the switch follows his outline in the game's depth, not the cells
+// ta = the measured motion at 1/8 (z = how sure), tb = the game's motion texture (half size; w = nearness, -1 the HUD),
+// dst = this map (read and written: the pair before's values are blended in).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D ta;
+layout(set = 0, binding = 1) uniform sampler2D tb;
+layout(set = 0, binding = 2) uniform sampler2D tc;
+layout(set = 0, binding = 3, rgba16f) uniform image2D dst;
+layout(push_constant) uniform W
+{
+    vec2 texel;      // 1 / this map's size
+    vec2 texel2;     // 1 / the game frame's size
+    uint wmode;
+} wc;
+
+vec4 G(vec2 uv)
+{
+    ivec2 s = textureSize(tb, 0);
+    return texelFetch(tb, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+}
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(dst);
+    if (q.x >= sz.x || q.y >= sz.y) return;
+    vec2 uv = (vec2(q) + 0.5) * wc.texel;
+    vec2 fsz = 1.0 / wc.texel2;
+    ivec2 ts = textureSize(ta, 0);
+    vec2 fm = vec2(0.0);
+    float fw = 0.0;
+    for (int k = 0; k < 9; k++)
+    {
+        vec4 t = texelFetch(ta, clamp(q + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), ts - 1), 0);
+        float c = clamp(t.z, 0.0, 1.0) * (k == 4 ? 2.0 : 1.0);
+        fm += t.xy * c;
+        fw += c;
+    }
+    vec4 old = imageLoad(dst, q);
+    float oz = (old.z >= 0.0 && old.z <= 1.0) ? old.z : 0.0;       // undefined at first: none
+    float ow = (old.w > 0.0 && old.w < 1e4) ? old.w : 0.0;
+    vec2 oxy = (abs(old.x) < 1.0 && abs(old.y) < 1.0) ? old.xy : vec2(0.0);
+    float raw = 0.0;
+    float far = ow;
+    vec2 f = fw > 1e-3 ? fm / fw : oxy;
+    vec4 g = G(uv);
+    if (fw > 3.0 && g.w >= -0.5)
+    {
+        vec2 gm = g.z > 0.5 ? g.xy * fsz : vec2(0.0), mm = f * fsz;
+        float lf = length(mm), lg = length(gm), dd = length(mm - gm);
+        bool off = (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
+        if (off)
+        {
+            float farW = 1e9;
+            for (int k = 0; k < 8; k++)
+            {
+                float a = float(k) * 0.7853982;
+                vec4 n = G(uv + vec2(cos(a), sin(a)) * 160.0 * wc.texel2);
+                if (n.z > 0.5 && n.w >= -0.5 && n.w < g.w * 0.8) farW = min(farW, n.w);
+            }
+            if (farW < 1e8) { raw = 1.0; far = max(farW, 1e-6); }
+        }
+    }
+    imageStore(dst, q, vec4(f, mix(oz, raw, 0.5), far));
+}
