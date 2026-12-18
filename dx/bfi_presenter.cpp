@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.75-t9"
+#define BFI_ADDON_VERSION "1.0.75-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -526,7 +526,7 @@ static void LoadSettings(Settings &s)
     s.warpInputEaseMs = std::max(20.0f, std::min(300.0f, IniFloat("FrameWarpInputEaseMs", 60.0f)));
     s.warpSnapX = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapX", 0.0f)));
     s.warpSnapY = std::max(0.0f, std::min(16.0f, IniFloat("FrameWarpSnapY", 0.0f)));
-    s.warpEdge = std::max(0, std::min(3, IniInt("FrameWarpEdge", 0)));   // 3: mirror, softened (1.0.75 test)
+    s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
     s.warpZoom = std::max(0.0f, std::min(8.0f, IniFloat("FrameWarpZoom", 0.0f)));
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
@@ -2084,8 +2084,7 @@ cbuffer C : register(b0)
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
-    float warpEdgeSoft;   // 1.0.75 test, FrameWarpEdge 3: the mirrored strip beyond the screen's edge softened (FetchWarped)
-    float pad69c;
+    float pad69b, pad69c;
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2523,25 +2522,6 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
-    // 1.0.75 test (FrameWarpEdge 3, mirror softened; after reflex2warp's edge smear by JeanueOW, MIT): beyond the screen's
-    // edge the mirrored picture is blurred, more the further out (8 taps around, up to 24 px), so the reflection reads as a
-    // soft continuation instead of a sharp copy that moves the wrong way
-    if (warpEdgeSoft > 0.5)
-    {
-        const float over = max(max(-pRaw.x, pRaw.x - size.x), max(-pRaw.y, pRaw.y - size.y));
-        if (over > 0.5)
-        {
-            const float r = min(over * 0.75, 24.0);
-            float3 sum = c;
-            [unroll] for (int k = 0; k < 8; k++)
-            {
-                const float a = (float)k * 0.7853982;
-                const float2 q = clamp(EdgeMirror(pRaw + float2(cos(a), sin(a)) * r, size), float2(0.5, 0.5), size - 0.5);
-                sum += src.SampleLevel(linClamp, q * inv, 0).rgb;
-            }
-            c = lerp(c, sum / 9.0, smoothstep(0.5, 6.0, over));
-        }
-    }
     if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
     return true;
 }
@@ -3139,8 +3119,8 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
-    float    warpSoft, warpZoom, warpEdgeSoft, pad69;   // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
-                                                        // 1.0.75 tests: FrameWarpZoom (factor, 1 = off), FrameWarpEdge 3 (1 = softened mirror)
+    float    warpSoft, warpZoom, pad69[2];   // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
+                                             // 1.0.75 test: FrameWarpZoom (factor, 1 = off)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
@@ -5844,7 +5824,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
-                if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1 || s.warpEdge == 3) c.flags |= 4096u;
+                if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
                 if (s.osd && Now() - Osd::drawnT.load() < 0.5)
@@ -5891,8 +5871,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
-            if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1 || s.warpEdge == 3) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
-            c.warpEdgeSoft = s.warpEdge == 3 ? 1.0f : 0.0f;   // 1.0.75 test: mirror, softened
+            if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
             // what stands still, found in the frames from before ReShade's effects (FrameWarpStillBeforeEffects)
@@ -18691,13 +18670,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             {
                 int em = s.warpEdge;
-                if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0Mirror, softened (test)\0")) s.warpEdge = em;
+                if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash needs picture from beyond the screen's edge on the side new picture comes in\n"
                                                               "from. Fade (default): the move eases off toward that edge, so nothing has to be made up (the\n"
                                                               "strip moves a little less than the rest). Mirror: the picture next to the edge is reflected\n"
                                                               "into it. Repeat: the edge's last pixels are stretched over the strip, a smear as wide as the\n"
-                                                              "move (before 1.0.45). Mirror, softened (1.0.75 test): the mirrored strip blurred, more the\n"
-                                                              "further out, so it reads as a soft continuation.");
+                                                              "move (before 1.0.45).");
                 ImGui::SliderFloat("Zoom in (screen edges)", &s.warpZoom, 0.0f, 8.0f, s.warpZoom > 0.0f ? "%.1f %%" : "off");
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The picture is zoomed in by this much on every flash, so a margin around the screen is hidden\n"
                                                               "and a moved flash takes what a pan brings in from there: real picture instead of the fade,\n"
