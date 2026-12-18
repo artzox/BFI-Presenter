@@ -594,16 +594,24 @@ function chart(tl,segments){
   const X=x=>ml+(W-ml-mr)*x/x1, Y=y=>mt+(H-mt-mb)*(1-Math.min(y,yTop)/yTop);
   let s=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Presented fps and new frames shown per second over the session">`;
   // mode bands
-  let start=0;
+  let start=0; const lab=[];
   for(let i=1;i<=tl.length;i++){
     if(i===tl.length || tl[i].key!==tl[start].key){
       const seg=segments.find(sg=>sg.key===tl[start].key); const xa=X(tl[start].x), xb=X(i<tl.length?tl[i].x:x1);
       s+=`<rect x="${xa}" y="${mt}" width="${Math.max(0,xb-xa)}" height="${H-mt-mb}" fill="var(--tint)" opacity="${(start/1)%2?0.55:1}"/>`;
-      if(xb-xa>70 && seg) s+=`<text x="${xa+4}" y="${mt-8}" font-size="11" fill="var(--ink-3)" font-family="var(--f-body)">${esc(seg.label.main.replace(" refresh","").replace("Lowest latency","LL"))}${seg.m.fg===1?" · FG":""}</text>`;
       s+=`<line x1="${xa}" x2="${xa}" y1="${mt}" y2="${H-mb}" stroke="var(--line)"/>`;
+      if(seg){ const t=seg.label.main.replace(" refresh","").replace("Lowest latency","LL").replace(/^Frame rate cap (\d+) fps \(automatic\)/,"$1 fps auto").replace(/^Frame rate cap (\d+) fps/,"$1 fps cap")+(seg.m.fg===1?" · FG":"");
+        // 1.0.74: neighbouring bands with the same label share it (the frame rate cap's rates switch often)
+        if(lab.length && lab[lab.length-1].t===t) lab[lab.length-1].xb=xb; else lab.push({t,xa,xb}); }
       start=i;
     }
   }
+  // labels only where they fit, never over the one before (1.0.74: they overlapped with many short bands)
+  { const cw=6.1; let lastEnd=-1e9;
+    for(const L of lab){ const room=L.xb-L.xa-6; if(room<40 || L.xa<lastEnd+8) continue;
+      let t=L.t; if(t.length*cw>room){ const n=Math.floor(room/cw)-1; if(n<6) continue; t=t.slice(0,n)+"…"; }
+      s+=`<text x="${L.xa+4}" y="${mt-8}" font-size="11" fill="var(--ink-3)" font-family="var(--f-body)">${esc(t)}</text>`;
+      lastEnd=L.xa+4+t.length*cw; } }
   for(let v=0;v<=yTop;v+=30){s+=`<line x1="${ml}" x2="${W-mr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="${v?0.6:1}"/><text x="${ml-6}" y="${Y(v)+4}" font-size="11" text-anchor="end" fill="var(--ink-3)" font-family="var(--f-mono)">${v}</text>`;}
   const step=x1>600?120:x1>240?60:30;
   for(let t=0;t<=x1;t+=step) s+=`<text x="${X(t)}" y="${H-8}" font-size="11" text-anchor="middle" fill="var(--ink-3)" font-family="var(--f-mono)">${t}s</text>`;
