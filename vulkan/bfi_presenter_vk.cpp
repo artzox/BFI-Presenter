@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.75-t7"
+#define BFI_VERSION "1.0.75-t8"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3450,7 +3450,7 @@ static void PresenterThread(Swapchain *sc)
                         warpTouched = true;
                     }
                     if (s.warpVecDebug && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 512u;
-                    if (s.warpMeasFix && c.warp > 0.0f && c.warpSrc != 0 && !(c.flags & 65536u)) c.warpSrc |= 1024u;   // 1.0.75 test: FrameWarpMeasuredWhereWrong (frame warp, not interpolation)   // 1.0.75 test: FrameWarpVectorsDebug (no flag bits left)
+                    if (s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 1024u;   // 1.0.75 test: FrameWarpMeasuredWhereWrong (t8: frame interpolation too)   // 1.0.75 test: FrameWarpVectorsDebug (no flag bits left)
                     // frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown
                     if ((c.flags & 65536u) && c.warp < 0.0f && s.warpInterpSplat && R.warp.ipOk && sc->gSlotDepth[pick])
                     {
@@ -9716,7 +9716,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the motion is also measured from the picture, and where the two\n"
                                                               "disagree, each is followed back into the frame before -- the one that lands on the same\n"
                                                               "colours is used. For a character whose vectors don't fit his movement on screen (he\n"
-                                                              "stutters while the scene moves smoothly). Frame warp only. Costs the measuring.\n"
+                                                              "stutters while the scene moves smoothly). Frame warp and frame interpolation. Costs the measuring.\n"
                                                               "FrameWarpMeasuredWhereWrong, 1.0.75 test.");
                 if (ImGui::Checkbox("Show where the game's vectors are wrong (test)", &vd)) s.warpVecDebug = vd ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("A look at the game's motion vectors, nothing else changes. With the game's motion, the motion\n"
