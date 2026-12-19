@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t13"
+#define BFI_ADDON_VERSION "1.0.76-t14"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -288,8 +288,11 @@ struct Settings
                               // before ReShade's effects, while an effect is on (dx/bfi_prefx.h)
     float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
                               // nearest point's vector within this many depth texels (0 off; half steps up to 5 since 1.0.56)
-    int   warpTune = 0;       // FrameWarpSelfTuneMeasure (1.0.76 test): Edge dilation one texel less, as set and one more, each scored
-                              // against the next game frame near moving depth edges (measured only, nothing changed; DX12)
+    int   warpTune = 0;       // FrameWarpSelfTune (1.0.76 test; D3D12): 1 measure only -- Edge dilation one texel less, as used and
+                              // one more, each scored against the next game frame near moving depth edges; 2 and adjust it to the best
+                              // (kept per game, LearnPerGame)
+    float warpTuneLean = 0.5f;// FrameWarpSelfTuneLean: with 2, this many depth texels less than where the scores are best (taste:
+                              // under BFI the strip dilation drags along shows more than a thin outline does)
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
@@ -521,7 +524,8 @@ static void LoadSettings(Settings &s)
     s.hudOffY = std::max(-5.0f, std::min(5.0f, IniFloat("FrameWarpHudMoveY", 0.0f)));
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
-    s.warpTune = IniInt("FrameWarpSelfTuneMeasure", 0) ? 1 : 0;
+    s.warpTune = std::max(0, std::min(2, IniInt("FrameWarpSelfTune", IniInt("FrameWarpSelfTuneMeasure", 0) ? 1 : 0)));
+    s.warpTuneLean = std::round(std::max(0.0f, std::min(2.0f, IniFloat("FrameWarpSelfTuneLean", 0.5f))) * 2.0f) * 0.5f;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.crtHandoff = IniInt("CrtStandaloneHandoff", 0) ? 1 : 0;
     s.crtTexState = IniInt("CrtTextureState", 0xC0);
@@ -824,7 +828,8 @@ static void SaveSettings(const Settings &s)
     IniWriteFloat("FrameWarpGameMotionScale", s.warpGameScale);
     IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
     IniWriteInt("FrameWarpGameDilateAuto", s.warpDilAuto);
-    IniWriteInt("FrameWarpSelfTuneMeasure", s.warpTune);
+    IniWriteInt("FrameWarpSelfTune", s.warpTune);
+    IniWriteFloat("FrameWarpSelfTuneLean", s.warpTuneLean);
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
@@ -3847,6 +3852,9 @@ struct LearnRec
     // hudModes value + 1; 0 = not known) -- the next session starts with it instead of a minute of ways that don't match
     // (007 First Light: about 70 s with the mask over 99% of the picture before "by structure"). Written on its own.
     int    hudCompare = 0;
+    // Self-tune (1.0.76 test, FrameWarpSelfTune = 2): where Edge dilation's scores were best, in half texels + 1 (0 = not known).
+    // Written on its own.
+    int    tuneDil = 0;
 };
 static SRWLOCK     g_learnLock = SRWLOCK_INIT;
 static std::string g_learnKey;          // section in use ("" = none read yet)
@@ -3860,6 +3868,8 @@ static std::atomic<int>  g_learnCrtShort{-1};   // to write: 1 = CrtHandoffMemor
 static std::atomic<int>  g_learnIpEven{-1};     // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnHudCompare{-1}; // to write: HudMaskCompare (mode + 1), -1 = nothing
 static std::atomic<int>  g_hudCompareRead{0};   // read for this game (mode + 1, 0 = none): gmo starts with it
+static std::atomic<int>  g_learnTuneDil{-1};    // to write: SelfTuneDilateHalf (half texels + 1), -1 = nothing
+static std::atomic<int>  g_tuneDilRead{0};      // read for this game (half texels + 1, 0 = none): the self-tune starts there
 
 static void LearnPost(const LearnRec &r)
 {
@@ -3932,6 +3942,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     const int crtShort = g_learnCrtShort.exchange(-1);
     const int ipEven = g_learnIpEven.exchange(-1);
     const int hudCmp = g_learnHudCompare.exchange(-1);
+    const int tuneDil = g_learnTuneDil.exchange(-1);
     AcquireSRWLockExclusive(&g_learnLock);
     const bool dirty = g_learnDirty && !forget;
     const LearnRec out = g_learnOut;
@@ -3947,6 +3958,11 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     {
         char hb[8]; snprintf(hb, sizeof(hb), "%d", hudCmp);
         WritePrivateProfileStringA(cur.c_str(), "HudMaskCompare", hudCmp ? hb : nullptr, path);
+    }
+    if (tuneDil >= 0 && !cur.empty() && !forget)
+    {
+        char tb[8]; snprintf(tb, sizeof(tb), "%d", tuneDil);
+        WritePrivateProfileStringA(cur.c_str(), "SelfTuneDilateHalf", tuneDil ? tb : nullptr, path);
     }
     if (dirty && !cur.empty() && out.frames > 0)
     {
@@ -4003,6 +4019,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     r.crtShort = (int)get("CrtHandoffMemoryShort", 0);
     r.ipEven = (int)get("InterpolationEvenPacing", 0);
     r.hudCompare = (int)get("HudMaskCompare", 0);
+    r.tuneDil = (int)get("SelfTuneDilateHalf", 0);
     AcquireSRWLockExclusive(&g_learnLock);
     g_learnKey = key;
     g_learnRead = r;
@@ -8127,6 +8144,7 @@ static DWORD WINAPI PresenterThread(void *)
                 // "Forget this game": the cap and the frame start start over (the section is deleted on the watchdog thread).
                 if (g_learnForgetNow.exchange(false))
                 {
+                    g_tuneDilRead = 0;                    // the self-tune starts again from the slider (1.0.76 test)
                     learnMine = LearnRec(); learnMine.hz = hzA; learnMine.frames = s.frames;
                     learnSavedDown = -1; learnApply = false; learnSwNow = false; learnSwReset = true;
                     if (autoCapDown || capProbe) { autoCapDown = capProbe = false; capDownSecs = capUpSecs = 0; capSwitchT = t; probeWait = 30.0; }
@@ -8142,6 +8160,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // A game (window title) read: start from what it learned once its refresh rate is known.
                         learnGen = g; learnApply = true; learnSavedDown = -1; learnMine = LearnRec();
                         g_hudCompareRead = (learnRead.hudCompare >= 1 && learnRead.hudCompare <= 4) ? learnRead.hudCompare : 0;
+                        g_tuneDilRead = (learnRead.tuneDil >= 1 && learnRead.tuneDil <= 11) ? learnRead.tuneDil : 0;
                     }
                     learnWarm = capOn ? learnWarm + 1 : 0;
                     learnHoldAhead = learnApply && capOn && learnRead.down == 1 && learnRead.frames == s.frames && fabs(learnRead.hz - hzA) < 0.05;
@@ -11149,7 +11168,25 @@ static bool tuneRbPend[kStage] = {}, tuneFailed = false;
 static double tuneAcc[3] = {}, tuneAccBase = 0.0, tuneAccT = 0.0; static uint64_t tuneAccN = 0; static int tuneAccFrames = 0;
 static float tuneAccD[3] = { -1.0f, -1.0f, -1.0f };
 static std::mutex tuneLk; static char tuneText[200] = "";  // the latest result, for the settings window
-static const UINT kTuneRtv = kStage + 3 + 3;               // after the HUD layers' (kLayerN = 3): 6 candidates, the score
+static const UINT kTuneRtv = kStage + 3 + 3;
+// FrameWarpSelfTune = 2: the reach the scores are centred on (half steps, 0-5; -1 not started), and the run of 3 s
+// windows that agreed on a direction (two in a row move it half a texel)
+static float tuneC = -1.0f; static int tuneWant = 0, tuneStreak = 0, tuneModeSeen = 0; static int tuneReadSeen = -1;
+static float TuneCenter()
+{
+    if (g_shared.warpTune != 2) { tuneModeSeen = g_shared.warpTune; return g_shared.warpDilate; }
+    const int rd = g_tuneDilRead.load();
+    if (tuneC < 0.0f || tuneModeSeen != 2 || rd != tuneReadSeen)
+    {
+        tuneC = rd >= 1 ? (float)(rd - 1) * 0.5f : std::min(5.0f, g_shared.warpDilate + g_shared.warpTuneLean);   // so it starts where it is set
+        tuneModeSeen = 2; tuneReadSeen = rd; tuneWant = tuneStreak = 0;
+        LOGI("BFI Presenter: frame warp self-tune: adjusting Edge dilation -- scores centred on %.1f (%s), used %.1f (lean %.1f)",
+             tuneC, rd >= 1 ? "kept for this game" : "as set", std::max(0.0f, tuneC - g_shared.warpTuneLean), g_shared.warpTuneLean);
+    }
+    return tuneC;
+}
+// The reach the frame's motion is made with: as set, or with FrameWarpSelfTune = 2 the tuned one less the lean.
+static float DilateUsed() { return g_shared.warpTune == 2 ? std::max(0.0f, TuneCenter() - g_shared.warpTuneLean) : g_shared.warpDilate; }               // after the HUD layers' (kLayerN = 3): 6 candidates, the score
 static ID3D12RootSignature *rs = nullptr;
 static ID3D12PipelineState *pso = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr;
@@ -12122,9 +12159,37 @@ static void TuneHarvest(UINT s)
     const double m[3] = { tuneAcc[0] / tuneAccN, tuneAcc[1] / tuneAccN, tuneAcc[2] / tuneAccN };
     const int b = m[0] <= m[1] && m[0] <= m[2] ? 0 : (m[1] <= m[2] ? 1 : 2);
     char t[200];
-    snprintf(t, sizeof(t), "%.1f: %.2f%%, %.1f (set): %.4f, %.1f: %.2f%% -- best %.1f (%d frames, unmoved %.4f)",
-             tuneAccD[0], m[1] > 0.0 ? 100.0 * (m[0] - m[1]) / m[1] : 0.0, tuneAccD[1], m[1],
+    snprintf(t, sizeof(t), "%.1f: %.2f%%, %.1f (%s): %.4f, %.1f: %.2f%% -- best %.1f (%d frames, unmoved %.4f)",
+             tuneAccD[0], m[1] > 0.0 ? 100.0 * (m[0] - m[1]) / m[1] : 0.0, tuneAccD[1], g_shared.warpTune == 2 ? "centre" : "set", m[1],
              tuneAccD[2], m[1] > 0.0 ? 100.0 * (m[2] - m[1]) / m[1] : 0.0, tuneAccD[b], tuneAccFrames, tuneAccBase / tuneAccN);
+    // FrameWarpSelfTune = 2: half a texel towards a side clearly (0.3%) better than the centre and than the other side, once two
+    // windows in a row agree; the setting changes, the windows start again
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC)
+    {
+        int want = 0;
+        if (m[0] < m[1] * 0.997 && m[0] <= m[2] && tuneAccD[0] < tuneC) want = -1;
+        else if (m[2] < m[1] * 0.997 && m[2] < m[0] && tuneAccD[2] > tuneC) want = 1;
+        tuneStreak = (want != 0 && want == tuneWant) ? tuneStreak + 1 : (want != 0 ? 1 : 0);
+        tuneWant = want;
+        if (tuneStreak >= 2)
+        {
+            const float was = tuneC;
+            tuneC = std::max(0.0f, std::min(5.0f, tuneC + 0.5f * (float)want));
+            tuneStreak = 0; tuneWant = 0;
+            if (tuneC != was)
+            {
+                g_learnTuneDil = (int)std::lround(tuneC * 2.0f) + 1; g_tuneDilRead = (int)std::lround(tuneC * 2.0f) + 1; tuneReadSeen = g_tuneDilRead.load();
+                LOGI("BFI Presenter: frame warp self-tune: scores best %s -- centred on %.1f now, Edge dilation used %.1f (lean %.1f)",
+                     want < 0 ? "lower" : "higher", tuneC, std::max(0.0f, tuneC - g_shared.warpTuneLean), g_shared.warpTuneLean);
+            }
+        }
+    }
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f)
+    {
+        char t2[200];
+        snprintf(t2, sizeof(t2), "%s | using %.1f", t, std::max(0.0f, tuneC - g_shared.warpTuneLean));
+        snprintf(t, sizeof(t), "%s", t2);
+    }
     { std::lock_guard<std::mutex> l(tuneLk); snprintf(tuneText, sizeof(tuneText), "%s", t); }
     static int logs = 0;
     if (logs++ < 400) LOGI("BFI Presenter: frame warp self-tune (measure only), error at moving depth edges by Edge dilation: %s", t);
@@ -12489,7 +12554,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(DilateUsed() * 2.0f) << 16)
              | (g_shared.warpDilAuto ? 1048576u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
@@ -12601,7 +12666,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         bool made = false;
         if (tuneSeq % 3 == 0 && !e.reset)
         {
-            const float d = g_shared.warpDilate;
+            const float d = TuneCenter();
             const float cd[3] = { std::max(0.0f, d - 1.0f), d, std::min(7.5f, d + 1.0f) };
             for (int k = 0; k < 3; k++)
             {
@@ -19048,13 +19113,25 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
                                                               "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");
                 if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
-                bool tm = s.warpTune != 0;
-                if (ImGui::Checkbox("Self-tune: measure only (test)", &tm)) s.warpTune = tm ? 1 : 0;
+                {
+                    static const char *const kTuneNames[] = { "Off", "Measure only", "Adjust Edge dilation" };
+                    int tm = s.warpTune;
+                    if (ImGui::Combo("Self-tune (test)", &tm, kTuneNames, 3)) s.warpTune = tm;
+                }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion and depth (D3D12): every third game frame, Edge dilation one texel less,\n"
-                                                              "as set and one more are each used to move the frame on to the next game frame, and compared\n"
+                                                              "as used and one more are each used to move the frame on to the next game frame, and compared\n"
                                                               "with it where depth edges move (outlines, halos). The errors are shown here and in the log\n"
-                                                              "every 3 s -- lower is better. Nothing shown changes; costs three small extra passes then.\n"
-                                                              "Not with frame generation. FrameWarpSelfTuneMeasure, 1.0.76 test.");
+                                                              "every 3 s -- lower is better. Costs three small extra passes then. Not with frame generation.\n"
+                                                              "Adjust: Edge dilation follows the scores half a texel at a time (the slider above is only\n"
+                                                              "where it starts), less the lean below, and is kept for the game. FrameWarpSelfTune, 1.0.76 test.");
+                if (s.warpTune == 2)
+                {
+                    if (ImGui::SliderFloat("Prefer less dilation", &s.warpTuneLean, 0.0f, 2.0f, "%.1f texels"))
+                        s.warpTuneLean = std::round(s.warpTuneLean * 2.0f) * 0.5f;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edge dilation used this much lower than where the scores are best: the scores count every\n"
+                                                                  "misplaced pixel alike, while under BFI the strip dilation drags along shows more than a\n"
+                                                                  "thin outline. 0.5 by default. FrameWarpSelfTuneLean.");
+                }
                 if (s.warpTune)
                 {
                     char tt[200];
