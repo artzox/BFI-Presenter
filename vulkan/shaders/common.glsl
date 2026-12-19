@@ -28,6 +28,7 @@ layout(push_constant) uniform C
     float warp;       // frame warp: the frame is shown this share of its measured motion further on (0 = as rendered);
                       // with the game's own motion (warpSrc != 0): this many game frames further on
     uint  warpSrc;    // 0 motion measured from the picture; 1 the game's motion vectors and depth; 2 its motion vectors only;
+                      // + 256 (1.0.76 test, FrameWarpBackgroundMemoryDebug): green from the memory, red nothing kept
                       // + 2048 (1.0.76 test, FrameWarpBackgroundMemory): uncovered background from histA/histB (+ 4096: histB)
                       // bits 16-23 (1.0.75, FrameWarpZoom): the zoom in tenths of a percent, on every flash (Fetch)
                       // + 1024 (1.0.75 test, FrameWarpMeasuredWhereWrong): where they and the measured motion disagree, the better fit

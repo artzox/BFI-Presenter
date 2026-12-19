@@ -264,7 +264,13 @@ bool FetchWarped(vec2 fc, out vec3 c)
             float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
             if (t.a > 0.0 && t.a <= gBackNear * 1.03 && !any(isnan(t.rgb))) { hsum += t.rgb * bw; hw += bw; }
         }
-        if (hw > 0.25) { c = hsum / hw; return true; }
+        if (hw > 0.25)
+        {
+            c = hsum / hw;
+            if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);   // FrameWarpBackgroundMemoryDebug: from the memory
+            return true;
+        }
+        if ((pc.warpSrc & 256u) != 0u) { c = mix(textureLod(srcLin, p * inv, 0.0).rgb, vec3(1.0, 0.0, 0.0), 0.5); return true; }   // nothing kept there
     }
     if (whole) { c = texelFetch(srcLin, pw, 0).rgb; return true; }
     vec2 tc = floor(p - 0.5) + 0.5;

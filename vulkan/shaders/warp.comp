@@ -68,10 +68,10 @@ vec4 Flow(vec2 pos)
     float bestC = PatchCost(uv, best);
     if ((wc.wmode & 1u) == 0u)
     {
-        // 1.0.76 (as DX): 6 pixels of the smallest level each way (was 3) -- a fast camera turn's first frames move
-        // further than 3 (about 190 px at 4K) before the pair before's motion can lead the search
-        for (int y = -6; y <= 6; y++)
-            for (int x = -6; x <= 6; x++)
+        // 1.0.76 test (wmode 32, FrameWarpWideSearch; as DX): 6 pixels of the smallest level each way (else 3)
+        int sr = (wc.wmode & 32u) != 0u ? 6 : 3;
+        for (int y = -sr; y <= sr; y++)
+            for (int x = -sr; x <= sr; x++)
             {
                 vec2 o = vec2(x, y);
                 float c = PatchCost(uv, o * wc.texel) + 0.01 + 0.004 * length(o);
