@@ -65,7 +65,6 @@ void main()
     vec2 m = texelFetch(gMv, mq, 0).xy;
     if (m.x == g.mvInvalid || m.y == g.mvInvalid || any(isnan(m))) { imageStore(outImg, p, vec4(0.0)); return; }
     float nearv = 0.0;
-    float dilD = 0.0;   // 1.0.76 (as DX): how far out the nearer point whose vector this texel took is (0: its own)
     if ((g.flags & 2u) != 0u)
     {
         ivec2 dsz = textureSize(gDepth, 0);
@@ -80,7 +79,6 @@ void main()
         // times how far the frame is moved, up to Rf; rings every half texel
         bool dAuto = (g.flags & 256u) != 0u;
         vec2 m0 = m;
-        float n0 = nearv;   // t11 (as DX): only a clearly nearer point marks the strip
         int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
         const ivec2 dirs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
         vec2 dt = 1.0 / g.dMap.xy;
@@ -96,7 +94,6 @@ void main()
                 if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
                 if (dAuto && dist > 1.0 + length((mn - m0) * g.mvScale * g.dMap.xy) * g.perRendered * g.dilAhead) continue;
                 nearv = nn; m = mn;
-                if (nn > n0 * 1.03) dilD = dist;
             }
     }
     // How much the motion kept up (as DX, ep9): this point's motion against its motion one rendered frame before, where it
@@ -115,7 +112,5 @@ void main()
         }
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.
-    // 1.0.76 (FrameWarpCalmStrip, as DX): z = 1 + k + 4 x the dilation ring (half texels, 1..15; 0 = its own); k = z mod 4 - 1
-    float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 15.0) : 0.0;
-    imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k + 4.0 * ring, clamp(nearv, 0.0, 1.0)));
+    imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k, clamp(nearv, 0.0, 1.0)));
 }

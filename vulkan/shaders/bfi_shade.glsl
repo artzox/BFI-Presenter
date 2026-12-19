@@ -59,15 +59,8 @@ vec4 GameFlow(vec2 uv)
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
-// 1.0.76: z of the game's motion texture is 1 + k + 4 x its dilation ring (gameflow.comp): k is z mod 4 - 1
-float KOf(float z) { return clamp(mod(max(z, 0.0), 4.0) - 1.0, 0.0, 1.0); }
-// 1.0.76 test (FrameWarpCalmStrip, warpSrc & 2048; as DX): the strip Edge dilation moves with something in front -- how
-// strongly it is smoothed (0..1) and along which way (the front's move against the background, frame pixels)
-float gCalm = 0.0;
-vec2 gCalmAxis = vec2(0.0);
 vec2 WarpShiftGame(vec2 uv)
 {
-    gCalm = 0.0;
     gFromPrev = false;
     gUncov = false;
     gIpDbg = 0;
@@ -104,8 +97,8 @@ vec2 WarpShiftGame(vec2 uv)
     {
         vec4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = KOf(g.z); bestI = i; }
-        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = KOf(g.z); }
+        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
+        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
     gUncov = bestNear < 0.0;
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
@@ -129,31 +122,7 @@ vec2 WarpShiftGame(vec2 uv)
     // its strength (FrameWarpGameMotionEaseStrength, 1.0.49): flags bits 24-31, in 64ths (64 = 1, as before 1.0.49)
     float e = float(pc.flags >> 24) / 64.0;
     float k = ((pc.flags & 2048u) != 0u && e > 0.001) ? pow(max(bestK, 0.0), e) : 1.0;
-    float s = known + (pc.warp - known) * k;
-    // 1.0.76 test (FrameWarpCalmStrip, as DX): the dilated strip, where the front moves over 1 pixel against the background
-    if ((pc.warpSrc & 2048u) != 0u && bestI >= 0 && bestNear >= 0.0 && (pc.flags & 65536u) == 0u)
-    {
-        float ring = floor(GameFlow(uv - best * L).z / 4.0);
-        if (ring >= 1.0)
-        {
-            vec4 bgn = vec4(0.0, 0.0, 0.0, 2.0);   // the nearest background: 8 px, else 16 px around
-            for (int rr = 0; rr < 2 && bgn.w > 1.0; rr++)
-                for (int j = 0; j < 8; j++)
-                {
-                    float a = float(j) * 0.7853982;
-                    vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * (8.0 + 8.0 * float(rr)) / osz);
-                    if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w * 1.03 < bestNear && nb.w < bgn.w) bgn = nb;
-                }
-            if (bgn.w <= 1.0)
-            {
-                vec2 rel = (best - bgn.xy) * s * osz;
-                float rl = length(rel);
-                gCalm = clamp(ring / 3.0, 0.0, 1.0) * clamp((rl - 1.0) / 2.0, 0.0, 1.0);
-                gCalmAxis = rel;
-            }
-        }
-    }
-    return clamp(best * s, -0.08, 0.08);
+    return clamp(best * (known + (pc.warp - known) * k), -0.08, 0.08);
 }
 
 // How far back along its motion the picture shown at uv is taken from, in uv (read where the picture comes from, so a
@@ -269,32 +238,6 @@ bool FetchWarped(vec2 fc, out vec3 c)
         c = whole ? texelFetch(srcPrev, pw, 0).rgb : textureLod(srcPrev, p * inv, 0.0).rgb;
         if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) != 0u && (gIpDbg == 2 || gIpDbg == 3)) c = mix(c, gIpDbg == 2 ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0), 0.5);
         else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(1.0, 0.0, 1.0), 0.5);   // 1.0.56: from the frame before
-        return true;
-    }
-    // 1.0.76 test (FrameWarpCalmStrip, as DX): the dilated strip smoothed along the front's move against the background --
-    // 12 taps both ways, 2..24 px, brightness-weighted, faded in by gCalm. warpSrc & 256: tinted purple, as strongly.
-    if (gCalm > 0.001)
-    {
-        float al = length(gCalmAxis);
-        vec2 axis = gCalmAxis / max(al, 1e-6);
-        float reach = clamp(al, 2.0, 24.0);
-        vec3 here = textureLod(srcLin, p * inv, 0.0).rgb;
-        vec3 sum = vec3(0.0);
-        float wsum = 0.0;
-        for (int k = 0; k < 12; k++)
-        {
-            float t = -1.0 + 2.0 * (float(k) + 0.5) / 12.0;
-            vec2 q = clamp(p + axis * reach * t, vec2(0.5), size - 0.5);
-            vec3 tc = textureLod(srcLin, q * inv, 0.0).rgb;
-            float wt = GameFlow(q * inv).w < -0.5 ? 0.0 : 1.0;
-            float tl = tc.r + tc.g + tc.b;
-            if (!(tl > -1.0 && tl < 3000.0)) { tc = vec3(0.0); wt = 0.0; }
-            wt /= 1.0 + max(dot(max(tc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0);
-            sum += tc * wt;
-            wsum += wt;
-        }
-        c = mix(here, wsum > 1e-4 ? sum / wsum : here, gCalm);
-        if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(0.6, 0.0, 1.0), 0.5 * gCalm);
         return true;
     }
     if (whole) { c = texelFetch(srcLin, pw, 0).rgb; return true; }

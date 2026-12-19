@@ -280,7 +280,6 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     float2 m = gMv.Load(int3(mq, 0));
     bool mOk = !(m.x == gMvInvalid || m.y == gMvInvalid || any(isnan(m)));
     float nearv = 0.0;
-    float dilD = 0.0;                                     // 1.0.76: how far out the nearer point whose vector this texel took is (0: its own)
     if ((gFlags & 2) != 0)
     {
         int2 dq = clamp(int2(uv * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(dw, dh) - 1);
@@ -291,13 +290,12 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // size, so along the edge of something in front the frame's pixels took the background's vector: the edge stayed
         // behind (doubled outlines, a smear on filled flashes). Now the edge moves with what it belongs to.
         // 1.0.56: in half texels up to 5, the rings spread evenly out to the reach
-        const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 7.5, 1.0.76; 4 bits)
+        const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 5)
         // 1.0.58, automatic (FrameWarpGameDilateAuto): how far the edge of something in front ends up from where its
         // vector is is its motion against what is behind it, times how far the frame is moved -- a nearer point's
         // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
-        const float n0 = nearv;                           // t11: its own nearness -- only a clearly nearer point marks the strip
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
@@ -317,7 +315,6 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
                     if (dAuto && dist > 1.0 + length((mn - m0) * gMvScale * gDepthMap.xy) * gPerRendered * gDilAhead) continue;
                     nearv = nn; m = mn;
-                    if (nn > n0 * 1.03) dilD = dist;           // t11: a sloping floor or wall takes its neighbour's vector too -- not a strip
                 }
         }
     }
@@ -339,10 +336,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         }
     }
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    // 1.0.76 (FrameWarpCalmStrip): z = 1 + k + 4 x the dilation ring (half texels, 1..15; 0 = its own vector), so the warp
-    // can tell background carrying a nearer thing's motion from that thing (k: z mod 4 - 1; valid: z > 0.5 as before)
-    const float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 15.0) : 0.0;
-    return float4(-m * gMvScale, 1.0 + k + 4.0 * ring, saturate(nearv));
+    return float4(-m * gMvScale, 1.0 + k, saturate(nearv));
 }
 
 // HUD mask (where the game hands its upscaler a HUD-less picture of the frame, e.g. 007 First Light): what differs
@@ -781,6 +775,76 @@ float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
         else if (farW >= 1e8) far = -1.0;
     }
     return float4(f, lerp(oz, raw, 0.5), far);
+}
+
+// 1.0.76 test (FrameWarpSelfTuneMeasure): how well three Edge dilation reaches predict the next game frame. Each candidate's
+// motion texture (PSWarpGame with that reach, for game frame N: its motion from N-1 to N) moves frame N on by one whole game
+// frame -- where frame warp's own search (as WarpShiftGame: three steps, each checked, the nearest that fits) takes each
+// pixel from -- and the result is compared with frame N+1 as rendered. Only near depth edges that move against what is
+// behind them (where outlines, halos and doubled edges come from); elsewhere the reach changes nothing.
+// rgb: each candidate's error there (0..1), a: 0 not an edge, else 1 + 0.999 x the error with no motion at all (how much moved).
+Texture2D<float4> scA  : register(t20);   // frame N
+Texture2D<float4> scB  : register(t21);   // frame N+1
+Texture2D<float4> scM0 : register(t22);   // the candidates' motion for frame N
+Texture2D<float4> scM1 : register(t23);
+Texture2D<float4> scM2 : register(t24);
+cbuffer S : register(b2)
+{
+    float2 sTexel;     // 1 / the score texture's size
+    float2 sPad;
+};
+float4 ScM(Texture2D<float4> m, float2 uv)
+{
+    uint w, h;
+    m.GetDimensions(w, h);
+    return m.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+}
+float2 ScPred(Texture2D<float4> m, float2 uv, float2 fsz)
+{
+    float2 c[3];
+    c[0] = ScM(m, uv).xy;
+    c[1] = ScM(m, uv - c[0]).xy;
+    c[2] = ScM(m, uv - c[1]).xy;
+    float2 best = float2(0.0, 0.0), back = float2(0.0, 0.0);
+    float bn = -1.0, bk = 2.0;
+    [unroll] for (int i = 0; i < 3; i++)
+    {
+        const float4 g = ScM(m, uv - c[i]);
+        if (g.z < 0.5 || g.w < -0.5) continue;
+        if (length((g.xy - c[i]) * fsz) < 2.0 && g.w > bn) { bn = g.w; best = c[i]; }
+        if (g.w < bk) { bk = g.w; back = c[i]; }
+    }
+    return bn >= 0.0 ? best : (bk <= 1.0 ? back : float2(0.0, 0.0));
+}
+float3 ScTone(float3 c) { c = max(c, 0.0); return c / (1.0 + c); }
+float ScErr(float3 a, float3 b) { const float3 d = abs(ScTone(a) - ScTone(b)); return saturate((d.r + d.g + d.b) / 3.0); }
+float4 PSWarpScore(float4 pos : SV_Position) : SV_Target
+{
+    const float2 uv = pos.xy * sTexel;
+    uint fw, fh;
+    scA.GetDimensions(fw, fh);
+    const float2 fsz = float2(fw, fh);
+    // a depth edge that moves: within 8 frame pixels, a point 3% nearer or farther than another, and their motions apart by
+    // over half a pixel (the current reach's texture: its own vectors there, dilation only adds a nearer point's)
+    const float4 g0 = ScM(scM1, uv);
+    if (g0.z < 0.5 || g0.w < -0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    float wmin = g0.w, wmax = g0.w, mv = 0.0;
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        const float a = (float)k * 0.7853982;
+        const float4 n = ScM(scM1, uv + float2(cos(a), sin(a)) * 8.0 / fsz);
+        if (n.z < 0.5 || n.w < -0.5) continue;
+        wmin = min(wmin, n.w); wmax = max(wmax, n.w);
+        mv = max(mv, length((n.xy - g0.xy) * fsz));
+    }
+    if (!(wmax > wmin * 1.03 && mv > 0.5)) return float4(0.0, 0.0, 0.0, 0.0);
+    const float3 real = scB.SampleLevel(linClamp, uv, 0).rgb;
+    float3 e;
+    e.r = ScErr(scA.SampleLevel(linClamp, uv - ScPred(scM0, uv, fsz), 0).rgb, real);
+    e.g = ScErr(scA.SampleLevel(linClamp, uv - ScPred(scM1, uv, fsz), 0).rgb, real);
+    e.b = ScErr(scA.SampleLevel(linClamp, uv - ScPred(scM2, uv, fsz), 0).rgb, real);
+    const float base = ScErr(scA.SampleLevel(linClamp, uv, 0).rgb, real);
+    return float4(e, 1.0 + 0.999 * base);
 }
 )HLSL";
 
