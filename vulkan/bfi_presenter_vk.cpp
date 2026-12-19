@@ -61,11 +61,11 @@
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
-namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); }
+namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); static void ScaleTextNow(char *w, size_t n); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t23"
+#define BFI_VERSION "1.0.76-t24"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -328,6 +328,8 @@ struct Settings
     int   warpTune = 0;       // FrameWarpSelfTune (as DX 1.0.76 test): 1 measure only -- Edge dilation one texel less, as used and one
                               // more, each scored against the next game frame near moving depth edges; 2 and adjust it (kept per game)
     float warpTuneLean = 0.5f;// FrameWarpSelfTuneLean: with 2, this many depth texels less than where the scores are best
+    int   warpScaleChk = 0;   // FrameWarpGameMotionScaleCheck (1.0.76 test, measure only): the game's vectors at 0.5, 0.667, 1, 1.5
+                              // and 2 times each scored against the next game frame -- which scale the game's vectors need
     int   warpInputEase = 0;  // FrameWarpInputEase (as DX 1.0.64, test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly
     int   warpWholePx = 0;    // FrameWarpWholePixels (as DX 1.0.64, test): a moved pixel taken whole from the frame
@@ -494,6 +496,7 @@ static void LoadSettings(Settings &s)
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = KvInt(kv, "FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpTune = std::max(0, std::min(2, KvInt(kv, "FrameWarpSelfTune", 0)));
+    s.warpScaleChk = KvInt(kv, "FrameWarpGameMotionScaleCheck", 0) ? 1 : 0;
     s.warpTuneLean = std::round(std::max(0.0f, std::min(2.0f, KvFloat(kv, "FrameWarpSelfTuneLean", 0.5f))) * 2.0f) * 0.5f;
     s.warpStillPre = KvInt(kv, "FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.warpGuard = KvInt(kv, "FrameWarpGuard", 1) ? 1 : 0;
@@ -583,7 +586,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -6245,6 +6248,12 @@ static VkDescriptorSetLayout tdsl = VK_NULL_HANDLE; static VkPipelineLayout tpl 
 static VkPipeline tpso = VK_NULL_HANDLE; static VkSampler tlin = VK_NULL_HANDLE; static VkDescriptorPool tpool = VK_NULL_HANDLE;
 static VkDescriptorSet tCandSet[kStage][3] = {}, tScoreSet[kStage] = {};
 static float tuneD[2][3] = {}, tuneRbD[kStage][3] = {};
+// t24, the vector scale check: what each candidate set is (0 the self-tune's Edge dilation, 1 scales 0.5/0.667/1, 2 scales
+// 1/1.5/2), taken in turn with the self-tune's; per 5 s window each set's errors summed, read as against 1.0 in the same frames
+static int tuneKind[2] = {}, tuneRbKind[kStage] = {}; static unsigned tuneKindSeq = 0;
+static const float kScaleSet[2][3] = { { 0.5f, 2.0f / 3.0f, 1.0f }, { 1.0f, 1.5f, 2.0f } };
+static double scAcc[2][3] = {}, scBase[2] = {}, scT = 0.0; static uint64_t scN[2] = {}; static int scFrames[2] = {};
+static char scText[220] = "";
 static uint64_t tuneSeq = 0, tuneMade[2] = {};
 static int tuneCur = 0;
 static bool tuneRbPend[kStage] = {};
@@ -6301,8 +6310,9 @@ static bool TuneEnsure(DeviceData *d, Swapchain *sc)
         VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
         dli.bindingCount = 6; dli.pBindings = b;
         ok = ok && d->CreateDescriptorSetLayout(dv, &dli, nullptr, &tdsl) == VK_SUCCESS;
+        VkPushConstantRange tpr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
         VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-        pli.setLayoutCount = 1; pli.pSetLayouts = &tdsl;
+        pli.setLayoutCount = 1; pli.pSetLayouts = &tdsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &tpr;
         ok = ok && d->CreatePipelineLayout(dv, &pli, nullptr, &tpl) == VK_SUCCESS;
         if (ok) { tcs = MakeShader(d, kTuneScoreSpv, sizeof(kTuneScoreSpv)); ok = tcs != VK_NULL_HANDLE; }
         VkPipeline p = ok ? MakeComputePipeline(d, tpl, tcs) : VK_NULL_HANDLE;
@@ -6389,6 +6399,39 @@ static bool TuneEnsure(DeviceData *d, Swapchain *sc)
     LOGI("BFI Presenter: frame warp self-tune: on -- scores at %ux%u, motion %ux%u (Vulkan)", sw, sh, sc->gW, sc->gH);
     return true;
 }
+// t24, the vector scale check: one set's sums; every 5 s, each scale's error against 1.0's in the same frames, logged.
+static void ScaleHarvest(int set, const double *e, double base, uint64_t n)
+{
+    if (scT == 0.0) scT = Now();
+    if (n >= 500)
+    {
+        for (int k = 0; k < 3; k++) scAcc[set][k] += e[k];
+        scBase[set] += base; scN[set] += n; scFrames[set]++;
+    }
+    if (Now() - scT < 5.0) return;
+    if (scN[0] && scN[1])
+    {
+        const double one0 = scAcc[0][2], one1 = scAcc[1][0];
+        const float r[5] = { 0.5f, 2.0f / 3.0f, 1.0f, 1.5f, 2.0f };
+        double rel[5] = { one0 > 0 ? scAcc[0][0] / one0 : 1.0, one0 > 0 ? scAcc[0][1] / one0 : 1.0, 1.0,
+                          one1 > 0 ? scAcc[1][1] / one1 : 1.0, one1 > 0 ? scAcc[1][2] / one1 : 1.0 };
+        int b = 0;
+        for (int i = 1; i < 5; i++) if (rel[i] < rel[b]) b = i;
+        const double err1 = (scAcc[0][2] + scAcc[1][0]) / (double)(scN[0] + scN[1]);
+        const double unm = (scBase[0] + scBase[1]) / (double)(scN[0] + scN[1]);
+        const bool moving = unm > err1 * rel[b] * 1.25;
+        char t[220];
+        snprintf(t, sizeof(t), "0.5: %+.1f%%, 0.667: %+.1f%%, 1.0: %.4f, 1.5: %+.1f%%, 2.0: %+.1f%% -- best %.3f%s (%d+%d frames, unmoved %.4f; set now %.3f)",
+                 100.0 * (rel[0] - 1.0), 100.0 * (rel[1] - 1.0), err1, 100.0 * (rel[3] - 1.0), 100.0 * (rel[4] - 1.0), r[b],
+                 moving ? "" : " (too little motion to tell)", scFrames[0], scFrames[1], unm, g_shared.warpGameScale);
+        { std::lock_guard<std::mutex> l(tuneLk); snprintf(scText, sizeof(scText), "%s", t); }
+        static int logs = 0;
+        if (logs++ < 400) LOGI("BFI Presenter: motion vector scale check (measure only), error of the game's motion by scale: %s", t);
+    }
+    for (int i = 0; i < 2; i++) { for (int k = 0; k < 3; k++) scAcc[i][k] = 0.0; scBase[i] = 0.0; scN[i] = 0; scFrames[i] = 0; }
+    scT = Now();
+}
+static void ScaleTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneLk); snprintf(w, n, "%s", scText); }
 // Slot s's readback, from when it was last used (its copy fence was waited for): summed, and every 3 s logged.
 static void TuneHarvest(uint32_t s)
 {
@@ -6402,6 +6445,7 @@ static void TuneHarvest(uint32_t s)
         if (!(v[3] >= 1.0f && v[3] < 2.0f)) continue;
         e[0] += v[0]; e[1] += v[1]; e[2] += v[2]; base += (v[3] - 1.0f) / 0.999f; n++;
     }
+    if (tuneRbKind[s] != 0) { ScaleHarvest(tuneRbKind[s] - 1, e, base, n); return; }
     {   // the reading is on the game's present: its cost, the most in each 10 s
         static double worst = 0.0, winT = 0.0; static int logs = 0;
         worst = std::max(worst, (Now() - h0) * 1000.0);
@@ -6505,6 +6549,8 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
         d->UpdateDescriptorSets(d->device, 6, wr, 0, nullptr);
         d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tpso);
         d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, tpl, 0, 1, &tScoreSet[slot], 0, nullptr);
+        const uint32_t pm[4] = { tuneKind[prev] != 0 ? 1u : 0u, 0u, 0u, 0u };
+        d->CmdPushConstants(cb, tpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pm), pm);
         d->CmdDispatch(cb, (tuneSW + 7) / 8, (tuneSH + 7) / 8, 1);
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -6516,10 +6562,17 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         tuneRbPend[slot] = true;
         for (int k = 0; k < 3; k++) tuneRbD[slot][k] = tuneD[prev][k];
+        tuneRbKind[slot] = tuneKind[prev];
     }
     if (make)
     {
-        const float c = TuneCenter();
+        // which set: the self-tune's and the scale check's two in turn, as switched on
+        int kinds[3], nk = 0;
+        if (g_shared.warpTune) kinds[nk++] = 0;
+        if (g_shared.warpScaleChk) { kinds[nk++] = 1; kinds[nk++] = 2; }
+        const int kind = nk ? kinds[tuneKindSeq++ % (unsigned)nk] : 0;
+        tuneKind[cur] = kind;
+        const float c = kind == 0 ? TuneCenter() : DilateUsed();
         const float cd[3] = { std::max(0.0f, c - 1.0f), c, std::min(7.5f, c + 1.0f) };
         d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso);
         for (int k = 0; k < 3; k++)
@@ -6537,11 +6590,16 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
             }
             d->UpdateDescriptorSets(d->device, 6, wr, 0, nullptr);
             GPush gk = gp;
-            gk.flags = (gp.flags & ~(15u << 4)) | ((uint32_t)std::lround(cd[k] * 2.0f) << 4);
+            if (kind == 0) gk.flags = (gp.flags & ~(15u << 4)) | ((uint32_t)std::lround(cd[k] * 2.0f) << 4);
+            else
+            {   // the vectors as handed over times this scale (instead of the scale set); the reach as used
+                const float r = kScaleSet[kind - 1][k] / std::max(0.01f, g_shared.warpGameScale);
+                gk.mvScale[0] = gp.mvScale[0] * r; gk.mvScale[1] = gp.mvScale[1] * r;
+            }
             d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &tCandSet[slot][k], 0, nullptr);
             d->CmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gk), &gk);
             d->CmdDispatch(cb, (sc->gW + 7) / 8, (sc->gH + 7) / 8, 1);
-            tuneD[cur][k] = cd[k];
+            tuneD[cur][k] = kind == 0 ? cd[k] : -1.0f - (float)kind;   // the scale sets never match the self-tune's
         }
         VkImageCopy ic = {};
         ic.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
@@ -6657,7 +6715,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     sc->gFlowInit[slot] = true;
     // 1.0.76 test, FrameWarpSelfTune: not with frame generation (a shown frame isn't a whole game frame on)
-    if (g_shared.warpTune && e.hasDepth && f == 1)
+    if ((g_shared.warpTune || g_shared.warpScaleChk) && e.hasDepth && f == 1)
     {
         tuneSeq++;
         VkDescriptorImageInfo in6[6] = { { nearest, e.mv.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
@@ -6932,6 +6990,7 @@ static bool Letterboxed()
 #else
 static void AtPresent(DeviceData *, Swapchain *, uint32_t, VkCommandBuffer) {}
 static void TuneTextNow(char *w, size_t n) { if (n) w[0] = 0; }
+static void ScaleTextNow(char *w, size_t n) { if (n) w[0] = 0; }
 static void Tick(double) {}
 static int State() { return 0; }
 static bool Letterboxed() { return false; }
@@ -9974,6 +10033,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Back to 1.0: the game's motion vectors as it hands them over.");
                 if (s.warpGameScale != 1.0f)
                     ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Motion vectors scaled by %.3f -- only for a game whose vectors are off (see the tooltip).", s.warpGameScale);
+                {
+                    bool sc = s.warpScaleChk != 0;
+                    if (ImGui::Checkbox("Check the motion vector scale (test)", &sc)) s.warpScaleChk = sc ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Measure only: every third game frame the game's vectors at 0.5, 0.667, 1, 1.5 and 2 times (in turn)\n"
+                                                                  "move the frame on to the next game frame and are compared with it wherever the picture moves.\n"
+                                                                  "Shown here and in the log every 5 s as each scale's error against 1.0 -- the lowest is the scale\n"
+                                                                  "this game needs. Nothing shown changes. Needs depth; not with frame generation.\n"
+                                                                  "FrameWarpGameMotionScaleCheck, 1.0.76 test.");
+                    if (s.warpScaleChk)
+                    {
+                        char tt[220];
+                        gvk::ScaleTextNow(tt, sizeof(tt));
+                        ImGui::TextDisabled("%s", tt[0] ? tt : "(measuring -- drive or turn the camera)");
+                    }
+                }
                 // 1.0.60 test: the HUD capture (vulkan/bfi_hudcap_vk.h)
                 bool hc = s.hudCapture != 0;
                 if (ImGui::Checkbox("Keep the HUD still (HUD capture)", &hc)) s.hudCapture = hc ? 1 : 0;

@@ -12,6 +12,9 @@ layout(set = 0, binding = 2) uniform sampler2D cm0;    // the candidates' motion
 layout(set = 0, binding = 3) uniform sampler2D cm1;
 layout(set = 0, binding = 4) uniform sampler2D cm2;
 layout(set = 0, binding = 5, rgba32f) uniform writeonly image2D outImg;
+// 1.0.76 t24: mode 0 the self-tune (moving depth edges), 1 the vector scale check (everywhere a candidate moves the picture
+// at least a pixel -- the three candidates are the same vectors at different scales)
+layout(push_constant) uniform P { uint mode; uint pad0, pad1, pad2; } pc;
 vec4 ScM(sampler2D m, vec2 uv)
 {
     ivec2 s = textureSize(m, 0);
@@ -45,6 +48,13 @@ void main()
     vec2 fsz = vec2(textureSize(frA, 0));
     vec4 g0 = ScM(cm1, uv);
     if (g0.z < 0.5 || g0.w < -0.5) { imageStore(outImg, p, vec4(0.0)); return; }
+    if (pc.mode == 1u)
+    {
+        float mx = max(length(ScM(cm0, uv).xy * fsz), max(length(g0.xy * fsz), length(ScM(cm2, uv).xy * fsz)));
+        if (mx < 1.0) { imageStore(outImg, p, vec4(0.0)); return; }
+    }
+    else
+    {
     float wmin = g0.w, wmax = g0.w, mv = 0.0;
     for (int k = 0; k < 8; k++)
     {
@@ -55,6 +65,7 @@ void main()
         mv = max(mv, length((n.xy - g0.xy) * fsz));
     }
     if (!(wmax > wmin * 1.03 && mv > 0.5)) { imageStore(outImg, p, vec4(0.0)); return; }
+    }
     vec3 real = textureLod(frB, uv, 0.0).rgb;
     vec3 e;
     e.r = ScErr(textureLod(frA, uv - ScPred(cm0, uv, fsz), 0.0).rgb, real);
