@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t15"
+#define BFI_ADDON_VERSION "1.0.76-t16"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -12165,7 +12165,12 @@ static void TuneHarvest(UINT s)
     // FrameWarpSelfTune = 2: half a texel towards a side clearly (0.5%) better than the centre and than the other side, once three
     // windows in a row agree; the setting changes, the windows start again. t15: t14's 0.3% and two windows stepped from 1.5 to
     // 2.0 and back within 15 s twice in Witcher 3 (two windows of fast motion favouring more)
-    if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC)
+    // t16: only windows with real motion -- the frame unmoved clearly (25%) worse than warp's. Near standing still, any reach
+    // can only add error (Witcher 3: -13% and -17% for less, unmoved 0.0006-0.0011 against warp's 0.0023-0.0037) and the
+    // tune walked down from 2.0 to 1.0 in 10 s on that alone; such windows reset the run instead
+    const bool tuneMoving = tuneAccBase / std::max<uint64_t>(tuneAccN, 1) > m[1] * 1.25;
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC && !tuneMoving) { tuneWant = 0; tuneStreak = 0; }
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC && tuneMoving)
     {
         int want = 0;
         if (m[0] < m[1] * 0.995 && m[0] <= m[2] && tuneAccD[0] < tuneC) want = -1;
