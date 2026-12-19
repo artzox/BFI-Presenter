@@ -242,9 +242,9 @@ struct WarpVk
         // 1.0.76 test: the background memory, half the frame's size
         const bool histImgOk = r && gameFlowView
                                && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                                             (frameW + 1) / 2, (frameH + 1) / 2, &histImg[0], &histMem[0], &histView[0])
+                                             frameW, frameH, &histImg[0], &histMem[0], &histView[0])
                                && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                                             (frameW + 1) / 2, (frameH + 1) / 2, &histImg[1], &histMem[1], &histView[1]);
+                                             frameW, frameH, &histImg[1], &histMem[1], &histView[1]);
         const bool ipImgOk = r && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                              ipW, ipH, &ipImg[2], &ipMem[2], &ipView[2]);
         if (r)
@@ -622,7 +622,7 @@ struct WarpVk
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               0, 1, &mb, 0, nullptr, 0, nullptr);
         const int t = 1 - histCur;
-        const uint32_t hw = (srcW + 1) / 2, hh = (srcH + 1) / 2;
+        const uint32_t hw = srcW, hh = srcH;   // t9: the frame's size (as DX)
         WarpPush wp = {};
         wp.texelX = 1.0f / (float)hw; wp.texelY = 1.0f / (float)hh;
         wp.texel2X = 1.0f / (float)srcW; wp.texel2Y = 1.0f / (float)srcH;

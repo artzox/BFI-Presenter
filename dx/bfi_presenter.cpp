@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t8"
+#define BFI_ADDON_VERSION "1.0.76-t9"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2281,12 +2281,18 @@ float2 WarpShiftGame(float2 uv)
         const float4 gb = GameFlow(uv - best * L);
         if (floor(gb.z / 4.0) >= 2.0)
         {
+            // t9: the nearest background -- rings out to 24 px, the farthest point on the first ring that has one behind
+            // (t6-t8: the farthest within 24 px, on a wall with columns often another surface than the one behind)
             float4 bgn = float4(0.0, 0.0, 0.0, 2.0);
-            [unroll] for (int j = 0; j < 8; j++)
+            [loop] for (int rr = 0; rr < 5 && bgn.w > 1.0; rr++)
             {
-                const float a = (float)j * 0.7853982;
-                const float4 nb = GameFlow(uv + float2(cos(a), sin(a)) * 24.0 / osz);
-                if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w < bgn.w) bgn = nb;
+                const float rad = rr == 0 ? 3.0 : rr == 1 ? 6.0 : rr == 2 ? 10.0 : rr == 3 ? 16.0 : 24.0;
+                [unroll] for (int j = 0; j < 8; j++)
+                {
+                    const float a = (float)j * 0.7853982;
+                    const float4 nb = GameFlow(uv + float2(cos(a), sin(a)) * rad / osz);
+                    if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w * 1.03 < bestNear && nb.w < bgn.w) bgn = nb;
+                }
             }
             // t8: only where the thing in front moves against the background by over 1.5 pixels this refresh -- grass in the
             // wind, a still camera: the strip is its own soft fringe, which stayed behind as dots

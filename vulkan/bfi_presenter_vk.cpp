@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t8"
+#define BFI_VERSION "1.0.76-t9"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3461,7 +3461,7 @@ static void PresenterThread(Swapchain *sc)
                         if (s.warpBgMem && c.warpSrc != 0 && R.warp.histOk && R.warp.histNew != pickId)
                         {
                             if (!R.warp.histValid) LOGI("BFI Presenter: frame warp: background memory %s (%ux%u, about %u MB)", R.warp.histNew ? "started again (a camera cut)" : "on",
-                                                        (R.warp.srcW + 1) / 2, (R.warp.srcH + 1) / 2, (unsigned)((uint64_t)((R.warp.srcW + 1) / 2) * ((R.warp.srcH + 1) / 2) * 16 / 1048576));
+                                                        R.warp.srcW, R.warp.srcH, (unsigned)((uint64_t)R.warp.srcW * R.warp.srcH * 16 / 1048576));
                             R.warp.RecordHist(d, cb, (uint32_t)pick, pickId);
                             warpTouched = true;
                         }

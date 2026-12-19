@@ -1,6 +1,6 @@
 #version 450
 // Frame warp, Vulkan layer, 1.0.76 test (FrameWarpBackgroundMemory; as the DX add-on's PSWarpHist, which explains it): the
-// background kept over time, at half the frame's size -- rgb its colour here (in this frame's place), a its nearness (the
+// background kept over time, at the frame's size (t9) -- rgb its colour here (in this frame's place), a its nearness (the
 // game's depth; 0 = nothing kept). Once per game frame: the one kept so far moved along with the background (the motion of
 // the farthest of 9 points within 24 px), then replaced by this frame's pixel where that is as far as it, or kept where
 // something nearer (3%, as the warp tells a thing in front from what is behind) stands in front now, or within 3 px of that (its blended edge). The HUD keeps what was behind.

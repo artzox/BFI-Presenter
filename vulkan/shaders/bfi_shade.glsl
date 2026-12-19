@@ -141,12 +141,17 @@ vec2 WarpShiftGame(vec2 uv)
         vec4 gb = GameFlow(uv - best * L);
         if (floor(gb.z / 4.0) >= 2.0)
         {
+            // t9 (as DX): the nearest background -- the farthest point on the first ring (3-24 px) that has one behind
             vec4 bgn = vec4(0.0, 0.0, 0.0, 2.0);
-            for (int j = 0; j < 8; j++)
+            for (int rr = 0; rr < 5 && bgn.w > 1.0; rr++)
             {
-                float a = float(j) * 0.7853982;
-                vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * 24.0 / osz);
-                if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w < bgn.w) bgn = nb;
+                float rad = rr == 0 ? 3.0 : rr == 1 ? 6.0 : rr == 2 ? 10.0 : rr == 3 ? 16.0 : 24.0;
+                for (int j = 0; j < 8; j++)
+                {
+                    float a = float(j) * 0.7853982;
+                    vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * rad / osz);
+                    if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w * 1.03 < bestNear && nb.w < bgn.w) bgn = nb;
+                }
             }
             // t8 (as DX): only where the thing in front moves against the background by over 1.5 pixels this refresh
             if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear && length((best - bgn.xy) * s * osz) > 1.5)

@@ -782,7 +782,7 @@ float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
     return float4(f, lerp(oz, raw, 0.5), far);
 }
 
-// 1.0.76 test (FrameWarpBackgroundMemory): a picture of the background kept over time, at half the frame's size, so what a
+// 1.0.76 test (FrameWarpBackgroundMemory): a picture of the background kept over time, at the frame's size (t9; t2-t8 half), so what a
 // moving character uncovers -- hidden in this frame and, for steady motion, in the frame before -- is filled with the
 // background as it was seen before he stood in front of it, not with a guess from around it. Once per game frame:
 //   rgb = the background's colour here (in this frame's place), a = its nearness (the game's depth; 0 = nothing kept)
@@ -855,7 +855,7 @@ struct WarpGpu
     ID3D12Resource       *fix[2] = {};
     ID3D12PipelineState  *psoFix = nullptr;
     int   fixCur = 0;
-    // 1.0.76 test (FrameWarpBackgroundMemory, PSWarpHist): the background kept over time, at half the frame's size, two in
+    // 1.0.76 test (FrameWarpBackgroundMemory, PSWarpHist): the background kept over time, at the frame's size (t9), two in
     // turn (each update reads the one before); the per-refresh shader reads hist[histCur] as t16
     ID3D12Resource       *hist[2] = {};
     ID3D12PipelineState  *psoHist = nullptr;
@@ -1031,7 +1031,7 @@ struct WarpGpu
         {
             D3D12_RESOURCE_DESC rd = {};
             rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = (srcW + 1) / 2; rd.Height = (srcH + 1) / 2; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Width = srcW; rd.Height = srcH; rd.DepthOrArraySize = 1; rd.MipLevels = 1;   // t9: the frame's size (t2-t8: half, stair-stepped)
             rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1;
             rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
             D3D12_CLEAR_VALUE cv = {};
@@ -1221,7 +1221,7 @@ struct WarpGpu
         if (!HistOk() || frameId == histNew) return;
         const int prev = histCur;
         histCur = 1 - histCur;
-        const UINT hw = (srcW + 1) / 2, hh = (srcH + 1) / 2;
+        const UINT hw = srcW, hh = srcH;               // t9: the frame's size
         WarpConstants wc = {};
         wc.texelX = 1.0f / (float)hw; wc.texelY = 1.0f / (float)hh;
         wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH;
