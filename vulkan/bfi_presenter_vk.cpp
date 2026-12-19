@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.75"
+#define BFI_VERSION "1.0.76-t17"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4290,9 +4290,10 @@ static void PresenterThread(Swapchain *sc)
                 static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, vramT = -100.0;
                 static bool tryVram = false;
                 const double strobe = (vb.modeHz > 1.0 ? vb.modeHz : 120.0) / std::max(1, s.frames);
-                static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
-                double ladder[5]; int nL = 0;
-                for (int i = 0; i < 5; i++)
+                // 1.0.76 (as DX t17): and 3/5 (36 fps at a 60 Hz strobe, held 2-2-1) -- short of 2/3 went down by a quarter (40 -> 30)
+                static const double kFrac[6] = { 0.5, 0.6, 2.0 / 3.0, 0.75, 0.8, 1.0 };
+                double ladder[6]; int nL = 0;
+                for (int i = 0; i < 6; i++)
                 {
                     const double v = strobe * kFrac[i];
                     if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
@@ -4332,7 +4333,8 @@ static void PresenterThread(Swapchain *sc)
                         setRate(nL - 1, "start");
                     }
                     else if (hitchPaused) autoHitchT = t;
-                    else if (t - autoT >= 3.0 && t - autoHitchT >= 3.0)
+                    // 1.0.76 (as DX t17): 8 s after a hitch -- a game streams in the area as play starts after a load and stalls then
+                    else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0)
                     {
                         const double r = ladder[cur], fps = g_status.gameFps;
                         if (t - upT < 20.0 && cur == upFrom + 1)
