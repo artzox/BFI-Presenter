@@ -255,6 +255,12 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.flags & 8192u) != 0u) d = EdgeFade(fc, d, size);
     if (pc.warpSnapX > 0.0) d.x = round(d.x / pc.warpSnapX) * pc.warpSnapX;
     if (pc.warpSnapY > 0.0) d.y = round(d.y / pc.warpSnapY) * pc.warpSnapY;
+    // t7 (as DX): the dilated strip where the background doesn't move (a still camera): shown as it is -- tinted blue too
+    if (gHalo != 0 && (pc.warpSrc & 256u) != 0u && !InOsd(fc) && (dot(d, d) < 0.0004 || Still(ivec2(fc), size)))
+    {
+        c = mix(texelFetch(srcLin, ivec2(fc), 0).rgb, vec3(0.0, 0.3, 1.0), 0.5);
+        return true;
+    }
     if (dot(d, d) < 0.0004) return false;
     if (InOsd(fc)) return false;                          // the BFI OSD: never moved (as DX 1.0.47)
     if (Still(ivec2(fc), size)) return false;

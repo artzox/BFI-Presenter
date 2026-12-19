@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t6"
+#define BFI_ADDON_VERSION "1.0.76-t7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2433,6 +2433,13 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
     if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
+    // t7: the dilated strip where the background doesn't move (a still camera): shown as it is -- tinted blue too
+    if (gHalo != 0 && warpBgMem > 1.5 && !InOsd(cp) && (dot(d, d) < 0.0004 || Still(int2(cp), size)))
+    {
+        c = lerp(src.Load(int3(int2(cp), 0)).rgb, float3(0.0, 0.3, 1.0), 0.5);
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+        return true;
+    }
     if (dot(d, d) < 0.0004) return false;                 // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (Still(int2(cp), size)) return false;
