@@ -297,6 +297,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
+        const float n0 = nearv;                           // t11: its own nearness -- only a clearly nearer point marks the strip
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
@@ -315,7 +316,8 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
                     if (dAuto && dist > 1.0 + length((mn - m0) * gMvScale * gDepthMap.xy) * gPerRendered * gDilAhead) continue;
-                    nearv = nn; m = mn; dilD = dist;
+                    nearv = nn; m = mn;
+                    if (nn > n0 * 1.03) dilD = dist;           // t11: a sloping floor or wall takes its neighbour's vector too -- not a strip
                 }
         }
     }
