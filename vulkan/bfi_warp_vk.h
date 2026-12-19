@@ -486,7 +486,7 @@ struct WarpVk
         WarpPush wp = {};
         wp.texelX = 1.0f / (float)w[kOut]; wp.texelY = 1.0f / (float)h[kOut];
         wp.texel2X = 1.0f / (float)w[kLast]; wp.texel2Y = 1.0f / (float)h[kLast];
-        wp.mode = 1u;
+        wp.mode = 1u | (outNew != 0 && outNew == id[1 - cur] ? 16u : 0u);   // 1.0.76: the pair before's blended in
         Pass(d, cb, 3, setSmooth, wp, w[kOut], h[kOut]);
         flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
     }

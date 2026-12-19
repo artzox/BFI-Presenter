@@ -11,7 +11,11 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D ta;
 layout(set = 0, binding = 1) uniform sampler2D tb;
 layout(set = 0, binding = 2) uniform sampler2D tc;
+#if PASS == 3
+layout(set = 0, binding = 3, rgba16f) uniform image2D dst;            // 1.0.76: read too (the pair before's, blended in)
+#else
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;
+#endif
 layout(push_constant) uniform W
 {
     vec2 texel;      // 1 / size of the level being written
@@ -64,8 +68,10 @@ vec4 Flow(vec2 pos)
     float bestC = PatchCost(uv, best);
     if ((wc.wmode & 1u) == 0u)
     {
-        for (int y = -3; y <= 3; y++)
-            for (int x = -3; x <= 3; x++)
+        // 1.0.76 (as DX): 6 pixels of the smallest level each way (was 3) -- a fast camera turn's first frames move
+        // further than 3 (about 190 px at 4K) before the pair before's motion can lead the search
+        for (int y = -6; y <= 6; y++)
+            for (int x = -6; x <= 6; x++)
             {
                 vec2 o = vec2(x, y);
                 float c = PatchCost(uv, o * wc.texel) + 0.01 + 0.004 * length(o);
@@ -140,7 +146,21 @@ vec4 Smooth(vec2 pos)
                 wsum2 += g;
             }
         }
-    return wsum2 > 1e-4 ? vec4(sum2 / wsum2, 1.0, 1.0) : vec4(m, 1.0, 1.0);
+    vec2 r = wsum2 > 1e-4 ? sum2 / wsum2 : m;
+    // 1.0.76 (wmode 16, as DX): the pair before's evened-out motion, where it is within about half a pixel of the 1/8
+    // level (4 px of the game frame), is blended in half -- the small changes from pair to pair are mostly wrong
+    // matches (a repeating pattern, noise), and they made such areas shimmer in a pan; a real change in motion is larger
+    // and is taken as it is
+    if ((wc.wmode & 16u) != 0u)
+    {
+        vec4 pr = imageLoad(dst, ivec2(pos));
+        if (pr.z > 0.5 && abs(pr.x) < 1.0 && abs(pr.y) < 1.0)
+        {
+            float d = length((r - pr.xy) / wc.texel2);
+            r = mix(mix(pr.xy, r, 0.5), r, smoothstep(0.25, 0.75, d));
+        }
+    }
+    return vec4(r, 1.0, 1.0);
 }
 #endif
 

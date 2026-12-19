@@ -119,9 +119,11 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
     if ((wmode & 1) == 0)
     {
         // the smallest level: standing still unless an offset is clearly better
-        for (int y = -3; y <= 3; y++)
+        // 1.0.76: 6 pixels of the smallest level each way (was 3) -- a fast camera turn's first frames move further
+        // than 3 (about 190 px at 4K) before the pair before's motion can lead the search
+        for (int y = -6; y <= 6; y++)
         {
-            for (int x = -3; x <= 3; x++)
+            for (int x = -6; x <= 6; x++)
             {
                 float2 o = float2(x, y);
                 float c = PatchCost(uv, o * texel, cur, curMean) + 0.01 + 0.004 * length(o);
@@ -216,7 +218,21 @@ float4 PSWarpSmooth(float4 pos : SV_Position) : SV_Target
             }
         }
     }
-    return wsum2 > 1e-4 ? float4(sum2 / wsum2, 1.0, 1.0) : float4(m, 1.0, 1.0);
+    float2 r = wsum2 > 1e-4 ? sum2 / wsum2 : m;
+    // 1.0.76 (wmode 16; td = the pair before's evened-out motion, the other of the two): where it is within about half
+    // a pixel of the 1/8 level (4 px of the game frame), it is blended in half -- the small changes from pair to pair
+    // are mostly wrong matches (a repeating pattern, noise), and they made such areas shimmer in a pan; a real change
+    // in motion is larger and is taken as it is
+    if ((wmode & 16) != 0)
+    {
+        const float4 pr = td.SampleLevel(linClamp, pos.xy * texel, 0);
+        if (pr.z > 0.5 && abs(pr.x) < 1.0 && abs(pr.y) < 1.0)
+        {
+            const float d = length((r - pr.xy) / texel2);
+            r = lerp(lerp(pr.xy, r, 0.5), r, smoothstep(0.25, 0.75, d));
+        }
+    }
+    return float4(r, 1.0, 1.0);
 }
 
 // ---- The game's own motion (test): where the game hands its upscaler motion vectors and depth (Streamline / DLSS),
@@ -750,7 +766,9 @@ struct WarpGpu
     // motion per 8x8 or 4x4 block; it tore where things moved differently, so it was dropped.)
     static int Last() { return 1; }                     // the level the motion is refined down to (1/8)
     static int Out() { return 3; }                      // the size of the texture the per-refresh shader reads (1/32)
-    D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + Out())); }
+    // 1.0.76: two evened-out textures in turn (slots Out() and kLevels - 1, both its size), so the pass can read the pair before's
+    int outSlot = 3;
+    D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + outSlot)); }
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT i) const
     {
         D3D12_CPU_DESCRIPTOR_HANDLE hnd = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -829,6 +847,8 @@ struct WarpGpu
             dev->CreateShaderResourceView(*slot, &sv, sh);
         }
         for (int l = 0; m && l < kLevels - 1; l++) m = MakeOut(l);
+        m = m && MakeOut(kLevels - 1, Out());   // 1.0.76: the second evened-out texture
+        outSlot = Out();
         if (!m) { Release(); return false; }
         cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; outNew = 0;
         ok = true;
@@ -836,13 +856,14 @@ struct WarpGpu
     }
 
     // The evened-out motion texture for `level` as the last one.
-    bool MakeOut(int level)
+    bool MakeOut(int level, int sizeLevel = -1)
     {
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        rd.Width = w[level]; rd.Height = h[level]; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        const int sl = sizeLevel < 0 ? level : sizeLevel;
+        rd.Width = w[sl]; rd.Height = h[sl]; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         rd.SampleDesc.Count = 1;
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -954,12 +975,17 @@ struct WarpGpu
         {
             WarpConstants wc = {};
             const int o = Out();
+            // 1.0.76: drawn into the other of the two evened-out textures; the pair before's (the one read until now) is
+            // blended in where it is close (wmode 16)
+            const int dstSlot = outSlot == o ? kLevels - 1 : o;
+            const bool prevOk = outNew != 0 && outNew == id[1 - cur];
             wc.texelX = 1.0f / (float)w[o]; wc.texelY = 1.0f / (float)h[o];
             wc.texel2X = 1.0f / (float)w[stop]; wc.texel2Y = 1.0f / (float)h[stop];
-            wc.mode = 1u;
+            wc.mode = 1u | (prevOk ? 16u : 0u);
             list->SetGraphicsRootDescriptorTable(1, FlowSrvAt(stop));
-            if (prior) list->SetGraphicsRootDescriptorTable(4, FlowSrvAt(stop));   // not the texture being drawn
-            Pass(list, psoSmooth, flowOut[o], (UINT)(3 * kLevels + o), w[o], h[o], wc);
+            list->SetGraphicsRootDescriptorTable(4, prevOk ? FlowSrv() : FlowSrvAt(stop));   // the pair before's (not the texture being drawn)
+            Pass(list, psoSmooth, flowOut[dstSlot], (UINT)(3 * kLevels + dstSlot), w[o], h[o], wc);
+            outSlot = dstSlot;
         }
         flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
     }
