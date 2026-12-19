@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t17"
+#define BFI_ADDON_VERSION "1.0.76-t19"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7764,6 +7764,14 @@ static DWORD WINAPI PresenterThread(void *)
                                        littleShort = (have >= 5 && fMed < lsF * r) || (!stutter && have >= 3 && m3 < lsF * r);
                             shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
                             edgeSecs = (!farBelow && fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
+                            // 1.0.76 t19: at one game frame per strobe cycle (the top rate: no slack, a late frame is a repeated flash and a skipped
+                            // frame) 2 or more missed cycles in 3 of the last 5 s step down too -- the game read 57-60 fps there, so "short of the rate"
+                            // took 50-100 s while frames were skipped every few seconds (a Vulkan test game: 33 and 37 skipped, 3-8 in a second)
+                            static unsigned topMiss = 0;
+                            const bool atTop = fabs(r - strobe) < 0.5;
+                            topMiss = atTop && settled ? (((topMiss << 1) | (secRepU >= 2 ? 1u : 0u)) & 31u) : 0u;
+                            const bool topMissed = atTop && __builtin_popcount(topMiss) >= 3;
+                            if (topMissed) { topMiss = 0; shortSecs = 2; }
                             if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
                             {
                                 int k = cur - 1;
@@ -7805,7 +7813,7 @@ static DWORD WINAPI PresenterThread(void *)
                                          gpuFell ? "the GPU was the limit: next time its frames must be lighter" : "the GPU had room: the game was held back elsewhere, tried again by time only",
                                          tryLoad, tryAct > 0.0 ? (snprintf(failTxt, sizeof(failTxt), ", %.1f ms by Reflex's reports", tryAct), failTxt) : "");
                                 }
-                                setRate(k, shortSecs >= 2 ? "the game fell short" : "no time to spare");
+                                setRate(k, topMissed ? "strobe cycles missed at one game frame per cycle" : shortSecs >= 2 ? "the game fell short" : "no time to spare");
                             }
                             else if (cur + 1 < nL)
                             {
@@ -7814,7 +7822,10 @@ static DWORD WINAPI PresenterThread(void *)
                                 // at 12% it stayed at 30 for good where 40 held; a step up that fails is blocked for longer each time instead
                                 const double next = ladder[cur + 1];
                                 // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
-                                const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
+                                // t19: to the top rate (one game frame per strobe cycle) with 15% to spare (a Vulkan test game: stepped up at 14.5-15.5 ms of
+                                // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
+                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : 0.95;
+                                const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
                                 const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1] && !vramShort;
                                 if (ok) { roomSecs++; roomMiss = 0; }
                                 else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // forgiven
