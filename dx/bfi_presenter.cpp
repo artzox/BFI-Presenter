@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t4"
+#define BFI_ADDON_VERSION "1.0.76-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -251,8 +251,6 @@ struct Settings
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
     int   warpLayerDebug = 0;      // FrameWarpHudLayerDebug (1.0.60 t44): the HUD layer tinted green where it is used
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
-    int   warpWide = 0;       // FrameWarpWideSearch (1.0.76 test): motion from the picture, the coarsest search to 6 (was 3)
-    int   warpSteady = 0;     // FrameWarpSteadyMotion (1.0.76 test): the pair before's evened-out motion blended in where close
     int   warpMatch = 1;      // FrameWarpPictureMatch (1.0.62 test): motion measured from the picture -- 1 each patch compared
                               // without its own brightness and the last pair's motion tried first, 0 as before
     int   warpBgMemDebug = 0; // FrameWarpBackgroundMemoryDebug (1.0.76 test): moved flashes tinted green where a strip is filled from
@@ -545,8 +543,6 @@ static void LoadSettings(Settings &s)
     s.warpBgMemDebug = IniInt("FrameWarpBackgroundMemoryDebug", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
-    s.warpWide = IniInt("FrameWarpWideSearch", 0) ? 1 : 0;
-    s.warpSteady = IniInt("FrameWarpSteadyMotion", 0) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
     s.warpLayerDebug = IniInt("FrameWarpHudLayerDebug", 0) ? 1 : 0;
@@ -844,8 +840,6 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
     IniWriteInt("FrameWarpBackgroundMemory", s.warpBgMem);
     IniWriteInt("FrameWarpBackgroundMemoryDebug", s.warpBgMemDebug);
-    IniWriteInt("FrameWarpWideSearch", s.warpWide);
-    IniWriteInt("FrameWarpSteadyMotion", s.warpSteady);
     IniWriteInt("FrameWarpVectorsDebug", s.warpVecDebug);
     IniWriteInt("FrameWarpFillUncovered", s.warpFillUncovered);
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
@@ -6328,7 +6322,7 @@ static DWORD WINAPI PresenterThread(void *)
             }
             if (c.warp != 0.0f && (c.warpSrc == 0 || ((int)c.warpFixMode & 1)) && (warp.flowNew != pickId || warp.flowOld != warpOld))
             {
-                warp.RecordFlow(list, s.warpMatch != 0, s.warpWide != 0, s.warpSteady != 0);
+                warp.RecordFlow(list, s.warpMatch != 0);
                 if (((int)c.warpFixMode & 1) && c.warpSrc != 0 && gFlow)   // 1.0.75 test: where the measured motion replaces the game's
                 {
                     D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -6352,7 +6346,7 @@ static DWORD WINAPI PresenterThread(void *)
             // much, which the structure comparison with DLSS's output can do with effects drawn after the game's frame)
             if ((s.warpGameCheck || gmo::HudNow() > 0) && c.warpSrc != 0 && cycleStart && !chkPending && Now() - chkT >= 2.0 && gFlow)
             {
-                if (warp.flowNew != pickId || warp.flowOld != warpOld) { warp.RecordFlow(list, s.warpMatch != 0, s.warpWide != 0, s.warpSteady != 0); touched = true; }
+                if (warp.flowNew != pickId || warp.flowOld != warpOld) { warp.RecordFlow(list, s.warpMatch != 0); touched = true; }
                 ID3D12Resource *srcR[2] = { gFlow, warp.flowOut[WarpGpu::Out()] };
                 bool okRb = true;
                 for (int q = 0; q < 2 && okRb; q++)
@@ -18452,18 +18446,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "where things overlap the nearer one stays in front -- instead of the motion it measures\n"
                                                           "from the finished picture, which can only follow the camera. Other games keep the\n"
                                                           "measured motion. The line below says which one is in use.");
-            if (!s.warpGame)   // 1.0.76 tests: motion measured from the picture
-            {
-                bool ws = s.warpWide != 0, sm = s.warpSteady != 0;
-                if (ImGui::Checkbox("Wider first search (test)", &ws)) s.warpWide = ws ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Motion from the picture: the first, coarsest search reaches twice as far (about 380 px\n"
-                                                              "per frame at 4K instead of 190), for the first frames of a fast turn. Can lock onto a wrong\n"
-                                                              "match on repeating walls or stone. FrameWarpWideSearch, 1.0.76 test.");
-                if (ImGui::Checkbox("Steadier motion (test)", &sm)) s.warpSteady = sm ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Motion from the picture: where the motion measured for this pair of frames is within about\n"
-                                                              "4 px of the pair before's, the two are blended half and half -- against shimmer on stone or\n"
-                                                              "tiles in a pan. FrameWarpSteadyMotion, 1.0.76 test.");
-            }
             if (s.warpGame)
             {
                 // 1.0.60: here rather than under Moving the last frame (greyed out there while interpolation fills the

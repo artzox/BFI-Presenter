@@ -119,12 +119,9 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
     if ((wmode & 1) == 0)
     {
         // the smallest level: standing still unless an offset is clearly better
-        // 1.0.76 test (wmode 32, FrameWarpWideSearch): 6 pixels of the smallest level each way (else 3) -- a fast camera
-        // turn's first frames move further than 3 (about 190 px at 4K); t1-t3 always: wrong matches on repeating walls
-        const int sr = (wmode & 32) != 0 ? 6 : 3;
-        [loop] for (int y = -sr; y <= sr; y++)
+        for (int y = -3; y <= 3; y++)
         {
-            [loop] for (int x = -sr; x <= sr; x++)
+            for (int x = -3; x <= 3; x++)
             {
                 float2 o = float2(x, y);
                 float c = PatchCost(uv, o * texel, cur, curMean) + 0.01 + 0.004 * length(o);
@@ -219,21 +216,7 @@ float4 PSWarpSmooth(float4 pos : SV_Position) : SV_Target
             }
         }
     }
-    float2 r = wsum2 > 1e-4 ? sum2 / wsum2 : m;
-    // 1.0.76 (wmode 16; td = the pair before's evened-out motion, the other of the two): where it is within about half
-    // a pixel of the 1/8 level (4 px of the game frame), it is blended in half -- the small changes from pair to pair
-    // are mostly wrong matches (a repeating pattern, noise), and they made such areas shimmer in a pan; a real change
-    // in motion is larger and is taken as it is
-    if ((wmode & 16) != 0)
-    {
-        const float4 pr = td.SampleLevel(linClamp, pos.xy * texel, 0);
-        if (pr.z > 0.5 && abs(pr.x) < 1.0 && abs(pr.y) < 1.0)
-        {
-            const float d = length((r - pr.xy) / texel2);
-            r = lerp(lerp(pr.xy, r, 0.5), r, smoothstep(0.25, 0.75, d));
-        }
-    }
-    return float4(r, 1.0, 1.0);
+    return wsum2 > 1e-4 ? float4(sum2 / wsum2, 1.0, 1.0) : float4(m, 1.0, 1.0);
 }
 
 // ---- The game's own motion (test): where the game hands its upscaler motion vectors and depth (Streamline / DLSS),
@@ -913,9 +896,7 @@ struct WarpGpu
     // motion per 8x8 or 4x4 block; it tore where things moved differently, so it was dropped.)
     static int Last() { return 1; }                     // the level the motion is refined down to (1/8)
     static int Out() { return 3; }                      // the size of the texture the per-refresh shader reads (1/32)
-    // 1.0.76: two evened-out textures in turn (slots Out() and kLevels - 1, both its size), so the pass can read the pair before's
-    int outSlot = 3;
-    D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + outSlot)); }
+    D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + Out())); }
     D3D12_GPU_DESCRIPTOR_HANDLE FixSrv() const { return Srv((UINT)(4 * kLevels + fixCur)); }   // 1.0.75 test
     bool FixOk() const { return ok && psoFix && fix[0] && fix[1]; }
     D3D12_GPU_DESCRIPTOR_HANDLE HistSrv() const { return Srv((UINT)(4 * kLevels + 2 + histCur)); }   // 1.0.76 test
@@ -1008,8 +989,7 @@ struct WarpGpu
             dev->CreateShaderResourceView(*slot, &sv, sh);
         }
         for (int l = 0; m && l < kLevels - 1; l++) m = MakeOut(l);
-        m = m && MakeOut(kLevels - 1, Out());   // 1.0.76: the second evened-out texture
-        outSlot = Out();
+
         if (!m) { Release(); return false; }
         for (int i = 0; psoFix && i < 2; i++)   // optional: without them FrameWarpMeasuredWhereWrong does nothing
         {
@@ -1183,7 +1163,7 @@ struct WarpGpu
     // pair of frames. Sets t0-t3; the caller sets its own again after.
     // match (1.0.62, FrameWarpPictureMatch): patches compared without their own brightness, and the pair before's motion
     // tried too where that pair ended at this one's older frame.
-    void RecordFlow(ID3D12GraphicsCommandList *list, bool match, bool wide = false, bool steady = false)
+    void RecordFlow(ID3D12GraphicsCommandList *list, bool match)
     {
         const int top = kLevels - 1;
         const int stop = Last();
@@ -1193,7 +1173,7 @@ struct WarpGpu
         {
             WarpConstants wc = {};
             wc.texelX = 1.0f / (float)w[l]; wc.texelY = 1.0f / (float)h[l];
-            wc.mode = (l < top ? 1u : 0u) | (l == stop ? 2u : 0u) | (prior ? 4u : 0u) | (match ? 8u : 0u) | (wide ? 32u : 0u);
+            wc.mode = (l < top ? 1u : 0u) | (l == stop ? 2u : 0u) | (prior ? 4u : 0u) | (match ? 8u : 0u);
             if (l < top) { wc.texel2X = 1.0f / (float)w[l + 1]; wc.texel2Y = 1.0f / (float)h[l + 1]; }
             list->SetGraphicsRootDescriptorTable(1, LumaSrv(cur, l));
             list->SetGraphicsRootDescriptorTable(2, LumaSrv(1 - cur, l));
@@ -1203,17 +1183,12 @@ struct WarpGpu
         {
             WarpConstants wc = {};
             const int o = Out();
-            // 1.0.76: drawn into the other of the two evened-out textures; the pair before's (the one read until now) is
-            // blended in where it is close (wmode 16)
-            const int dstSlot = outSlot == o ? kLevels - 1 : o;
-            const bool prevOk = steady && outNew != 0 && outNew == id[1 - cur];
             wc.texelX = 1.0f / (float)w[o]; wc.texelY = 1.0f / (float)h[o];
             wc.texel2X = 1.0f / (float)w[stop]; wc.texel2Y = 1.0f / (float)h[stop];
-            wc.mode = 1u | (prevOk ? 16u : 0u);
+            wc.mode = 1u;
             list->SetGraphicsRootDescriptorTable(1, FlowSrvAt(stop));
-            list->SetGraphicsRootDescriptorTable(4, prevOk ? FlowSrv() : FlowSrvAt(stop));   // the pair before's (not the texture being drawn)
-            Pass(list, psoSmooth, flowOut[dstSlot], (UINT)(3 * kLevels + dstSlot), w[o], h[o], wc);
-            outSlot = dstSlot;
+            if (prior) list->SetGraphicsRootDescriptorTable(4, FlowSrvAt(stop));   // not the texture being drawn
+            Pass(list, psoSmooth, flowOut[o], (UINT)(3 * kLevels + o), w[o], h[o], wc);
         }
         flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
     }

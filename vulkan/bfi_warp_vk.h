@@ -567,7 +567,7 @@ struct WarpVk
     // The motion from the frame before to the newest, coarse to fine, then evened out. Once per pair of frames.
     // match (1.0.62, FrameWarpPictureMatch): patches compared without their own brightness (mode +8), and the pair
     // before's motion tried at the top level (mode +4) where that pair ended at this one's older frame
-    void RecordFlow(DeviceData *d, VkCommandBuffer cb, bool match, bool wide = false, bool steady = false)
+    void RecordFlow(DeviceData *d, VkCommandBuffer cb, bool match)
     {
         ToGeneral(d, cb);
         const int top = kLevels - 1;
@@ -576,14 +576,14 @@ struct WarpVk
         {
             WarpPush wp = {};
             wp.texelX = 1.0f / (float)w[l]; wp.texelY = 1.0f / (float)h[l];
-            wp.mode = (l < top ? 1u : 0u) | (l == kLast ? 2u : 0u) | (prior && l == top ? 4u : 0u) | (match ? 8u : 0u) | (wide ? 32u : 0u);
+            wp.mode = (l < top ? 1u : 0u) | (l == kLast ? 2u : 0u) | (prior && l == top ? 4u : 0u) | (match ? 8u : 0u);
             if (l < top) { wp.texel2X = 1.0f / (float)w[l + 1]; wp.texel2Y = 1.0f / (float)h[l + 1]; }
             Pass(d, cb, 2, setFlow[cur][l], wp, w[l], h[l]);
         }
         WarpPush wp = {};
         wp.texelX = 1.0f / (float)w[kOut]; wp.texelY = 1.0f / (float)h[kOut];
         wp.texel2X = 1.0f / (float)w[kLast]; wp.texel2Y = 1.0f / (float)h[kLast];
-        wp.mode = 1u | (steady && outNew != 0 && outNew == id[1 - cur] ? 16u : 0u);   // 1.0.76 test: the pair before's blended in (FrameWarpSteadyMotion)
+        wp.mode = 1u;
         Pass(d, cb, 3, setSmooth, wp, w[kOut], h[kOut]);
         flowNew = id[cur]; flowOld = id[1 - cur]; outNew = id[cur];
     }
