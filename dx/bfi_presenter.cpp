@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t2"
+#define BFI_ADDON_VERSION "1.0.76-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2434,7 +2434,9 @@ bool FetchWarped(float2 pos, out float3 c)
     // this frame and, for steady motion, in the frame before -- taken from the background kept over time (PSWarpHist), at
     // the place the background's motion leads to (p): the wall as it was seen before he stood in front of it. Only what is
     // kept there as far as the background found (not something nearer), bilinear among the kept texels; otherwise as before.
-    if (warpBgMem > 0.5 && warpSrc != 0 && gFillSeen == 2 && gSoftBack <= 1.0 && (flags & 16384) == 0 && (flags & 262144) == 0)
+    // t3: the same 3% as the warp's own front/behind test (t2 took 30%: a character a few percent nearer counted as background,
+    // and the memory's copy of him filled the strip -- a second head); off without depth (w 0: it can't tell him from the wall)
+    if (warpBgMem > 0.5 && warpSrc != 0 && gFillSeen == 2 && gSoftBack <= 1.0 && gSoftBack > 1e-5 && (flags & 16384) == 0 && (flags & 262144) == 0)
     {
         uint hw, hh;
         histTex.GetDimensions(hw, hh);
@@ -2448,7 +2450,7 @@ bool FetchWarped(float2 pos, out float3 c)
             const int2 o = int2(k & 1, k >> 1);
             const float4 t = histTex.Load(int3(clamp(h0 + o, int2(0, 0), int2(hw, hh) - 1), 0));
             const float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
-            if (t.a > 0.0 && t.a <= gSoftBack * 1.3 + 1e-6 && !any(isnan(t.rgb))) { hs += t.rgb * bw; hwsum += bw; }
+            if (t.a > 0.0 && t.a <= gSoftBack * 1.03 && !any(isnan(t.rgb))) { hs += t.rgb * bw; hwsum += bw; }
         }
         if (hwsum > 0.25)
         {

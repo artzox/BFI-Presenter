@@ -247,7 +247,8 @@ bool FetchWarped(vec2 fc, out vec3 c)
     // 1.0.76 test (FrameWarpBackgroundMemory, warpSrc & 2048; as DX): background coming out from behind something moving --
     // hidden in this frame and, for steady motion, in the frame before -- from the background kept over time, at the place
     // the background's motion leads to (p): only what is kept there as far as the background found, bilinear among those
-    if ((pc.warpSrc & 2048u) != 0u && gUncov && gBackNear <= 1.0 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    // t3: 3% as the warp's own front/behind test (t2: 30%, a character filled his own strip); off without depth
+    if ((pc.warpSrc & 2048u) != 0u && gUncov && gBackNear <= 1.0 && gBackNear > 1e-5 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
     {
         ivec2 hs = (pc.warpSrc & 4096u) != 0u ? textureSize(histB, 0) : textureSize(histA, 0);
         vec2 hp = p * inv * vec2(hs) - 0.5;
@@ -261,7 +262,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
             ivec2 q = clamp(h0 + o, ivec2(0), hs - 1);
             vec4 t = (pc.warpSrc & 4096u) != 0u ? texelFetch(histB, q, 0) : texelFetch(histA, q, 0);
             float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
-            if (t.a > 0.0 && t.a <= gBackNear * 1.3 + 1e-6 && !any(isnan(t.rgb))) { hsum += t.rgb * bw; hw += bw; }
+            if (t.a > 0.0 && t.a <= gBackNear * 1.03 && !any(isnan(t.rgb))) { hsum += t.rgb * bw; hw += bw; }
         }
         if (hw > 0.25) { c = hsum / hw; return true; }
     }

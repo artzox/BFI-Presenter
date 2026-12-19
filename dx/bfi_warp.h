@@ -799,7 +799,7 @@ float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
 //   rgb = the background's colour here (in this frame's place), a = its nearness (the game's depth; 0 = nothing kept)
 // The one kept so far is moved along with the background (the motion of the farthest of 9 points within 24 px -- not a
 // character's own motion), then replaced by this frame's pixel where that is as far as it (seen now), or kept where
-// something clearly nearer (25%) stands in front now. Pixels within 3 px of something nearer don't replace it (their
+// something nearer (3%, as the warp tells a thing in front from what is behind) stands in front now. Pixels within 3 px of something nearer don't replace it (their
 // colour is blended with the character's edge -- that would come back as an outline). The HUD keeps what was behind it.
 // ta = the game frame, tb = the game's motion texture (xy uv per frame, z valid, w nearness, -1 the HUD), tc = the memory
 // so far. texel = 1 / the memory's size, texel2 = 1 / the frame's size. wmode 1 = the memory so far is valid.
@@ -832,9 +832,12 @@ float4 PSWarpHist(float4 pos : SV_Position) : SV_Target
     {
         const float2 o = float2(e == 0 ? 3.0 : e == 1 ? -3.0 : 0.0, e == 2 ? 3.0 : e == 3 ? -3.0 : 0.0);
         const float4 n = WFixGame(uv + o * texel2);
-        if (n.z > 0.5 && n.w > g.w * 1.25) edge = true;
+        if (n.z > 0.5 && n.w > g.w * 1.03) edge = true;
     }
-    if (hv && (g.w > h.a * 1.25 || edge)) return h;           // something nearer in front now, or its blended edge: kept
+    // t3: only where something farther lies within 24 px (a thing in front of what is behind it) -- a wall the camera walks
+    // toward comes a few percent nearer each frame and must keep being refreshed, not kept as it was
+    const bool front = bg.z > 0.5 && bg.w >= -0.5 && bg.w * 1.03 < g.w;
+    if (hv && ((front && g.w > h.a * 1.03) || edge)) return h;   // something nearer in front now, or its blended edge: kept
     return float4(cur, max(g.w, 1e-6));                       // seen now
 }
 )HLSL";
