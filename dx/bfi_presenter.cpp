@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t14"
+#define BFI_ADDON_VERSION "1.0.76-t15"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -12162,16 +12162,17 @@ static void TuneHarvest(UINT s)
     snprintf(t, sizeof(t), "%.1f: %.2f%%, %.1f (%s): %.4f, %.1f: %.2f%% -- best %.1f (%d frames, unmoved %.4f)",
              tuneAccD[0], m[1] > 0.0 ? 100.0 * (m[0] - m[1]) / m[1] : 0.0, tuneAccD[1], g_shared.warpTune == 2 ? "centre" : "set", m[1],
              tuneAccD[2], m[1] > 0.0 ? 100.0 * (m[2] - m[1]) / m[1] : 0.0, tuneAccD[b], tuneAccFrames, tuneAccBase / tuneAccN);
-    // FrameWarpSelfTune = 2: half a texel towards a side clearly (0.3%) better than the centre and than the other side, once two
-    // windows in a row agree; the setting changes, the windows start again
+    // FrameWarpSelfTune = 2: half a texel towards a side clearly (0.5%) better than the centre and than the other side, once three
+    // windows in a row agree; the setting changes, the windows start again. t15: t14's 0.3% and two windows stepped from 1.5 to
+    // 2.0 and back within 15 s twice in Witcher 3 (two windows of fast motion favouring more)
     if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC)
     {
         int want = 0;
-        if (m[0] < m[1] * 0.997 && m[0] <= m[2] && tuneAccD[0] < tuneC) want = -1;
-        else if (m[2] < m[1] * 0.997 && m[2] < m[0] && tuneAccD[2] > tuneC) want = 1;
+        if (m[0] < m[1] * 0.995 && m[0] <= m[2] && tuneAccD[0] < tuneC) want = -1;
+        else if (m[2] < m[1] * 0.995 && m[2] < m[0] && tuneAccD[2] > tuneC) want = 1;
         tuneStreak = (want != 0 && want == tuneWant) ? tuneStreak + 1 : (want != 0 ? 1 : 0);
         tuneWant = want;
-        if (tuneStreak >= 2)
+        if (tuneStreak >= 3)
         {
             const float was = tuneC;
             tuneC = std::max(0.0f, std::min(5.0f, tuneC + 0.5f * (float)want));
