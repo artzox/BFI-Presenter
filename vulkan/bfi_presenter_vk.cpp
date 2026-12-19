@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t11"
+#define BFI_VERSION "1.0.76-t12"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -323,7 +323,7 @@ struct Settings
                               // is in the rendered frame: 1 generated frames before the rendered one, -1 after it, 0 off
     int   warpStillPre = 1;   // FrameWarpStillBeforeEffects (1.0.48, as DX): what stands still is found in the frame from before
                               // ReShade's effects (made with the swap chain: a change takes effect when the game recreates it)
-    float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48, as DX): the game's vectors dilated by depth (half steps up to 5, 1.0.56)
+    float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48, as DX): the game's vectors dilated by depth (half steps up to 5, 1.0.56; 7.5, 1.0.76)
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (as DX 1.0.58 test)
     int   warpInputEase = 0;  // FrameWarpInputEase (as DX 1.0.64, test): the move eased off as soon as the sticks and the mouse go still
     float warpInputEaseMs = 60.0f;  // FrameWarpInputEaseMs: how quickly
@@ -492,7 +492,7 @@ static void LoadSettings(Settings &s)
     s.warpCalmDebug = KvInt(kv, "FrameWarpCalmStripDebug", 0) ? 1 : 0;
     s.warpZoom = std::max(0.0f, std::min(8.0f, KvFloat(kv, "FrameWarpZoom", 0.0f)));
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, KvFloat(kv, "FrameWarpGameMotionEaseStrength", 1.0f)));
-    s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
+    s.warpDilate = std::round(std::max(0.0f, std::min(7.5f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = KvInt(kv, "FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpStillPre = KvInt(kv, "FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.warpGuard = KvInt(kv, "FrameWarpGuard", 1) ? 1 : 0;
@@ -9709,13 +9709,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "it moved (it broke up on filled flashes). Only while an effect is on. Switched on, it\n"
                                                               "takes effect when the game next recreates its swap chain (a resolution or mode change).");
             }
-            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, 5.0f, s.warpDilate > 0.0f ? "%.1f" : "off"))
+            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, 7.5f, s.warpDilate > 0.0f ? "%.1f" : "off"))
                 s.warpDilate = std::round(s.warpDilate * 2.0f) * 0.5f;   // half steps
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: each point takes the motion of the nearest thing within this many of\n"
                                                           "the game's depth texels, so the edges of what is in front move with it instead of staying\n"
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
-                                                          "(a halo). Half steps up to 5. 1 by default, 0 = off.");
+                                                          "(a halo). Half steps up to 7.5 (1.0.76; 5 before). 1 by default, 0 = off.");
             {
                 bool cs = s.warpCalm != 0;
                 if (ImGui::Checkbox("Calm the dilated strip (test)", &cs)) s.warpCalm = cs ? 1 : 0;

@@ -291,7 +291,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // size, so along the edge of something in front the frame's pixels took the background's vector: the edge stayed
         // behind (doubled outlines, a smear on filled flashes). Now the edge moves with what it belongs to.
         // 1.0.56: in half texels up to 5, the rings spread evenly out to the reach
-        const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 5)
+        const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 7.5, 1.0.76; 4 bits)
         // 1.0.58, automatic (FrameWarpGameDilateAuto): how far the edge of something in front ends up from where its
         // vector is is its motion against what is behind it, times how far the frame is moved -- a nearer point's
         // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
@@ -339,9 +339,9 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         }
     }
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    // 1.0.76 (FrameWarpCalmStrip): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own vector), so the warp
+    // 1.0.76 (FrameWarpCalmStrip): z = 1 + k + 4 x the dilation ring (half texels, 1..15; 0 = its own vector), so the warp
     // can tell background carrying a nearer thing's motion from that thing (k: z mod 4 - 1; valid: z > 0.5 as before)
-    const float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 10.0) : 0.0;
+    const float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 15.0) : 0.0;
     return float4(-m * gMvScale, 1.0 + k + 4.0 * ring, saturate(nearv));
 }
 
