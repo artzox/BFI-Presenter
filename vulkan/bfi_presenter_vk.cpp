@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t17"
+#define BFI_VERSION "1.0.76-t18"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4585,6 +4585,13 @@ static void PresenterThread(Swapchain *sc)
                     else if (f == 1 && sleeping && s.reflexAtSleep && !g_vkAtSleepBad.load() && s.autoCap && userCap == 1 && s.frames >= 2 && s.enabled && hzA > 0.0 &&
                              !g_vkRfxBad.load() && sc->autoCapDown.load() && !capProbe && !dupPresents)
                         want = (int)(1e6 * s.frames / hzA + 0.5);
+                    // 1.0.76 t18: the frame rate cap (cap 6, its own rate or the automatic one) at the game's Reflex sleep too, as the
+                    // DX add-on holds it at the frame start since 1.0.73 -- held only after the game's present, the game's Reflex
+                    // sleep still started each frame when the GPU was ready, so its frames began (and read the time) unevenly:
+                    // 36 fps held, yet it didn't look even (a Vulkan test game, 23:40). The hold after the present stays.
+                    else if (f == 1 && sleeping && s.reflexAtSleep && !g_vkAtSleepBad.load() && userCap == 6 && s.capFps >= 20.0f && s.enabled &&
+                             !g_vkRfxBad.load() && !dupPresents)
+                        want = (int)(1e6 / s.capFps + 0.5);
                     static double onT = 0.0, fpsOn = 0.0; static int badSecs = 0;
                     // Back-off (vp3, vp4): without frame generation, a game that leaves the GPU no room (Indiana Jones at 60
                     // of about 65 fps) has its frames lined up to finish just before the flash -- right when the presenter
