@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t19"
+#define BFI_VERSION "1.0.76-t20"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4529,7 +4529,15 @@ static void PresenterThread(Swapchain *sc)
                     // Only with a frame generation DLL loaded: RPCS3 calls its Reflex sleep once per emulated frame and
                     // presents each frame twice (God of War Collection: 120 presented, 60 slept), which looks the same, and
                     // the limit for frame generation then held it to 30 game frames a second.
-                    if (sleeping && fpsA > 1.5 * rend && fgDll) cand = std::max(2, std::min(4, (int)(fpsA / rend + 0.5)));
+                    // 1.0.76 t20: and only near a whole ratio (2x, 3x, 4x: within 0.2), and not once the game's sleep has been seen not
+                    // to come once per frame (the limit at its sleep let it run past). A Vulkan test game slept irregularly (41-46
+                    // sleeps at 60-70 fps): 1.5-1.7 presents per sleep read as frame generation 10 times in 2 minutes, and each
+                    // time the automatic frame cap went off and started again at 60.
+                    const double fgRatio = rend > 0 ? fpsA / rend : 0.0;
+                    const bool fgWhole = fabs(fgRatio - std::floor(fgRatio + 0.5)) <= 0.2;
+                    static bool fgIrregular = false;
+                    if (sleeping && fpsA > 1.5 * rend && fgDll && fgWhole && !g_vkAtSleepBad.load() && !fgIrregular)
+                        cand = std::max(2, std::min(4, (int)(fpsA / rend + 0.5)));
                     {
                         const bool d = sleeping && rend > 0 && fpsA > 1.7 * rend && fpsA < 2.3 * rend && !fgDll;
                         dupRun = d ? std::min(dupRun + 1, 10) : std::max(dupRun - 1, 0);
@@ -4564,6 +4572,20 @@ static void PresenterThread(Swapchain *sc)
                     static int slowWin = 0;
                     slowWin = ((slowWin << 1) | (lastSlow >= 8 ? 1 : 0)) & 7;
                     if (fgRun >= 3 && sleeping) rfxFgKnown = true;
+                    // t20: frame generation found and lost 3 times within a minute each -- the sleeps don't count frames in this game:
+                    // not looked for again this session
+                    {
+                        static double fgOnT[3] = { -1e9, -1e9, -1e9 }; static int fgOnN = 0;
+                        if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgIrregular)
+                        {
+                            fgOnT[fgOnN++ % 3] = Now();
+                            if (fgOnN >= 3 && Now() - std::min(fgOnT[0], std::min(fgOnT[1], fgOnT[2])) < 180.0)
+                            {
+                                fgIrregular = true;
+                                LOGI("BFI Presenter: frame generation found and lost 3 times in 3 minutes -- the game's Reflex sleeps don't come once per rendered frame; not looked for again this session");
+                            }
+                        }
+                    }
                     if (fgRun >= 3 && g_vkFgFactor.load() != cand)
                     {
                         g_vkFgFactor.store(cand);
