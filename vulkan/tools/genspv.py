@@ -3,7 +3,7 @@ d=sys.argv[1]; out=sys.argv[2]
 L=['// Generated from shaders/ by build_mingw.sh (tools/genspv.py) -- do not edit','#pragma once','#include <cstdint>']
 for name,f in [('kVertSpv','fullscreen.vert.spv'),('kBfiSpv','bfi.frag.spv'),('kMeasSpv','measure.frag.spv'),
                 ('kBfiComp8Spv','bfi8.comp.spv'),('kBfiComp10Spv','bfi10.comp.spv'),('kBfiComp16Spv','bfi16.comp.spv'),('kMeasCompSpv','measure.comp.spv'),('kAplCompSpv','apl.comp.spv'),
-                ('kWarpLumaSpv','warp0.comp.spv'),('kWarpDownSpv','warp1.comp.spv'),('kWarpFlowSpv','warp2.comp.spv'),('kWarpSmoothSpv','warp3.comp.spv'),('kGameFlowSpv','gameflow.comp.spv'),('kMeasFixSpv','measfix.comp.spv'),
+                ('kWarpLumaSpv','warp0.comp.spv'),('kWarpDownSpv','warp1.comp.spv'),('kWarpFlowSpv','warp2.comp.spv'),('kWarpSmoothSpv','warp3.comp.spv'),('kGameFlowSpv','gameflow.comp.spv'),('kMeasFixSpv','measfix.comp.spv'),('kHistUpdSpv','histupd.comp.spv'),
                 ('kCrtWarpSpv','crtwarp.comp.spv'),('kCrtPattern0Spv','crtPattern0.spv'),('kCrtPattern1Spv','crtPattern1.spv'),
                 ('kCrtSharpenSpv','crtSharpen.spv'),('kCrtSoftenSpv','crtSoften.spv'),('kCrtGrainRawSpv','crtGrainRaw.spv'),('kCrtTailSpv','crtTail.spv'),
                 ('kCrtWarp16Spv','crtwarp16.comp.spv'),('kCrtWarp10Spv','crtwarp10.comp.spv'),

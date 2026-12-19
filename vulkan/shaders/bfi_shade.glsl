@@ -21,6 +21,8 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // CRT hand-off (CrtStandaloneHandoff, 1.0.54 test; flags & 524288): CRT-Standalone's pattern and the passes after it,
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
+layout(set = 2, binding = 9) uniform sampler2D histA;    // 1.0.76 test, FrameWarpBackgroundMemory (histupd.comp): rgb the background kept over time, a its nearness
+layout(set = 2, binding = 10) uniform sampler2D histB;   // the other of the two (warpSrc & 4096: this one is current)
 layout(set = 2, binding = 8) uniform sampler2D fixTex;   // 1.0.75 test, FrameWarpMeasuredWhereWrong (measfix.comp): xy measured motion, z how much, w the farther thing's nearness
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
@@ -58,6 +60,7 @@ vec4 GameFlow(vec2 uv)
     return vec4(mix(g.z > 0.5 ? g.xy : vec2(0.0), m.xy, k), max(g.z, 1.0), g.w);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
+float gBackNear = 2.0;    // 1.0.76 test (FrameWarpBackgroundMemory): how near the background found by the search is
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
 {
@@ -101,6 +104,7 @@ vec2 WarpShiftGame(vec2 uv)
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
     gUncov = bestNear < 0.0;
+    gBackNear = backNear;
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
     // still shows it, moved on by f along the background's own motion (pushed forward: the farthest point landed nearby,
@@ -239,6 +243,27 @@ bool FetchWarped(vec2 fc, out vec3 c)
         if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) != 0u && (gIpDbg == 2 || gIpDbg == 3)) c = mix(c, gIpDbg == 2 ? vec3(1.0, 0.0, 1.0) : vec3(1.0, 1.0, 0.0), 0.5);
         else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(1.0, 0.0, 1.0), 0.5);   // 1.0.56: from the frame before
         return true;
+    }
+    // 1.0.76 test (FrameWarpBackgroundMemory, warpSrc & 2048; as DX): background coming out from behind something moving --
+    // hidden in this frame and, for steady motion, in the frame before -- from the background kept over time, at the place
+    // the background's motion leads to (p): only what is kept there as far as the background found, bilinear among those
+    if ((pc.warpSrc & 2048u) != 0u && gUncov && gBackNear <= 1.0 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    {
+        ivec2 hs = (pc.warpSrc & 4096u) != 0u ? textureSize(histB, 0) : textureSize(histA, 0);
+        vec2 hp = p * inv * vec2(hs) - 0.5;
+        ivec2 h0 = ivec2(floor(hp));
+        vec2 hf = hp - floor(hp);
+        vec3 hsum = vec3(0.0);
+        float hw = 0.0;
+        for (int k = 0; k < 4; k++)
+        {
+            ivec2 o = ivec2(k & 1, k >> 1);
+            ivec2 q = clamp(h0 + o, ivec2(0), hs - 1);
+            vec4 t = (pc.warpSrc & 4096u) != 0u ? texelFetch(histB, q, 0) : texelFetch(histA, q, 0);
+            float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
+            if (t.a > 0.0 && t.a <= gBackNear * 1.3 + 1e-6 && !any(isnan(t.rgb))) { hsum += t.rgb * bw; hw += bw; }
+        }
+        if (hw > 0.25) { c = hsum / hw; return true; }
     }
     if (whole) { c = texelFetch(srcLin, pw, 0).rgb; return true; }
     vec2 tc = floor(p - 0.5) + 0.5;

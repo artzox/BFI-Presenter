@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t1"
+#define BFI_ADDON_VERSION "1.0.76-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -253,6 +253,9 @@ struct Settings
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
     int   warpMatch = 1;      // FrameWarpPictureMatch (1.0.62 test): motion measured from the picture -- 1 each patch compared
                               // without its own brightness and the last pair's motion tried first, 0 as before
+    int   warpBgMem = 0;      // FrameWarpBackgroundMemory (1.0.76 test): with the game's motion and depth, the background is kept
+                              // over time (half the frame's size), and what a moving character uncovers is filled from it -- the
+                              // wall as it was seen before he stood in front of it -- instead of a guess from around it
     int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test, as Vulkan): with the game's motion, where it and the
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
@@ -534,6 +537,7 @@ static void LoadSettings(Settings &s)
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
     s.warpZoom = std::max(0.0f, std::min(8.0f, IniFloat("FrameWarpZoom", 0.0f)));
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
+    s.warpBgMem = IniInt("FrameWarpBackgroundMemory", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
@@ -831,6 +835,7 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpEdge", s.warpEdge);
     IniWriteFloat("FrameWarpZoom", s.warpZoom);
     IniWriteInt("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
+    IniWriteInt("FrameWarpBackgroundMemory", s.warpBgMem);
     IniWriteInt("FrameWarpVectorsDebug", s.warpVecDebug);
     IniWriteInt("FrameWarpFillUncovered", s.warpFillUncovered);
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
@@ -2094,7 +2099,7 @@ cbuffer C : register(b0)
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
     float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug
-    float pad69c;
+    float warpBgMem;      // 1.0.76 test, FrameWarpBackgroundMemory: 1 = uncovered background filled from histTex (t16)
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2105,6 +2110,7 @@ Texture2D<float4> prePrev : register(t6); // and the frame shown before, likewis
 Texture2D<float4> flowTex : register(t3); // frame warp: xy = how far the picture moved since the frame before (uv), z = confidence
 Texture2D<float4> ipFlow  : register(t13); // frame interpolation (flags & 524288, 1.0.54 test): the newer frame's motion at the moment shown
                                            // (kIpShader): z = 1 the newer frame shows it, 0.25 the frame before, 0 not known (searched)
+Texture2D<float4> histTex : register(t16);  // 1.0.76 test (warpBgMem, PSWarpHist): rgb the background kept over time (half size), a its nearness
 Texture2D<float4> fixTex : register(t15);   // 1.0.75 test (warpFixMode & 1, PSWarpFix): xy measured motion, z how much, w the farther thing's nearness
 Texture2D<float4> hudLayer : register(t14); // frame warp's HUD layer (flags & 2097152, 1.0.59 test): the HUD's colour (premultiplied)
                                             // and transparency over this frame, from the game's HUD buffers (gmo)
@@ -2423,6 +2429,33 @@ bool FetchWarped(float2 pos, out float3 c)
             c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
         return true;
+    }
+    // 1.0.76 test (FrameWarpBackgroundMemory, warpBgMem): background coming out from behind something moving -- hidden in
+    // this frame and, for steady motion, in the frame before -- taken from the background kept over time (PSWarpHist), at
+    // the place the background's motion leads to (p): the wall as it was seen before he stood in front of it. Only what is
+    // kept there as far as the background found (not something nearer), bilinear among the kept texels; otherwise as before.
+    if (warpBgMem > 0.5 && warpSrc != 0 && gFillSeen == 2 && gSoftBack <= 1.0 && (flags & 16384) == 0 && (flags & 262144) == 0)
+    {
+        uint hw, hh;
+        histTex.GetDimensions(hw, hh);
+        const float2 hp = p * inv * float2(hw, hh) - 0.5;
+        const int2 h0 = int2(floor(hp));
+        const float2 hf = hp - floor(hp);
+        float3 hs = float3(0.0, 0.0, 0.0);
+        float hwsum = 0.0;
+        [unroll] for (int k = 0; k < 4; k++)
+        {
+            const int2 o = int2(k & 1, k >> 1);
+            const float4 t = histTex.Load(int3(clamp(h0 + o, int2(0, 0), int2(hw, hh) - 1), 0));
+            const float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
+            if (t.a > 0.0 && t.a <= gSoftBack * 1.3 + 1e-6 && !any(isnan(t.rgb))) { hs += t.rgb * bw; hwsum += bw; }
+        }
+        if (hwsum > 0.25)
+        {
+            c = hs / hwsum;
+            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+            return true;
+        }
     }
     // FrameWarpSoftFill: what the frame doesn't show is filled with a smear instead of sharp copies of the moving edge.
     // 1.0.70 t1, after the edge blur of chasmlol's reflex2-framewarp-reshade (MIT): smeared along the motion, 16 taps with a
@@ -3178,7 +3211,7 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
-    float    warpSoft, warpZoom, warpFixMode, pad69;   // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
+    float    warpSoft, warpZoom, warpFixMode, warpBgMem;   // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
                                              // 1.0.75 test: FrameWarpZoom (factor, 1 = off)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
@@ -3357,10 +3390,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud",   // six: kWarpShader (dx/bfi_warp.h)
                                          "CSIpClear", "CSIpLand", "CSIpWrite", "CSIpResolve",     // frame interpolation (kIpShader, 1.0.54 test)
                                          "PSWarpHudLayer",                                        // the HUD layer (kWarpShader, 1.0.59 test)
-                                         "PSWarpFix" };                                           // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
+                                         "PSWarpFix",                                             // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
+                                         "PSWarpHist" };                                          // the background kept over time (kWarpShader, 1.0.76 test)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 17;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 18;
+static const int kShWarpHist = 17;               // FrameWarpBackgroundMemory's update (1.0.76 test)
 static const int kShWarpFix = 16;                // FrameWarpMeasuredWhereWrong's map (1.0.75 test)
 static const int kShWarpHudLayer = 15;           // the HUD layer from the game's HUD buffers (1.0.59 test)
 static const int kShIp = 11;                     // first of frame interpolation's compute shaders
@@ -4684,7 +4719,9 @@ static DWORD WINAPI PresenterThread(void *)
         rangeLayer.BaseShaderRegister = 14;                // t14: the HUD layer (1.0.59 test)
         D3D12_DESCRIPTOR_RANGE rangeFix = range;
         rangeFix.BaseShaderRegister = 15;                  // t15: where the measured motion replaces the game's (1.0.75 test)
-        D3D12_ROOT_PARAMETER params[14] = {};
+        D3D12_DESCRIPTOR_RANGE rangeHist = range;
+        rangeHist.BaseShaderRegister = 16;                 // t16: the background kept over time (1.0.76 test)
+        D3D12_ROOT_PARAMETER params[15] = {};
         params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.ShaderRegister = 0;
         params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
@@ -4718,6 +4755,8 @@ static DWORD WINAPI PresenterThread(void *)
         params[12].DescriptorTable.pDescriptorRanges  = &rangeLayer;
         params[13] = params[1];
         params[13].DescriptorTable.pDescriptorRanges  = &rangeFix;
+        params[14] = params[1];
+        params[14].DescriptorTable.pDescriptorRanges  = &rangeHist;
         D3D12_STATIC_SAMPLER_DESC samp = {};
         samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -4725,7 +4764,7 @@ static DWORD WINAPI PresenterThread(void *)
         samp.ShaderRegister = 0;
         samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 14;
+        rsd.NumParameters = 15;
         rsd.pParameters   = params;
         rsd.NumStaticSamplers = 1;
         rsd.pStaticSamplers   = &samp;
@@ -4874,7 +4913,7 @@ static DWORD WINAPI PresenterThread(void *)
     {
         // Frame warp's textures, sized from the game's frames (the staging ring)
         const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
-        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix]))
+        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpHist]))
             LOGW("BFI Presenter: frame warp unavailable (its shaders or textures could not be created)");
         UINT64 freq = 0;
         if (queue && SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq)
@@ -5936,6 +5975,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
+            c.warpBgMem = c.warpSrc != 0 && s.warpBgMem && warp.HistOk() ? 1.0f : 0.0f;   // 1.0.76 test
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
@@ -5951,6 +5991,7 @@ static DWORD WINAPI PresenterThread(void *)
             const char *pauseWhy = nullptr;
             if (c.warp != 0.0f && gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy))
             {
+                if (pauseWhy && std::strcmp(pauseWhy, "camera cut") == 0) warp.histValid = false;   // 1.0.76 test: the background memory starts again
                 c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr;
                 if (cycleStart) secWarpPaused++;
             }
@@ -6143,6 +6184,7 @@ static DWORD WINAPI PresenterThread(void *)
             list->SetGraphicsRootDescriptorTable(12, lt);
         }
         list->SetGraphicsRootDescriptorTable(13, warp.ok ? warp.FixSrv() : srv);   // t15 (1.0.75 test; set again after the passes)
+        list->SetGraphicsRootDescriptorTable(14, warp.ok ? warp.HistSrv() : srv);  // t16 (1.0.76 test; set again after the passes)
         D3D12_GPU_DESCRIPTOR_HANDLE aplSrv = srv;                          // unused unless the limiter is on
         if (aplOk)
         {
@@ -6274,6 +6316,14 @@ static DWORD WINAPI PresenterThread(void *)
                     gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
                     warp.RecordFix(list, gs);
                 }
+                touched = true;
+            }
+            // 1.0.76 test: the background memory brought up to this game frame (once per frame, whenever the game's motion is there)
+            if (s.warpBgMem && c.warpSrc != 0 && gFlow && warp.HistOk() && warp.histNew != pickId)
+            {
+                D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
+                gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
+                warp.RecordHist(list, srv, gs, pickId);
                 touched = true;
             }
             // The check: the measured motion for this pair too, and both textures copied for reading back.
@@ -6429,6 +6479,7 @@ static DWORD WINAPI PresenterThread(void *)
         }
         else list->SetGraphicsRootDescriptorTable(4, warp.ok ? warp.FlowSrv() : srv);   // t3 (read only while a frame is shown moved)
         list->SetGraphicsRootDescriptorTable(13, warp.ok ? warp.FixSrv() : srv);         // t15: read only with warpFixMode (1.0.75 test)
+        list->SetGraphicsRootDescriptorTable(14, warp.ok ? warp.HistSrv() : srv);        // t16: read only with warpBgMem (1.0.76 test)
         {
             D3D12_GPU_DESCRIPTOR_HANDLE psrv = srvHeap->GetGPUDescriptorHandleForHeapStart();
             psrv.ptr += (UINT64)(c.warp != 0.0f ? warpPrev : pick) * srvStride;
@@ -18739,6 +18790,14 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             if (s.warpGame)
             {
+                bool bm = s.warpBgMem != 0;
+                if (ImGui::Checkbox("Background memory (test)", &bm)) s.warpBgMem = bm ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion and depth: the background is kept over time, and what a moving character\n"
+                                                              "uncovers on a moved flash (the strip behind him, wider with Edge dilation) is filled from it --\n"
+                                                              "the wall as it was seen before he stood in front of it -- instead of a guess from around it\n"
+                                                              "(grainy or blurry). Where nothing is kept (a camera cut, a place never seen) the fill is as before.\n"
+                                                              "Frame warp. Costs about 33 MB of video memory at 4K and a pass per game frame.\n"
+                                                              "FrameWarpBackgroundMemory, 1.0.76 test.");
                 bool mf = s.warpMeasFix != 0;
                 if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the motion is also measured from the picture, and where the two\n"

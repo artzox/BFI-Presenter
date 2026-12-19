@@ -79,6 +79,18 @@ struct WarpVk
     VkPipeline     psoFix = VK_NULL_HANDLE;
     VkDescriptorSet setFix[kStage] = {};             // ta = flow[kLast], tb = the game motion texture of slot s, dst = the map
     bool     fixOk = false;
+    // 1.0.76 test (FrameWarpBackgroundMemory, shaders/histupd.comp): the background kept over time, half the frame's size, two
+    // in turn (set 2 bindings 9 and 10; the BFI shader reads the one warpSrc & 4096 names)
+    VkImage        histImg[2] = {};
+    VkDeviceMemory histMem[2] = {};
+    VkImageView    histView[2] = {};
+    VkShaderModule csHist = VK_NULL_HANDLE;
+    VkPipeline     psoHist = VK_NULL_HANDLE;
+    VkDescriptorSet setHist[kStage][2] = {};         // [the frame's slot][the one written]: ta = the frame, tb = its motion, tc = the other
+    bool     histOk = false;
+    int      histCur = 0;
+    uint64_t histNew = 0;
+    bool     histValid = false;
 
     static int Luma(int p, int l) { return p * kLevels + l; }
     static int Flow(int l) { return 2 * kLevels + l; }
@@ -87,8 +99,8 @@ struct WarpVk
     // Set 2's layout: made before the BFI pipelines' layouts, which include it.
     bool CreateLayout(DeviceData *d)
     {
-        VkDescriptorSetLayoutBinding b[9] = {};
-        for (int i = 0; i < 9; i++)
+        VkDescriptorSetLayoutBinding b[11] = {};
+        for (int i = 0; i < 11; i++)
         {
             b[i].binding = (uint32_t)i;
             b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -96,7 +108,7 @@ struct WarpVk
             b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
         }
         VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        dli.bindingCount = 9;                          // binding 8: FrameWarpMeasuredWhereWrong's map (1.0.75 test); binding 7: the CRT hand-off's picture (bfi_crt_vk.h, 1.0.54); binding 6: frame interpolation's motion at the moment shown; binding 3: the game's own motion for the frame (gvk); 4, 5: the frames
+        dli.bindingCount = 11;                         // bindings 9, 10: the background memory (1.0.76 test); binding 8: FrameWarpMeasuredWhereWrong's map (1.0.75 test); binding 7: the CRT hand-off's picture (bfi_crt_vk.h, 1.0.54); binding 6: frame interpolation's motion at the moment shown; binding 3: the game's own motion for the frame (gvk); 4, 5: the frames
                                                        // from before ReShade's effects (FrameWarpStillBeforeEffects)
         dli.pBindings = b;
         return d->CreateDescriptorSetLayout(d->device, &dli, nullptr, &dslW) == VK_SUCCESS;
@@ -227,11 +239,17 @@ struct WarpVk
         // 1.0.75 test: FrameWarpMeasuredWhereWrong's map, at 1/8 (as flow[kLast])
         const bool fixImgOk = r && gameFlowView && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                                               w[kLast], h[kLast], &fixImg, &fixMem, &fixView);
+        // 1.0.76 test: the background memory, half the frame's size
+        const bool histImgOk = r && gameFlowView
+                               && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                             (frameW + 1) / 2, (frameH + 1) / 2, &histImg[0], &histMem[0], &histView[0])
+                               && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                             (frameW + 1) / 2, (frameH + 1) / 2, &histImg[1], &histMem[1], &histView[1]);
         const bool ipImgOk = r && MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                              ipW, ipH, &ipImg[2], &ipMem[2], &ipView[2]);
         if (r)
         {
-            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9 * kStage * kStage };
+            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 11 * kStage * kStage };
             VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
             dpi.maxSets = kStage * kStage;
             dpi.poolSizeCount = 1;
@@ -282,6 +300,15 @@ struct WarpVk
                     fw.dstSet = dsW[a][b]; fw.dstBinding = 8; fw.descriptorCount = 1;
                     fw.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; fw.pImageInfo = &fi;
                     d->UpdateDescriptorSets(d->device, 1, &fw, 0, nullptr);
+                    // 1.0.76 test: the background memory, both (read only with warpSrc & 2048)
+                    for (int hi = 0; hi < 2; hi++)
+                    {
+                        VkDescriptorImageInfo hinf = { lin, histImgOk ? histView[hi] : view[Out()], VK_IMAGE_LAYOUT_GENERAL };
+                        VkWriteDescriptorSet hwr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                        hwr.dstSet = dsW[a][b]; hwr.dstBinding = (uint32_t)(9 + hi); hwr.descriptorCount = 1;
+                        hwr.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; hwr.pImageInfo = &hinf;
+                        d->UpdateDescriptorSets(d->device, 1, &hwr, 0, nullptr);
+                    }
                 }
         }
         ready = r;
@@ -329,10 +356,15 @@ struct WarpVk
                 csFix = MakeShader(d, kMeasFixSpv, sizeof(kMeasFixSpv));
                 psoFix = csFix ? MakeComputePipeline(d, plP, csFix) : VK_NULL_HANDLE;
             }
+            if (p && histImgOk)
+            {
+                csHist = MakeShader(d, kHistUpdSpv, sizeof(kHistUpdSpv));
+                psoHist = csHist ? MakeComputePipeline(d, plP, csHist) : VK_NULL_HANDLE;
+            }
         }
         if (p)
         {
-            const uint32_t nSets = 2 * kStage + 2 * kLevels + 2 * kLevels + 1 + kStage;   // + kStage: FrameWarpMeasuredWhereWrong (1.0.75)
+            const uint32_t nSets = 2 * kStage + 2 * kLevels + 2 * kLevels + 1 + kStage + 2 * kStage;   // + kStage: FrameWarpMeasuredWhereWrong (1.0.75); + 2 kStage: the background memory (1.0.76)
             VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * nSets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nSets } };
             VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
             dpi.maxSets = nSets;
@@ -379,10 +411,21 @@ struct WarpVk
                     if (psoFix && gameFlowView && gameFlowView[s])
                         WriteSet(d, setFix[s], view[Flow(kLast)], G, gameFlowView[s], G, view[Flow(kLast)], G, fixView);
                 }
+                for (uint32_t s = 0; s < kStage; s++)
+                    for (int t = 0; t < 2; t++)
+                    {
+                        setHist[s][t] = sets[k++];
+                        if (psoHist && gameFlowView && gameFlowView[s])
+                            WriteSet(d, setHist[s][t], stageView[s], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, gameFlowView[s], G,
+                                     histView[1 - t], G, histView[t]);
+                    }
             }
         }
         ok = p;
         fixOk = p && psoFix != VK_NULL_HANDLE;
+        histOk = p && psoHist != VK_NULL_HANDLE;
+        if (histOk && gameFlowView) for (uint32_t s = 0; s < kStage; s++) if (!gameFlowView[s]) histOk = false;
+        histCur = 0; histNew = 0; histValid = false;
         if (fixOk && gameFlowView) for (uint32_t s = 0; s < kStage; s++) if (!gameFlowView[s]) fixOk = false;
         ipOk = ipImgOk && InitSplat(d, gameFlowView);
         ipLastId = 0; ipLastBack = -1.0f;
@@ -399,6 +442,17 @@ struct WarpVk
             if (cs[i]) d->DestroyShaderModule(dev, cs[i], nullptr);
             pso[i] = VK_NULL_HANDLE; cs[i] = VK_NULL_HANDLE;
         }
+        if (psoHist) d->DestroyPipeline(dev, psoHist, nullptr);
+        if (csHist) d->DestroyShaderModule(dev, csHist, nullptr);
+        psoHist = VK_NULL_HANDLE; csHist = VK_NULL_HANDLE;
+        for (int i = 0; i < 2; i++)
+        {
+            if (histView[i]) d->DestroyImageView(dev, histView[i], nullptr);
+            if (histImg[i]) d->DestroyImage(dev, histImg[i], nullptr);
+            if (histMem[i]) d->FreeMemory(dev, histMem[i], nullptr);
+            histView[i] = VK_NULL_HANDLE; histImg[i] = VK_NULL_HANDLE; histMem[i] = VK_NULL_HANDLE;
+        }
+        histOk = false; histValid = false; histNew = 0;
         if (psoFix) d->DestroyPipeline(dev, psoFix, nullptr);
         if (csFix) d->DestroyShaderModule(dev, csFix, nullptr);
         psoFix = VK_NULL_HANDLE; csFix = VK_NULL_HANDLE;
@@ -458,13 +512,16 @@ struct WarpVk
     void ToGeneral(DeviceData *d, VkCommandBuffer cb)
     {
         if (inGeneral) return;
-        VkImageMemoryBarrier b[kImgs + 4];
+        VkImageMemoryBarrier b[kImgs + 6];
         uint32_t n = 0;
         for (int i = 0; i < kImgs; i++)
             if (img[i]) b[n++] = ImgBarrier(img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         if (fixImg) b[n++] = ImgBarrier(fixImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);   // 1.0.75: undefined -- read as none
+        for (int i = 0; i < 2; i++)   // 1.0.76: the background memory (undefined -- read as nothing kept)
+            if (histImg[i]) b[n++] = ImgBarrier(histImg[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
+                                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         for (int i = 0; i < 3; i++)   // frame interpolation's (the resolved one is in set 2 from the start)
             if (ipImg[i]) b[n++] = ImgBarrier(ipImg[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -551,6 +608,31 @@ struct WarpVk
         d->CmdPushConstants(cb, plP, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(wp), &wp);
         d->CmdDispatch(cb, (w[kLast] + 7) / 8, (h[kLast] + 7) / 8, 1);
         Between(d, cb);
+    }
+
+    // 1.0.76 test (FrameWarpBackgroundMemory): the background memory brought up to the game frame in `slot` (frameId).
+    // Once per game frame.
+    void RecordHist(DeviceData *d, VkCommandBuffer cb, uint32_t slot, uint64_t frameId)
+    {
+        if (!histOk || slot >= kStage || frameId == histNew) return;
+        ToGeneral(d, cb);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0, 1, &mb, 0, nullptr, 0, nullptr);
+        const int t = 1 - histCur;
+        const uint32_t hw = (srcW + 1) / 2, hh = (srcH + 1) / 2;
+        WarpPush wp = {};
+        wp.texelX = 1.0f / (float)hw; wp.texelY = 1.0f / (float)hh;
+        wp.texel2X = 1.0f / (float)srcW; wp.texel2Y = 1.0f / (float)srcH;
+        wp.mode = histValid ? 1u : 0u;
+        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoHist);
+        d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, plP, 0, 1, &setHist[slot][t], 0, nullptr);
+        d->CmdPushConstants(cb, plP, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(wp), &wp);
+        d->CmdDispatch(cb, (hw + 7) / 8, (hh + 7) / 8, 1);
+        Between(d, cb);
+        histCur = t; histNew = frameId; histValid = true;
     }
 
     // Frame interpolation: the motion of the frame in `slot` pushed forward to the moment shown (back = 1 - f). Once per
