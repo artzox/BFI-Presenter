@@ -65,6 +65,7 @@ void main()
     vec2 m = texelFetch(gMv, mq, 0).xy;
     if (m.x == g.mvInvalid || m.y == g.mvInvalid || any(isnan(m))) { imageStore(outImg, p, vec4(0.0)); return; }
     float nearv = 0.0;
+    float dilD = 0.0;   // 1.0.76 (as DX): how far out the nearer point whose vector this texel took is (0: its own)
     if ((g.flags & 2u) != 0u)
     {
         ivec2 dsz = textureSize(gDepth, 0);
@@ -93,7 +94,7 @@ void main()
                 vec2 mn = texelFetch(gMv, clamp(ivec2(nu * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
                 if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
                 if (dAuto && dist > 1.0 + length((mn - m0) * g.mvScale * g.dMap.xy) * g.perRendered * g.dilAhead) continue;
-                nearv = nn; m = mn;
+                nearv = nn; m = mn; dilD = dist;
             }
     }
     // How much the motion kept up (as DX, ep9): this point's motion against its motion one rendered frame before, where it
@@ -112,5 +113,7 @@ void main()
         }
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.
-    imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k, clamp(nearv, 0.0, 1.0)));
+    // 1.0.76 (as DX): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own vector); k = z mod 4 - 1
+    float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 10.0) : 0.0;
+    imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k + 4.0 * ring, clamp(nearv, 0.0, 1.0)));
 }

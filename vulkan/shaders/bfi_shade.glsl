@@ -62,8 +62,15 @@ vec4 GameFlow(vec2 uv)
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 float gBackNear = 2.0;    // 1.0.76 test (FrameWarpBackgroundMemory): how near the background found by the search is
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
+// 1.0.76: z of the game's motion texture is 1 + k + 4 x its dilation ring (gameflow.comp): k is z mod 4 - 1
+float KOf(float z) { return clamp(mod(max(z, 0.0), 4.0) - 1.0, 0.0, 1.0); }
+// 1.0.76 t6 (FrameWarpBackgroundMemory, as DX): a pixel moved with something nearer only because of Edge dilation, showing
+// background: 1 = the background's own place in this frame shows background, 2 = from the memory (gHaloOrig if none)
+int gHalo = 0;
+vec2 gHaloOrig = vec2(0.0);
 vec2 WarpShiftGame(vec2 uv)
 {
+    gHalo = 0;
     gFromPrev = false;
     gUncov = false;
     gIpDbg = 0;
@@ -100,8 +107,8 @@ vec2 WarpShiftGame(vec2 uv)
     {
         vec4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
-        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
+        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = KOf(g.z); bestI = i; }
+        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = KOf(g.z); }
     }
     gUncov = bestNear < 0.0;
     gBackNear = backNear;
@@ -126,7 +133,33 @@ vec2 WarpShiftGame(vec2 uv)
     // its strength (FrameWarpGameMotionEaseStrength, 1.0.49): flags bits 24-31, in 64ths (64 = 1, as before 1.0.49)
     float e = float(pc.flags >> 24) / 64.0;
     float k = ((pc.flags & 2048u) != 0u && e > 0.001) ? pow(max(bestK, 0.0), e) : 1.0;
-    return clamp(best * (known + (pc.warp - known) * k), -0.08, 0.08);
+    float s = known + (pc.warp - known) * k;
+    // 1.0.76 t6 (FrameWarpBackgroundMemory, as DX): the strip Edge dilation moves with a character, shown as the background
+    // (from where its own motion leads: this frame if it shows background there, else the memory; with neither, as before)
+    if ((pc.warpSrc & 2048u) != 0u && bestI >= 0 && bestNear >= 0.0 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    {
+        vec4 gb = GameFlow(uv - best * L);
+        if (floor(gb.z / 4.0) >= 2.0)
+        {
+            vec4 bgn = vec4(0.0, 0.0, 0.0, 2.0);
+            for (int j = 0; j < 8; j++)
+            {
+                float a = float(j) * 0.7853982;
+                vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * 24.0 / osz);
+                if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w < bgn.w) bgn = nb;
+            }
+            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear)
+            {
+                vec2 q = uv - bgn.xy * s;
+                vec4 gq = GameFlow(q);
+                gHaloOrig = clamp(best * s, -0.08, 0.08);
+                gBackNear = bgn.w;
+                gHalo = (gq.z > 0.5 && gq.z < 4.0 && gq.w >= -0.5 && gq.w <= bgn.w * 1.03) ? 1 : 2;
+                return clamp(uv - q, -0.08, 0.08);
+            }
+        }
+    }
+    return clamp(best * s, -0.08, 0.08);
 }
 
 // How far back along its motion the picture shown at uv is taken from, in uv (read where the picture comes from, so a
@@ -248,7 +281,8 @@ bool FetchWarped(vec2 fc, out vec3 c)
     // hidden in this frame and, for steady motion, in the frame before -- from the background kept over time, at the place
     // the background's motion leads to (p): only what is kept there as far as the background found, bilinear among those
     // t3: 3% as the warp's own front/behind test (t2: 30%, a character filled his own strip); off without depth
-    if ((pc.warpSrc & 2048u) != 0u && gUncov && gBackNear <= 1.0 && gBackNear > 1e-5 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    if (gHalo == 1 && (pc.warpSrc & 256u) != 0u) { c = mix(textureLod(srcLin, p * inv, 0.0).rgb, vec3(0.0, 0.3, 1.0), 0.5); return true; }   // debug: the dilated strip from the background's place
+    if ((pc.warpSrc & 2048u) != 0u && (gUncov || gHalo == 2) && gBackNear <= 1.0 && gBackNear > 1e-5 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
     {
         ivec2 hs = (pc.warpSrc & 4096u) != 0u ? textureSize(histB, 0) : textureSize(histA, 0);
         vec2 hp = p * inv * vec2(hs) - 0.5;
@@ -268,6 +302,13 @@ bool FetchWarped(vec2 fc, out vec3 c)
         {
             c = hsum / hw;
             if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);   // FrameWarpBackgroundMemoryDebug: from the memory
+            return true;
+        }
+        if (gHalo == 2)   // the dilated strip with nothing kept: as before (moved with the character)
+        {
+            vec2 po = clamp(fc - gHaloOrig * size, vec2(0.5), size - 0.5);
+            c = textureLod(srcLin, po * inv, 0.0).rgb;
+            if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(1.0, 0.0, 0.0), 0.5);
             return true;
         }
         if ((pc.warpSrc & 256u) != 0u) { c = mix(textureLod(srcLin, p * inv, 0.0).rgb, vec3(1.0, 0.0, 0.0), 0.5); return true; }   // nothing kept there

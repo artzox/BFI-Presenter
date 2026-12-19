@@ -280,6 +280,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     float2 m = gMv.Load(int3(mq, 0));
     bool mOk = !(m.x == gMvInvalid || m.y == gMvInvalid || any(isnan(m)));
     float nearv = 0.0;
+    float dilD = 0.0;                                     // 1.0.76: how far out the nearer point whose vector this texel took is (0: its own)
     if ((gFlags & 2) != 0)
     {
         int2 dq = clamp(int2(uv * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(dw, dh) - 1);
@@ -296,6 +297,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
+        dilD = 0.0;
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
@@ -314,7 +316,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
                     if (dAuto && dist > 1.0 + length((mn - m0) * gMvScale * gDepthMap.xy) * gPerRendered * gDilAhead) continue;
-                    nearv = nn; m = mn;
+                    nearv = nn; m = mn; dilD = dist;
                 }
         }
     }
@@ -336,7 +338,10 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         }
     }
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    return float4(-m * gMvScale, 1.0 + k, saturate(nearv));
+    // 1.0.76 (FrameWarpBackgroundMemory): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own vector), so the
+    // warp can tell background carrying a nearer thing's motion from that thing (k: z mod 4 - 1; valid: z > 0.5 as before)
+    const float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 10.0) : 0.0;
+    return float4(-m * gMvScale, 1.0 + k + 4.0 * ring, saturate(nearv));
 }
 
 // HUD mask (where the game hands its upscaler a HUD-less picture of the frame, e.g. 007 First Light): what differs

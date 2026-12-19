@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t5"
+#define BFI_ADDON_VERSION "1.0.76-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2157,9 +2157,17 @@ static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel i
 static float2 gSoftAxis = float2(0.0, 0.0);   // FrameWarpSoftFill (1.0.70 t1): the front's move against the background, game-frame pixels
 static float gSoftBack = 2.0;                 // and how near the background is (GameFlow w)
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
+// 1.0.76: z of the game's motion texture is 1 + k + 4 x its dilation ring (PSWarpGame): k is z mod 4 - 1
+float KOf(float z) { return saturate(fmod(max(z, 0.0), 4.0) - 1.0); }
+// 1.0.76 t6 (FrameWarpBackgroundMemory): a pixel moved with something nearer only because of Edge dilation (its texel took
+// that thing's vector, a texel or more out), while what it shows is background: 1 = the background's own place in this
+// frame shows background (taken from there), 2 = it doesn't (from the background memory; gHaloOrig if it has nothing)
+static int gHalo = 0;
+static float2 gHaloOrig = float2(0.0, 0.0);
 float2 WarpShiftGame(float2 uv)
 {
     gFillSeen = 0;
+    gHalo = 0;
     gFromPrev = false;
     gIpDbg = 0;
     uint w, h;
@@ -2200,8 +2208,8 @@ float2 WarpShiftGame(float2 uv)
         if (i >= n) break;
         float4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
-        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
+        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = KOf(g.z); bestI = i; }
+        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = KOf(g.z); }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
@@ -2260,6 +2268,34 @@ float2 WarpShiftGame(float2 uv)
                 if (g.w < -0.5) break;                        // the HUD: not taken from
                 if (g.z > 0.5 && g.w < frontNear * 0.97)       // at least 3% further away than the front
                 { gFillSeen = 1; return clamp(uv - q, -0.08, 0.08); }   // the picture there is shown here
+            }
+        }
+    }
+    // 1.0.76 t6 (FrameWarpBackgroundMemory): the strip Edge dilation moves with a character is background carrying his
+    // motion -- his blended edge (the outline) and the wall beside him dragged along. The strip is shown as the background:
+    // from where the background's own motion (the farthest undilated point within 24 px) leads, taken from this frame if
+    // the background shows there, else from the background memory; with neither, as before. Only a texel or more out:
+    // the first half texel can hold his own pixels (finer than the game's depth).
+    if (warpBgMem > 0.5 && bestI >= 0 && !uncovered && (flags & 16384) == 0 && (flags & 262144) == 0)
+    {
+        const float4 gb = GameFlow(uv - best * L);
+        if (floor(gb.z / 4.0) >= 2.0)
+        {
+            float4 bgn = float4(0.0, 0.0, 0.0, 2.0);
+            [unroll] for (int j = 0; j < 8; j++)
+            {
+                const float a = (float)j * 0.7853982;
+                const float4 nb = GameFlow(uv + float2(cos(a), sin(a)) * 24.0 / osz);
+                if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w < bgn.w) bgn = nb;
+            }
+            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear)
+            {
+                const float2 q = uv - bgn.xy * s;
+                const float4 gq = GameFlow(q);
+                gHaloOrig = clamp(best * s, -0.08, 0.08);
+                gSoftBack = bgn.w;
+                gHalo = (gq.z > 0.5 && gq.z < 4.0 && gq.w >= -0.5 && gq.w <= bgn.w * 1.03) ? 1 : 2;
+                return clamp(uv - q, -0.08, 0.08);
             }
         }
     }
@@ -2440,7 +2476,13 @@ bool FetchWarped(float2 pos, out float3 c)
     // kept there as far as the background found (not something nearer), bilinear among the kept texels; otherwise as before.
     // t3: the same 3% as the warp's own front/behind test (t2 took 30%: a character a few percent nearer counted as background,
     // and the memory's copy of him filled the strip -- a second head); off without depth (w 0: it can't tell him from the wall)
-    if (warpBgMem > 0.5 && warpSrc != 0 && gFillSeen == 2 && gSoftBack <= 1.0 && gSoftBack > 1e-5 && (flags & 16384) == 0 && (flags & 262144) == 0)
+    if (gHalo == 1 && warpBgMem > 1.5)                   // FrameWarpBackgroundMemoryDebug: the dilated strip, from the background's place (blue)
+    {
+        c = lerp(src.SampleLevel(linClamp, p * inv, 0).rgb, float3(0.0, 0.3, 1.0), 0.5);
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+        return true;
+    }
+    if (warpBgMem > 0.5 && warpSrc != 0 && (gFillSeen == 2 || gHalo == 2) && gSoftBack <= 1.0 && gSoftBack > 1e-5 && (flags & 16384) == 0 && (flags & 262144) == 0)
     {
         uint hw, hh;
         histTex.GetDimensions(hw, hh);
@@ -2463,7 +2505,17 @@ bool FetchWarped(float2 pos, out float3 c)
             if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
             return true;
         }
-        if (warpBgMem > 1.5)                              // FrameWarpBackgroundMemoryDebug: nothing kept there -- the frame as it lies
+        if (gHalo == 2)                                   // the dilated strip with nothing kept: as before (moved with the character)
+        {
+            p = clamp(cp - gHaloOrig * size, float2(0.5, 0.5), size - 0.5);
+            if (warpBgMem > 1.5)
+            {
+                c = lerp(src.SampleLevel(linClamp, p * inv, 0).rgb, float3(1.0, 0.0, 0.0), 0.5);
+                if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+                return true;
+            }
+        }
+        else if (warpBgMem > 1.5)                         // FrameWarpBackgroundMemoryDebug: nothing kept there -- the frame as it lies
         {
             c = lerp(src.SampleLevel(linClamp, p * inv, 0).rgb, float3(1.0, 0.0, 0.0), 0.5);
             if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
