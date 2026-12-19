@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t20"
+#define BFI_VERSION "1.0.76-t21"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4387,8 +4387,10 @@ static void PresenterThread(Swapchain *sc)
                         // took 50-100 s while frames were skipped every few seconds (a Vulkan test game: 33 and 37 skipped, 3-8 in a second)
                         static unsigned topMiss = 0;
                         const bool atTop = fabs(r - strobe) < 0.5;
-                        topMiss = atTop && settled ? (((topMiss << 1) | (secRepU >= 2 ? 1u : 0u)) & 31u) : 0u;
-                        const bool topMissed = atTop && __builtin_popcount(topMiss) >= 3;
+                        // t21: at every rate, by game frames never shown (a Vulkan test game at 45: 1-3 skipped a second for 13 s, then it
+                            // stepped up to 48 on "room for it"); at the top rate by repeated cycles as before
+                            topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
+                        const bool topMissed = __builtin_popcount(topMiss) >= 3;
                         if (topMissed) { topMiss = 0; shortSecs = 2; }
                         if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
                         {
@@ -4415,7 +4417,7 @@ static void PresenterThread(Swapchain *sc)
                                 else LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%)", r, blockUntil[cur] - t,
                                           gpuFell ? "the GPU was the limit: next time its frames must be lighter" : "the GPU had room: the game was held back elsewhere, tried again by time only", tryLoad);
                             }
-                            setRate(k, topMissed ? "strobe cycles missed at one game frame per cycle" : shortSecs >= 2 ? "the game fell short" : "no time to spare");
+                            setRate(k, topMissed ? (atTop ? "strobe cycles missed at one game frame per cycle" : "game frames skipped") : shortSecs >= 2 ? "the game fell short" : "no time to spare");
                         }
                         else if (cur + 1 < nL)
                         {
@@ -4424,7 +4426,8 @@ static void PresenterThread(Swapchain *sc)
                             // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
                             const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : 0.95;
                             const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
-                            const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1] && !vramShort;
+                            const bool ok = fps >= 0.97 * r && fits && secFrameSkips == 0 &&   /* t21: no frame skipped that second */
+                                                    t >= blockUntil[cur + 1] && !vramShort;
                             if (ok) { roomSecs++; roomMiss = 0; }
                             else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // one second off is forgiven
                             else { roomSecs = 0; roomMiss = 0; }
