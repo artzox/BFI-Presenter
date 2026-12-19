@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t22"
+#define BFI_VERSION "1.0.76-t23"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -6363,7 +6363,15 @@ static bool TuneEnsure(DeviceData *d, Swapchain *sc)
         d->GetBufferMemoryRequirements(dv, tuneRb[i].b, &mr);
         VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
         ai.allocationSize = mr.size;
-        ai.memoryTypeIndex = FindMemType(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        // t23: cached system memory -- the CPU reads all of it every third game frame; t22 took the first host-visible
+        // type, which with Resizable BAR is video memory read across PCIe (DriveClub fell from 60 to about 33 fps)
+        ai.memoryTypeIndex = FindMemType(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        if (ai.memoryTypeIndex == UINT32_MAX)
+            ai.memoryTypeIndex = FindMemType(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (i == 0 && ai.memoryTypeIndex != UINT32_MAX)
+            LOGI("BFI Presenter: frame warp self-tune: scores read back from memory type %u (flags 0x%X)", ai.memoryTypeIndex,
+                 (unsigned)d->mem.memoryTypes[ai.memoryTypeIndex].propertyFlags);
         ok = ai.memoryTypeIndex != UINT32_MAX && d->AllocateMemory(dv, &ai, nullptr, &tuneRb[i].m) == VK_SUCCESS &&
              d->BindBufferMemory(dv, tuneRb[i].b, tuneRb[i].m, 0) == VK_SUCCESS &&
              d->MapMemory(dv, tuneRb[i].m, 0, VK_WHOLE_SIZE, 0, (void **)&tuneRb[i].p) == VK_SUCCESS && tuneRb[i].p;
@@ -6387,11 +6395,17 @@ static void TuneHarvest(uint32_t s)
     if (!tuneRbPend[s] || !tuneRb[s].p) return;
     tuneRbPend[s] = false;
     double e[3] = {}, base = 0.0; uint64_t n = 0;
+    const double h0 = Now();
     const float *v = tuneRb[s].p;
     for (uint64_t i = 0, N = (uint64_t)tuneSW * tuneSH; i < N; i++, v += 4)
     {
         if (!(v[3] >= 1.0f && v[3] < 2.0f)) continue;
         e[0] += v[0]; e[1] += v[1]; e[2] += v[2]; base += (v[3] - 1.0f) / 0.999f; n++;
+    }
+    {   // the reading is on the game's present: its cost, the most in each 10 s
+        static double worst = 0.0, winT = 0.0; static int logs = 0;
+        worst = std::max(worst, (Now() - h0) * 1000.0);
+        if (Now() - winT > 10.0) { if (winT > 0.0 && logs++ < 30) LOGI("BFI Presenter: frame warp self-tune: reading the scores took up to %.2f ms (last 10 s)", worst); worst = 0.0; winT = Now(); }
     }
     if (tuneRbD[s][0] != tuneAccD[0] || tuneRbD[s][1] != tuneAccD[1] || tuneRbD[s][2] != tuneAccD[2])
     {   // the setting changed: start again
