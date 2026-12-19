@@ -21,8 +21,6 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // CRT hand-off (CrtStandaloneHandoff, 1.0.54 test; flags & 524288): CRT-Standalone's pattern and the passes after it,
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
-layout(set = 2, binding = 9) uniform sampler2D histA;    // 1.0.76 test, FrameWarpBackgroundMemory (histupd.comp): rgb the background kept over time, a its nearness
-layout(set = 2, binding = 10) uniform sampler2D histB;   // the other of the two (warpSrc & 4096: this one is current)
 layout(set = 2, binding = 8) uniform sampler2D fixTex;   // 1.0.75 test, FrameWarpMeasuredWhereWrong (measfix.comp): xy measured motion, z how much, w the farther thing's nearness
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
@@ -60,17 +58,16 @@ vec4 GameFlow(vec2 uv)
     return vec4(mix(g.z > 0.5 ? g.xy : vec2(0.0), m.xy, k), max(g.z, 1.0), g.w);
 }
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
-float gBackNear = 2.0;    // 1.0.76 test (FrameWarpBackgroundMemory): how near the background found by the search is
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 // 1.0.76: z of the game's motion texture is 1 + k + 4 x its dilation ring (gameflow.comp): k is z mod 4 - 1
 float KOf(float z) { return clamp(mod(max(z, 0.0), 4.0) - 1.0, 0.0, 1.0); }
-// 1.0.76 t6 (FrameWarpBackgroundMemory, as DX): a pixel moved with something nearer only because of Edge dilation, showing
-// background: 1 = the background's own place in this frame shows background, 2 = from the memory (gHaloOrig if none)
-int gHalo = 0;
-vec2 gHaloOrig = vec2(0.0);
+// 1.0.76 test (FrameWarpCalmStrip, warpSrc & 2048; as DX): the strip Edge dilation moves with something in front -- how
+// strongly it is smoothed (0..1) and along which way (the front's move against the background, frame pixels)
+float gCalm = 0.0;
+vec2 gCalmAxis = vec2(0.0);
 vec2 WarpShiftGame(vec2 uv)
 {
-    gHalo = 0;
+    gCalm = 0.0;
     gFromPrev = false;
     gUncov = false;
     gIpDbg = 0;
@@ -111,7 +108,6 @@ vec2 WarpShiftGame(vec2 uv)
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = KOf(g.z); }
     }
     gUncov = bestNear < 0.0;
-    gBackNear = backNear;
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
     // still shows it, moved on by f along the background's own motion (pushed forward: the farthest point landed nearby,
@@ -134,34 +130,26 @@ vec2 WarpShiftGame(vec2 uv)
     float e = float(pc.flags >> 24) / 64.0;
     float k = ((pc.flags & 2048u) != 0u && e > 0.001) ? pow(max(bestK, 0.0), e) : 1.0;
     float s = known + (pc.warp - known) * k;
-    // 1.0.76 t6 (FrameWarpBackgroundMemory, as DX): the strip Edge dilation moves with a character, shown as the background
-    // (from where its own motion leads: this frame if it shows background there, else the memory; with neither, as before)
-    if ((pc.warpSrc & 2048u) != 0u && bestI >= 0 && bestNear >= 0.0 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    // 1.0.76 test (FrameWarpCalmStrip, as DX): the dilated strip, where the front moves over 1 pixel against the background
+    if ((pc.warpSrc & 2048u) != 0u && bestI >= 0 && bestNear >= 0.0 && (pc.flags & 65536u) == 0u)
     {
-        vec4 gb = GameFlow(uv - best * L);
-        if (floor(gb.z / 4.0) >= 2.0)
+        float ring = floor(GameFlow(uv - best * L).z / 4.0);
+        if (ring >= 1.0)
         {
-            // t9 (as DX): the nearest background -- the farthest point on the first ring (3-24 px) that has one behind
-            vec4 bgn = vec4(0.0, 0.0, 0.0, 2.0);
-            for (int rr = 0; rr < 5 && bgn.w > 1.0; rr++)
-            {
-                float rad = rr == 0 ? 3.0 : rr == 1 ? 6.0 : rr == 2 ? 10.0 : rr == 3 ? 16.0 : 24.0;
+            vec4 bgn = vec4(0.0, 0.0, 0.0, 2.0);   // the nearest background: 8 px, else 16 px around
+            for (int rr = 0; rr < 2 && bgn.w > 1.0; rr++)
                 for (int j = 0; j < 8; j++)
                 {
                     float a = float(j) * 0.7853982;
-                    vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * rad / osz);
+                    vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * (8.0 + 8.0 * float(rr)) / osz);
                     if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w * 1.03 < bestNear && nb.w < bgn.w) bgn = nb;
                 }
-            }
-            // t8 (as DX): only where the thing in front moves against the background by over 1.5 pixels this refresh
-            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear && length((best - bgn.xy) * s * osz) > 1.5)
+            if (bgn.w <= 1.0)
             {
-                vec2 q = uv - bgn.xy * s;
-                vec4 gq = GameFlow(q);
-                gHaloOrig = clamp(best * s, -0.08, 0.08);
-                gBackNear = bgn.w;
-                gHalo = (gq.z > 0.5 && gq.z < 4.0 && gq.w >= -0.5 && gq.w <= bgn.w * 1.03) ? 1 : 2;
-                return clamp(uv - q, -0.08, 0.08);
+                vec2 rel = (best - bgn.xy) * s * osz;
+                float rl = length(rel);
+                gCalm = clamp(ring / 3.0, 0.0, 1.0) * clamp((rl - 1.0) / 2.0, 0.0, 1.0);
+                gCalmAxis = rel;
             }
         }
     }
@@ -261,12 +249,6 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.flags & 8192u) != 0u) d = EdgeFade(fc, d, size);
     if (pc.warpSnapX > 0.0) d.x = round(d.x / pc.warpSnapX) * pc.warpSnapX;
     if (pc.warpSnapY > 0.0) d.y = round(d.y / pc.warpSnapY) * pc.warpSnapY;
-    // t7 (as DX): the dilated strip where the background doesn't move (a still camera): shown as it is -- tinted blue too
-    if (gHalo != 0 && (pc.warpSrc & 256u) != 0u && !InOsd(fc) && (dot(d, d) < 0.0004 || Still(ivec2(fc), size)))
-    {
-        c = mix(texelFetch(srcLin, ivec2(fc), 0).rgb, vec3(0.0, 0.3, 1.0), 0.5);
-        return true;
-    }
     if (dot(d, d) < 0.0004) return false;
     if (InOsd(fc)) return false;                          // the BFI OSD: never moved (as DX 1.0.47)
     if (Still(ivec2(fc), size)) return false;
@@ -289,41 +271,31 @@ bool FetchWarped(vec2 fc, out vec3 c)
         else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u) c = mix(c, vec3(1.0, 0.0, 1.0), 0.5);   // 1.0.56: from the frame before
         return true;
     }
-    // 1.0.76 test (FrameWarpBackgroundMemory, warpSrc & 2048; as DX): background coming out from behind something moving --
-    // hidden in this frame and, for steady motion, in the frame before -- from the background kept over time, at the place
-    // the background's motion leads to (p): only what is kept there as far as the background found, bilinear among those
-    // t3: 3% as the warp's own front/behind test (t2: 30%, a character filled his own strip); off without depth
-    if (gHalo == 1 && (pc.warpSrc & 256u) != 0u) { c = mix(textureLod(srcLin, p * inv, 0.0).rgb, vec3(0.0, 0.3, 1.0), 0.5); return true; }   // debug: the dilated strip from the background's place
-    if ((pc.warpSrc & 2048u) != 0u && (gUncov || gHalo == 2) && gBackNear <= 1.0 && gBackNear > 1e-5 && (pc.flags & 65536u) == 0u && (pc.flags & 262144u) == 0u)
+    // 1.0.76 test (FrameWarpCalmStrip, as DX): the dilated strip smoothed along the front's move against the background --
+    // 12 taps both ways, 2..24 px, brightness-weighted, faded in by gCalm. warpSrc & 256: tinted purple, as strongly.
+    if (gCalm > 0.001)
     {
-        ivec2 hs = (pc.warpSrc & 4096u) != 0u ? textureSize(histB, 0) : textureSize(histA, 0);
-        vec2 hp = p * inv * vec2(hs) - 0.5;
-        ivec2 h0 = ivec2(floor(hp));
-        vec2 hf = hp - floor(hp);
-        vec3 hsum = vec3(0.0);
-        float hw = 0.0;
-        for (int k = 0; k < 4; k++)
+        float al = length(gCalmAxis);
+        vec2 axis = gCalmAxis / max(al, 1e-6);
+        float reach = clamp(al, 2.0, 24.0);
+        vec3 here = textureLod(srcLin, p * inv, 0.0).rgb;
+        vec3 sum = vec3(0.0);
+        float wsum = 0.0;
+        for (int k = 0; k < 12; k++)
         {
-            ivec2 o = ivec2(k & 1, k >> 1);
-            ivec2 q = clamp(h0 + o, ivec2(0), hs - 1);
-            vec4 t = (pc.warpSrc & 4096u) != 0u ? texelFetch(histB, q, 0) : texelFetch(histA, q, 0);
-            float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
-            if (t.a > 0.0 && t.a <= gBackNear * 1.03 && !any(isnan(t.rgb))) { hsum += t.rgb * bw; hw += bw; }
+            float t = -1.0 + 2.0 * (float(k) + 0.5) / 12.0;
+            vec2 q = clamp(p + axis * reach * t, vec2(0.5), size - 0.5);
+            vec3 tc = textureLod(srcLin, q * inv, 0.0).rgb;
+            float wt = GameFlow(q * inv).w < -0.5 ? 0.0 : 1.0;
+            float tl = tc.r + tc.g + tc.b;
+            if (!(tl > -1.0 && tl < 3000.0)) { tc = vec3(0.0); wt = 0.0; }
+            wt /= 1.0 + max(dot(max(tc, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722)), 0.0);
+            sum += tc * wt;
+            wsum += wt;
         }
-        if (hw > 0.25)
-        {
-            c = hsum / hw;
-            if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(0.0, 1.0, 0.0), 0.5);   // FrameWarpBackgroundMemoryDebug: from the memory
-            return true;
-        }
-        if (gHalo == 2)   // the dilated strip with nothing kept: as before (moved with the character)
-        {
-            vec2 po = clamp(fc - gHaloOrig * size, vec2(0.5), size - 0.5);
-            c = textureLod(srcLin, po * inv, 0.0).rgb;
-            if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(1.0, 0.0, 0.0), 0.5);
-            return true;
-        }
-        if ((pc.warpSrc & 256u) != 0u) { c = mix(textureLod(srcLin, p * inv, 0.0).rgb, vec3(1.0, 0.0, 0.0), 0.5); return true; }   // nothing kept there
+        c = mix(here, wsum > 1e-4 ? sum / wsum : here, gCalm);
+        if ((pc.warpSrc & 256u) != 0u) c = mix(c, vec3(0.6, 0.0, 1.0), 0.5 * gCalm);
+        return true;
     }
     if (whole) { c = texelFetch(srcLin, pw, 0).rgb; return true; }
     vec2 tc = floor(p - 0.5) + 0.5;

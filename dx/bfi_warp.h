@@ -297,7 +297,6 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
-        dilD = 0.0;
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
@@ -338,8 +337,8 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         }
     }
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    // 1.0.76 (FrameWarpBackgroundMemory): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own vector), so the
-    // warp can tell background carrying a nearer thing's motion from that thing (k: z mod 4 - 1; valid: z > 0.5 as before)
+    // 1.0.76 (FrameWarpCalmStrip): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own vector), so the warp
+    // can tell background carrying a nearer thing's motion from that thing (k: z mod 4 - 1; valid: z > 0.5 as before)
     const float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 10.0) : 0.0;
     return float4(-m * gMvScale, 1.0 + k + 4.0 * ring, saturate(nearv));
 }
@@ -781,58 +780,10 @@ float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
     }
     return float4(f, lerp(oz, raw, 0.5), far);
 }
-
-// 1.0.76 test (FrameWarpBackgroundMemory): a picture of the background kept over time, at the frame's size (t9; t2-t8 half), so what a
-// moving character uncovers -- hidden in this frame and, for steady motion, in the frame before -- is filled with the
-// background as it was seen before he stood in front of it, not with a guess from around it. Once per game frame:
-//   rgb = the background's colour here (in this frame's place), a = its nearness (the game's depth; 0 = nothing kept)
-// The one kept so far is moved along with the background (the motion of the farthest of 9 points within 24 px -- not a
-// character's own motion), then replaced by this frame's pixel where that is as far as it (seen now), or kept where
-// something nearer (3%, as the warp tells a thing in front from what is behind) stands in front now. Pixels within 3 px of something nearer don't replace it (their
-// colour is blended with the character's edge -- that would come back as an outline). The HUD keeps what was behind it.
-// ta = the game frame, tb = the game's motion texture (xy uv per frame, z valid, w nearness, -1 the HUD), tc = the memory
-// so far. texel = 1 / the memory's size, texel2 = 1 / the frame's size. wmode 1 = the memory so far is valid.
-float4 PSWarpHist(float4 pos : SV_Position) : SV_Target
-{
-    const float2 uv = pos.xy * texel;
-    const float4 g = WFixGame(uv);
-    const float3 cur = ta.SampleLevel(linClamp, uv, 0).rgb;
-    float4 bg = g;
-    [unroll] for (int k = 0; k < 8; k++)
-    {
-        const float a = (float)k * 0.7853982;
-        const float4 n = WFixGame(uv + float2(cos(a), sin(a)) * 24.0 * texel2);
-        if (n.z > 0.5 && n.w >= -0.5 && (bg.w < -0.5 || bg.z < 0.5 || n.w < bg.w)) bg = n;
-    }
-    float4 h = float4(0.0, 0.0, 0.0, 0.0);
-    if ((wmode & 1) != 0)
-    {
-        uint hw, hh;
-        tc.GetDimensions(hw, hh);
-        const float2 hp = uv - (bg.z > 0.5 && bg.w >= -0.5 ? bg.xy : float2(0.0, 0.0));
-        if (all(hp >= 0.0) && all(hp < 1.0)) h = tc.Load(int3(int2(hp * float2(hw, hh)), 0));
-        if (!(h.a > 0.0 && h.a < 1e4) || any(isnan(h.rgb))) h = float4(0.0, 0.0, 0.0, 0.0);
-    }
-    const bool hv = h.a > 0.0;
-    if (g.w < -0.5) return h;                                 // the HUD: what was behind it
-    if (g.z < 0.5) return float4(cur, max(g.w, 1e-6));        // no motion known here: as it is
-    bool edge = false;
-    [unroll] for (int e = 0; e < 4; e++)
-    {
-        const float2 o = float2(e == 0 ? 3.0 : e == 1 ? -3.0 : 0.0, e == 2 ? 3.0 : e == 3 ? -3.0 : 0.0);
-        const float4 n = WFixGame(uv + o * texel2);
-        if (n.z > 0.5 && n.w > g.w * 1.03) edge = true;
-    }
-    // t3: only where something farther lies within 24 px (a thing in front of what is behind it) -- a wall the camera walks
-    // toward comes a few percent nearer each frame and must keep being refreshed, not kept as it was
-    const bool front = bg.z > 0.5 && bg.w >= -0.5 && bg.w * 1.03 < g.w;
-    if (hv && ((front && g.w > h.a * 1.03) || edge)) return h;   // something nearer in front now, or its blended edge: kept
-    return float4(cur, max(g.w, 1e-6));                       // seen now
-}
 )HLSL";
 
 static const char *const kWarpEntry[] = { "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud" };
-// PSWarpFix (1.0.75 test) and PSWarpHist (1.0.76 test) are compiled with them too, handed to WarpGpu::Init on their own
+// PSWarpFix (1.0.75 test) is compiled with them too, handed to WarpGpu::Init on its own (kShWarpFix)
 // PSWarpHudLayer (1.0.59) is compiled with them but used only by the game's-motion pass (kShWarpHudLayer)
 static const int kWarpShN = 6;
 
@@ -855,13 +806,6 @@ struct WarpGpu
     ID3D12Resource       *fix[2] = {};
     ID3D12PipelineState  *psoFix = nullptr;
     int   fixCur = 0;
-    // 1.0.76 test (FrameWarpBackgroundMemory, PSWarpHist): the background kept over time, at the frame's size (t9), two in
-    // turn (each update reads the one before); the per-refresh shader reads hist[histCur] as t16
-    ID3D12Resource       *hist[2] = {};
-    ID3D12PipelineState  *psoHist = nullptr;
-    int   histCur = 0;
-    UINT64 histNew = 0;                                 // the game frame it was last brought up to
-    bool  histValid = false;                            // false: start again (a camera cut, a pause, the first frame)
     ID3D12Device         *device = nullptr;             // the presenter's (not owned)
     ID3D12DescriptorHeap *rtvHeap = nullptr;
     ID3D12DescriptorHeap *srvHeap = nullptr;            // the presenter's (not owned)
@@ -875,8 +819,7 @@ struct WarpGpu
     UINT64 outNew = 0;                                  // 1.0.62: the newer frame of the pair flowOut[Out()] holds
     bool  ok = false;
 
-    static const UINT kSrvCount = 4 * kLevels + 4;  // descriptors it takes in the presenter's SRV heap (+ 2: the fix maps, 1.0.75;
-                                                    // + 2: the background memory, 1.0.76)
+    static const UINT kSrvCount = 4 * kLevels + 2;  // descriptors it takes in the presenter's SRV heap (+ 2: the fix maps, 1.0.75)
 
     static D3D12_RESOURCE_BARRIER Tr(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
     {
@@ -904,8 +847,6 @@ struct WarpGpu
     D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + Out())); }
     D3D12_GPU_DESCRIPTOR_HANDLE FixSrv() const { return Srv((UINT)(4 * kLevels + fixCur)); }   // 1.0.75 test
     bool FixOk() const { return ok && psoFix && fix[0] && fix[1]; }
-    D3D12_GPU_DESCRIPTOR_HANDLE HistSrv() const { return Srv((UINT)(4 * kLevels + 2 + histCur)); }   // 1.0.76 test
-    bool HistOk() const { return ok && psoHist && hist[0] && hist[1]; }
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT i) const
     {
         D3D12_CPU_DESCRIPTOR_HANDLE hnd = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -915,7 +856,7 @@ struct WarpGpu
 
     // psBlobs: PSWarpLuma, PSWarpDown, PSWarpFlow, PSWarpSmooth. heap/base: kSrvCount free descriptors in the presenter's SRV heap.
     bool Init(ID3D12Device *dev, ID3D12RootSignature *rootSig, ID3DBlob *vs, ID3DBlob *const *psBlobs,
-              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr, ID3DBlob *psHistBlob = nullptr)
+              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr)
     {
         ok = false;
         if (!dev || !rootSig || !vs || !psBlobs[0] || !psBlobs[1] || !psBlobs[2] || !psBlobs[3] || !heap || frameW < 64 || frameH < 64) return false;
@@ -953,15 +894,10 @@ struct WarpGpu
             pd.PS = { psFixBlob->GetBufferPointer(), psFixBlob->GetBufferSize() };
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoFix)))) psoFix = nullptr;
         }
-        if (m && psHistBlob)  // optional (1.0.76 test)
-        {
-            pd.PS = { psHistBlob->GetBufferPointer(), psHistBlob->GetBufferSize() };
-            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoHist)))) psoHist = nullptr;
-        }
 
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 4 * kLevels + 4;   // + 2: the fix maps (1.0.75), + 2: the background memory (1.0.76)
+        hd.NumDescriptors = 4 * kLevels + 2;   // + 2: the fix maps (1.0.75)
         m = m && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
 
         D3D12_HEAP_PROPERTIES hp = {};
@@ -994,7 +930,6 @@ struct WarpGpu
             dev->CreateShaderResourceView(*slot, &sv, sh);
         }
         for (int l = 0; m && l < kLevels - 1; l++) m = MakeOut(l);
-
         if (!m) { Release(); return false; }
         for (int i = 0; psoFix && i < 2; i++)   // optional: without them FrameWarpMeasuredWhereWrong does nothing
         {
@@ -1027,51 +962,19 @@ struct WarpGpu
             }
         }
         fixCur = 0;
-        for (int i = 0; psoHist && i < 2; i++)   // optional (1.0.76 test): without them FrameWarpBackgroundMemory does nothing
-        {
-            D3D12_RESOURCE_DESC rd = {};
-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            rd.Width = srcW; rd.Height = srcH; rd.DepthOrArraySize = 1; rd.MipLevels = 1;   // t9: the frame's size (t2-t8: half, stair-stepped)
-            rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1;
-            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            D3D12_CLEAR_VALUE cv = {};
-            cv.Format = rd.Format;
-            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                                                    &cv, IID_PPV_ARGS(&hist[i])))) { hist[i] = nullptr; break; }
-            hist[i]->SetName(L"BFI frame warp: the background kept over time");
-            dev->CreateRenderTargetView(hist[i], nullptr, Rtv((UINT)(4 * kLevels + 2 + i)));
-            sv.Format = rd.Format;
-            D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
-            sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + 2 + (UINT)i) * srvStride;
-            dev->CreateShaderResourceView(hist[i], &sv, sh);
-        }
-        if (!(hist[0] && hist[1]))   // the per-refresh shader still reads t16: both views on the evened-out motion
-        {
-            for (int i = 0; i < 2; i++) if (hist[i]) { hist[i]->Release(); hist[i] = nullptr; }
-            if (psoHist) { psoHist->Release(); psoHist = nullptr; }
-            for (int i = 0; i < 2; i++)
-            {
-                sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
-                sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + 2 + (UINT)i) * srvStride;
-                dev->CreateShaderResourceView(flowOut[Out()], &sv, sh);
-            }
-        }
-        histCur = 0; histNew = 0; histValid = false;
         cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; outNew = 0;
         ok = true;
         return true;
     }
 
     // The evened-out motion texture for `level` as the last one.
-    bool MakeOut(int level, int sizeLevel = -1)
+    bool MakeOut(int level)
     {
         D3D12_HEAP_PROPERTIES hp = {};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd = {};
         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        const int sl = sizeLevel < 0 ? level : sizeLevel;
-        rd.Width = w[sl]; rd.Height = h[sl]; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Width = w[level]; rd.Height = h[level]; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
         rd.SampleDesc.Count = 1;
         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -1096,9 +999,6 @@ struct WarpGpu
     {
         for (int i = 0; i < 2; i++) if (fix[i]) { fix[i]->Release(); fix[i] = nullptr; }
         if (psoFix) { psoFix->Release(); psoFix = nullptr; }
-        for (int i = 0; i < 2; i++) if (hist[i]) { hist[i]->Release(); hist[i] = nullptr; }
-        if (psoHist) { psoHist->Release(); psoHist = nullptr; }
-        histValid = false; histNew = 0;
         for (int i = 0; i < kLevels; i++) if (flowOut[i]) { flowOut[i]->Release(); flowOut[i] = nullptr; }
         if (psoSmooth) { psoSmooth->Release(); psoSmooth = nullptr; }
         for (int p = 0; p < 2; p++)
@@ -1212,24 +1112,5 @@ struct WarpGpu
         list->SetGraphicsRootDescriptorTable(2, gameSrv);
         list->SetGraphicsRootDescriptorTable(3, Srv((UINT)(4 * kLevels + prev)));
         Pass(list, psoFix, fix[fixCur], (UINT)(4 * kLevels + fixCur), w[Last()], h[Last()], wc);
-    }
-
-    // 1.0.76 test (FrameWarpBackgroundMemory): the background memory brought up to the game frame frameId (its view
-    // frameSrv, its motion texture gameSrv). Once per game frame. Sets t0-t2; the caller sets its own again after.
-    void RecordHist(ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE frameSrv, D3D12_GPU_DESCRIPTOR_HANDLE gameSrv, UINT64 frameId)
-    {
-        if (!HistOk() || frameId == histNew) return;
-        const int prev = histCur;
-        histCur = 1 - histCur;
-        const UINT hw = srcW, hh = srcH;               // t9: the frame's size
-        WarpConstants wc = {};
-        wc.texelX = 1.0f / (float)hw; wc.texelY = 1.0f / (float)hh;
-        wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH;
-        wc.mode = histValid ? 1u : 0u;
-        list->SetGraphicsRootDescriptorTable(1, frameSrv);
-        list->SetGraphicsRootDescriptorTable(2, gameSrv);
-        list->SetGraphicsRootDescriptorTable(3, Srv((UINT)(4 * kLevels + 2 + prev)));
-        Pass(list, psoHist, hist[histCur], (UINT)(4 * kLevels + 2 + histCur), hw, hh, wc);
-        histNew = frameId; histValid = true;
     }
 };

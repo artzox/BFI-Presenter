@@ -113,7 +113,7 @@ void main()
         }
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.
-    // 1.0.76 (as DX): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own vector); k = z mod 4 - 1
+    // 1.0.76 (FrameWarpCalmStrip, as DX): z = 1 + k + 4 x the dilation ring (half texels, 1..10; 0 = its own); k = z mod 4 - 1
     float ring = dilD > 0.0 ? clamp(round(dilD * 2.0), 1.0, 10.0) : 0.0;
     imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k + 4.0 * ring, clamp(nearv, 0.0, 1.0)));
 }

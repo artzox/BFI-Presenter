@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t9"
+#define BFI_ADDON_VERSION "1.0.76-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -253,11 +253,8 @@ struct Settings
     int   warpFillUncovered = 0;   // FrameWarpFillUncovered: with the game's motion, what is uncovered from the background beside it (1.0.51)
     int   warpMatch = 1;      // FrameWarpPictureMatch (1.0.62 test): motion measured from the picture -- 1 each patch compared
                               // without its own brightness and the last pair's motion tried first, 0 as before
-    int   warpBgMemDebug = 0; // FrameWarpBackgroundMemoryDebug (1.0.76 test): moved flashes tinted green where a strip is filled from
-                              // the background memory, red where it had nothing there (the usual fill, under the tint)
-    int   warpBgMem = 0;      // FrameWarpBackgroundMemory (1.0.76 test): with the game's motion and depth, the background is kept
-                              // over time (half the frame's size), and what a moving character uncovers is filled from it -- the
-                              // wall as it was seen before he stood in front of it -- instead of a guess from around it
+    int   warpCalm = 0;       // FrameWarpCalmStrip (1.0.76 test): the strip Edge dilation drags along, smoothed along the motion
+    int   warpCalmDebug = 0;  // FrameWarpCalmStripDebug: and tinted purple where it is
     int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test, as Vulkan): with the game's motion, where it and the
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
@@ -539,8 +536,8 @@ static void LoadSettings(Settings &s)
     s.warpEdge = std::max(0, std::min(2, IniInt("FrameWarpEdge", 0)));
     s.warpZoom = std::max(0.0f, std::min(8.0f, IniFloat("FrameWarpZoom", 0.0f)));
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
-    s.warpBgMem = IniInt("FrameWarpBackgroundMemory", 0) ? 1 : 0;
-    s.warpBgMemDebug = IniInt("FrameWarpBackgroundMemoryDebug", 0) ? 1 : 0;
+    s.warpCalm = IniInt("FrameWarpCalmStrip", 0) ? 1 : 0;
+    s.warpCalmDebug = IniInt("FrameWarpCalmStripDebug", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
@@ -838,8 +835,8 @@ static void SaveSettings(const Settings &s)
     IniWriteInt("FrameWarpEdge", s.warpEdge);
     IniWriteFloat("FrameWarpZoom", s.warpZoom);
     IniWriteInt("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
-    IniWriteInt("FrameWarpBackgroundMemory", s.warpBgMem);
-    IniWriteInt("FrameWarpBackgroundMemoryDebug", s.warpBgMemDebug);
+    IniWriteInt("FrameWarpCalmStrip", s.warpCalm);
+    IniWriteInt("FrameWarpCalmStripDebug", s.warpCalmDebug);
     IniWriteInt("FrameWarpVectorsDebug", s.warpVecDebug);
     IniWriteInt("FrameWarpFillUncovered", s.warpFillUncovered);
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
@@ -2103,7 +2100,7 @@ cbuffer C : register(b0)
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
     float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug
-    float warpBgMem;      // 1.0.76 test, FrameWarpBackgroundMemory: 1 = uncovered background filled from histTex (t16)
+    float warpCalm;       // 1.0.76 test, FrameWarpCalmStrip: 1 on, 2 with its tint (FrameWarpCalmStripDebug)
 };
 Texture2D<float4> src : register(t0);
 Texture2D<float> aplTex : register(t1);
@@ -2114,7 +2111,6 @@ Texture2D<float4> prePrev : register(t6); // and the frame shown before, likewis
 Texture2D<float4> flowTex : register(t3); // frame warp: xy = how far the picture moved since the frame before (uv), z = confidence
 Texture2D<float4> ipFlow  : register(t13); // frame interpolation (flags & 524288, 1.0.54 test): the newer frame's motion at the moment shown
                                            // (kIpShader): z = 1 the newer frame shows it, 0.25 the frame before, 0 not known (searched)
-Texture2D<float4> histTex : register(t16);  // 1.0.76 test (warpBgMem, PSWarpHist): rgb the background kept over time (half size), a its nearness
 Texture2D<float4> fixTex : register(t15);   // 1.0.75 test (warpFixMode & 1, PSWarpFix): xy measured motion, z how much, w the farther thing's nearness
 Texture2D<float4> hudLayer : register(t14); // frame warp's HUD layer (flags & 2097152, 1.0.59 test): the HUD's colour (premultiplied)
                                             // and transparency over this frame, from the game's HUD buffers (gmo)
@@ -2159,15 +2155,15 @@ static float gSoftBack = 2.0;                 // and how near the background is 
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 // 1.0.76: z of the game's motion texture is 1 + k + 4 x its dilation ring (PSWarpGame): k is z mod 4 - 1
 float KOf(float z) { return saturate(fmod(max(z, 0.0), 4.0) - 1.0); }
-// 1.0.76 t6 (FrameWarpBackgroundMemory): a pixel moved with something nearer only because of Edge dilation (its texel took
-// that thing's vector, a texel or more out), while what it shows is background: 1 = the background's own place in this
-// frame shows background (taken from there), 2 = it doesn't (from the background memory; gHaloOrig if it has nothing)
-static int gHalo = 0;
-static float2 gHaloOrig = float2(0.0, 0.0);
+// 1.0.76 test (FrameWarpCalmStrip): the strip Edge dilation moves with something in front (background next to it carrying
+// its motion) -- how strongly it is smoothed (0..1, ramped over the first rings so no line shows where it starts) and along
+// which way (the front's move against the background this refresh, game-frame pixels)
+static float gCalm = 0.0;
+static float2 gCalmAxis = float2(0.0, 0.0);
 float2 WarpShiftGame(float2 uv)
 {
     gFillSeen = 0;
-    gHalo = 0;
+    gCalm = 0.0;
     gFromPrev = false;
     gIpDbg = 0;
     uint w, h;
@@ -2271,39 +2267,30 @@ float2 WarpShiftGame(float2 uv)
             }
         }
     }
-    // 1.0.76 t6 (FrameWarpBackgroundMemory): the strip Edge dilation moves with a character is background carrying his
-    // motion -- his blended edge (the outline) and the wall beside him dragged along. The strip is shown as the background:
-    // from where the background's own motion (the farthest undilated point within 24 px) leads, taken from this frame if
-    // the background shows there, else from the background memory; with neither, as before. Only a texel or more out:
-    // the first half texel can hold his own pixels (finer than the game's depth).
-    if (warpBgMem > 0.5 && bestI >= 0 && !uncovered && (flags & 16384) == 0 && (flags & 262144) == 0)
+    // 1.0.76 test (FrameWarpCalmStrip): the strip is the front's soft edge and the background beside it, dragged along; at
+    // low frame rates it shows grainy and broken up, with nothing (no persistence) to hide it. It is smoothed along the
+    // front's move against the background -- a calm smear, as motion blur would leave -- not filled with detail (t6-t9: the
+    // background kept over time showed sharp cut-outs and stair steps, and cost 10 fps). Only where the front moves over
+    // 1 pixel this refresh against the background (grass in the wind, a still camera: as before).
+    if (warpCalm > 0.5 && bestI >= 0 && !uncovered && (flags & 262144) == 0)
     {
-        const float4 gb = GameFlow(uv - best * L);
-        if (floor(gb.z / 4.0) >= 2.0)
+        const float ring = floor(GameFlow(uv - best * L).z / 4.0);
+        if (ring >= 1.0)
         {
-            // t9: the nearest background -- rings out to 24 px, the farthest point on the first ring that has one behind
-            // (t6-t8: the farthest within 24 px, on a wall with columns often another surface than the one behind)
-            float4 bgn = float4(0.0, 0.0, 0.0, 2.0);
-            [loop] for (int rr = 0; rr < 5 && bgn.w > 1.0; rr++)
-            {
-                const float rad = rr == 0 ? 3.0 : rr == 1 ? 6.0 : rr == 2 ? 10.0 : rr == 3 ? 16.0 : 24.0;
+            float4 bgn = float4(0.0, 0.0, 0.0, 2.0);       // the nearest background: 8 px, else 16 px around
+            [loop] for (int rr = 0; rr < 2 && bgn.w > 1.0; rr++)
                 [unroll] for (int j = 0; j < 8; j++)
                 {
                     const float a = (float)j * 0.7853982;
-                    const float4 nb = GameFlow(uv + float2(cos(a), sin(a)) * rad / osz);
+                    const float4 nb = GameFlow(uv + float2(cos(a), sin(a)) * (8.0 + 8.0 * rr) / osz);
                     if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w * 1.03 < bestNear && nb.w < bgn.w) bgn = nb;
                 }
-            }
-            // t8: only where the thing in front moves against the background by over 1.5 pixels this refresh -- grass in the
-            // wind, a still camera: the strip is its own soft fringe, which stayed behind as dots
-            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear && length((best - bgn.xy) * s * osz) > 1.5)
+            if (bgn.w <= 1.0)
             {
-                const float2 q = uv - bgn.xy * s;
-                const float4 gq = GameFlow(q);
-                gHaloOrig = clamp(best * s, -0.08, 0.08);
-                gSoftBack = bgn.w;
-                gHalo = (gq.z > 0.5 && gq.z < 4.0 && gq.w >= -0.5 && gq.w <= bgn.w * 1.03) ? 1 : 2;
-                return clamp(uv - q, -0.08, 0.08);
+                const float2 rel = (best - bgn.xy) * s * osz;
+                const float rl = length(rel);
+                gCalm = saturate(ring / 3.0) * saturate((rl - 1.0) / 2.0);
+                gCalmAxis = rel;
             }
         }
     }
@@ -2441,13 +2428,6 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
     if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
-    // t7: the dilated strip where the background doesn't move (a still camera): shown as it is -- tinted blue too
-    if (gHalo != 0 && warpBgMem > 1.5 && !InOsd(cp) && (dot(d, d) < 0.0004 || Still(int2(cp), size)))
-    {
-        c = lerp(src.Load(int3(int2(cp), 0)).rgb, float3(0.0, 0.3, 1.0), 0.5);
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
-        return true;
-    }
     if (dot(d, d) < 0.0004) return false;                 // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (Still(int2(cp), size)) return false;
@@ -2484,58 +2464,6 @@ bool FetchWarped(float2 pos, out float3 c)
             c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
         return true;
-    }
-    // 1.0.76 test (FrameWarpBackgroundMemory, warpBgMem): background coming out from behind something moving -- hidden in
-    // this frame and, for steady motion, in the frame before -- taken from the background kept over time (PSWarpHist), at
-    // the place the background's motion leads to (p): the wall as it was seen before he stood in front of it. Only what is
-    // kept there as far as the background found (not something nearer), bilinear among the kept texels; otherwise as before.
-    // t3: the same 3% as the warp's own front/behind test (t2 took 30%: a character a few percent nearer counted as background,
-    // and the memory's copy of him filled the strip -- a second head); off without depth (w 0: it can't tell him from the wall)
-    if (gHalo == 1 && warpBgMem > 1.5)                   // FrameWarpBackgroundMemoryDebug: the dilated strip, from the background's place (blue)
-    {
-        c = lerp(src.SampleLevel(linClamp, p * inv, 0).rgb, float3(0.0, 0.3, 1.0), 0.5);
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
-        return true;
-    }
-    if (warpBgMem > 0.5 && warpSrc != 0 && (gFillSeen == 2 || gHalo == 2) && gSoftBack <= 1.0 && gSoftBack > 1e-5 && (flags & 16384) == 0 && (flags & 262144) == 0)
-    {
-        uint hw, hh;
-        histTex.GetDimensions(hw, hh);
-        const float2 hp = p * inv * float2(hw, hh) - 0.5;
-        const int2 h0 = int2(floor(hp));
-        const float2 hf = hp - floor(hp);
-        float3 hs = float3(0.0, 0.0, 0.0);
-        float hwsum = 0.0;
-        [unroll] for (int k = 0; k < 4; k++)
-        {
-            const int2 o = int2(k & 1, k >> 1);
-            const float4 t = histTex.Load(int3(clamp(h0 + o, int2(0, 0), int2(hw, hh) - 1), 0));
-            const float bw = (o.x != 0 ? hf.x : 1.0 - hf.x) * (o.y != 0 ? hf.y : 1.0 - hf.y);
-            if (t.a > 0.0 && t.a <= gSoftBack * 1.03 && !any(isnan(t.rgb))) { hs += t.rgb * bw; hwsum += bw; }
-        }
-        if (hwsum > 0.25)
-        {
-            c = hs / hwsum;
-            if (warpBgMem > 1.5) c = lerp(c, float3(0.0, 1.0, 0.0), 0.5);   // FrameWarpBackgroundMemoryDebug: from the memory
-            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
-            return true;
-        }
-        if (gHalo == 2)                                   // the dilated strip with nothing kept: as before (moved with the character)
-        {
-            p = clamp(cp - gHaloOrig * size, float2(0.5, 0.5), size - 0.5);
-            if (warpBgMem > 1.5)
-            {
-                c = lerp(src.SampleLevel(linClamp, p * inv, 0).rgb, float3(1.0, 0.0, 0.0), 0.5);
-                if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
-                return true;
-            }
-        }
-        else if (warpBgMem > 1.5)                         // FrameWarpBackgroundMemoryDebug: nothing kept there -- the frame as it lies
-        {
-            c = lerp(src.SampleLevel(linClamp, p * inv, 0).rgb, float3(1.0, 0.0, 0.0), 0.5);
-            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
-            return true;
-        }
     }
     // FrameWarpSoftFill: what the frame doesn't show is filled with a smear instead of sharp copies of the moving edge.
     // 1.0.70 t1, after the edge blur of chasmlol's reflex2-framewarp-reshade (MIT): smeared along the motion, 16 taps with a
@@ -2607,6 +2535,34 @@ bool FetchWarped(float2 pos, out float3 c)
             if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
             return true;
         }
+    }
+    // 1.0.76 test (FrameWarpCalmStrip, gCalm from WarpShiftGame): the dilated strip smoothed along the front's move against the
+    // background -- 12 taps both ways, as long as that move (2..24 px), brightness-weighted and at the same places for every
+    // pixel (as Soften uncertain fill, 1.0.71), faded in by gCalm. FrameWarpCalmStripDebug: purple, as strongly.
+    if (gCalm > 0.001 && (flags & 16384) == 0)
+    {
+        const float al = length(gCalmAxis);
+        const float2 axis = gCalmAxis / max(al, 1e-6);
+        const float reach = clamp(al, 2.0, 24.0);
+        const float3 here = src.SampleLevel(linClamp, p * inv, 0).rgb;
+        float3 sum = float3(0.0, 0.0, 0.0);
+        float wsum = 0.0;
+        [loop] for (int k = 0; k < 12; k++)
+        {
+            const float t = -1.0 + 2.0 * (k + 0.5) / 12.0;
+            const float2 q = clamp(p + axis * reach * t, float2(0.5, 0.5), size - 0.5);
+            float3 tc = src.SampleLevel(linClamp, q * inv, 0).rgb;
+            float wt = GameFlow(q * inv).w < -0.5 ? 0.0 : 1.0;   // never the HUD
+            const float tl = tc.r + tc.g + tc.b;
+            if (!(tl > -1.0 && tl < 3000.0)) { tc = float3(0.0, 0.0, 0.0); wt = 0.0; }
+            wt /= 1.0 + max(dot(max(tc, 0.0), float3(0.2126, 0.7152, 0.0722)), 0.0);
+            sum += tc * wt;
+            wsum += wt;
+        }
+        c = lerp(here, wsum > 1e-4 ? sum / wsum : here, gCalm);
+        if (warpCalm > 1.5) c = lerp(c, float3(0.6, 0.0, 1.0), 0.5 * gCalm);
+        if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+        return true;
     }
     // FrameWarpFillUncoveredDebug (flags & 16384): uncovered pixels tinted -- magenta filled from the background beside,
     // cyan found uncovered but not filled
@@ -3291,7 +3247,8 @@ struct Constants
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
     float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
-    float    warpSoft, warpZoom, warpFixMode, warpBgMem;   // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
+    float    warpSoft, warpZoom, warpFixMode, warpCalm;   // warpCalm: 1.0.76 test, FrameWarpCalmStrip (2: with its tint)
+                                             // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
                                              // 1.0.75 test: FrameWarpZoom (factor, 1 = off)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
@@ -3470,12 +3427,10 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud",   // six: kWarpShader (dx/bfi_warp.h)
                                          "CSIpClear", "CSIpLand", "CSIpWrite", "CSIpResolve",     // frame interpolation (kIpShader, 1.0.54 test)
                                          "PSWarpHudLayer",                                        // the HUD layer (kWarpShader, 1.0.59 test)
-                                         "PSWarpFix",                                             // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
-                                         "PSWarpHist" };                                          // the background kept over time (kWarpShader, 1.0.76 test)
+                                         "PSWarpFix" };                                           // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 18;
-static const int kShWarpHist = 17;               // FrameWarpBackgroundMemory's update (1.0.76 test)
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 17;
 static const int kShWarpFix = 16;                // FrameWarpMeasuredWhereWrong's map (1.0.75 test)
 static const int kShWarpHudLayer = 15;           // the HUD layer from the game's HUD buffers (1.0.59 test)
 static const int kShIp = 11;                     // first of frame interpolation's compute shaders
@@ -4799,9 +4754,7 @@ static DWORD WINAPI PresenterThread(void *)
         rangeLayer.BaseShaderRegister = 14;                // t14: the HUD layer (1.0.59 test)
         D3D12_DESCRIPTOR_RANGE rangeFix = range;
         rangeFix.BaseShaderRegister = 15;                  // t15: where the measured motion replaces the game's (1.0.75 test)
-        D3D12_DESCRIPTOR_RANGE rangeHist = range;
-        rangeHist.BaseShaderRegister = 16;                 // t16: the background kept over time (1.0.76 test)
-        D3D12_ROOT_PARAMETER params[15] = {};
+        D3D12_ROOT_PARAMETER params[14] = {};
         params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.ShaderRegister = 0;
         params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
@@ -4835,8 +4788,6 @@ static DWORD WINAPI PresenterThread(void *)
         params[12].DescriptorTable.pDescriptorRanges  = &rangeLayer;
         params[13] = params[1];
         params[13].DescriptorTable.pDescriptorRanges  = &rangeFix;
-        params[14] = params[1];
-        params[14].DescriptorTable.pDescriptorRanges  = &rangeHist;
         D3D12_STATIC_SAMPLER_DESC samp = {};
         samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -4844,7 +4795,7 @@ static DWORD WINAPI PresenterThread(void *)
         samp.ShaderRegister = 0;
         samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
         D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 15;
+        rsd.NumParameters = 14;
         rsd.pParameters   = params;
         rsd.NumStaticSamplers = 1;
         rsd.pStaticSamplers   = &samp;
@@ -4993,7 +4944,7 @@ static DWORD WINAPI PresenterThread(void *)
     {
         // Frame warp's textures, sized from the game's frames (the staging ring)
         const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
-        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpHist]))
+        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix]))
             LOGW("BFI Presenter: frame warp unavailable (its shaders or textures could not be created)");
         UINT64 freq = 0;
         if (queue && SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq)
@@ -6055,7 +6006,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
-            c.warpBgMem = c.warpSrc != 0 && s.warpBgMem && warp.HistOk() ? (s.warpBgMemDebug ? 2.0f : 1.0f) : 0.0f;   // 1.0.76 test (2: with its tint)
+            c.warpCalm = c.warpSrc != 0 && s.warpCalm ? (s.warpCalmDebug ? 2.0f : 1.0f) : 0.0f;   // 1.0.76 test
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
@@ -6071,7 +6022,6 @@ static DWORD WINAPI PresenterThread(void *)
             const char *pauseWhy = nullptr;
             if (c.warp != 0.0f && gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy))
             {
-                if (pauseWhy && std::strcmp(pauseWhy, "camera cut") == 0) warp.histValid = false;   // 1.0.76 test: the background memory starts again
                 c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr;
                 if (cycleStart) secWarpPaused++;
             }
@@ -6264,7 +6214,6 @@ static DWORD WINAPI PresenterThread(void *)
             list->SetGraphicsRootDescriptorTable(12, lt);
         }
         list->SetGraphicsRootDescriptorTable(13, warp.ok ? warp.FixSrv() : srv);   // t15 (1.0.75 test; set again after the passes)
-        list->SetGraphicsRootDescriptorTable(14, warp.ok ? warp.HistSrv() : srv);  // t16 (1.0.76 test; set again after the passes)
         D3D12_GPU_DESCRIPTOR_HANDLE aplSrv = srv;                          // unused unless the limiter is on
         if (aplOk)
         {
@@ -6396,16 +6345,6 @@ static DWORD WINAPI PresenterThread(void *)
                     gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
                     warp.RecordFix(list, gs);
                 }
-                touched = true;
-            }
-            // 1.0.76 test: the background memory brought up to this game frame (once per frame, whenever the game's motion is there)
-            if (s.warpBgMem && c.warpSrc != 0 && gFlow && warp.HistOk() && warp.histNew != pickId)
-            {
-                D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
-                gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
-                if (!warp.histValid) LOGI("BFI Presenter: frame warp: background memory %s (%ux%u, about %u MB)", warp.histNew ? "started again (a camera cut)" : "on",
-                                          (warp.srcW + 1) / 2, (warp.srcH + 1) / 2, (unsigned)((UINT64)((warp.srcW + 1) / 2) * ((warp.srcH + 1) / 2) * 16 / 1048576));
-                warp.RecordHist(list, srv, gs, pickId);
                 touched = true;
             }
             // The check: the measured motion for this pair too, and both textures copied for reading back.
@@ -6561,7 +6500,6 @@ static DWORD WINAPI PresenterThread(void *)
         }
         else list->SetGraphicsRootDescriptorTable(4, warp.ok ? warp.FlowSrv() : srv);   // t3 (read only while a frame is shown moved)
         list->SetGraphicsRootDescriptorTable(13, warp.ok ? warp.FixSrv() : srv);         // t15: read only with warpFixMode (1.0.75 test)
-        list->SetGraphicsRootDescriptorTable(14, warp.ok ? warp.HistSrv() : srv);        // t16: read only with warpBgMem (1.0.76 test)
         {
             D3D12_GPU_DESCRIPTOR_HANDLE psrv = srvHeap->GetGPUDescriptorHandleForHeapStart();
             psrv.ptr += (UINT64)(c.warp != 0.0f ? warpPrev : pick) * srvStride;
@@ -18872,23 +18810,18 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                           "(a halo). Half steps up to 5. 1 by default, 0 = off.");
             if (s.warpGame)
             {
-                bool bm = s.warpBgMem != 0;
-                if (ImGui::Checkbox("Background memory (test)", &bm)) s.warpBgMem = bm ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion and depth: the background is kept over time, and what a moving character\n"
-                                                              "uncovers on a moved flash (the strip behind him, wider with Edge dilation) is filled from it --\n"
-                                                              "the wall as it was seen before he stood in front of it -- instead of a guess from around it\n"
-                                                              "(grainy or blurry). Where nothing is kept (a camera cut, a place never seen) the fill is as before.\n"
-                                                              "Frame warp. Costs about 33 MB of video memory at 4K and a pass per game frame.\n"
-                                                              "FrameWarpBackgroundMemory, 1.0.76 test.");
-                if (s.warpBgMem)
+                bool cs = s.warpCalm != 0;
+                if (ImGui::Checkbox("Calm the dilated strip (test)", &cs)) s.warpCalm = cs ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion and Edge dilation: the strip of background that dilation moves with\n"
+                                                              "a character (his soft edge and what is next to it) is smoothed along his motion, so it\n"
+                                                              "shows as a calm smear instead of grain and broken-up edges -- most visible at low frame\n"
+                                                              "rates (e.g. 30 fps). Frame warp only. FrameWarpCalmStrip, 1.0.76 test.");
+                if (s.warpCalm)
                 {
-                    ImGui::Indent(16.0f);
-                    bool bd = s.warpBgMemDebug != 0;
-                    if (ImGui::Checkbox("Show where it fills (test)", &bd)) s.warpBgMemDebug = bd ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes: green where a strip a character uncovers is filled from the background\n"
-                                                                  "memory, red where the memory had nothing there (the strip shown as the frame lies, under\n"
-                                                                  "the tint). Only for looking. FrameWarpBackgroundMemoryDebug.");
-                    ImGui::Unindent(16.0f);
+                    bool cd = s.warpCalmDebug != 0;
+                    if (ImGui::Checkbox("Show the calmed strip (test)", &cd)) s.warpCalmDebug = cd ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints the calmed strip purple, as strongly as it is smoothed. Only for looking.\n"
+                                                                  "FrameWarpCalmStripDebug.");
                 }
                 bool mf = s.warpMeasFix != 0;
                 if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
