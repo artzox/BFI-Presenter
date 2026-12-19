@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t16"
+#define BFI_ADDON_VERSION "1.0.76-t17"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7638,10 +7638,12 @@ static DWORD WINAPI PresenterThread(void *)
                     static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, tryAct = 0.0, vramT = -100.0;
                     static bool tryVram = false;
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
-                    static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
-                    double ladder[5]; int nL = 0;
+                    // 1.0.76 t17: and 3/5 (36 fps at a 60 Hz strobe: 3 game frames per 5 flashes, held 2-2-1) -- a game short of 2/3
+                    // went down by a quarter (40 -> 30: Riven, Oblivion), now by a tenth first
+                    static const double kFrac[6] = { 0.5, 0.6, 2.0 / 3.0, 0.75, 0.8, 1.0 };
+                    double ladder[6]; int nL = 0;
                     // t3: up to the rate set on the slider (t1-t2 went up to the strobe rate whatever it was set to); at least the lowest rate
-                    for (int i = 0; i < 5; i++)
+                    for (int i = 0; i < 6; i++)
                     {
                         const double v = strobe * kFrac[i];
                         if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
@@ -7683,7 +7685,10 @@ static DWORD WINAPI PresenterThread(void *)
                             setRate(k, "start");
                         }
                         else if (hitchPaused) autoHitchT = t;
-                        else if (t - autoT >= 3.0 && t - autoHitchT >= 3.0)   // 3 s to settle after a switch or a hitch (t4-t5: 5 after a hitch)
+                        // 3 s to settle after a switch, 8 after a hitch (t4-t5: 5, then 3). 1.0.76 t17: a game streams in the area as
+                        // play starts after a load and stalls in the seconds after (Oblivion: 107-168 ms gaps 1.5 s after the hitch
+                        // guard resumed, and a second at 20.0 fps 5 s after one -- read as 40 failing, it went to 30 for 42 s)
+                        else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0)
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
                             // t11: video memory over the game's budget (Witcher 3: 14.3 of 14.2 GB, 24-28 fps at 30 while the GPU waited
