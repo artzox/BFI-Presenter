@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t24"
+#define BFI_VERSION "1.0.76-t25"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -6251,6 +6251,9 @@ static float tuneD[2][3] = {}, tuneRbD[kStage][3] = {};
 // t24, the vector scale check: what each candidate set is (0 the self-tune's Edge dilation, 1 scales 0.5/0.667/1, 2 scales
 // 1/1.5/2), taken in turn with the self-tune's; per 5 s window each set's errors summed, read as against 1.0 in the same frames
 static int tuneKind[2] = {}, tuneRbKind[kStage] = {}; static unsigned tuneKindSeq = 0;
+// t25: scored on the frames from before ReShade's effects where the slot has one (FrameWarpStillBeforeEffects): a CRT mask,
+// scanlines or grain stay put on screen while the picture moves, so after them every moved candidate is worse than none
+static bool tunePre[2] = {};
 static const float kScaleSet[2][3] = { { 0.5f, 2.0f / 3.0f, 1.0f }, { 1.0f, 1.5f, 2.0f } };
 static double scAcc[2][3] = {}, scBase[2] = {}, scT = 0.0; static uint64_t scN[2] = {}; static int scFrames[2] = {};
 static char scText[220] = "";
@@ -6510,7 +6513,8 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
     if (!TuneEnsure(d, sc)) return;
     const int cur = tuneCur, prev = 1 - tuneCur;
     const bool make = tuneSeq % 3 == 0 && !cut;
-    const bool score = !cut && tuneMade[prev] != 0 && tuneMade[prev] + 1 == tuneSeq;
+    const bool pre = sc->preOk[slot] && sc->pre[slot] && sc->preView[slot];
+    const bool score = !cut && tuneMade[prev] != 0 && tuneMade[prev] + 1 == tuneSeq && tunePre[prev] == pre;
     if (!make && !score) return;
     // everything earlier on this queue that wrote or read these (an earlier slot's tune passes), and this command buffer's
     // copy into the staging slot, done first
@@ -6533,7 +6537,7 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
     if (score)
     {
         VkDescriptorImageInfo ii[6] = { { tlin, tuneFrame[prev].view, VK_IMAGE_LAYOUT_GENERAL },
-                                        { tlin, sc->stageView[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                        { tlin, pre ? sc->preView[slot] : sc->stageView[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
                                         { nearest, tuneCand[prev][0].view, VK_IMAGE_LAYOUT_GENERAL },
                                         { nearest, tuneCand[prev][1].view, VK_IMAGE_LAYOUT_GENERAL },
                                         { nearest, tuneCand[prev][2].view, VK_IMAGE_LAYOUT_GENERAL },
@@ -6605,13 +6609,21 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
         ic.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         ic.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
         ic.extent = { sc->extent.width, sc->extent.height, 1 };
-        VkImageMemoryBarrier sb = ImgBarrier(sc->stage[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        const VkImage src = pre ? sc->pre[slot] : sc->stage[slot];
+        VkImageMemoryBarrier sb = ImgBarrier(src, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                              VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &sb);
-        d->CmdCopyImage(cb, sc->stage[slot], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tuneFrame[cur].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-        sb = ImgBarrier(sc->stage[slot], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, 0);
+        d->CmdCopyImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tuneFrame[cur].img, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
+        sb = ImgBarrier(src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, 0);
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &sb);
         tuneMade[cur] = tuneSeq;
+        tunePre[cur] = pre;
+        static int preLogged = -1;
+        if (preLogged != (int)pre)
+        {
+            preLogged = (int)pre;
+            LOGI("BFI Presenter: frame warp self-tune / scale check: scored on the frames %s", pre ? "from before ReShade's effects" : "as presented (with ReShade's effects)");
+        }
         tuneCur = prev;
     }
 }
