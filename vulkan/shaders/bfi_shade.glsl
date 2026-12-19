@@ -148,7 +148,8 @@ vec2 WarpShiftGame(vec2 uv)
                 vec4 nb = GameFlow(uv + vec2(cos(a), sin(a)) * 24.0 / osz);
                 if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w < bgn.w) bgn = nb;
             }
-            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear)
+            // t8 (as DX): only where the thing in front moves against the background by over 1.5 pixels this refresh
+            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear && length((best - bgn.xy) * s * osz) > 1.5)
             {
                 vec2 q = uv - bgn.xy * s;
                 vec4 gq = GameFlow(q);

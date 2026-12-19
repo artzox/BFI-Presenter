@@ -213,7 +213,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t7"
+#define BFI_ADDON_VERSION "1.0.76-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2288,7 +2288,9 @@ float2 WarpShiftGame(float2 uv)
                 const float4 nb = GameFlow(uv + float2(cos(a), sin(a)) * 24.0 / osz);
                 if (nb.z > 0.5 && nb.z < 4.0 && nb.w >= -0.5 && nb.w < bgn.w) bgn = nb;
             }
-            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear)
+            // t8: only where the thing in front moves against the background by over 1.5 pixels this refresh -- grass in the
+            // wind, a still camera: the strip is its own soft fringe, which stayed behind as dots
+            if (bgn.w <= 1.0 && bgn.w * 1.03 < bestNear && length((best - bgn.xy) * s * osz) > 1.5)
             {
                 const float2 q = uv - bgn.xy * s;
                 const float4 gq = GameFlow(q);
