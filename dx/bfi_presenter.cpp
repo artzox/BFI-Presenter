@@ -217,7 +217,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t23"
+#define BFI_ADDON_VERSION "1.0.76-t24"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2212,19 +2212,25 @@ float2 WarpShiftGame(float2 uv)
     }
     float2 best = float2(0.0, 0.0), back = float2(0.0, 0.0), front = float2(0.0, 0.0), backOwn = float2(0.0, 0.0);
     float bestNear = -1.0, backNear = 2.0, frontNear = -1.0, bestK = 1.0, backK = 1.0;
+    float2 loose = float2(0.0, 0.0); float looseNear = -1.0, looseK = 1.0; int looseI = -1;
     int bestI = -1;
     [unroll] for (int i = 0; i < 8; i++)
     {
         if (i >= n) break;
         float4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t29): the fit allows 15% of the move as well -- fast ground seen in
-        // perspective changes its motion along the move itself, so a fixed 2 pixels found none of it at speed
-        const float tol = (((uint)warpFixMode & 4u) != 0) ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
-        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
+        const float miss = length((g.xy - m[i]) * abs(L) * osz);
+        if (miss < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
+        // 1.0.76 test (warpFixMode & 4, as the Vulkan layer): a fit within 15% of the move, kept apart -- used only when no
+        // candidate fits within 2 pixels (fast ground seen in perspective changes its motion along the move itself, so a fixed
+        // 2 pixels found none of it at speed). t24: as an equal fit (t22/t23) it won over close ones wherever several candidates
+        // fit loosely -- a camera turn in Oblivion became speckles over detailed textures.
+        else if (((uint)warpFixMode & 4u) != 0 && miss < 0.15 * length(m[i] * abs(L) * osz) && g.w > looseNear)
+        { looseNear = g.w; loose = m[i]; looseK = saturate(g.z - 1.0); looseI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
+    if (bestNear < 0.0 && looseNear >= 0.0) { bestNear = looseNear; best = loose; bestK = looseK; bestI = looseI; }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
@@ -9512,8 +9518,9 @@ static HRESULT SubmitGameFrameLocked()
     br[1] = Transition(g_stage[s], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     g_copyList->ResourceBarrier(2, br);
     gt::Mark(g_copyList, gt::Q_P1);
+    gmo::AtPresent(g_copyList, s);            // frame warp: this frame's motion from the game's own vectors and depth
+    gt::Mark(g_copyList, gt::Q_P2);
     {
-        // (1.0.76: before the game's-motion pass, whose self-tune and scale check score on it)
         // FrameWarpStillBeforeEffects: the frame from before ReShade's effects, kept with the slot (dx/bfi_prefx.h)
         bool preOk = false;
         ID3D12Resource *pre = pfx::Take12();
@@ -9538,8 +9545,6 @@ static HRESULT SubmitGameFrameLocked()
         }
         g_preOk[s] = preOk;
     }
-    gmo::AtPresent(g_copyList, s);            // frame warp: this frame's motion from the game's own vectors and depth
-    gt::Mark(g_copyList, gt::Q_P2);
     gt::Mark(g_copyList, gt::Q_P3);
     {
         static double countT = 0.0;
@@ -12762,8 +12767,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     {
         // 1.0.76: scored on the frames from before ReShade's effects where the slot has one (a CRT mask, scanlines or grain
         // stay put on screen while the picture moves: after them every moved candidate is worse than none)
-        const bool usePre = g_preOk[s] && g_pre[s];
-        ID3D12Resource *const fs = usePre ? g_pre[s] : g_stage[s];
+        // (t24: read where the motion pass finds it, pfx::Peek12 -- t23 copied it into the slot first, before this pass, and that
+        // took it from the HUD mask: the mask compared against no frame and covered ~85% of the picture -- garbage in Oblivion)
+        ID3D12Resource *const preNow = pfx::Peek12();
+        const bool usePre = preNow != nullptr;
+        ID3D12Resource *const fs = usePre ? preNow : g_stage[s];
         const int cur = tuneCur, prev = 1 - tuneCur;
         bool made = false;
         if (tuneSeq % 3 == 0 && !e.reset)
