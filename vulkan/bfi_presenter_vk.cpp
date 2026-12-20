@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76-t31"
+#define BFI_VERSION "1.0.76-t32"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3253,7 +3253,7 @@ static void PresenterThread(Swapchain *sc)
                                         pickId, pickTime, Now(), (double)s.frames * sc->period.load(),
                                         s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * s.frames * sc->period.load())) : (double)s.warpMax,
                                         // 1.0.74 (as DX): at the frame rate cap Only from gives way to the rate set
-                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0, 0.9 * (s.capFpsAuto ? 0.5 : s.capFps * s.frames * sc->period.load()))
+                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), 0.9 * (s.capFpsAuto ? (s.enabled ? 0.5 : 0.25) : s.capFps * s.frames * sc->period.load()))
                                                        // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
@@ -4316,7 +4316,7 @@ static void PresenterThread(Swapchain *sc)
                 static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
                 static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, vramT = -100.0;
                 static bool tryVram = false;
-                const double strobe = (vb.modeHz > 1.0 ? vb.modeHz : 120.0) / std::max(1, s.frames);
+                const double strobe = (vb.modeHz > 1.0 ? vb.modeHz : 120.0) / (s.enabled ? std::max(1, s.frames) : 2);   // 1.0.76: BFI off -- as a 60 Hz strobe (every refresh shows a frame then; the ladder at 120 started at 60 fps, above the 45 set)
                 // 1.0.76 (as DX t17): and 3/5 (36 fps at a 60 Hz strobe, held 2-2-1) -- short of 2/3 went down by a quarter (40 -> 30)
                 static const double kFrac[6] = { 0.5, 0.6, 2.0 / 3.0, 0.75, 0.8, 1.0 };
                 double ladder[6]; int nL = 0;
@@ -4413,7 +4413,7 @@ static void PresenterThread(Swapchain *sc)
                         // frame) 2 or more missed cycles in 3 of the last 5 s step down too -- the game read 57-60 fps there, so "short of the rate"
                         // took 50-100 s while frames were skipped every few seconds (a Vulkan test game: 33 and 37 skipped, 3-8 in a second)
                         static unsigned topMiss = 0;
-                        const bool atTop = fabs(r - strobe) < 0.5;
+                        const bool atTop = s.enabled && fabs(r - strobe) < 0.5;   // 1.0.76: with BFI off every refresh is a cycle -- a frame shown twice is no missed cycle
                         // t21: at every rate, by game frames never shown (a Vulkan test game at 45: 1-3 skipped a second for 13 s, then it
                             // stepped up to 48 on "room for it"); at the top rate by repeated cycles as before
                             topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;

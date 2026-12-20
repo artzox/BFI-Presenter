@@ -217,7 +217,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t25"
+#define BFI_ADDON_VERSION "1.0.76-t26"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5771,7 +5771,7 @@ static DWORD WINAPI PresenterThread(void *)
                                         s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
-                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0, 0.9 * (s.capFpsAuto ? 0.5 : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
+                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), 0.9 * (s.capFpsAuto ? (s.enabled ? 0.5 : 0.25) : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
                                                        // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
@@ -7677,7 +7677,7 @@ static DWORD WINAPI PresenterThread(void *)
                     static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
                     static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, tryAct = 0.0, vramT = -100.0;
                     static bool tryVram = false;
-                    const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
+                    const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / (s.enabled ? std::max(1, s.frames) : 2);   // 1.0.76: BFI off -- as a 60 Hz strobe (every refresh shows a frame then; the ladder at 120 started at 60 fps, above the 45 set)
                     // 1.0.76 t17: and 3/5 (36 fps at a 60 Hz strobe: 3 game frames per 5 flashes, held 2-2-1) -- a game short of 2/3
                     // went down by a quarter (40 -> 30: Riven, Oblivion), now by a tenth first
                     static const double kFrac[6] = { 0.5, 0.6, 2.0 / 3.0, 0.75, 0.8, 1.0 };
@@ -7808,7 +7808,7 @@ static DWORD WINAPI PresenterThread(void *)
                             // frame) 2 or more missed cycles in 3 of the last 5 s step down too -- the game read 57-60 fps there, so "short of the rate"
                             // took 50-100 s while frames were skipped every few seconds (a Vulkan test game: 33 and 37 skipped, 3-8 in a second)
                             static unsigned topMiss = 0;
-                            const bool atTop = fabs(r - strobe) < 0.5;
+                            const bool atTop = s.enabled && fabs(r - strobe) < 0.5;   // 1.0.76: with BFI off every refresh is a cycle -- a frame shown twice is no missed cycle
                             // t21: at every rate, by game frames never shown (a Vulkan test game at 45: 1-3 skipped a second for 13 s, then it
                             // stepped up to 48 on "room for it"); at the top rate by repeated cycles as before
                             topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
