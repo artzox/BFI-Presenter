@@ -79,6 +79,10 @@ void main()
         // times how far the frame is moved, up to Rf; rings every half texel
         bool dAuto = (g.flags & 256u) != 0u;
         vec2 m0 = m;
+        // 1.0.76 t26 (flags & 2048, FrameWarpContactEdges): only a point clearly (3%) nearer than this one -- where a car
+        // or a foot meets the ground, the ground just in front is a hair nearer and its fast motion was taken over the edge
+        float nearC = nearv;
+        bool contact = (g.flags & 2048u) != 0u;
         int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
         const ivec2 dirs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
         vec2 dt = 1.0 / g.dMap.xy;
@@ -90,6 +94,7 @@ void main()
                 float dn = texelFetch(gDepth, clamp(ivec2(nu * g.dMap.xy + g.dMap.zw), ivec2(0), dsz - 1), 0).r;
                 float nn = (g.flags & 1u) != 0u ? dn : 1.0 - dn;
                 if (nn <= nearv) continue;
+                if (contact && nn <= nearC * 1.03) continue;
                 vec2 mn = texelFetch(gMv, clamp(ivec2(nu * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
                 if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
                 if (dAuto && dist > 1.0 + length((mn - m0) * g.mvScale * g.dMap.xy) * g.perRendered * g.dilAhead) continue;

@@ -57,6 +57,7 @@ vec4 GameFlow(vec2 uv)
     if (k <= 0.0) return g;
     return vec4(mix(g.z > 0.5 ? g.xy : vec2(0.0), m.xy, k), max(g.z, 1.0), g.w);
 }
+bool gContact = false;    // 1.0.76 t26 (warpSrc & 2048): uncovered next to something not clearly in front -- kept in place
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
@@ -101,6 +102,16 @@ vec2 WarpShiftGame(vec2 uv)
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
     gUncov = bestNear < 0.0;
+    // 1.0.76 t26 (warpSrc & 2048, FrameWarpContactEdges): uncovered, and the farthest point the search lands on is not clearly
+    // (3%) farther than this pixel -- not a background coming out from behind something, but ground coming out from under
+    // a car or a foot (same depth at the contact): the point it lands on is the thing itself, copied down the road. Kept
+    // in place instead (the ground stands still in that strip, as without frame warp).
+    gContact = false;
+    if ((pc.warpSrc & 2048u) != 0u && bestNear < 0.0 && backNear <= 1.0)
+    {
+        float own = GameFlowRaw(uv).w;
+        if (own > -0.5 && backNear > own * 0.97) { gContact = true; return vec2(0.0); }
+    }
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
     // still shows it, moved on by f along the background's own motion (pushed forward: the farthest point landed nearby,
@@ -317,6 +328,7 @@ vec3 FetchT(vec2 fc)
         r = mix(r, vec3(0.0, 1.0, 0.0), 0.5);
     // FrameWarpVectorsDebug (1.0.75, warpSrc & 512; as DX): with FrameWarpMeasuredWhereWrong, orange where the measured motion
     // is used (as strongly), yellow where the game's motion and the measured motion disagree and the game's is kept
+    if ((pc.warpSrc & 4096u) != 0u && gContact && pc.warp != 0.0) r = mix(r, vec3(1.0, 0.0, 1.0), 0.5);   // t26: magenta, kept in place
     if ((pc.warpSrc & 512u) != 0u && (pc.warpSrc & 1024u) != 0u && pc.warp != 0.0)
     {
         ivec2 fs = textureSize(fixTex, 0);
