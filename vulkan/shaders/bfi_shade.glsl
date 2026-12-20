@@ -57,6 +57,7 @@ vec4 GameFlow(vec2 uv)
     if (k <= 0.0) return g;
     return vec4(mix(g.z > 0.5 ? g.xy : vec2(0.0), m.xy, k), max(g.z, 1.0), g.w);
 }
+bool gContact = false;    // 1.0.76 t26 (warpSrc & 2048): uncovered next to something not clearly in front -- kept in place
 bool gUncov = false;      // FrameWarpInterpolateDebug without splat (1.0.56): not found in the newer frame
 bool gFromPrev = false;   // interpolation (flags & 65536, as DX 1.0.51): this pixel is taken from the frame before (srcPrev)
 vec2 WarpShiftGame(vec2 uv)
@@ -97,10 +98,29 @@ vec2 WarpShiftGame(vec2 uv)
     {
         vec4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
+        // t29 (warpSrc & 2048): the fit allows 15% of the move as well -- fast ground seen in perspective changes its motion
+        // along the move itself (the road near the bottom of the screen), so a fixed 2 pixels found none of it at speed and the
+        // whole band was filled from the frame before (copies of the car's underside in it)
+        // t33: back to t29 -- an equal fit (t30-t32 kept it apart as a fallback, on a wrong lead: the speckles in DX were the
+        // HUD mask's; in DriveClub the HUD grew less steady)
+        float tol = (pc.warpSrc & 2048u) != 0u ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
+        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
     gUncov = bestNear < 0.0;
+    // 1.0.76 t26 (warpSrc & 2048, FrameWarpContactEdges): uncovered, and the farthest point the search lands on is not clearly
+    // (3%) farther than this pixel -- not a background coming out from behind something, but ground coming out from under
+    // a car or a foot (same depth at the contact): the point it lands on is the thing itself, copied down the road. Kept
+    // in place instead (the ground stands still in that strip, as without frame warp).
+    gContact = false;
+    // t27: not with interpolation (the newer frame shows that ground: its own fill is right -- t26 froze a band across the
+    // whole road there), and only where the point landed on moves clearly slower than this pixel (an object riding along with
+    // the camera, the car); plain road the search missed (same depth, same motion) keeps the usual fill.
+    if ((pc.warpSrc & 2048u) != 0u && (pc.flags & 65536u) == 0u && bestNear < 0.0 && backNear <= 1.0)
+    {
+        vec4 o = GameFlowRaw(uv);
+        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return vec2(0.0); }
+    }
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
     // still shows it, moved on by f along the background's own motion (pushed forward: the farthest point landed nearby,
@@ -317,6 +337,7 @@ vec3 FetchT(vec2 fc)
         r = mix(r, vec3(0.0, 1.0, 0.0), 0.5);
     // FrameWarpVectorsDebug (1.0.75, warpSrc & 512; as DX): with FrameWarpMeasuredWhereWrong, orange where the measured motion
     // is used (as strongly), yellow where the game's motion and the measured motion disagree and the game's is kept
+    if ((pc.warpSrc & 4096u) != 0u && gContact && pc.warp != 0.0) r = mix(r, vec3(1.0, 0.0, 1.0), 0.5);   // t26: magenta, kept in place
     if ((pc.warpSrc & 512u) != 0u && (pc.warpSrc & 1024u) != 0u && pc.warp != 0.0)
     {
         ivec2 fs = textureSize(fixTex, 0);

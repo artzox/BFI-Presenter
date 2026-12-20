@@ -15,7 +15,7 @@ for name,f in [('kVertSpv','fullscreen.vert.spv'),('kBfiSpv','bfi.frag.spv'),('k
                 ('kCrtSoftenP0H1Spv','crtSoften_p0h1.spv'),('kCrtGrainRawP0H1Spv','crtGrainRaw_p0h1.spv'),('kCrtTailP0H1Spv','crtTail_p0h1.spv'),
                 ('kCrtPattern0P0H2Spv','crtPattern0_p0h2.spv'),('kCrtPattern1P0H2Spv','crtPattern1_p0h2.spv'),('kCrtSharpenP0H2Spv','crtSharpen_p0h2.spv'),
                 ('kCrtSoftenP0H2Spv','crtSoften_p0h2.spv'),('kCrtGrainRawP0H2Spv','crtGrainRaw_p0h2.spv'),('kCrtTailP0H2Spv','crtTail_p0h2.spv'),
-                ('kIpSplat0Spv','ipsplat0.comp.spv'),('kIpSplat1Spv','ipsplat1.comp.spv'),('kIpSplat2Spv','ipsplat2.comp.spv'),('kIpSplat3Spv','ipsplat3.comp.spv')]:
+                ('kIpSplat0Spv','ipsplat0.comp.spv'),('kIpSplat1Spv','ipsplat1.comp.spv'),('kIpSplat2Spv','ipsplat2.comp.spv'),('kIpSplat3Spv','ipsplat3.comp.spv'),('kTuneScoreSpv','tunescore.comp.spv')]:
     b=open(os.path.join(d,f),'rb').read(); w=struct.unpack('<%dI'%(len(b)//4),b)
     L.append('static const uint32_t %s[] = {'%name)
     for i in range(0,len(w),8): L.append('    '+', '.join('0x%08x'%x for x in w[i:i+8])+',')

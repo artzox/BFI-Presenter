@@ -92,6 +92,8 @@ static int  StateFast();
 static int  ViaNow();
 static int  HudNow();
 static void HudBad(double pct);
+static void TuneTextNow(char *w, size_t n);      // FrameWarpSelfTuneMeasure's latest result (1.0.76 test)
+static void ScaleTextNow(char *w, size_t n);     // FrameWarpGameMotionScaleCheck's latest result (1.0.76 test)
 static int  HudModeNow();                        // the HUD mask's way of comparing in use (-1 none; 1.0.59: kept per game)
 static int  LayerNow();                          // the HUD layer drawn lately (its kind, -1 none; 1.0.59)
 static bool CapPaused();                         // the HUD capture paused itself for the session (1.0.60)
@@ -128,6 +130,8 @@ static inline int  StateNow(char *why, size_t n) { if (n) why[0] = 0; return 0; 
 static inline int  StateFast() { return 0; }
 static inline int  ViaNow() { return 0; }
 static inline int  HudNow() { return 0; }
+static inline void TuneTextNow(char *w, size_t n) { if (n) w[0] = 0; }
+static inline void ScaleTextNow(char *w, size_t n) { if (n) w[0] = 0; }
 static inline void HudBad(double) {}
 static inline int HudModeNow() { return -1; }
 static inline int LayerNow() { return -1; }
@@ -213,7 +217,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.75"
+#define BFI_ADDON_VERSION "1.0.76"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -256,6 +260,8 @@ struct Settings
     int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test, as Vulkan): with the game's motion, where it and the
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
+    int   warpContact = 1;    // FrameWarpContactEdges (1.0.76 test, as the Vulkan layer): where a foot or a car meets the ground, Edge
+                              // dilation takes no motion from the ground, the fit allows 15% of the move, uncovered ground stays put
     int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test): with it, tinted -- orange where the measured motion is
                               // used, yellow where the two disagree and the game's is kept
     float warpZoom = 0.0f;    // FrameWarpZoom (1.0.75 test): the picture zoomed in by this many percent (0 = off), on every
@@ -286,6 +292,13 @@ struct Settings
                               // before ReShade's effects, while an effect is on (dx/bfi_prefx.h)
     float warpDilate = 1.0f;  // FrameWarpGameDilate (1.0.48): the game's vectors dilated by depth -- each point takes the
                               // nearest point's vector within this many depth texels (0 off; half steps up to 5 since 1.0.56)
+    int   warpTune = 0;       // FrameWarpSelfTune (1.0.76 test; D3D12): 1 measure only -- Edge dilation one texel less, as used and
+                              // one more, each scored against the next game frame near moving depth edges; 2 and adjust it to the best
+                              // (kept per game, LearnPerGame)
+    int   warpScaleChk = 0;   // FrameWarpGameMotionScaleCheck (1.0.76 test, measure only; as the Vulkan layer): the game's vectors at
+                              // 0.5, 0.667, 1, 1.5 and 2 times scored against the next game frame -- which scale they need
+    float warpTuneLean = 0.5f;// FrameWarpSelfTuneLean: with 2, this many depth texels less than where the scores are best (taste:
+                              // under BFI the strip dilation drags along shows more than a thin outline does)
     int   warpDilAuto = 0;    // FrameWarpGameDilateAuto (1.0.58 test): the reach by each edge's motion and how far frames are moved, up to warpDilate
     int   hudFromDlss = 1;    // FrameWarpHudFromDlss (1.0.47, ini only): without a HUD-less picture from the game, DLSS's own
                               // output (the scene before post-processing and the HUD) is compared with the frame instead
@@ -517,6 +530,9 @@ static void LoadSettings(Settings &s)
     s.hudOffY = std::max(-5.0f, std::min(5.0f, IniFloat("FrameWarpHudMoveY", 0.0f)));
     s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, IniFloat("FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = IniInt("FrameWarpGameDilateAuto", 0) ? 1 : 0;
+    s.warpTune = std::max(0, std::min(2, IniInt("FrameWarpSelfTune", IniInt("FrameWarpSelfTuneMeasure", 0) ? 1 : 0)));
+    s.warpTuneLean = std::round(std::max(0.0f, std::min(2.0f, IniFloat("FrameWarpSelfTuneLean", 0.5f))) * 2.0f) * 0.5f;
+    s.warpScaleChk = IniInt("FrameWarpGameMotionScaleCheck", 0) ? 1 : 0;
     s.warpStillPre = IniInt("FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.crtHandoff = IniInt("CrtStandaloneHandoff", 0) ? 1 : 0;
     s.crtTexState = IniInt("CrtTextureState", 0xC0);
@@ -535,6 +551,7 @@ static void LoadSettings(Settings &s)
     s.warpZoom = std::max(0.0f, std::min(8.0f, IniFloat("FrameWarpZoom", 0.0f)));
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
+    s.warpContact = IniInt("FrameWarpContactEdges", 1) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
@@ -819,6 +836,9 @@ static void SaveSettings(const Settings &s)
     IniWriteFloat("FrameWarpGameMotionScale", s.warpGameScale);
     IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
     IniWriteInt("FrameWarpGameDilateAuto", s.warpDilAuto);
+    IniWriteInt("FrameWarpSelfTune", s.warpTune);
+    IniWriteFloat("FrameWarpSelfTuneLean", s.warpTuneLean);
+    IniWriteInt("FrameWarpGameMotionScaleCheck", s.warpScaleChk);
     IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
     IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
     IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
@@ -832,6 +852,7 @@ static void SaveSettings(const Settings &s)
     IniWriteFloat("FrameWarpZoom", s.warpZoom);
     IniWriteInt("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
     IniWriteInt("FrameWarpVectorsDebug", s.warpVecDebug);
+    IniWriteInt("FrameWarpContactEdges", s.warpContact);
     IniWriteInt("FrameWarpFillUncovered", s.warpFillUncovered);
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
@@ -2093,7 +2114,7 @@ cbuffer C : register(b0)
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
-    float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug
+    float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug; 1.0.76: +4 FrameWarpContactEdges, +8 its debug
     float pad69c;
 };
 Texture2D<float4> src : register(t0);
@@ -2118,6 +2139,12 @@ SamplerState linClamp : register(s0);
 // thing in front of what is behind it whose two motions disagree, faded in and out over frames). Here the map is read
 // smoothly, and only pixels clearly nearer than what lies behind (their own depth) take it, so the switch follows the
 // outline in the game's depth, not the map's cells.
+float4 GameFlowRaw(float2 uv)   // the game's motion as made, without the measured motion (1.0.76)
+{
+    uint w, h;
+    flowTex.GetDimensions(w, h);
+    return flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+}
 float4 GameFlow(float2 uv)
 {
     uint w, h;
@@ -2146,6 +2173,7 @@ static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
 static float2 gSoftAxis = float2(0.0, 0.0);   // FrameWarpSoftFill (1.0.70 t1): the front's move against the background, game-frame pixels
 static float gSoftBack = 2.0;                 // and how near the background is (GameFlow w)
+static bool gContact = false;    // 1.0.76 test (warpFixMode & 4): uncovered ground next to something riding along, kept in place
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
@@ -2190,13 +2218,26 @@ float2 WarpShiftGame(float2 uv)
         if (i >= n) break;
         float4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
+        // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t29): the fit allows 15% of the move as well -- fast ground seen in
+        // perspective changes its motion along the move itself, so a fixed 2 pixels found none of it at speed (t24-t26 kept it
+        // apart as a fallback on a wrong lead -- the Oblivion speckles were the HUD mask's -- and DriveClub's HUD grew less steady)
+        const float tol = (((uint)warpFixMode & 4u) != 0) ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
+        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
+    // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t27): uncovered, not with interpolation, and the farthest point found is
+    // not clearly farther than this pixel and moves clearly slower -- ground coming out from under something riding along with
+    // the camera (a car), not background from behind something: that point is the thing itself, so it stays in place
+    gContact = false;
+    if (((uint)warpFixMode & 4u) != 0 && (flags & 262144) == 0 && uncovered && backNear <= 1.0)
+    {
+        const float4 o = GameFlowRaw(uv);
+        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return float2(0.0, 0.0); }
+    }
     gSoftBack = backNear;
     gSoftAxis = (m[0] - backOwn) * abs(warp) * osz;
     // Interpolated (warp = -(1 - f): the newer frame moved back to f between the two): what the newer frame doesn't show here
@@ -2622,6 +2663,7 @@ float3 Fetch(float2 pos)
         pos = osz * 0.5 + (pos - osz * 0.5) / warpZoom;
     }
     float3 r = FetchIn(pos);
+    if (((uint)warpFixMode & 8u) != 0 && gContact && warp != 0.0) r = lerp(r, float3(1.0, 0.0, 1.0), 0.5);   // 1.0.76: kept in place
     // FrameWarpVectorsDebug (1.0.75 test, warpFixMode & 2): orange where the measured motion is used (as strongly), yellow
     // where the game's motion and the measured motion disagree and the game's is kept (nothing in front)
     if (((uint)warpFixMode & 2u) != 0 && warp != 0.0)
@@ -3357,10 +3399,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud",   // six: kWarpShader (dx/bfi_warp.h)
                                          "CSIpClear", "CSIpLand", "CSIpWrite", "CSIpResolve",     // frame interpolation (kIpShader, 1.0.54 test)
                                          "PSWarpHudLayer",                                        // the HUD layer (kWarpShader, 1.0.59 test)
-                                         "PSWarpFix" };                                           // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
+                                         "PSWarpFix",                                             // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
+                                         "PSWarpScore" };                                         // self-tune: Edge dilation reaches scored (kWarpShader, 1.0.76 test)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 17;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 18;
+static const int kShWarpScore = 17;              // FrameWarpSelfTuneMeasure (1.0.76 test)
 static const int kShWarpFix = 16;                // FrameWarpMeasuredWhereWrong's map (1.0.75 test)
 static const int kShWarpHudLayer = 15;           // the HUD layer from the game's HUD buffers (1.0.59 test)
 static const int kShIp = 11;                     // first of frame interpolation's compute shaders
@@ -3839,6 +3883,9 @@ struct LearnRec
     // hudModes value + 1; 0 = not known) -- the next session starts with it instead of a minute of ways that don't match
     // (007 First Light: about 70 s with the mask over 99% of the picture before "by structure"). Written on its own.
     int    hudCompare = 0;
+    // Self-tune (1.0.76 test, FrameWarpSelfTune = 2): where Edge dilation's scores were best, in half texels + 1 (0 = not known).
+    // Written on its own.
+    int    tuneDil = 0;
 };
 static SRWLOCK     g_learnLock = SRWLOCK_INIT;
 static std::string g_learnKey;          // section in use ("" = none read yet)
@@ -3852,6 +3899,8 @@ static std::atomic<int>  g_learnCrtShort{-1};   // to write: 1 = CrtHandoffMemor
 static std::atomic<int>  g_learnIpEven{-1};     // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnHudCompare{-1}; // to write: HudMaskCompare (mode + 1), -1 = nothing
 static std::atomic<int>  g_hudCompareRead{0};   // read for this game (mode + 1, 0 = none): gmo starts with it
+static std::atomic<int>  g_learnTuneDil{-1};    // to write: SelfTuneDilateHalf (half texels + 1), -1 = nothing
+static std::atomic<int>  g_tuneDilRead{0};      // read for this game (half texels + 1, 0 = none): the self-tune starts there
 
 static void LearnPost(const LearnRec &r)
 {
@@ -3924,6 +3973,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     const int crtShort = g_learnCrtShort.exchange(-1);
     const int ipEven = g_learnIpEven.exchange(-1);
     const int hudCmp = g_learnHudCompare.exchange(-1);
+    const int tuneDil = g_learnTuneDil.exchange(-1);
     AcquireSRWLockExclusive(&g_learnLock);
     const bool dirty = g_learnDirty && !forget;
     const LearnRec out = g_learnOut;
@@ -3939,6 +3989,11 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     {
         char hb[8]; snprintf(hb, sizeof(hb), "%d", hudCmp);
         WritePrivateProfileStringA(cur.c_str(), "HudMaskCompare", hudCmp ? hb : nullptr, path);
+    }
+    if (tuneDil >= 0 && !cur.empty() && !forget)
+    {
+        char tb[8]; snprintf(tb, sizeof(tb), "%d", tuneDil);
+        WritePrivateProfileStringA(cur.c_str(), "SelfTuneDilateHalf", tuneDil ? tb : nullptr, path);
     }
     if (dirty && !cur.empty() && out.frames > 0)
     {
@@ -3995,6 +4050,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     r.crtShort = (int)get("CrtHandoffMemoryShort", 0);
     r.ipEven = (int)get("InterpolationEvenPacing", 0);
     r.hudCompare = (int)get("HudMaskCompare", 0);
+    r.tuneDil = (int)get("SelfTuneDilateHalf", 0);
     AcquireSRWLockExclusive(&g_learnLock);
     g_learnKey = key;
     g_learnRead = r;
@@ -5710,8 +5766,11 @@ static DWORD WINAPI PresenterThread(void *)
                                         s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
-                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0, 0.9 * (s.capFpsAuto ? 0.5 : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
-                                                       : (double)s.warpMinRate / 100.0);
+                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), 0.9 * (s.capFpsAuto ? (s.enabled ? 0.5 : 0.25) : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
+                                                       // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
+                                                       // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
+                                                       // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
+                                                       : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
         pickNew = cycleStart && pickId != lastShownId;
         pickRelT = (pickNew && g_relId[pickId % kRel] == pickId) ? g_relT[pickId % kRel] : 0.0;
         // Measured from when the frame's copy finished on the GPU, not from its Present: in God of War Ragnarok
@@ -5937,6 +5996,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
+            if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -7612,11 +7672,13 @@ static DWORD WINAPI PresenterThread(void *)
                     static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
                     static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, tryAct = 0.0, vramT = -100.0;
                     static bool tryVram = false;
-                    const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / std::max(1, s.frames);
-                    static const double kFrac[5] = { 0.5, 2.0 / 3.0, 0.75, 0.8, 1.0 };
-                    double ladder[5]; int nL = 0;
+                    const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / (s.enabled ? std::max(1, s.frames) : 2);   // 1.0.76: BFI off -- as a 60 Hz strobe (every refresh shows a frame then; the ladder at 120 started at 60 fps, above the 45 set)
+                    // 1.0.76 t17: and 3/5 (36 fps at a 60 Hz strobe: 3 game frames per 5 flashes, held 2-2-1) -- a game short of 2/3
+                    // went down by a quarter (40 -> 30: Riven, Oblivion), now by a tenth first
+                    static const double kFrac[6] = { 0.5, 0.6, 2.0 / 3.0, 0.75, 0.8, 1.0 };
+                    double ladder[6]; int nL = 0;
                     // t3: up to the rate set on the slider (t1-t2 went up to the strobe rate whatever it was set to); at least the lowest rate
-                    for (int i = 0; i < 5; i++)
+                    for (int i = 0; i < 6; i++)
                     {
                         const double v = strobe * kFrac[i];
                         if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
@@ -7658,7 +7720,10 @@ static DWORD WINAPI PresenterThread(void *)
                             setRate(k, "start");
                         }
                         else if (hitchPaused) autoHitchT = t;
-                        else if (t - autoT >= 3.0 && t - autoHitchT >= 3.0)   // 3 s to settle after a switch or a hitch (t4-t5: 5 after a hitch)
+                        // 3 s to settle after a switch, 8 after a hitch (t4-t5: 5, then 3). 1.0.76 t17: a game streams in the area as
+                        // play starts after a load and stalls in the seconds after (Oblivion: 107-168 ms gaps 1.5 s after the hitch
+                        // guard resumed, and a second at 20.0 fps 5 s after one -- read as 40 failing, it went to 30 for 42 s)
+                        else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0)
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
                             // t11: video memory over the game's budget (Witcher 3: 14.3 of 14.2 GB, 24-28 fps at 30 while the GPU waited
@@ -7734,6 +7799,16 @@ static DWORD WINAPI PresenterThread(void *)
                                        littleShort = (have >= 5 && fMed < lsF * r) || (!stutter && have >= 3 && m3 < lsF * r);
                             shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
                             edgeSecs = (!farBelow && fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured
+                            // 1.0.76 t19: at one game frame per strobe cycle (the top rate: no slack, a late frame is a repeated flash and a skipped
+                            // frame) 2 or more missed cycles in 3 of the last 5 s step down too -- the game read 57-60 fps there, so "short of the rate"
+                            // took 50-100 s while frames were skipped every few seconds (a Vulkan test game: 33 and 37 skipped, 3-8 in a second)
+                            static unsigned topMiss = 0;
+                            const bool atTop = s.enabled && fabs(r - strobe) < 0.5;   // 1.0.76: with BFI off every refresh is a cycle -- a frame shown twice is no missed cycle
+                            // t21: at every rate, by game frames never shown (a Vulkan test game at 45: 1-3 skipped a second for 13 s, then it
+                            // stepped up to 48 on "room for it"); at the top rate by repeated cycles as before
+                            topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
+                            const bool topMissed = __builtin_popcount(topMiss) >= 3;
+                            if (topMissed) { topMiss = 0; shortSecs = 2; }
                             if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
                             {
                                 int k = cur - 1;
@@ -7775,7 +7850,7 @@ static DWORD WINAPI PresenterThread(void *)
                                          gpuFell ? "the GPU was the limit: next time its frames must be lighter" : "the GPU had room: the game was held back elsewhere, tried again by time only",
                                          tryLoad, tryAct > 0.0 ? (snprintf(failTxt, sizeof(failTxt), ", %.1f ms by Reflex's reports", tryAct), failTxt) : "");
                                 }
-                                setRate(k, shortSecs >= 2 ? "the game fell short" : "no time to spare");
+                                setRate(k, topMissed ? (atTop ? "strobe cycles missed at one game frame per cycle" : "game frames skipped") : shortSecs >= 2 ? "the game fell short" : "no time to spare");
                             }
                             else if (cur + 1 < nL)
                             {
@@ -7784,8 +7859,12 @@ static DWORD WINAPI PresenterThread(void *)
                                 // at 12% it stayed at 30 for good where 40 held; a step up that fails is blocked for longer each time instead
                                 const double next = ladder[cur + 1];
                                 // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
-                                const bool fits = work > 0.0 && workEma < 0.95 * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
-                                const bool ok = fps >= 0.97 * r && fits && t >= blockUntil[cur + 1] && !vramShort;
+                                // t19: to the top rate (one game frame per strobe cycle) with 15% to spare (a Vulkan test game: stepped up at 14.5-15.5 ms of
+                                // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
+                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : 0.95;
+                                const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
+                                const bool ok = fps >= 0.97 * r && fits && secFrameSkips == 0 &&   /* t21: no frame skipped that second */
+                                                    t >= blockUntil[cur + 1] && !vramShort;
                                 if (ok) { roomSecs++; roomMiss = 0; }
                                 else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // forgiven
                                 else { roomSecs = 0; roomMiss = 0; }
@@ -8119,6 +8198,7 @@ static DWORD WINAPI PresenterThread(void *)
                 // "Forget this game": the cap and the frame start start over (the section is deleted on the watchdog thread).
                 if (g_learnForgetNow.exchange(false))
                 {
+                    g_tuneDilRead = 0;                    // the self-tune starts again from the slider (1.0.76 test)
                     learnMine = LearnRec(); learnMine.hz = hzA; learnMine.frames = s.frames;
                     learnSavedDown = -1; learnApply = false; learnSwNow = false; learnSwReset = true;
                     if (autoCapDown || capProbe) { autoCapDown = capProbe = false; capDownSecs = capUpSecs = 0; capSwitchT = t; probeWait = 30.0; }
@@ -8134,6 +8214,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // A game (window title) read: start from what it learned once its refresh rate is known.
                         learnGen = g; learnApply = true; learnSavedDown = -1; learnMine = LearnRec();
                         g_hudCompareRead = (learnRead.hudCompare >= 1 && learnRead.hudCompare <= 4) ? learnRead.hudCompare : 0;
+                        g_tuneDilRead = (learnRead.tuneDil >= 1 && learnRead.tuneDil <= 11) ? learnRead.tuneDil : 0;
                     }
                     learnWarm = capOn ? learnWarm + 1 : 0;
                     learnHoldAhead = learnApply && capOn && learnRead.down == 1 && learnRead.frames == s.frames && fabs(learnRead.hz - hzA) < 0.05;
@@ -11124,6 +11205,48 @@ static bool depthFailed = false;                         // a copy texture of th
 static ID3D12Device *ringDev = nullptr;                  // the device the copies belong to (not owned)
 
 // GPU objects for step 2 (Present thread)
+// 1.0.76 test (FrameWarpSelfTuneMeasure): three Edge dilation reaches scored against the next game frame (PSWarpScore).
+// For game frame N its motion is drawn with each reach (cand), and the frame kept (tuneFrame); at N+1 both are compared
+// with the new frame into the score texture, copied to slot N+1's readback buffer and read when that slot comes round
+// again (its copy list is finished then). Every third game frame; D3D12 only.
+static ID3D12RootSignature *rsScore = nullptr;
+static ID3D12PipelineState *psoScore = nullptr;
+static ID3D12Resource *tuneCand[2][3] = {}, *tuneFrame[2] = {}, *tuneScore = nullptr, *tuneRb[kStage] = {};
+static UINT tuneCandW = 0, tuneCandH = 0, tuneSW = 0, tuneSH = 0;
+static UINT64 tuneFrameW = 0; static UINT tuneFrameH = 0; static DXGI_FORMAT tuneFrameF = DXGI_FORMAT_UNKNOWN;
+static D3D12_PLACED_SUBRESOURCE_FOOTPRINT tuneFp = {};
+static float tuneD[2][3] = {}, tuneRbD[kStage][3] = {};
+// 1.0.76, the vector scale check (as the Vulkan layer): what each candidate set is (0 the self-tune's Edge dilation, 1 scales
+// 0.5/0.667/1, 2 scales 1/1.5/2), in turn with the self-tune's; per 5 s window each set's errors, read against 1.0's in the same frames
+static int tuneKind[2] = {}, tuneRbKind[kStage] = {}; static unsigned tuneKindSeq = 0;
+static bool tunePre[2] = {};
+static const float kScaleSet[2][3] = { { 0.5f, 2.0f / 3.0f, 1.0f }, { 1.0f, 1.5f, 2.0f } };
+static double scAcc[2][3] = {}, scBase[2] = {}, scT = 0.0; static uint64_t scN[2] = {}; static int scFrames[2] = {};
+static uint64_t tuneSeq = 0, tuneMade[2] = {};             // the call (game frame) each set was made for
+static int tuneCur = 0;
+static bool tuneRbPend[kStage] = {}, tuneFailed = false;
+static double tuneAcc[3] = {}, tuneAccBase = 0.0, tuneAccT = 0.0; static uint64_t tuneAccN = 0; static int tuneAccFrames = 0;
+static float tuneAccD[3] = { -1.0f, -1.0f, -1.0f };
+static std::mutex tuneLk; static char tuneText[200] = "";  // the latest result, for the settings window
+static const UINT kTuneRtv = kStage + 3 + 3;
+// FrameWarpSelfTune = 2: the reach the scores are centred on (half steps, 0-5; -1 not started), and the run of 3 s
+// windows that agreed on a direction (two in a row move it half a texel)
+static float tuneC = -1.0f; static int tuneWant = 0, tuneStreak = 0, tuneModeSeen = 0; static int tuneReadSeen = -1;
+static float TuneCenter()
+{
+    if (g_shared.warpTune != 2) { tuneModeSeen = g_shared.warpTune; return g_shared.warpDilate; }
+    const int rd = g_tuneDilRead.load();
+    if (tuneC < 0.0f || tuneModeSeen != 2 || rd != tuneReadSeen)
+    {
+        tuneC = rd >= 1 ? (float)(rd - 1) * 0.5f : std::min(5.0f, g_shared.warpDilate + g_shared.warpTuneLean);   // so it starts where it is set
+        tuneModeSeen = 2; tuneReadSeen = rd; tuneWant = tuneStreak = 0;
+        LOGI("BFI Presenter: frame warp self-tune: adjusting Edge dilation -- scores centred on %.1f (%s), used %.1f (lean %.1f)",
+             tuneC, rd >= 1 ? "kept for this game" : "as set", std::max(0.0f, tuneC - g_shared.warpTuneLean), g_shared.warpTuneLean);
+    }
+    return tuneC;
+}
+// The reach the frame's motion is made with: as set, or with FrameWarpSelfTune = 2 the tuned one less the lean.
+static float DilateUsed() { return g_shared.warpTune == 2 ? std::max(0.0f, TuneCenter() - g_shared.warpTuneLean) : g_shared.warpDilate; }               // after the HUD layers' (kLayerN = 3): 6 candidates, the score
 static ID3D12RootSignature *rs = nullptr;
 static ID3D12PipelineState *pso = nullptr;
 static ID3D12DescriptorHeap *srvHeap = nullptr, *rtvHeap = nullptr;
@@ -11938,9 +12061,9 @@ static bool EnsureGpu()
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         // one block of 6 views per staging slot, written at that slot's Present (its previous use is finished then:
         // the game's side waits for the slot's last copy list before reusing it)
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 16 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;   // + the HUD layer pass's own (t18)
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 24 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;   // + 8 per slot: the self-tune's (1.0.76)   // + the HUD layer pass's own (t18)
         ok = SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the HUD layers (1.0.59)
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN + 7; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the self-tune's (1.0.76)   // + the HUD layers (1.0.59)
         ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
         srvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         rtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -11953,6 +12076,228 @@ static bool EnsureGpu()
     }
     return ok;
 }
+
+static void TuneRelease(bool retire = false)
+{
+    // retire: made anew for a new size while a queue may still read them -- kept 3 s, as the motion textures
+    auto drop = [&](ID3D12Resource *&r) { if (!r) return; if (retire) { std::lock_guard<std::mutex> l(flowLk); flowRetired.push_back({ r, Now() }); r = nullptr; } else SafeRelease(r); };
+    for (int i = 0; i < 2; i++) { for (int k = 0; k < 3; k++) drop(tuneCand[i][k]); drop(tuneFrame[i]); tuneMade[i] = 0; }
+    drop(tuneScore);
+    for (UINT i = 0; i < kStage; i++) { drop(tuneRb[i]); tuneRbPend[i] = false; }
+    tuneCandW = tuneCandH = tuneSW = tuneSH = 0; tuneFrameW = 0; tuneFrameH = 0; tuneFrameF = DXGI_FORMAT_UNKNOWN;
+}
+// 1.0.76 test (FrameWarpSelfTuneMeasure): its pass and textures, for the motion textures' and the frames' sizes now.
+static bool TuneEnsure()
+{
+    static_assert(kLayerN == 3, "kTuneRtv");
+    if (tuneFailed || !g_shBlob[kShWarpScore] || !g_shBlob[0] || !g_stage[0] || !flowW) return false;
+    if (!psoScore)
+    {
+        D3D12_DESCRIPTOR_RANGE range = {};
+        range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range.NumDescriptors = 5; range.BaseShaderRegister = 20;   // t20-t24
+        D3D12_ROOT_PARAMETER p[2] = {};
+        p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        p[0].Constants.ShaderRegister = 2; p[0].Constants.Num32BitValues = 4;   // b2
+        p[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        p[1].DescriptorTable.NumDescriptorRanges = 1; p[1].DescriptorTable.pDescriptorRanges = &range;
+        p[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC ss = {};
+        ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        ss.MaxLOD = D3D12_FLOAT32_MAX; ss.ShaderRegister = 0; ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;   // s0 (linClamp)
+        D3D12_ROOT_SIGNATURE_DESC rsd = {};
+        rsd.NumParameters = 2; rsd.pParameters = p; rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &ss;
+        ID3DBlob *blob = nullptr, *err = nullptr;
+        bool ok = SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &err)) &&
+                  SUCCEEDED(g_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&rsScore)));
+        SafeRelease(blob); SafeRelease(err);
+        if (ok)
+        {
+            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+            pd.pRootSignature = rsScore;
+            pd.VS = { g_shBlob[0]->GetBufferPointer(), g_shBlob[0]->GetBufferSize() };
+            pd.PS = { g_shBlob[kShWarpScore]->GetBufferPointer(), g_shBlob[kShWarpScore]->GetBufferSize() };
+            pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+            pd.SampleMask = UINT_MAX;
+            pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+            pd.RasterizerState.DepthClipEnable = TRUE;
+            pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT; pd.SampleDesc.Count = 1;
+            ok = SUCCEEDED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoScore)));
+        }
+        if (!ok)
+        {
+            SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = true;
+            LOGW("BFI Presenter: frame warp self-tune: its pass could not be created");
+            return false;
+        }
+    }
+    const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
+    const UINT sw = std::max(16u, (UINT)(fd.Width / 4)), sh = std::max(16u, fd.Height / 4);
+    if (tuneCand[0][0] && tuneCandW == flowW && tuneCandH == flowH && tuneFrameW == fd.Width && tuneFrameH == fd.Height &&
+        tuneFrameF == fd.Format && tuneSW == sw && tuneSH == sh) return true;
+    TuneRelease(true);
+    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.SampleDesc.Count = 1;
+    bool ok = true;
+    rd.Width = flowW; rd.Height = flowH; rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    for (int i = 0; ok && i < 2; i++)
+        for (int k = 0; ok && k < 3; k++)
+        {
+            ok = SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tuneCand[i][k])));
+            if (!ok) break;
+            tuneCand[i][k]->SetName(L"BFI frame warp self-tune: a candidate's motion");
+            D3D12_CPU_DESCRIPTOR_HANDLE rh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            rh.ptr += (SIZE_T)(kTuneRtv + 3 * i + k) * rtvStride;
+            g_device->CreateRenderTargetView(tuneCand[i][k], nullptr, rh);
+        }
+    D3D12_RESOURCE_DESC frd = fd; frd.Flags = D3D12_RESOURCE_FLAG_NONE; frd.MipLevels = 1; frd.DepthOrArraySize = 1;
+    for (int i = 0; ok && i < 2; i++)
+    {
+        ok = SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &frd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tuneFrame[i])));
+        if (ok) tuneFrame[i]->SetName(L"BFI frame warp self-tune: the game frame before");
+    }
+    rd.Width = sw; rd.Height = sh; rd.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    if (ok) ok = SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&tuneScore)));
+    if (ok)
+    {
+        tuneScore->SetName(L"BFI frame warp self-tune: scores");
+        D3D12_CPU_DESCRIPTOR_HANDLE rh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rh.ptr += (SIZE_T)(kTuneRtv + 6) * rtvStride;
+        g_device->CreateRenderTargetView(tuneScore, nullptr, rh);
+        UINT64 total = 0;
+        g_device->GetCopyableFootprints(&rd, 0, 1, 0, &tuneFp, nullptr, nullptr, &total);
+        D3D12_HEAP_PROPERTIES rh2 = {}; rh2.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1; bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        for (UINT i = 0; ok && i < kStage; i++)
+            ok = SUCCEEDED(g_device->CreateCommittedResource(&rh2, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tuneRb[i])));
+    }
+    if (!ok)
+    {
+        TuneRelease(); tuneFailed = true;
+        LOGW("BFI Presenter: frame warp self-tune: its textures could not be made");
+        return false;
+    }
+    tuneCandW = flowW; tuneCandH = flowH; tuneFrameW = fd.Width; tuneFrameH = fd.Height; tuneFrameF = fd.Format; tuneSW = sw; tuneSH = sh;
+    LOGI("BFI Presenter: frame warp self-tune (measure only): on -- scores at %ux%u, motion %ux%u", sw, sh, flowW, flowH);
+    return true;
+}
+// 1.0.76, the vector scale check: one set's sums; every 5 s, each scale's error against 1.0's in the same frames, logged.
+static char scText[220] = "";
+static void ScaleHarvest(int set, const double *e, double base, uint64_t n)
+{
+    if (scT == 0.0) scT = Now();
+    if (n >= 500)
+    {
+        for (int k = 0; k < 3; k++) scAcc[set][k] += e[k];
+        scBase[set] += base; scN[set] += n; scFrames[set]++;
+    }
+    if (Now() - scT < 5.0) return;
+    if (scN[0] && scN[1])
+    {
+        const double one0 = scAcc[0][2], one1 = scAcc[1][0];
+        const float r[5] = { 0.5f, 2.0f / 3.0f, 1.0f, 1.5f, 2.0f };
+        const double rel[5] = { one0 > 0 ? scAcc[0][0] / one0 : 1.0, one0 > 0 ? scAcc[0][1] / one0 : 1.0, 1.0,
+                                one1 > 0 ? scAcc[1][1] / one1 : 1.0, one1 > 0 ? scAcc[1][2] / one1 : 1.0 };
+        int b = 0;
+        for (int i = 1; i < 5; i++) if (rel[i] < rel[b]) b = i;
+        const double err1 = (scAcc[0][2] + scAcc[1][0]) / (double)(scN[0] + scN[1]);
+        const double unm = (scBase[0] + scBase[1]) / (double)(scN[0] + scN[1]);
+        const bool moving = unm > err1 * rel[b] * 1.25;
+        char t[220];
+        snprintf(t, sizeof(t), "0.5: %+.1f%%, 0.667: %+.1f%%, 1.0: %.4f, 1.5: %+.1f%%, 2.0: %+.1f%% -- best %.3f%s (%d+%d frames, unmoved %.4f; set now %.3f)",
+                 100.0 * (rel[0] - 1.0), 100.0 * (rel[1] - 1.0), err1, 100.0 * (rel[3] - 1.0), 100.0 * (rel[4] - 1.0), r[b],
+                 moving ? "" : " (too little motion to tell)", scFrames[0], scFrames[1], unm, g_shared.warpGameScale);
+        { std::lock_guard<std::mutex> l(tuneLk); snprintf(scText, sizeof(scText), "%s", t); }
+        static int logs = 0;
+        if (logs++ < 400) LOGI("BFI Presenter: motion vector scale check (measure only), error of the game's motion by scale: %s", t);
+    }
+    for (int i = 0; i < 2; i++) { for (int k = 0; k < 3; k++) scAcc[i][k] = 0.0; scBase[i] = 0.0; scN[i] = 0; scFrames[i] = 0; }
+    scT = Now();
+}
+static void ScaleTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneLk); snprintf(w, n, "%s", scText); }
+// Slot s's readback, from when it was last used (its copy list is finished): summed, and every 3 s logged.
+static void TuneHarvest(UINT s)
+{
+    if (!tuneRbPend[s] || !tuneRb[s]) return;
+    tuneRbPend[s] = false;
+    void *p = nullptr;
+    D3D12_RANGE rr = { 0, (SIZE_T)(tuneFp.Offset + (UINT64)tuneFp.Footprint.RowPitch * tuneFp.Footprint.Height) };
+    if (FAILED(tuneRb[s]->Map(0, &rr, &p)) || !p) return;
+    double e[3] = {}, base = 0.0; uint64_t n = 0;
+    for (UINT y = 0; y < tuneFp.Footprint.Height; y++)
+    {
+        const float *row = (const float *)((const uint8_t *)p + tuneFp.Offset + (UINT64)y * tuneFp.Footprint.RowPitch);
+        for (UINT x = 0; x < tuneFp.Footprint.Width; x++)
+        {
+            const float *v = row + 4 * x;
+            if (!(v[3] >= 1.0f && v[3] < 2.0f)) continue;
+            e[0] += v[0]; e[1] += v[1]; e[2] += v[2]; base += (v[3] - 1.0f) / 0.999f; n++;
+        }
+    }
+    D3D12_RANGE none = { 0, 0 };
+    tuneRb[s]->Unmap(0, &none);
+    if (tuneRbKind[s] != 0) { ScaleHarvest(tuneRbKind[s] - 1, e, base, n); return; }
+    if (tuneRbD[s][0] != tuneAccD[0] || tuneRbD[s][1] != tuneAccD[1] || tuneRbD[s][2] != tuneAccD[2])
+    {   // the setting changed: start again
+        for (int k = 0; k < 3; k++) { tuneAcc[k] = 0.0; tuneAccD[k] = tuneRbD[s][k]; }
+        tuneAccBase = 0.0; tuneAccN = 0; tuneAccFrames = 0; tuneAccT = Now();
+    }
+    if (n < 200) return;                                   // hardly any moving edges: not counted
+    for (int k = 0; k < 3; k++) tuneAcc[k] += e[k];
+    tuneAccBase += base; tuneAccN += n; tuneAccFrames++;
+    if (Now() - tuneAccT < 3.0 || tuneAccN == 0) return;
+    const double m[3] = { tuneAcc[0] / tuneAccN, tuneAcc[1] / tuneAccN, tuneAcc[2] / tuneAccN };
+    const int b = m[0] <= m[1] && m[0] <= m[2] ? 0 : (m[1] <= m[2] ? 1 : 2);
+    char t[200];
+    snprintf(t, sizeof(t), "%.1f: %.2f%%, %.1f (%s): %.4f, %.1f: %.2f%% -- best %.1f (%d frames, unmoved %.4f)",
+             tuneAccD[0], m[1] > 0.0 ? 100.0 * (m[0] - m[1]) / m[1] : 0.0, tuneAccD[1], g_shared.warpTune == 2 ? "centre" : "set", m[1],
+             tuneAccD[2], m[1] > 0.0 ? 100.0 * (m[2] - m[1]) / m[1] : 0.0, tuneAccD[b], tuneAccFrames, tuneAccBase / tuneAccN);
+    // FrameWarpSelfTune = 2: half a texel towards a side clearly (0.5%) better than the centre and than the other side, once three
+    // windows in a row agree; the setting changes, the windows start again. t15: t14's 0.3% and two windows stepped from 1.5 to
+    // 2.0 and back within 15 s twice in Witcher 3 (two windows of fast motion favouring more)
+    // t16: only windows with real motion -- the frame unmoved clearly (25%) worse than warp's. Near standing still, any reach
+    // can only add error (Witcher 3: -13% and -17% for less, unmoved 0.0006-0.0011 against warp's 0.0023-0.0037) and the
+    // tune walked down from 2.0 to 1.0 in 10 s on that alone; such windows reset the run instead
+    const bool tuneMoving = tuneAccBase / std::max<uint64_t>(tuneAccN, 1) > m[1] * 1.25;
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC && !tuneMoving) { tuneWant = 0; tuneStreak = 0; }
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f && tuneAccD[1] == tuneC && tuneMoving)
+    {
+        int want = 0;
+        if (m[0] < m[1] * 0.995 && m[0] <= m[2] && tuneAccD[0] < tuneC) want = -1;
+        else if (m[2] < m[1] * 0.995 && m[2] < m[0] && tuneAccD[2] > tuneC) want = 1;
+        tuneStreak = (want != 0 && want == tuneWant) ? tuneStreak + 1 : (want != 0 ? 1 : 0);
+        tuneWant = want;
+        if (tuneStreak >= 3)
+        {
+            const float was = tuneC;
+            tuneC = std::max(0.0f, std::min(5.0f, tuneC + 0.5f * (float)want));
+            tuneStreak = 0; tuneWant = 0;
+            if (tuneC != was)
+            {
+                g_learnTuneDil = (int)std::lround(tuneC * 2.0f) + 1; g_tuneDilRead = (int)std::lround(tuneC * 2.0f) + 1; tuneReadSeen = g_tuneDilRead.load();
+                LOGI("BFI Presenter: frame warp self-tune: scores best %s -- centred on %.1f now, Edge dilation used %.1f (lean %.1f)",
+                     want < 0 ? "lower" : "higher", tuneC, std::max(0.0f, tuneC - g_shared.warpTuneLean), g_shared.warpTuneLean);
+            }
+        }
+    }
+    if (g_shared.warpTune == 2 && tuneC >= 0.0f)
+    {
+        char t2[200];
+        snprintf(t2, sizeof(t2), "%s | using %.1f", t, std::max(0.0f, tuneC - g_shared.warpTuneLean));
+        snprintf(t, sizeof(t), "%s", t2);
+    }
+    { std::lock_guard<std::mutex> l(tuneLk); snprintf(tuneText, sizeof(tuneText), "%s", t); }
+    static int logs = 0;
+    if (logs++ < 400) LOGI("BFI Presenter: frame warp self-tune (measure only), error at moving depth edges by Edge dilation: %s", t);
+    for (int k = 0; k < 3; k++) tuneAcc[k] = 0.0;
+    tuneAccBase = 0.0; tuneAccN = 0; tuneAccFrames = 0; tuneAccT = Now();
+}
+static void TuneTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneLk); snprintf(w, n, "%s", tuneText); }
 
 // The HUD layers (1.0.59): kLayerN textures the staging frames' size, 8-bit (16-bit float for a linear frame), and the
 // pass that draws them (its pipeline made for that format).
@@ -12197,6 +12542,8 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
+    TuneHarvest(s);                                       // 1.0.76 test: the self-tune's scores from this slot's last use
+    tuneSeq++;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
     slotLayerGen[s] = 0;
     const bool capFresh = hudCapFresh.exchange(false);   // the HUD capture's copy is this frame's
@@ -12308,8 +12655,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
-             | (g_shared.warpDilAuto ? 1048576u : 0u);
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(DilateUsed() * 2.0f) << 16)
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
@@ -12411,6 +12758,135 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     rh.ptr += (SIZE_T)s * rtvStride;
     list->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     list->DrawInstanced(3, 1, 0, 0);
+    // 1.0.76 test (FrameWarpSelfTuneMeasure): every third game frame its motion drawn with Edge dilation one texel less, as
+    // set and one more, and the frame kept; at the next game frame, those three scored against it (PSWarpScore). Nothing
+    // shown changes. Not with frame generation (a shown frame isn't a whole game frame on) or on a camera cut.
+    if ((g_shared.warpTune || g_shared.warpScaleChk) && e.hasDepth && !g_status.fgActive && TuneEnsure())
+    {
+        // 1.0.76: scored on the frames from before ReShade's effects where the slot has one (a CRT mask, scanlines or grain
+        // stay put on screen while the picture moves: after them every moved candidate is worse than none)
+        // (t24: read where the motion pass finds it, pfx::Peek12 -- t23 copied it into the slot first, before this pass, and that
+        // took it from the HUD mask: the mask compared against no frame and covered ~85% of the picture -- garbage in Oblivion)
+        ID3D12Resource *const preNow = pfx::Peek12();
+        const bool usePre = preNow != nullptr;
+        ID3D12Resource *const fs = usePre ? preNow : g_stage[s];
+        const int cur = tuneCur, prev = 1 - tuneCur;
+        bool made = false;
+        if (tuneSeq % 3 == 0 && !e.reset)
+        {
+            // which set: the self-tune's and the scale check's two in turn, as switched on (1.0.76)
+            int kinds[3], nk = 0;
+            if (g_shared.warpTune) kinds[nk++] = 0;
+            if (g_shared.warpScaleChk) { kinds[nk++] = 1; kinds[nk++] = 2; }
+            const int tk = nk ? kinds[tuneKindSeq++ % (unsigned)nk] : 0;
+            tuneKind[cur] = tk;
+            const float d = tk == 0 ? TuneCenter() : DilateUsed();
+            const float cd[3] = { std::max(0.0f, d - 1.0f), d, std::min(7.5f, d + 1.0f) };
+            for (int k = 0; k < 3; k++)
+            {
+                GConsts gk = gc;
+                if (tk == 0) gk.flags = (gc.flags & ~(15u << 16)) | ((uint32_t)std::lround(cd[k] * 2.0f) << 16);
+                else
+                {   // the vectors as handed over times this scale (instead of the scale set); the reach as used
+                    const float rr = kScaleSet[tk - 1][k] / std::max(0.01f, g_shared.warpGameScale);
+                    gk.mvScale[0] = gc.mvScale[0] * rr; gk.mvScale[1] = gc.mvScale[1] * rr;
+                }
+                D3D12_RESOURCE_BARRIER tb = Transition(tuneCand[cur][k], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                list->ResourceBarrier(1, &tb);
+                list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &gk, 0);
+                D3D12_CPU_DESCRIPTOR_HANDLE th = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+                th.ptr += (SIZE_T)(kTuneRtv + 3 * cur + k) * rtvStride;
+                list->OMSetRenderTargets(1, &th, FALSE, nullptr);
+                list->DrawInstanced(3, 1, 0, 0);
+                tb = Transition(tuneCand[cur][k], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                list->ResourceBarrier(1, &tb);
+                tuneD[cur][k] = tk == 0 ? cd[k] : -1.0f - (float)tk;   // the scale sets never match the self-tune's
+            }
+            list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &gc, 0);
+            made = true;
+        }
+        const bool score = !e.reset && tuneMade[prev] != 0 && tuneMade[prev] + 1 == tuneSeq && tuneRb[s] && tunePre[prev] == usePre;
+        if (made || score)
+        {
+            D3D12_RESOURCE_BARRIER fb[2];
+            UINT nf = 0;
+            fb[nf++] = Transition(fs, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            if (score) fb[nf++] = Transition(tuneScore, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            list->ResourceBarrier(nf, fb);
+        }
+        if (score)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE th = srvHeap->GetCPUDescriptorHandleForHeapStart();
+            th.ptr += (SIZE_T)(16 * kStage + 8 * s) * srvStride;
+            auto at = [&](int i) { D3D12_CPU_DESCRIPTOR_HANDLE h = th; h.ptr += (SIZE_T)i * srvStride; return h; };
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sv.Texture2D.MipLevels = 1;
+            sv.Format = ColorView(StageFormat());
+            g_device->CreateShaderResourceView(tuneFrame[prev], &sv, at(0));
+            g_device->CreateShaderResourceView(fs, &sv, at(1));
+            sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            for (int k = 0; k < 3; k++) g_device->CreateShaderResourceView(tuneCand[prev][k], &sv, at(2 + k));
+            D3D12_GPU_DESCRIPTOR_HANDLE tg = srvHeap->GetGPUDescriptorHandleForHeapStart();
+            tg.ptr += (UINT64)(16 * kStage + 8 * s) * srvStride;
+            list->SetGraphicsRootSignature(rsScore);
+            list->SetPipelineState(psoScore);
+            const float sc4[4] = { 1.0f / (float)tuneSW, 1.0f / (float)tuneSH, tuneKind[prev] != 0 ? 1.0f : 0.0f, 0.0f };
+            list->SetGraphicsRoot32BitConstants(0, 4, sc4, 0);
+            list->SetGraphicsRootDescriptorTable(1, tg);
+            D3D12_VIEWPORT tv = { 0.0f, 0.0f, (float)tuneSW, (float)tuneSH, 0.0f, 1.0f };
+            D3D12_RECT tr = { 0, 0, (LONG)tuneSW, (LONG)tuneSH };
+            list->RSSetViewports(1, &tv);
+            list->RSSetScissorRects(1, &tr);
+            D3D12_CPU_DESCRIPTOR_HANDLE srt = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+            srt.ptr += (SIZE_T)(kTuneRtv + 6) * rtvStride;
+            list->OMSetRenderTargets(1, &srt, FALSE, nullptr);
+            list->DrawInstanced(3, 1, 0, 0);
+            D3D12_RESOURCE_BARRIER cb = Transition(tuneScore, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list->ResourceBarrier(1, &cb);
+            D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+            dl.pResource = tuneRb[s]; dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint = tuneFp;
+            sl.pResource = tuneScore; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = 0;
+            list->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+            cb = Transition(tuneScore, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            list->ResourceBarrier(1, &cb);
+            tuneRbPend[s] = true;
+            for (int k = 0; k < 3; k++) tuneRbD[s][k] = tuneD[prev][k];
+            tuneRbKind[s] = tuneKind[prev];
+            // back to this pass's own state for what follows
+            list->SetGraphicsRootSignature(rs);
+            list->SetPipelineState(pso);
+            list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &gc, 0);
+            list->SetGraphicsRootDescriptorTable(1, gh);
+            list->RSSetViewports(1, &vp);
+            list->RSSetScissorRects(1, &sc);
+        }
+        if (made)
+        {
+            D3D12_RESOURCE_BARRIER fb[2] = { Transition(fs, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                                             Transition(tuneFrame[cur], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST) };
+            list->ResourceBarrier(2, fb);
+            list->CopyResource(tuneFrame[cur], fs);
+            fb[0] = Transition(fs, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            fb[1] = Transition(tuneFrame[cur], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            list->ResourceBarrier(2, fb);
+            tuneMade[cur] = tuneSeq;
+            tunePre[cur] = usePre;
+            static int preLogged = -1;
+            if (preLogged != (int)usePre)
+            {
+                preLogged = (int)usePre;
+                LOGI("BFI Presenter: frame warp self-tune / scale check: scored on the frames %s", usePre ? "from before ReShade's effects" : "as presented (with ReShade's effects)");
+            }
+            tuneCur = prev;
+        }
+        else if (score)
+        {
+            D3D12_RESOURCE_BARRIER fb = Transition(fs, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            list->ResourceBarrier(1, &fb);
+        }
+    }
     nb = 0;
     b[nb++] = Transition(flow[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     b[nb++] = Transition(e.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -13079,7 +13555,7 @@ static void AtPresent11(UINT s)
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
-             | (g_shared.warpDilAuto ? 1048576u : 0u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;
@@ -13189,6 +13665,7 @@ static void Release()
         layerW = layerH = 0; layerFmt = DXGI_FORMAT_UNKNOWN; layerViews++;
     }
     SafeRelease(psoLayer); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
+    TuneRelease(); SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
     for (UINT i = 0; i < kStage; i++) { SafeRelease(flowRtv11[i]); SafeRelease(flow11[i]); }
     for (int i = 0; i < kLayerN; i++) { SafeRelease(layerRtv11[i]); SafeRelease(layer11[i]); }
@@ -18400,6 +18877,38 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Back to 1.0: the game's motion vectors as it hands them over.");
                 if (s.warpGameScale != 1.0f)
                     ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Motion vectors scaled by %.3f -- only for a game whose vectors are off (see the tooltip).", s.warpGameScale);
+                {
+                    bool sc = s.warpScaleChk != 0;
+                    if (ImGui::Checkbox("Check the motion vector scale (test)", &sc)) s.warpScaleChk = sc ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Measure only (D3D12): every third game frame the game's vectors at 0.5, 0.667, 1, 1.5 and 2 times\n"
+                                                                  "(in turn) move the frame on to the next game frame and are compared with it wherever the\n"
+                                                                  "picture moves. Shown here and in the log every 5 s as each scale's error against 1.0 -- the\n"
+                                                                  "lowest is the scale this game needs. Nothing shown changes. Needs depth; not with frame\n"
+                                                                  "generation. FrameWarpGameMotionScaleCheck, 1.0.76 test.");
+                    if (s.warpScaleChk)
+                    {
+                        char tt[220];
+                        gmo::ScaleTextNow(tt, sizeof(tt));
+                        ImGui::TextDisabled("%s", tt[0] ? tt : "(measuring -- move or turn the camera)");
+                    }
+                }
+                {
+                    bool ce = s.warpContact != 0;
+                    if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth and the ground in\n"
+                                                                  "front is nearer: the ground's motion was taken over the edge and the lower outline slid off with\n"
+                                                                  "it (a moving shadow), and fast ground wasn't matched (copies of the object in it).\n"
+                                                                  "On: Edge dilation takes no motion from the ground, fast ground is matched, and ground coming out\n"
+                                                                  "from under the object stays in place. FrameWarpContactEdges, 1.0.76 test.");
+                    if (s.warpContact)
+                    {
+                        ImGui::SameLine();
+                        bool vd = s.warpVecDebug != 0;
+                        if (ImGui::Checkbox("Show it##contactdbg", &vd)) s.warpVecDebug = vd ? 1 : 0;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes magenta where uncovered ground is kept in place. Only for looking.\n"
+                                                                      "(The same switch as 'Show where it is used': FrameWarpVectorsDebug.)");
+                    }
+                }
                 bool gf = s.warpGameFg != 0;
                 if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"
@@ -18763,6 +19272,31 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
                                                               "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");
                 if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
+                {
+                    static const char *const kTuneNames[] = { "Off", "Measure only", "Adjust Edge dilation" };
+                    int tm = s.warpTune;
+                    if (ImGui::Combo("Self-tune (test)", &tm, kTuneNames, 3)) s.warpTune = tm;
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion and depth (D3D12): every third game frame, Edge dilation one texel less,\n"
+                                                              "as used and one more are each used to move the frame on to the next game frame, and compared\n"
+                                                              "with it where depth edges move (outlines, halos). The errors are shown here and in the log\n"
+                                                              "every 3 s -- lower is better. Costs three small extra passes then. Not with frame generation.\n"
+                                                              "Adjust: Edge dilation follows the scores half a texel at a time (the slider above is only\n"
+                                                              "where it starts), less the lean below, and is kept for the game. FrameWarpSelfTune, 1.0.76 test.");
+                if (s.warpTune == 2)
+                {
+                    if (ImGui::SliderFloat("Prefer less dilation", &s.warpTuneLean, 0.0f, 2.0f, "%.1f texels"))
+                        s.warpTuneLean = std::round(s.warpTuneLean * 2.0f) * 0.5f;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edge dilation used this much lower than where the scores are best: the scores count every\n"
+                                                                  "misplaced pixel alike, while under BFI the strip dilation drags along shows more than a\n"
+                                                                  "thin outline. 0.5 by default. FrameWarpSelfTuneLean.");
+                }
+                if (s.warpTune)
+                {
+                    char tt[200];
+                    gmo::TuneTextNow(tt, sizeof(tt));
+                    ImGui::TextDisabled("%s", tt[0] ? tt : "(no moving depth edges measured yet)");
+                }
             }
             {
                 int em = s.warpEdge;

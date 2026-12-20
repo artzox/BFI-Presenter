@@ -1,0 +1,76 @@
+#version 450
+// 1.0.76 test (FrameWarpSelfTune, as DX's PSWarpScore): how well three Edge dilation reaches predict the next game frame.
+// Each candidate's motion texture (gameflow.comp with that reach, for game frame N: its motion from N-1 to N) moves frame
+// N on by one whole game frame -- where frame warp's own search (as WarpShiftGame: three steps, each checked, the nearest
+// that fits) takes each pixel from -- and the result is compared with frame N+1 as rendered, only near depth edges that
+// move against what is behind them. rgb: each candidate's error there (0..1), a: 0 not an edge, else 1 + 0.999 x the
+// error with no motion at all.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D frA;    // frame N (linear)
+layout(set = 0, binding = 1) uniform sampler2D frB;    // frame N+1
+layout(set = 0, binding = 2) uniform sampler2D cm0;    // the candidates' motion for frame N
+layout(set = 0, binding = 3) uniform sampler2D cm1;
+layout(set = 0, binding = 4) uniform sampler2D cm2;
+layout(set = 0, binding = 5, rgba32f) uniform writeonly image2D outImg;
+// 1.0.76 t24: mode 0 the self-tune (moving depth edges), 1 the vector scale check (everywhere a candidate moves the picture
+// at least a pixel -- the three candidates are the same vectors at different scales)
+layout(push_constant) uniform P { uint mode; uint pad0, pad1, pad2; } pc;
+vec4 ScM(sampler2D m, vec2 uv)
+{
+    ivec2 s = textureSize(m, 0);
+    return texelFetch(m, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+}
+vec2 ScPred(sampler2D m, vec2 uv, vec2 fsz)
+{
+    vec2 c[3];
+    c[0] = ScM(m, uv).xy;
+    c[1] = ScM(m, uv - c[0]).xy;
+    c[2] = ScM(m, uv - c[1]).xy;
+    vec2 best = vec2(0.0), back = vec2(0.0);
+    float bn = -1.0, bk = 2.0;
+    for (int i = 0; i < 3; i++)
+    {
+        vec4 g = ScM(m, uv - c[i]);
+        if (g.z < 0.5 || g.w < -0.5) continue;
+        if (length((g.xy - c[i]) * fsz) < 2.0 && g.w > bn) { bn = g.w; best = c[i]; }
+        if (g.w < bk) { bk = g.w; back = c[i]; }
+    }
+    return bn >= 0.0 ? best : (bk <= 1.0 ? back : vec2(0.0));
+}
+vec3 ScTone(vec3 c) { c = max(c, vec3(0.0)); return c / (1.0 + c); }
+float ScErr(vec3 a, vec3 b) { vec3 d = abs(ScTone(a) - ScTone(b)); return clamp((d.r + d.g + d.b) / 3.0, 0.0, 1.0); }
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 osz = imageSize(outImg);
+    if (p.x >= osz.x || p.y >= osz.y) return;
+    vec2 uv = (vec2(p) + 0.5) / vec2(osz);
+    vec2 fsz = vec2(textureSize(frA, 0));
+    vec4 g0 = ScM(cm1, uv);
+    if (g0.z < 0.5 || g0.w < -0.5) { imageStore(outImg, p, vec4(0.0)); return; }
+    if (pc.mode == 1u)
+    {
+        float mx = max(length(ScM(cm0, uv).xy * fsz), max(length(g0.xy * fsz), length(ScM(cm2, uv).xy * fsz)));
+        if (mx < 1.0) { imageStore(outImg, p, vec4(0.0)); return; }
+    }
+    else
+    {
+    float wmin = g0.w, wmax = g0.w, mv = 0.0;
+    for (int k = 0; k < 8; k++)
+    {
+        float a = float(k) * 0.7853982;
+        vec4 n = ScM(cm1, uv + vec2(cos(a), sin(a)) * 8.0 / fsz);
+        if (n.z < 0.5 || n.w < -0.5) continue;
+        wmin = min(wmin, n.w); wmax = max(wmax, n.w);
+        mv = max(mv, length((n.xy - g0.xy) * fsz));
+    }
+    if (!(wmax > wmin * 1.03 && mv > 0.5)) { imageStore(outImg, p, vec4(0.0)); return; }
+    }
+    vec3 real = textureLod(frB, uv, 0.0).rgb;
+    vec3 e;
+    e.r = ScErr(textureLod(frA, uv - ScPred(cm0, uv, fsz), 0.0).rgb, real);
+    e.g = ScErr(textureLod(frA, uv - ScPred(cm1, uv, fsz), 0.0).rgb, real);
+    e.b = ScErr(textureLod(frA, uv - ScPred(cm2, uv, fsz), 0.0).rgb, real);
+    float base = ScErr(textureLod(frA, uv, 0.0).rgb, real);
+    imageStore(outImg, p, vec4(e, 1.0 + 0.999 * base));
+}
