@@ -107,10 +107,13 @@ vec2 WarpShiftGame(vec2 uv)
     // a car or a foot (same depth at the contact): the point it lands on is the thing itself, copied down the road. Kept
     // in place instead (the ground stands still in that strip, as without frame warp).
     gContact = false;
-    if ((pc.warpSrc & 2048u) != 0u && bestNear < 0.0 && backNear <= 1.0)
+    // t27: not with interpolation (the newer frame shows that ground: its own fill is right -- t26 froze a band across the
+    // whole road there), and only where the point landed on moves clearly slower than this pixel (an object riding along with
+    // the camera, the car); plain road the search missed (same depth, same motion) keeps the usual fill.
+    if ((pc.warpSrc & 2048u) != 0u && (pc.flags & 65536u) == 0u && bestNear < 0.0 && backNear <= 1.0)
     {
-        float own = GameFlowRaw(uv).w;
-        if (own > -0.5 && backNear > own * 0.97) { gContact = true; return vec2(0.0); }
+        vec4 o = GameFlowRaw(uv);
+        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return vec2(0.0); }
     }
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
