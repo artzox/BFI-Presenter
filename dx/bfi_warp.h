@@ -296,6 +296,11 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
+        // 1.0.76 test (gFlags & 2097152, FrameWarpContactEdges; as the Vulkan layer t26-t28): only a point clearly (3%) nearer,
+        // and not one on a surface that keeps coming nearer past it (the ground: where a foot or a car meets it, the ground just
+        // in front is nearer and its motion was taken over the edge -- the lower outline slid off with the ground)
+        const float nearC = nearv;
+        const bool contact = (gFlags & 2097152u) != 0;
         if (Rf > 0.0 && mOk)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
@@ -310,6 +315,15 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const float dn = gDepth.Load(int3(nd, 0));
                     const float nn = (gFlags & 1) != 0 ? dn : 1.0 - dn;
                     if (nn <= nearv) continue;
+                    if (contact)
+                    {
+                        if (nn <= nearC * 1.03) continue;
+                        const float2 nu2 = uv + float2(dirs[k]) * dist * 2.0 * dt;
+                        const int2 nd2 = clamp(int2(nu2 * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(dw, dh) - 1);
+                        const float d2 = gDepth.Load(int3(nd2, 0));
+                        const float n2 = (gFlags & 1) != 0 ? d2 : 1.0 - d2;
+                        if (n2 - nn > 0.5 * (nn - nearC)) continue;
+                    }
                     const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;

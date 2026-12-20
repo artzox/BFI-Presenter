@@ -215,7 +215,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t21"
+#define BFI_ADDON_VERSION "1.0.76-t22"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -258,6 +258,8 @@ struct Settings
     int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test, as Vulkan): with the game's motion, where it and the
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
+    int   warpContact = 1;    // FrameWarpContactEdges (1.0.76 test, as the Vulkan layer): where a foot or a car meets the ground, Edge
+                              // dilation takes no motion from the ground, the fit allows 15% of the move, uncovered ground stays put
     int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test): with it, tinted -- orange where the measured motion is
                               // used, yellow where the two disagree and the game's is kept
     float warpZoom = 0.0f;    // FrameWarpZoom (1.0.75 test): the picture zoomed in by this many percent (0 = off), on every
@@ -544,6 +546,7 @@ static void LoadSettings(Settings &s)
     s.warpZoom = std::max(0.0f, std::min(8.0f, IniFloat("FrameWarpZoom", 0.0f)));
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
+    s.warpContact = IniInt("FrameWarpContactEdges", 1) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
@@ -843,6 +846,7 @@ static void SaveSettings(const Settings &s)
     IniWriteFloat("FrameWarpZoom", s.warpZoom);
     IniWriteInt("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
     IniWriteInt("FrameWarpVectorsDebug", s.warpVecDebug);
+    IniWriteInt("FrameWarpContactEdges", s.warpContact);
     IniWriteInt("FrameWarpFillUncovered", s.warpFillUncovered);
     IniWriteInt("FrameWarpInterpolate", s.warpInterp);
     IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
@@ -2104,7 +2108,7 @@ cbuffer C : register(b0)
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
-    float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug
+    float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug; 1.0.76: +4 FrameWarpContactEdges, +8 its debug
     float pad69c;
 };
 Texture2D<float4> src : register(t0);
@@ -2129,6 +2133,12 @@ SamplerState linClamp : register(s0);
 // thing in front of what is behind it whose two motions disagree, faded in and out over frames). Here the map is read
 // smoothly, and only pixels clearly nearer than what lies behind (their own depth) take it, so the switch follows the
 // outline in the game's depth, not the map's cells.
+float4 GameFlowRaw(float2 uv)   // the game's motion as made, without the measured motion (1.0.76)
+{
+    uint w, h;
+    flowTex.GetDimensions(w, h);
+    return flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+}
 float4 GameFlow(float2 uv)
 {
     uint w, h;
@@ -2157,6 +2167,7 @@ static int gFillSeen = 0;   // FrameWarpFillUncoveredDebug: 1 filled (magenta), 
 static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel is taken from the frame before (t4)
 static float2 gSoftAxis = float2(0.0, 0.0);   // FrameWarpSoftFill (1.0.70 t1): the front's move against the background, game-frame pixels
 static float gSoftBack = 2.0;                 // and how near the background is (GameFlow w)
+static bool gContact = false;    // 1.0.76 test (warpFixMode & 4): uncovered ground next to something riding along, kept in place
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
@@ -2201,13 +2212,25 @@ float2 WarpShiftGame(float2 uv)
         if (i >= n) break;
         float4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
+        // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t29): the fit allows 15% of the move as well -- fast ground seen in
+        // perspective changes its motion along the move itself, so a fixed 2 pixels found none of it at speed
+        const float tol = (((uint)warpFixMode & 4u) != 0) ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
+        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
+    // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t27): uncovered, not with interpolation, and the farthest point found is
+    // not clearly farther than this pixel and moves clearly slower -- ground coming out from under something riding along with
+    // the camera (a car), not background from behind something: that point is the thing itself, so it stays in place
+    gContact = false;
+    if (((uint)warpFixMode & 4u) != 0 && (flags & 262144) == 0 && uncovered && backNear <= 1.0)
+    {
+        const float4 o = GameFlowRaw(uv);
+        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return float2(0.0, 0.0); }
+    }
     gSoftBack = backNear;
     gSoftAxis = (m[0] - backOwn) * abs(warp) * osz;
     // Interpolated (warp = -(1 - f): the newer frame moved back to f between the two): what the newer frame doesn't show here
@@ -2633,6 +2656,7 @@ float3 Fetch(float2 pos)
         pos = osz * 0.5 + (pos - osz * 0.5) / warpZoom;
     }
     float3 r = FetchIn(pos);
+    if (((uint)warpFixMode & 8u) != 0 && gContact && warp != 0.0) r = lerp(r, float3(1.0, 0.0, 1.0), 0.5);   // 1.0.76: kept in place
     // FrameWarpVectorsDebug (1.0.75 test, warpFixMode & 2): orange where the measured motion is used (as strongly), yellow
     // where the game's motion and the measured motion disagree and the game's is kept (nothing in front)
     if (((uint)warpFixMode & 2u) != 0 && warp != 0.0)
@@ -5962,6 +5986,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
+            if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
@@ -12580,7 +12605,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(DilateUsed() * 2.0f) << 16)
-             | (g_shared.warpDilAuto ? 1048576u : 0u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
@@ -13453,7 +13478,7 @@ static void AtPresent11(UINT s)
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | ((uint32_t)std::lround(g_shared.warpDilate * 2.0f) << 16)
-             | (g_shared.warpDilAuto ? 1048576u : 0u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;
@@ -18775,6 +18800,23 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Back to 1.0: the game's motion vectors as it hands them over.");
                 if (s.warpGameScale != 1.0f)
                     ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Motion vectors scaled by %.3f -- only for a game whose vectors are off (see the tooltip).", s.warpGameScale);
+                {
+                    bool ce = s.warpContact != 0;
+                    if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth and the ground in\n"
+                                                                  "front is nearer: the ground's motion was taken over the edge and the lower outline slid off with\n"
+                                                                  "it (a moving shadow), and fast ground wasn't matched (copies of the object in it).\n"
+                                                                  "On: Edge dilation takes no motion from the ground, fast ground is matched, and ground coming out\n"
+                                                                  "from under the object stays in place. FrameWarpContactEdges, 1.0.76 test.");
+                    if (s.warpContact)
+                    {
+                        ImGui::SameLine();
+                        bool vd = s.warpVecDebug != 0;
+                        if (ImGui::Checkbox("Show it##contactdbg", &vd)) s.warpVecDebug = vd ? 1 : 0;
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes magenta where uncovered ground is kept in place. Only for looking.\n"
+                                                                      "(The same switch as 'Show where it is used': FrameWarpVectorsDebug.)");
+                    }
+                }
                 bool gf = s.warpGameFg != 0;
                 if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"
