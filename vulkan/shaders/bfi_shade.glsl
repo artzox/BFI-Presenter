@@ -93,7 +93,6 @@ vec2 WarpShiftGame(vec2 uv)
     }
     vec2 best = vec2(0.0), back = vec2(0.0), backOwn = vec2(0.0);
     float bestNear = -1.0, backNear = 2.0, bestK = 1.0, backK = 1.0;
-    vec2 loose = vec2(0.0); float looseNear = -1.0, looseK = 1.0; int looseI = -1;
     int bestI = -1;
     for (int i = 0; i < n; i++)
     {
@@ -102,15 +101,12 @@ vec2 WarpShiftGame(vec2 uv)
         // t29 (warpSrc & 2048): the fit allows 15% of the move as well -- fast ground seen in perspective changes its motion
         // along the move itself (the road near the bottom of the screen), so a fixed 2 pixels found none of it at speed and the
         // whole band was filled from the frame before (copies of the car's underside in it)
-        // t30: kept apart and used only when nothing fits within 2 pixels (as an equal fit it won over close ones wherever
-        // several fit loosely: speckles over detailed textures on a camera turn, seen in DX)
-        float miss = length((g.xy - m[i]) * abs(L) * osz);
-        if (miss < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
-        else if ((pc.warpSrc & 2048u) != 0u && miss < 0.15 * length(m[i] * abs(L) * osz) && g.w > looseNear)
-        { looseNear = g.w; loose = m[i]; looseK = clamp(g.z - 1.0, 0.0, 1.0); looseI = i; }
+        // t33: back to t29 -- an equal fit (t30-t32 kept it apart as a fallback, on a wrong lead: the speckles in DX were the
+        // HUD mask's; in DriveClub the HUD grew less steady)
+        float tol = (pc.warpSrc & 2048u) != 0u ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
+        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
-    if (bestNear < 0.0 && looseNear >= 0.0) { bestNear = looseNear; best = loose; bestK = looseK; bestI = looseI; }
     gUncov = bestNear < 0.0;
     // 1.0.76 t26 (warpSrc & 2048, FrameWarpContactEdges): uncovered, and the farthest point the search lands on is not clearly
     // (3%) farther than this pixel -- not a background coming out from behind something, but ground coming out from under

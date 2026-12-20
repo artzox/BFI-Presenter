@@ -217,7 +217,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t26"
+#define BFI_ADDON_VERSION "1.0.76-t27"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2212,25 +2212,20 @@ float2 WarpShiftGame(float2 uv)
     }
     float2 best = float2(0.0, 0.0), back = float2(0.0, 0.0), front = float2(0.0, 0.0), backOwn = float2(0.0, 0.0);
     float bestNear = -1.0, backNear = 2.0, frontNear = -1.0, bestK = 1.0, backK = 1.0;
-    float2 loose = float2(0.0, 0.0); float looseNear = -1.0, looseK = 1.0; int looseI = -1;
     int bestI = -1;
     [unroll] for (int i = 0; i < 8; i++)
     {
         if (i >= n) break;
         float4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        const float miss = length((g.xy - m[i]) * abs(L) * osz);
-        if (miss < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
-        // 1.0.76 test (warpFixMode & 4, as the Vulkan layer): a fit within 15% of the move, kept apart -- used only when no
-        // candidate fits within 2 pixels (fast ground seen in perspective changes its motion along the move itself, so a fixed
-        // 2 pixels found none of it at speed). t24: as an equal fit (t22/t23) it won over close ones wherever several candidates
-        // fit loosely -- a camera turn in Oblivion became speckles over detailed textures.
-        else if (((uint)warpFixMode & 4u) != 0 && miss < 0.15 * length(m[i] * abs(L) * osz) && g.w > looseNear)
-        { looseNear = g.w; loose = m[i]; looseK = saturate(g.z - 1.0); looseI = i; }
+        // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t29): the fit allows 15% of the move as well -- fast ground seen in
+        // perspective changes its motion along the move itself, so a fixed 2 pixels found none of it at speed (t24-t26 kept it
+        // apart as a fallback on a wrong lead -- the Oblivion speckles were the HUD mask's -- and DriveClub's HUD grew less steady)
+        const float tol = (((uint)warpFixMode & 4u) != 0) ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
+        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
-    if (bestNear < 0.0 && looseNear >= 0.0) { bestNear = looseNear; best = loose; bestK = looseK; bestI = looseI; }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
