@@ -842,6 +842,15 @@ float4 PSWarpScore(float4 pos : SV_Position) : SV_Target
     // over half a pixel (the current reach's texture: its own vectors there, dilation only adds a nearer point's)
     const float4 g0 = ScM(scM1, uv);
     if (g0.z < 0.5 || g0.w < -0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    // 1.0.76 (sPad.x = 1, FrameWarpGameMotionScaleCheck; as the Vulkan layer): the vector scale check -- everywhere a candidate
+    // moves the picture at least a pixel (the three are the same vectors at different scales), not only at moving depth edges
+    if (sPad.x > 0.5)
+    {
+        const float mx = max(length(ScM(scM0, uv).xy * fsz), max(length(g0.xy * fsz), length(ScM(scM2, uv).xy * fsz)));
+        if (mx < 1.0) return float4(0.0, 0.0, 0.0, 0.0);
+    }
+    else
+    {
     float wmin = g0.w, wmax = g0.w, mv = 0.0;
     [unroll] for (int k = 0; k < 8; k++)
     {
@@ -852,6 +861,7 @@ float4 PSWarpScore(float4 pos : SV_Position) : SV_Target
         mv = max(mv, length((n.xy - g0.xy) * fsz));
     }
     if (!(wmax > wmin * 1.03 && mv > 0.5)) return float4(0.0, 0.0, 0.0, 0.0);
+    }
     const float3 real = scB.SampleLevel(linClamp, uv, 0).rgb;
     float3 e;
     e.r = ScErr(scA.SampleLevel(linClamp, uv - ScPred(scM0, uv, fsz), 0).rgb, real);
