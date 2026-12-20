@@ -3497,9 +3497,26 @@ std::vector<ChangeItem> WhatsNew(const std::wstring &changelog, const char *tag,
                 if (e >= 3 && (plain.compare(e - 3, 3, "e.g") == 0 || plain.compare(e - 3, 3, "i.e") == 0)) { e++; continue; }
                 break;
             }
-            if (e == std::string::npos || e > 140) e = std::min<size_t>(plain.find('\n'), 120);
-            it.title = plain.substr(0, std::min(e + 1, plain.size()));
-            if (it.title.size() < plain.size()) it.text = plain.substr(it.title.size());
+            size_t cut;              // the title's length
+            bool more = false;       // cut inside a sentence: "..." after the title
+            if (e != std::string::npos && e <= 140) cut = e + 1;
+            else
+            {
+                // 1.3.24: at the last space before 120 characters (or the line's end), not inside a word -- "dropped" was
+                // shown as "drop" in the title and "ped" in the text below it
+                const size_t nl = plain.find('\n');
+                cut = std::min<size_t>(nl, 120);
+                if (cut >= plain.size()) cut = plain.size();
+                else if (cut != nl)
+                {
+                    const size_t sp = plain.rfind(' ', cut);
+                    if (sp != std::string::npos && sp > 40) cut = sp;
+                    more = true;
+                }
+            }
+            it.title = plain.substr(0, cut);
+            if (cut < plain.size()) it.text = plain.substr(cut);
+            if (more) { while (!it.title.empty() && (it.title.back() == ',' || it.title.back() == ' ')) it.title.pop_back(); it.title += "..."; it.text = "..." + it.text.substr(it.text.find_first_not_of(' ') == std::string::npos ? 0 : it.text.find_first_not_of(' ')); }
         }
         while (!it.title.empty() && (it.title.back() == ' ' || it.title.back() == '\n')) it.title.pop_back();
         while (!it.text.empty() && (it.text[0] == ' ' || it.text[0] == '\n')) it.text.erase(0, 1);
