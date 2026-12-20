@@ -217,7 +217,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76-t24"
+#define BFI_ADDON_VERSION "1.0.76-t25"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5772,7 +5772,10 @@ static DWORD WINAPI PresenterThread(void *)
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
                                         s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0, 0.9 * (s.capFpsAuto ? 0.5 : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
-                                                       : (double)s.warpMinRate / 100.0);
+                                                       // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
+                                                       // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
+                                                       // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
+                                                       : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
         pickNew = cycleStart && pickId != lastShownId;
         pickRelT = (pickNew && g_relId[pickId % kRel] == pickId) ? g_relT[pickId % kRel] : 0.0;
         // Measured from when the frame's copy finished on the GPU, not from its Present: in God of War Ragnarok
