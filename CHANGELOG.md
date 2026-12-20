@@ -10,6 +10,7 @@ Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply 
 ## [Manager 1.3.24] — 2026-12-20
 
 - **[Manager] What's new: long entries no longer split inside a word.** An entry without a short bold title was cut at 120 characters for its title, wherever that fell, so a word was split between the title and the text below it ("drop" / "ped"). It is now cut at the last space before that, with "..." at the end of the title and the start of the text.
+- **[Manager] What's new: fractions shown.** The window's font has no characters for fractions such as 3/5 and 2/3, so they showed as "?" (the 36 fps entry of 1.0.76); they are now written out with a slash.
 
 ## [1.0.76] — 2026-12-20
 

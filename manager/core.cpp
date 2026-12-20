@@ -3422,6 +3422,16 @@ static std::string StripMarkdown(std::string t)
     std::string o;
     for (size_t i = 0; i < t.size(); i++)
     {
+        // 1.3.24: the fraction characters U+2153-U+215E (e.g. 3/5, 2/3) written out -- the window's font has no glyph for
+        // them and showed "?" (the CHANGELOG.md in a release's zips keeps them)
+        if ((unsigned char)t[i] == 0xE2 && i + 2 < t.size() && (unsigned char)t[i + 1] == 0x85 &&
+            (unsigned char)t[i + 2] >= 0x93 && (unsigned char)t[i + 2] <= 0x9E)
+        {
+            static const char *const kFr[] = { "1/3", "2/3", "1/5", "2/5", "3/5", "4/5", "1/6", "5/6", "1/8", "3/8", "5/8", "7/8" };
+            o += kFr[(unsigned char)t[i + 2] - 0x93];
+            i += 2;
+            continue;
+        }
         if (t.compare(i, 2, "**") == 0) { i++; continue; }
         if (t[i] == '`') continue;
         if (t[i] == '[')   // [text](url) -> text
