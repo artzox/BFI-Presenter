@@ -98,7 +98,11 @@ vec2 WarpShiftGame(vec2 uv)
     {
         vec4 g = GameFlow(uv - m[i] * L);
         if (g.z < 0.5) continue;
-        if (length((g.xy - m[i]) * abs(L) * osz) < 2.0 && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
+        // t29 (warpSrc & 2048): the fit allows 15% of the move as well -- fast ground seen in perspective changes its motion
+        // along the move itself (the road near the bottom of the screen), so a fixed 2 pixels found none of it at speed and the
+        // whole band was filled from the frame before (copies of the car's underside in it)
+        float tol = (pc.warpSrc & 2048u) != 0u ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
+        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
     }
     gUncov = bestNear < 0.0;
