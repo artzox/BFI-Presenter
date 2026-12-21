@@ -615,7 +615,7 @@ The DX add-on compiles its shaders once per session, while the game starts up, a
 | Ctrl+Shift+W | Frame warp off / back on (DX add-on) |
 | Ctrl+Shift+F | On-screen display on / off: frame rate, lost frames, frame-time graph, CPU / GPU load |
 | Ctrl+Shift+Z | On-screen display: reset the lost / repeated / missed totals |
-| Ctrl+Shift+R | Reload `BFIPresenter.ini` after editing it |
+| Ctrl+Shift+R | Reload `BFIPresenter.ini` (everything as the file has it; unsaved changes are dropped) |
 | Ctrl+Shift+O | Vulkan: rebuild the swap chain (if flashes started after an overlay or menu) |
 | Ctrl+Shift+K | Put a marker in the log with the last second's state (frame rate, frame generation, Reflex limit, video memory), to find a moment you noticed when sending a log |
 

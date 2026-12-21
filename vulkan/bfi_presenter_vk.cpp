@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.76"
+#define BFI_VERSION "1.0.77-t1"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -159,6 +159,7 @@ static void Log(const char *lvl, const char *fmt, ...)
 #define LOGI(...) Log("INFO ", __VA_ARGS__)
 #define LOGW(...) Log("WARN ", __VA_ARGS__)
 #ifdef _WIN32
+#include "../common/bfi_inisync.h"
 #include "../common/bfi_syscheck.h"
 #include "../common/bfi_gpuload.h"
 #include "../common/bfi_vram.h"
@@ -266,6 +267,19 @@ static std::map<std::string, std::string> ReadIni()
     int at = bfiEnd;
     while (at - 1 > bfiStart && lines[at - 1].find_first_not_of(" \t") == std::string::npos) at--;
     lines.insert(lines.begin() + at, add.begin(), add.end());
+    // written beside it and moved into place: never a half-written file (e.g. a full disk)
+    const std::string tmp = g_iniPath + ".tmp";
+    bool ok = false;
+    if (FILE *f = fopen(tmp.c_str(), "w"))
+    {
+        ok = true;
+        for (auto &l : lines) ok = fprintf(f, "%s\n", l.c_str()) >= 0 && ok;
+        ok = fclose(f) == 0 && ok;
+        ok = ok && MoveFileExA(tmp.c_str(), g_iniPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        if (!ok) DeleteFileA(tmp.c_str());
+    }
+    if (ok) return true;
+    // no new file allowed in the folder: into the file itself, as before 1.0.77
     FILE *f = fopen(g_iniPath.c_str(), "w");
     if (!f) return false;
     for (auto &l : lines) fprintf(f, "%s\n", l.c_str());
@@ -290,6 +304,7 @@ struct Settings
     int   splitSide = 0;      // 0 = the left side without BFI, 1 = the right side
     int   splitPos = 50;      // the seam, percent of the width from the left
     int   splitSeam = 0;      // soft seam width in pixels (0 = hard edge)
+    int   autoReload = 1;     // AutoReloadIni (1.0.77): BFIPresenter.ini edited while the game runs is picked up within a second or two
     int   osd = 0;            // Osd: the in-game on-screen display (common/bfi_osd.h), Ctrl+Shift+F
     int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right
     int   osdGraph = 1;       // OsdGraph: frame-time graph
@@ -448,9 +463,8 @@ static int CapPeriod(int cap, int frames, int divisor)
     return cap == 1 ? 1 : cap == 2 ? 2 : cap == 3 ? 4 : cap == 4 ? frames : cap == 5 ? divisor : 0;
 }
 
-static void LoadSettings(Settings &s)
+static void LoadSettings(Settings &s, const std::map<std::string, std::string> &kv)
 {
-    const auto kv = ReadIni();
     s.enabled  = KvInt(kv, "Enabled", 1);
     s.method   = KvInt(kv, "Method", 1) ? 1 : 0;
     s.frames   = Clamp(KvInt(kv, "Frames", 2), 2, 8);
@@ -464,6 +478,7 @@ static void LoadSettings(Settings &s)
     s.splitSide = KvInt(kv, "SplitCompareSide", 0) ? 1 : 0;
     s.splitPos = std::max(5, std::min(95, KvInt(kv, "SplitComparePosition", 50)));
     s.splitSeam = std::max(0, std::min(400, KvInt(kv, "SplitCompareSeamPx", 0)));
+    s.autoReload = KvInt(kv, "AutoReloadIni", 1) ? 1 : 0;
     s.osd = KvInt(kv, "Osd", 0) ? 1 : 0;
     s.frameWarp = KvInt(kv, "FrameWarp", 0) != 0 ? 1 : 0;
     s.warpMax = Clamp(KvFloat(kv, "FrameWarpMaxAhead", 0.8f), 0.25f, 1.5f);
@@ -581,7 +596,7 @@ static void LoadSettings(Settings &s)
     for (char &c : out) c = (char)tolower((unsigned char)c);
     s.output = out == "sdr" ? 0 : out == "scrgb" ? 1 : out == "hdr10" ? 2 : -1;
 }
-[[maybe_unused]] static std::vector<std::pair<std::string, std::string>> SettingsKeys(const Settings &s)
+static IniSync::Keys SettingsKeys(const Settings &s)
 {
     char b[64];
     std::vector<std::pair<std::string, std::string>> k;
@@ -589,7 +604,7 @@ static void LoadSettings(Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -601,12 +616,79 @@ static void LoadSettings(Settings &s)
     F("SdrHighlightKnee", s.sdrKnee); I("SdrGamma", s.sdrGamma); I("SdrHighlightMethod", s.sdrMethod); F("SdrBoostStart", s.sdrBoostStart); F("SdrBoostRamp", s.sdrBoostRamp); I("SdrBoostSpace", s.sdrBoostSpace); F("SdrBoostColor", s.sdrBoostColor); I("SdrBoostAplLimiter", s.sdrBoostApl); F("SdrGamutExpansion", s.sdrGamut);
     return k;
 }
+static std::mutex g_iniMx;                    // guards g_iniBase and every read or write of the settings in the ini
+static IniSync::Keys g_iniBase;               // the settings as the file held them when last read or written
+static std::atomic<uint32_t> g_cfgGen{0};     // counts the settings taken from the file (the settings window checks it)
+static std::atomic<bool> g_iniAgain{false};
+// Everything as the file has it (at the start, Reload ini, Ctrl+Shift+R).
 static void LoadShared()
 {
+    std::lock_guard<std::mutex> li(g_iniMx);
     Settings s;
-    LoadSettings(s);
+    LoadSettings(s, ReadIni());
+    g_iniBase = SettingsKeys(s);
     std::lock_guard<std::mutex> l(g_cfgLock);
     g_shared = s;
+    g_cfgGen++;
+}
+static bool KvHas(const std::map<std::string, std::string> &kv, const char *k)
+{
+    std::string kl = k;
+    for (char &c : kl) c = (char)tolower((unsigned char)c);
+    return kv.count(kl) != 0;
+}
+// BFIPresenter.ini edited while the game runs: only what changed in the file is taken; what was changed in the settings
+// window and not saved stays (1.0.77: the whole file was read, also after a button here had saved a single setting).
+static void MergeIni()
+{
+    std::lock_guard<std::mutex> li(g_iniMx);
+    auto kv = ReadIni();
+    if (kv.empty()) return;
+    Settings f, cur;
+    LoadSettings(f, kv);
+    uint32_t gen;
+    { std::lock_guard<std::mutex> l(g_cfgLock); cur = g_shared; gen = g_cfgGen.load(); }
+    IniSync::Keys use, base = g_iniBase;
+    const std::string names = IniSync::Merge(base, SettingsKeys(cur), SettingsKeys(f), [&](const char *k) { return KvHas(kv, k); }, use);
+    for (auto &e : use)
+    {
+        std::string kl = e.first;
+        for (char &c : kl) c = (char)tolower((unsigned char)c);
+        kv[kl] = e.second;
+    }
+    Settings s;
+    LoadSettings(s, kv);                                   // the ini-only settings come from the file either way
+    if (memcmp(&s, &cur, sizeof(Settings)) != 0)
+    {
+        {
+            std::lock_guard<std::mutex> l(g_cfgLock);
+            if (gen != g_cfgGen.load() || memcmp(&g_shared, &cur, sizeof(Settings)) != 0) { g_iniAgain = true; return; }
+            g_shared = s;
+            g_cfgGen++;
+        }
+        LOGI("BFI Presenter: BFIPresenter.ini changed -- read again%s%s", names.empty() ? "" : ": ", names.c_str());
+    }
+    g_iniBase = base;
+}
+static void SaveSettings(const Settings &s)
+{
+    std::lock_guard<std::mutex> li(g_iniMx);
+    const auto kv = ReadIni();
+    const IniSync::Keys w = IniSync::ToSave(g_iniBase, SettingsKeys(s), [&](const char *k) { return KvHas(kv, k); });
+    if (!w.empty() && !WriteIni(w, false)) { LOGW("BFI Presenter: BFIPresenter.ini couldn't be written"); return; }
+    std::string names;
+    for (auto &k : w)
+    {
+        IniSync::Set(g_iniBase, k.first, k.second);
+        if (w.size() <= 20) names += (names.empty() ? ": " : ", ") + k.first + "=" + k.second;
+    }
+    LOGI("BFI Presenter: settings saved (%d changed)%s", (int)w.size(), names.c_str());
+}
+// One key, from a button in the settings window that saves it at once.
+static void SaveKey(const char *k, const char *v)
+{
+    std::lock_guard<std::mutex> li(g_iniMx);
+    if (WriteIni({ { k, v } }, false)) IniSync::Set(g_iniBase, k, v);
 }
 
 // ---------------------------------------------------------------- status (overlay)
@@ -2627,17 +2709,11 @@ static void PresenterThread(Swapchain *sc)
         if (r && !kr) { LoadShared(); LOGI("BFI Presenter: settings reloaded"); }
         // BFIPresenter.ini edited while the game runs (no ReShade overlay in the game): picked up within a second.
         {
-            static double iniCheckT = 0.0;
-            static long long iniStamp = -1;
-            const double tc = Now();
-            if (tc - iniCheckT > 1.0)
-            {
-                iniCheckT = tc;
-                struct stat st;
-                const long long stamp = stat(g_iniPath.c_str(), &st) == 0 ? (long long)st.st_mtime * 1000 + (long long)st.st_size % 1000 : -2;
-                if (iniStamp != -1 && stamp != iniStamp && stamp != -2) { LoadShared(); LOGI("BFI Presenter: BFIPresenter.ini changed -- settings reloaded"); }
-                iniStamp = stamp;
-            }
+            static IniSync::Watch watch;
+            const bool ch = watch.Changed(g_iniPath.c_str(), Now());
+            bool on;
+            { std::lock_guard<std::mutex> l(g_cfgLock); on = g_shared.autoReload != 0; }
+            if (on && (ch || g_iniAgain.load())) { g_iniAgain = false; MergeIni(); }
         }
         kb = b; km = m; kr = r;
         {
@@ -8201,24 +8277,6 @@ static void InitProcess()
         g_active = enabled;
         if (!g_active) return;                       // no ini: stay silent (no log file)
         if (const char *dmp = getenv("BFI_PRESENTER_DUMP")) g_dumpFrames = atoi(dmp);
-        if (haveIni)
-        {
-            // Defaults changed in a release, applied once to an existing ini (as the DX add-on; DefaultsVersion records it).
-            // 1.0.45: FrameWarpMaxAhead 0.8 where it was the old default, 1.0.
-            const auto kv = ReadIni();
-            if (KvInt(kv, "DefaultsVersion", 0) < 45)
-            {
-                std::vector<std::pair<std::string, std::string>> w;
-                const auto it = kv.find("framewarpmaxahead");
-                if (it != kv.end() && !it->second.empty() && fabs(atof(it->second.c_str()) - 1.0) < 0.001)
-                {
-                    w.push_back({ "FrameWarpMaxAhead", "0.800" });
-                    LOGI("BFI Presenter: FrameWarpMaxAhead set to 0.8 (the default since 1.0.45; set it back to 1.0 if you prefer)");
-                }
-                w.push_back({ "DefaultsVersion", "45" });
-                WriteIni(w, false);
-            }
-        }
         LoadShared();
         LOGI("BFI Presenter: active in %s (settings: %s%s)", g_exeName.c_str(), g_iniPath.c_str(), haveIni ? "" : ", not found -- defaults");
     });
@@ -9387,10 +9445,12 @@ static void draw_overlay(reshade::api::effect_runtime *)
 {
     Status st;
     Settings s;
+    uint32_t cfgGen;
     {
         std::lock_guard<std::mutex> l(g_cfgLock);
         st = g_status;
         s = g_shared;
+        cfgGen = g_cfgGen.load();
     }
     const Settings before = s;
     const ImVec4 kRed(1.0f, 0.4f, 0.3f, 1.0f), kAmber(1.0f, 0.75f, 0.2f, 1.0f);
@@ -9440,7 +9500,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
         if (st.vramOver && s.presBuffers == 4 && st.realImages >= 4)
         {
             ImGui::TextColored(kRed, "The presenter runs 4 buffers: 3 free one full-size image (about 33 MB at 4K, 66 MB in HDR).");
-            if (ImGui::SmallButton("Use 3 presenter buffers")) { s.presBuffers = 3; WriteIni({ { "PresenterBuffers", "3" } }, false); }
+            if (ImGui::SmallButton("Use 3 presenter buffers")) { s.presBuffers = 3; SaveKey("PresenterBuffers", "3"); }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Applies when the swap chain is next created: change the resolution or display mode\nonce (and back), or restart the game.");
         }
         if (st.limitSuspect)
@@ -9500,7 +9560,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 else
                     ImGui::TextWrapped("Flashes? Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same "
                                        "picture again need no drawing. No extra latency.");
-                if (ImGui::SmallButton("Use 4 presenter buffers")) { s.presBuffers = 4; WriteIni({ { "PresenterBuffers", "4" } }, false); }
+                if (ImGui::SmallButton("Use 4 presenter buffers")) { s.presBuffers = 4; SaveKey("PresenterBuffers", "4"); }
                 ImGui::SameLine();
             }
             else if (gpuBound && !qaNow && s.pacing)
@@ -9509,9 +9569,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                    "about 95 %%, or queue one refresh ahead: a finished refresh waits ready, so a late one doesn't flash "
                                    "(about %.0f ms more latency; Automatic adds it only while this keeps happening).",
                                    gpuWhy, st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
-                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; WriteIni({ { "QueueAhead", "2" } }, false); }
+                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; SaveKey("QueueAhead", "2"); }
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; WriteIni({ { "QueueAhead", "1" } }, false); }
+                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; SaveKey("QueueAhead", "1"); }
                 ImGui::SameLine();
             }
             else if (gpuBound)
@@ -9522,16 +9582,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 ImGui::TextWrapped("Still flashing? Queue one refresh ahead keeps a finished refresh ready, so a late one doesn't "
                                    "flash. It adds one refresh of latency (about %.0f ms); Automatic adds it only while refreshes keep "
                                    "being missed.", st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
-                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; WriteIni({ { "QueueAhead", "2" } }, false); }
+                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; SaveKey("QueueAhead", "2"); }
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; WriteIni({ { "QueueAhead", "1" } }, false); }
+                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; SaveKey("QueueAhead", "1"); }
                 ImGui::SameLine();
             }
             else
                 ImGui::TextWrapped("Still flashing, and the presenter isn't waiting on the GPU: something else holds it up -- background "
                                    "programs, overlays, or the CPU at its limit. Close what isn't needed, or use the Half refresh cap.");
             ImGui::PopStyleColor(1);
-            if (ImGui::SmallButton("Hide flash hints")) { s.flashHints = 0; WriteIni({ { "FlashHints", "0" } }, false); }
+            if (ImGui::SmallButton("Hide flash hints")) { s.flashHints = 0; SaveKey("FlashHints", "0"); }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("For this game. Advanced > Flash hints brings them back.");
         }
         else if (!s.flashHints && st.late > 0)
@@ -10459,11 +10519,24 @@ static void draw_overlay(reshade::api::effect_runtime *)
     if (memcmp(&s, &before, sizeof(Settings)) != 0)
     {
         std::lock_guard<std::mutex> l(g_cfgLock);
-        g_shared = s;
+        // the file was read meanwhile: its values stand, this frame's change in the window is dropped
+        if (cfgGen == g_cfgGen.load()) g_shared = s; else s = g_shared;
     }
-    if (ImGui::Button("Save to BFIPresenter.ini")) { WriteIni(SettingsKeys(s), false); LOGI("BFI Presenter: settings saved"); }
+    if (ImGui::Button("Save to BFIPresenter.ini")) SaveSettings(s);
     ImGui::SameLine();
     if (ImGui::Button("Reload ini")) LoadShared();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything as BFIPresenter.ini has it: changes made here and not saved are dropped.");
+    ImGui::SameLine();
+    bool ar = s.autoReload != 0;
+    if (ImGui::Checkbox("Pick up changes to the ini", &ar))
+    {
+        std::lock_guard<std::mutex> l(g_cfgLock);
+        g_shared.autoReload = ar ? 1 : 0;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("BFIPresenter.ini saved in an editor while the game runs is picked up within a second or two.\n"
+                                                  "Only what you changed in the file is taken: changes made here and not saved stay.\n"
+                                                  "An editor left open from before a Save here still has the old values: saving there\n"
+                                                  "brings them back. AutoReloadIni.");
     KofiButton();
     ImGui::TextDisabled("Use ENABLE_DECAY=0 in CRT-Standalone. Fixed 120 Hz, VRR off.");
 }

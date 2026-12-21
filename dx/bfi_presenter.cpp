@@ -45,6 +45,7 @@
 #include <atomic>
 #include <vector>
 #include <string>
+#include <mutex>
 #include <map>
 #include <cstdarg>
 #include <cmath>
@@ -54,6 +55,7 @@
 #define ImTextureID ImU64
 #include <imgui.h>
 #include <reshade.hpp>
+#include "../common/bfi_inisync.h"
 #include "../common/bfi_gpuload.h"
 #include "../common/bfi_syscheck.h"
 #include "../common/bfi_vram.h"
@@ -217,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.76"
+#define BFI_ADDON_VERSION "1.0.77-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -328,6 +330,7 @@ struct Settings
                                 // vectors claim more or less motion than the picture shows: moved frames shrink and grow)
     int   warpGameSign = 1;   // FrameWarpGameMotionSign (test, ini only): -1 turns the game's vectors round, in case a game's
                               // scale has the other sign
+    int   autoReload = 1;     // AutoReloadIni (1.0.77): BFIPresenter.ini edited while the game runs is picked up within a second or two
     int   osd = 0;            // Osd: the in-game on-screen display (common/bfi_osd.h), Ctrl+Shift+F
     int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right
     int   osdGraph = 1;       // OsdGraph: frame-time graph
@@ -475,14 +478,29 @@ static std::atomic<int> g_virtualStats{1};
 static std::atomic<int> g_reportTyped{1};
 static int      g_diagnostics = 1;
 
+static std::mutex g_iniMx;                    // guards the four below and every read or write of the settings in the ini
+static IniSync::Keys g_iniBase;               // the settings as the file held them when last read or written
+static const IniSync::Keys *g_iniUse = nullptr;   // while an edited file is taken in: these values instead of the file's
+static bool g_iniLoaded = false;
+static bool g_iniAgain = false;
 static float IniFloat(const char *key, float def)
 {
+    if (g_iniUse) if (const std::string *u = IniSync::Find(*g_iniUse, key)) return (float)atof(u->c_str());
     char v[64], d[64];
     snprintf(d, sizeof(d), "%g", def);
     GetPrivateProfileStringA("BFI", key, d, v, sizeof(v), g_iniPath);
     return (float)atof(v);
 }
-static int IniInt(const char *key, int def) { return (int)GetPrivateProfileIntA("BFI", key, def, g_iniPath); }
+static int IniInt(const char *key, int def)
+{
+    if (g_iniUse) if (const std::string *u = IniSync::Find(*g_iniUse, key)) return atoi(u->c_str());
+    return (int)GetPrivateProfileIntA("BFI", key, def, g_iniPath);
+}
+static void IniText(const char *key, const char *def, char *out, DWORD size)
+{
+    if (g_iniUse) if (const std::string *u = IniSync::Find(*g_iniUse, key)) { snprintf(out, size, "%s", u->c_str()); return; }
+    GetPrivateProfileStringA("BFI", key, def, out, size, g_iniPath);
+}
 
 static void LoadSettings(Settings &s)
 {
@@ -560,6 +578,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
+    s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
     s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
@@ -638,7 +657,7 @@ static void LoadSettings(Settings &s)
     s.ablBudget = IniInt("AblGuardBudgetNits", 250);
     if (s.ablBudget < 50) s.ablBudget = 50;
     if (s.ablBudget > 1500) s.ablBudget = 1500;
-    GetPrivateProfileStringA("BFI", "AblCurve", "", s.ablCurve, sizeof(s.ablCurve), g_iniPath);
+    IniText("AblCurve", "", s.ablCurve, sizeof(s.ablCurve));
     s.ablTrigNits = IniInt("AblGuardTriggerNits", 400);
     if (s.ablTrigNits < 100) s.ablTrigNits = 100;
     if (s.ablTrigNits > 2000) s.ablTrigNits = 2000;
@@ -650,15 +669,12 @@ static void LoadSettings(Settings &s)
     s.hitchGapMs = IniInt("HitchGuardLoadingMs", 1000);
     if (s.hitchGapMs < 150) s.hitchGapMs = 150;
     if (s.hitchGapMs > 5000) s.hitchGapMs = 5000;
-    g_reportTyped.store(s.reportTyped);
     s.queuePriority = IniInt("PresenterQueuePriority", 2);
     if (s.queuePriority < 0 || s.queuePriority > 2) s.queuePriority = 2;
-    g_virtualStats.store(s.virtualStats);
     if (s.presBuffers < 2) s.presBuffers = 2;
     if (s.presBuffers > 4) s.presBuffers = 4;
     if (s.maxAhead < 0) s.maxAhead = 0;
     if (s.maxAhead > 3) s.maxAhead = 3;
-    g_maxAhead.store(s.autoAhead && s.maxAhead ? 1 : s.maxAhead);
     s.pacing   = IniInt("WaitForVBlank", 1);
     s.log      = IniInt("Log", 0);
     s.dx11     = IniInt("DX11Support", 1) ? 1 : 0;
@@ -684,8 +700,15 @@ static void LoadSettings(Settings &s)
     if (s.sdrGamut < 0.0f) s.sdrGamut = 0.0f;
     if (s.sdrGamut > 1.0f) s.sdrGamut = 1.0f;
     char out[32];
-    GetPrivateProfileStringA("BFI", "Output", "auto", out, sizeof(out), g_iniPath);
+    IniText("Output", "auto", out, sizeof(out));
     s.output = !_stricmp(out, "sdr") ? 0 : !_stricmp(out, "scrgb") ? 1 : !_stricmp(out, "hdr10") ? 2 : -1;
+}
+// What other threads read without g_cfgLock.
+static void ApplySettings(const Settings &s)
+{
+    g_reportTyped.store(s.reportTyped);
+    g_virtualStats.store(s.virtualStats);
+    g_maxAhead.store(s.autoAhead && s.maxAhead ? 1 : s.maxAhead);
     g_gameCap.store(s.gameCap);
     g_capPer.store(CapPeriod(s.gameCap, s.frames, s.capDivisor));
 }
@@ -714,22 +737,27 @@ static void IniWrite(const char *key, const char *v)
     }
     WritePrivateProfileStringA("BFI", key, v, g_iniPath);
 }
-static void SaveSettings(const Settings &s);
+static IniSync::Keys SettingsKeys(const Settings &s);
+static const int kDefaultsVersion = 63;       // the newest fix in MigrateDefaults: a new file starts with it
+static void ReadIniKeys()
+{
+    g_iniKeys[0] = g_iniKeys[1] = 0;
+    GetPrivateProfileStringA("BFI", nullptr, "", g_iniKeys, sizeof(g_iniKeys), g_iniPath);
+}
 // Keep your BFIPresenter.ini across updates: settings a new version adds are
 // appended with their defaults, everything already in the file is left as it
 // is. A missing file is created with every setting at its default
 // (BFIPresenter.example.ini holds the commented reference).
 static void UpgradeIni(const Settings &s)
 {
-    g_iniKeys[0] = g_iniKeys[1] = 0;
-    GetPrivateProfileStringA("BFI", nullptr, "", g_iniKeys, sizeof(g_iniKeys), g_iniPath);
+    ReadIniKeys();
     const bool fresh = g_iniKeys[0] == 0;
     g_iniAdded[0] = 0;
     g_iniOnlyMissing = true;
-    SaveSettings(s);
+    for (auto &k : SettingsKeys(s)) IniWrite(k.first.c_str(), k.second.c_str());
     if (!IniHasKey("Diagnostics")) IniWrite("Diagnostics", "1");
     if (!IniHasKey("AllowRTSS"))   IniWrite("AllowRTSS", "1");
-    if (!IniHasKey("DefaultsVersion")) IniWrite("DefaultsVersion", "39");
+    if (!IniHasKey("DefaultsVersion")) { char v[16]; snprintf(v, sizeof(v), "%d", kDefaultsVersion); IniWrite("DefaultsVersion", v); }
     g_iniOnlyMissing = false;
     if (fresh)
         LOGI("BFI Presenter: created BFIPresenter.ini with default settings (see BFIPresenter.example.ini for what each does)");
@@ -737,203 +765,259 @@ static void UpgradeIni(const Settings &s)
         LOGI("BFI Presenter: added new settings to your BFIPresenter.ini with their defaults: %s", g_iniAdded);
 }
 
-// Defaults changed in a release, applied once to an existing BFIPresenter.ini (the file holds every setting, so a
-// new default never reaches it otherwise). DefaultsVersion records what was applied; set a value back afterwards
-// and it stays. 1.0.39: ReflexAlign on (it was off and written as 0 into every ini). 1.0.45: FrameWarpMaxAhead 0.8 where it
-// was the old default, 1.0 (filled flashes snapped back visibly in third-person games above about 0.6 before the ease).
+// Fixes to existing files. The file holds every setting, so a new default never reaches it; most changed defaults stay
+// that way (a taste: nobody can tell a value left alone from one chosen). Only where the old default was a fault, or
+// measured clearly worse, is it switched here -- once per file (DefaultsVersion), only where the file holds exactly the old
+// default, with a note in the settings window that puts it back. 1.0.39: ReflexAlign on. 1.0.63: GameFrameStatistics 2.
+// (1.0.45 to 1.0.76 also switched FrameWarpMaxAhead 1.0 to 0.8, a taste: no longer.)
+struct DefaultFix { int version; const char *key; int was, now; const char *why; bool note; };
+static DefaultFix g_fixes[] = {
+    { 39, "ReflexAlign", 0, 1, "games were as smooth or smoother with it, some 2-5 ms quicker", false },
+    { 63, "GameFrameStatistics", 1, 2, "the game is told the refresh each of its frames was first shown at", false },
+};
 static void MigrateDefaults()
 {
-    char keys[64];
-    if (!GetPrivateProfileStringA("BFI", nullptr, "", keys, sizeof(keys), g_iniPath) || !keys[0]) return;   // new file
+    ReadIniKeys();
+    if (!g_iniKeys[0]) return;                              // new file
     const int v = (int)GetPrivateProfileIntA("BFI", "DefaultsVersion", 0, g_iniPath);
-    if (v < 39)
+    if (v >= kDefaultsVersion) return;
+    for (DefaultFix &f : g_fixes)
     {
-        if (GetPrivateProfileIntA("BFI", "ReflexAlign", 0, g_iniPath) == 0)
-        {
-            WritePrivateProfileStringA("BFI", "ReflexAlign", "1", g_iniPath);
-            LOGI("BFI Presenter: ReflexAlign turned on (the default since 1.0.39; set ReflexAlign=0 to turn it off again)");
-        }
-        WritePrivateProfileStringA("BFI", "DefaultsVersion", "39", g_iniPath);
+        if (v >= f.version || !IniHasKey(f.key) || (int)GetPrivateProfileIntA("BFI", f.key, f.now, g_iniPath) != f.was) continue;
+        char b[16];
+        snprintf(b, sizeof(b), "%d", f.now);
+        WritePrivateProfileStringA("BFI", f.key, b, g_iniPath);
+        f.note = true;
+        LOGI("BFI Presenter: %s set to %d, once (the default since 1.0.%d: %s; set it back to %d if you prefer)", f.key, f.now, f.version, f.why, f.was);
     }
-    if ((int)GetPrivateProfileIntA("BFI", "DefaultsVersion", 0, g_iniPath) < 45)
-    {
-        char b[32] = "";
-        GetPrivateProfileStringA("BFI", "FrameWarpMaxAhead", "", b, sizeof(b), g_iniPath);
-        if (b[0] && fabs(atof(b) - 1.0) < 0.001)
-        {
-            WritePrivateProfileStringA("BFI", "FrameWarpMaxAhead", "0.800", g_iniPath);
-            LOGI("BFI Presenter: FrameWarpMaxAhead set to 0.8 (the default since 1.0.45; set it back to 1.0 if you prefer)");
-        }
-        WritePrivateProfileStringA("BFI", "DefaultsVersion", "45", g_iniPath);
-    }
-    if ((int)GetPrivateProfileIntA("BFI", "DefaultsVersion", 0, g_iniPath) < 63)
-    {
-        // 1.0.63: the game's frame statistics report the refresh each frame was first shown at (2); 1 was the default before
-        if (GetPrivateProfileIntA("BFI", "GameFrameStatistics", 2, g_iniPath) == 1)
-        {
-            WritePrivateProfileStringA("BFI", "GameFrameStatistics", "2", g_iniPath);
-            LOGI("BFI Presenter: GameFrameStatistics set to 2 (the default since 1.0.63; 1 reports as before)");
-        }
-        WritePrivateProfileStringA("BFI", "DefaultsVersion", "63", g_iniPath);
-    }
+    char b[16];
+    snprintf(b, sizeof(b), "%d", kDefaultsVersion);
+    WritePrivateProfileStringA("BFI", "DefaultsVersion", b, g_iniPath);
 }
 
-static void LoadShared()
+static std::atomic<UINT> g_cfgGen{0};         // counts the settings taken from the file (the settings window checks it)
+static void LoadLocked()
 {
     Settings s;
-    {
-        static std::atomic<bool> migrated{false};
-        if (!migrated.exchange(true)) MigrateDefaults();
-    }
+    if (!g_iniLoaded) MigrateDefaults();
     LoadSettings(s);
-    static std::atomic<bool> upgraded{false};
-    if (!upgraded.exchange(true)) UpgradeIni(s);
+    if (!g_iniLoaded) UpgradeIni(s);
+    g_iniBase = SettingsKeys(s);
+    g_iniLoaded = true;
     EnterCriticalSection(&g_cfgLock);
     g_shared = s;
+    g_cfgGen++;
     LeaveCriticalSection(&g_cfgLock);
+    ApplySettings(s);
 }
-static DWORD WINAPI LoadIniThread(LPVOID) { LoadShared(); return 0; }
+// Everything as the file has it (Reload ini, Ctrl+Shift+R).
+static void LoadShared() { std::lock_guard<std::mutex> l(g_iniMx); LoadLocked(); }
+// The file is read when the add-on loads; a new swap chain keeps the settings in use (1.0.77: it read the file again, and
+// what was changed in the settings window and not saved was lost).
+static void LoadSharedOnce() { std::lock_guard<std::mutex> l(g_iniMx); if (!g_iniLoaded) LoadLocked(); }
+// BFIPresenter.ini edited while the game runs: only what changed in the file is taken.
+static void MergeIni()
+{
+    std::lock_guard<std::mutex> l(g_iniMx);
+    if (!g_iniLoaded) return;
+    ReadIniKeys();
+    if (!g_iniKeys[0]) return;
+    Settings f;
+    LoadSettings(f);
+    EnterCriticalSection(&g_cfgLock);
+    const Settings cur = g_shared;
+    const UINT gen = g_cfgGen.load();
+    LeaveCriticalSection(&g_cfgLock);
+    IniSync::Keys use;
+    IniSync::Keys base = g_iniBase;
+    const std::string names = IniSync::Merge(base, SettingsKeys(cur), SettingsKeys(f), IniHasKey, use);
+    Settings s;
+    g_iniUse = &use;                                        // the ini-only settings come from the file either way
+    LoadSettings(s);
+    g_iniUse = nullptr;
+    s.warpLayerDebug = cur.warpLayerDebug;                  // for the session only
+    if (memcmp(&s, &cur, sizeof(Settings)) != 0)
+    {
+        EnterCriticalSection(&g_cfgLock);
+        const bool same = gen == g_cfgGen.load() && memcmp(&g_shared, &cur, sizeof(Settings)) == 0;
+        if (same) { g_shared = s; g_cfgGen++; }
+        LeaveCriticalSection(&g_cfgLock);
+        if (!same) { g_iniAgain = true; return; }           // changed in the menu meanwhile: once more at the next look
+        ApplySettings(s);
+        LOGI("BFI Presenter: BFIPresenter.ini changed -- read again%s%s", names.empty() ? "" : ": ", names.c_str());
+    }
+    g_iniBase = base;
+}
+static DWORD WINAPI LoadIniThread(LPVOID) { LoadSharedOnce(); return 0; }
 
-static void IniWriteInt(const char *key, int v) { char b[32]; snprintf(b, sizeof(b), "%d", v); IniWrite(key, b); }
-static void IniWriteFloat(const char *key, float v) { char b[32]; snprintf(b, sizeof(b), "%.3f", v); IniWrite(key, b); }
+// One key, from a button in the settings window that saves it at once.
+static void IniWriteInt(const char *key, int v)
+{
+    char b[32];
+    snprintf(b, sizeof(b), "%d", v);
+    std::lock_guard<std::mutex> l(g_iniMx);
+    IniWrite(key, b);
+    IniSync::Set(g_iniBase, key, b);
+}
 
+static IniSync::Keys SettingsKeys(const Settings &s)
+{
+    IniSync::Keys k;
+    char b[32];
+    auto I = [&](const char *n, int v) { snprintf(b, sizeof(b), "%d", v); k.push_back({ n, b }); };
+    auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({ n, b }); };
+    auto T = [&](const char *n, const char *v) { k.push_back({ n, v }); };
+    I("Enabled", s.enabled);
+    I("Method", s.method);
+    I("Frames", s.frames);
+    F("Gain", s.gain);
+    F("DarkFloor", s.dfloor);
+    I("SineBFI", s.sine);
+    I("InvertCycle", s.invert);
+    I("HighlightRolloff", s.rolloff);
+    I("RollingScan", s.rolling);
+    I("SplitCompare", s.split);
+    I("SplitCompareSide", s.splitSide);
+    I("SplitComparePosition", s.splitPos);
+    I("SplitCompareSeamPx", s.splitSeam);
+    I("FrameWarp", s.frameWarp);
+    F("FrameWarpMaxAhead", s.warpMax);
+    I("FrameWarpMinRate", s.warpMinRate);
+    I("FrameWarpGameMotion", s.warpGame);
+    I("FrameWarpGameHud", s.warpGameHud);
+    I("FrameWarpHudLayer", s.hudLayer);
+    I("HudCapture", s.hudCapture);
+    I("HudCaptureFloat", s.hudCaptureFloat);
+    I("HudCaptureAfterHud", s.hudCaptureAfter);
+    I("HudCaptureIndexedPasses", s.hudCaptureIdx);
+    if (!s.warpLayerDebug) I("FrameWarpHudLayerDebug", 0);   // 1.0.68: off is saved (on lasts for the session)
+    F("FrameWarpHudCurve", s.hudCurve);
+    F("FrameWarpHudScaleX", s.hudScaleX);
+    F("FrameWarpHudScaleY", s.hudScaleY);
+    F("FrameWarpHudMoveX", s.hudOffX);
+    F("FrameWarpHudMoveY", s.hudOffY);
+    I("FrameWarpGameMotionWithFG", s.warpGameFg);
+    F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
+    I("FrameWarpEvenPacing", s.warpEven);
+    I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
+    F("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
+    F("FrameWarpGameMotionScale", s.warpGameScale);
+    F("FrameWarpGameDilate", s.warpDilate);
+    I("FrameWarpGameDilateAuto", s.warpDilAuto);
+    I("FrameWarpSelfTune", s.warpTune);
+    F("FrameWarpSelfTuneLean", s.warpTuneLean);
+    I("FrameWarpGameMotionScaleCheck", s.warpScaleChk);
+    I("FrameWarpStillBeforeEffects", s.warpStillPre);
+    I("CrtStandaloneHandoff", s.crtHandoff);
+    I("FrameWarpPauseCutscenes", s.warpPauseLb);
+    I("FrameWarpWholePixels", s.warpWholePx);
+    F("FrameWarpSoftFill", s.warpSoftFill);
+    I("FrameWarpInputEase", s.warpInputEase);
+    F("FrameWarpInputEaseMs", s.warpInputEaseMs);
+    F("FrameWarpSnapX", s.warpSnapX);
+    F("FrameWarpSnapY", s.warpSnapY);
+    I("FrameWarpEdge", s.warpEdge);
+    F("FrameWarpZoom", s.warpZoom);
+    I("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
+    I("FrameWarpVectorsDebug", s.warpVecDebug);
+    I("FrameWarpContactEdges", s.warpContact);
+    I("FrameWarpFillUncovered", s.warpFillUncovered);
+    I("FrameWarpInterpolate", s.warpInterp);
+    I("FrameWarpInterpolateByTime", s.warpInterpTime);
+    I("FrameWarpInterpolateSplat", s.warpInterpSplat);
+    I("AutoReloadIni", s.autoReload);
+    I("Osd", s.osd);
+    I("OsdCorner", s.osdCorner);
+    I("OsdGraph", s.osdGraph);
+    I("OsdLoads", s.osdLoads);
+    F("OsdScale", s.osdScale);
+    I("LcdPhaseSwap", s.lcdSwap);
+    I("LcdPhaseSwapSeconds", s.lcdSwapSec);
+    I("LcdSaverGradual", s.lcdGradual);
+    I("LcdGradualSeconds", s.lcdGradSec);
+    I("LcdGradualHoldSeconds", s.lcdHoldSec);
+    I("LcdGradualDriftSeconds", s.lcdDriftSec);
+    F("RollingSeam", s.rollSeam);
+    F("RollingPhosphorDecay", s.rollDecay);
+    F("RolloffKnee", s.knee);
+    F("DisplayPeakNits", s.peakNits);
+    T("Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto");
+    I("SdrToHdr", s.sdrToHdr);
+    F("SdrWhiteNits", s.sdrWhite);
+    F("SdrHighlightNits", s.sdrHiNits);
+    F("SdrHighlightKnee", s.sdrKnee);
+    I("SdrGamma", s.sdrGamma);
+    I("SdrHighlightMethod", s.sdrMethod);
+    F("SdrBoostStart", s.sdrBoostStart);
+    F("SdrBoostRamp", s.sdrBoostRamp);
+    I("SdrBoostSpace", s.sdrBoostSpace);
+    F("SdrBoostColor", s.sdrBoostColor);
+    I("SdrBoostAplLimiter", s.sdrBoostApl);
+    F("SdrGamutExpansion", s.sdrGamut);
+    I("CapGameToRefresh", s.gameCap);
+    F("CapFps", s.capFps);
+    I("CapDivisor", s.capDivisor);
+    I("PresentOnOwnQueue", s.ownQueue);
+    I("FramePacing", s.pacingMode);
+    I("MaxFramesAhead", s.maxAhead);
+    I("AutoFramesAhead", s.autoAhead);
+    I("SmoothCatchUp", s.smoothCatchUp);
+    I("PresenterBuffers", s.presBuffers);
+    I("QueueAhead", s.queueAhead);
+    I("QueueDarkRefresh", s.queueDark);
+    I("LaterRelease", s.laterRelease);
+    I("CapJustInTime", s.capJit);
+    I("AutoFrameCap", s.autoCap);
+    I("CapWithReflex", s.capReflex);
+    I("CapFpsWithReflex", s.capFpsReflex);
+    I("CapFpsAuto", s.capFpsAuto);
+    I("ReflexAlign", s.reflexAlign);
+    I("ReflexAlignCoarse", s.reflexAlignCoarse);
+    I("SleepLimitGrid", s.sleepGrid);
+    I("FrameGenLimitWithoutReflex", s.fgLimitNoReflex);
+    I("AutoCapAtFrameStart", s.autoCapFrameStart);
+    I("LearnPerGame", s.learnPerGame);
+    I("LearnReflexStart", s.learnReflex);
+    I("PresenterThreadBoost", s.threadBoost);
+    F("LaterReleaseMarginMs", s.laterReleaseMs);
+    I("WaitForResizeOnRecreatedSwapChain", s.deferRecreated);
+    I("GameFrameStatistics", s.virtualStats);
+    I("ReuseDrawnBuffers", s.reuseBuffers);
+    I("ScaleToWindow", s.fitWindow);
+    I("FlashHints", s.flashHints);
+    I("AutoCapOwnWithoutFg", s.autoCapOwn);
+    I("StartBFIAfterGameResize", s.waitResizeAll);
+    I("PresenterResize", s.selfResize);
+    I("BypassOverlayResizeHooks", s.bypassResizeHooks);
+    I("ShowOverlays", s.showOverlays);
+    I("PresenterQueuePriority", s.queuePriority);
+    I("TypedBackBufferDesc", s.reportTyped);
+    I("HitchGuard", s.hitchGuard);
+    I("AblGuard", s.ablGuard);
+    I("AblGuardColor", s.ablColor);
+    I("AblGuardCapNits", s.ablNits);
+    I("AblGuardArea", s.ablArea);
+    I("AblGuardBudgetNits", s.ablBudget);
+    T("AblCurve", s.ablCurve);
+    I("HitchGuardLoadingMs", s.hitchGapMs);
+    I("DX11Support", s.dx11);
+    I("WaitForVBlank", s.pacing);
+    I("Log", s.log);
+    return k;
+}
 static void SaveSettings(const Settings &s)
 {
-    IniWriteInt("Enabled", s.enabled);
-    IniWriteInt("Method", s.method);
-    IniWriteInt("Frames", s.frames);
-    IniWriteFloat("Gain", s.gain);
-    IniWriteFloat("DarkFloor", s.dfloor);
-    IniWriteInt("SineBFI", s.sine);
-    IniWriteInt("InvertCycle", s.invert);
-    IniWriteInt("HighlightRolloff", s.rolloff);
-    IniWriteInt("RollingScan", s.rolling);
-    IniWriteInt("SplitCompare", s.split);
-    IniWriteInt("SplitCompareSide", s.splitSide);
-    IniWriteInt("SplitComparePosition", s.splitPos);
-    IniWriteInt("SplitCompareSeamPx", s.splitSeam);
-    IniWriteInt("FrameWarp", s.frameWarp);
-    IniWriteFloat("FrameWarpMaxAhead", s.warpMax);
-    IniWriteInt("FrameWarpMinRate", s.warpMinRate);
-    IniWriteInt("FrameWarpGameMotion", s.warpGame);
-    IniWriteInt("FrameWarpGameHud", s.warpGameHud);
-    IniWriteInt("FrameWarpHudLayer", s.hudLayer);
-    IniWriteInt("HudCapture", s.hudCapture);
-    IniWriteInt("HudCaptureFloat", s.hudCaptureFloat);
-    IniWriteInt("HudCaptureAfterHud", s.hudCaptureAfter);
-    IniWriteInt("HudCaptureIndexedPasses", s.hudCaptureIdx);
-    if (!s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);   // 1.0.68: off is saved (on lasts for the session)
-    IniWriteFloat("FrameWarpHudCurve", s.hudCurve);
-    IniWriteFloat("FrameWarpHudScaleX", s.hudScaleX);
-    IniWriteFloat("FrameWarpHudScaleY", s.hudScaleY);
-    IniWriteFloat("FrameWarpHudMoveX", s.hudOffX);
-    IniWriteFloat("FrameWarpHudMoveY", s.hudOffY);
-    IniWriteInt("FrameWarpGameMotionWithFG", s.warpGameFg);
-    IniWriteFloat("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
-    IniWriteInt("FrameWarpEvenPacing", s.warpEven);
-    IniWriteInt("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
-    IniWriteFloat("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
-    IniWriteFloat("FrameWarpGameMotionScale", s.warpGameScale);
-    IniWriteFloat("FrameWarpGameDilate", s.warpDilate);
-    IniWriteInt("FrameWarpGameDilateAuto", s.warpDilAuto);
-    IniWriteInt("FrameWarpSelfTune", s.warpTune);
-    IniWriteFloat("FrameWarpSelfTuneLean", s.warpTuneLean);
-    IniWriteInt("FrameWarpGameMotionScaleCheck", s.warpScaleChk);
-    IniWriteInt("FrameWarpStillBeforeEffects", s.warpStillPre);
-    IniWriteInt("CrtStandaloneHandoff", s.crtHandoff);
-    IniWriteInt("FrameWarpPauseCutscenes", s.warpPauseLb);
-    IniWriteInt("FrameWarpWholePixels", s.warpWholePx);
-    IniWriteFloat("FrameWarpSoftFill", s.warpSoftFill);
-    IniWriteInt("FrameWarpInputEase", s.warpInputEase);
-    IniWriteFloat("FrameWarpInputEaseMs", s.warpInputEaseMs);
-    IniWriteFloat("FrameWarpSnapX", s.warpSnapX);
-    IniWriteFloat("FrameWarpSnapY", s.warpSnapY);
-    IniWriteInt("FrameWarpEdge", s.warpEdge);
-    IniWriteFloat("FrameWarpZoom", s.warpZoom);
-    IniWriteInt("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
-    IniWriteInt("FrameWarpVectorsDebug", s.warpVecDebug);
-    IniWriteInt("FrameWarpContactEdges", s.warpContact);
-    IniWriteInt("FrameWarpFillUncovered", s.warpFillUncovered);
-    IniWriteInt("FrameWarpInterpolate", s.warpInterp);
-    IniWriteInt("FrameWarpInterpolateByTime", s.warpInterpTime);
-    IniWriteInt("FrameWarpInterpolateSplat", s.warpInterpSplat);
-    IniWriteInt("Osd", s.osd);
-    IniWriteInt("OsdCorner", s.osdCorner);
-    IniWriteInt("OsdGraph", s.osdGraph);
-    IniWriteInt("OsdLoads", s.osdLoads);
-    IniWriteFloat("OsdScale", s.osdScale);
-    IniWriteInt("LcdPhaseSwap", s.lcdSwap);
-    IniWriteInt("LcdPhaseSwapSeconds", s.lcdSwapSec);
-    IniWriteInt("LcdSaverGradual", s.lcdGradual);
-    IniWriteInt("LcdGradualSeconds", s.lcdGradSec);
-    IniWriteInt("LcdGradualHoldSeconds", s.lcdHoldSec);
-    IniWriteInt("LcdGradualDriftSeconds", s.lcdDriftSec);
-    IniWriteFloat("RollingSeam", s.rollSeam);
-    IniWriteFloat("RollingPhosphorDecay", s.rollDecay);
-    IniWriteFloat("RolloffKnee", s.knee);
-    IniWriteFloat("DisplayPeakNits", s.peakNits);
-    IniWrite("Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto");
-    IniWriteInt("SdrToHdr", s.sdrToHdr);
-    IniWriteFloat("SdrWhiteNits", s.sdrWhite);
-    IniWriteFloat("SdrHighlightNits", s.sdrHiNits);
-    IniWriteFloat("SdrHighlightKnee", s.sdrKnee);
-    IniWriteInt("SdrGamma", s.sdrGamma);
-    IniWriteInt("SdrHighlightMethod", s.sdrMethod);
-    IniWriteFloat("SdrBoostStart", s.sdrBoostStart);
-    IniWriteFloat("SdrBoostRamp", s.sdrBoostRamp);
-    IniWriteInt("SdrBoostSpace", s.sdrBoostSpace);
-    IniWriteFloat("SdrBoostColor", s.sdrBoostColor);
-    IniWriteInt("SdrBoostAplLimiter", s.sdrBoostApl);
-    IniWriteFloat("SdrGamutExpansion", s.sdrGamut);
-    IniWriteInt("CapGameToRefresh", s.gameCap);
-    IniWriteFloat("CapFps", s.capFps);
-    IniWriteInt("CapDivisor", s.capDivisor);
-    IniWriteInt("PresentOnOwnQueue", s.ownQueue);
-    IniWriteInt("FramePacing", s.pacingMode);
-    IniWriteInt("MaxFramesAhead", s.maxAhead);
-    IniWriteInt("AutoFramesAhead", s.autoAhead);
-    IniWriteInt("SmoothCatchUp", s.smoothCatchUp);
-    IniWriteInt("PresenterBuffers", s.presBuffers);
-    IniWriteInt("QueueAhead", s.queueAhead);
-    IniWriteInt("QueueDarkRefresh", s.queueDark);
-    IniWriteInt("LaterRelease", s.laterRelease);
-    IniWriteInt("CapJustInTime", s.capJit);
-    IniWriteInt("AutoFrameCap", s.autoCap);
-    IniWriteInt("CapWithReflex", s.capReflex);
-    IniWriteInt("CapFpsWithReflex", s.capFpsReflex);
-    IniWriteInt("CapFpsAuto", s.capFpsAuto);
-    IniWriteInt("ReflexAlign", s.reflexAlign);
-    IniWriteInt("ReflexAlignCoarse", s.reflexAlignCoarse);
-    IniWriteInt("SleepLimitGrid", s.sleepGrid);
-    IniWriteInt("FrameGenLimitWithoutReflex", s.fgLimitNoReflex);
-    IniWriteInt("AutoCapAtFrameStart", s.autoCapFrameStart);
-    IniWriteInt("LearnPerGame", s.learnPerGame);
-    IniWriteInt("LearnReflexStart", s.learnReflex);
-    IniWriteInt("PresenterThreadBoost", s.threadBoost);
-    IniWriteFloat("LaterReleaseMarginMs", s.laterReleaseMs);
-    IniWriteInt("WaitForResizeOnRecreatedSwapChain", s.deferRecreated);
-    IniWriteInt("GameFrameStatistics", s.virtualStats);
-    IniWriteInt("ReuseDrawnBuffers", s.reuseBuffers);
-    IniWriteInt("ScaleToWindow", s.fitWindow);
-    IniWriteInt("FlashHints", s.flashHints);
-    IniWriteInt("AutoCapOwnWithoutFg", s.autoCapOwn);
-    IniWriteInt("StartBFIAfterGameResize", s.waitResizeAll);
-    IniWriteInt("PresenterResize", s.selfResize);
-    IniWriteInt("BypassOverlayResizeHooks", s.bypassResizeHooks);
-    IniWriteInt("ShowOverlays", s.showOverlays);
-    IniWriteInt("PresenterQueuePriority", s.queuePriority);
-    IniWriteInt("TypedBackBufferDesc", s.reportTyped);
-    IniWriteInt("HitchGuard", s.hitchGuard);
-    IniWriteInt("AblGuard", s.ablGuard);
-    IniWriteInt("AblGuardColor", s.ablColor);
-    IniWriteInt("AblGuardCapNits", s.ablNits);
-    IniWriteInt("AblGuardArea", s.ablArea);
-    IniWriteInt("AblGuardBudgetNits", s.ablBudget);
-    IniWrite("AblCurve", s.ablCurve);
-    IniWriteInt("HitchGuardLoadingMs", s.hitchGapMs);
-    IniWriteInt("DX11Support", s.dx11);
-    IniWriteInt("WaitForVBlank", s.pacing);
-    IniWriteInt("Log", s.log);
+    std::lock_guard<std::mutex> l(g_iniMx);
+    ReadIniKeys();
+    const IniSync::Keys w = IniSync::ToSave(g_iniBase, SettingsKeys(s), IniHasKey);
+    std::string names;
+    for (auto &k : w)
+    {
+        IniWrite(k.first.c_str(), k.second.c_str());
+        IniSync::Set(g_iniBase, k.first, k.second);
+        if (w.size() <= 20) names += (names.empty() ? ": " : ", ") + k.first + "=" + k.second;
+    }
+    LOGI("BFI Presenter: settings saved (%d changed)%s", (int)w.size(), names.c_str());
 }
 
 // ---------------------------------------------------------------- status (overlay)
@@ -4181,6 +4265,17 @@ static DWORD WINAPI WatchdogThread(void *)
         Sleep(500);
         DrainInfoQueue();
         const double t = Now();
+        if (g_iniPath[0])
+        {
+            // BFIPresenter.ini saved in an editor while the game runs (1.0.77, as the Vulkan layer): on this thread, away
+            // from the presenter's and the game's
+            static IniSync::Watch watch;
+            EnterCriticalSection(&g_cfgLock);
+            const bool on = g_shared.autoReload != 0;
+            LeaveCriticalSection(&g_cfgLock);
+            const bool ch = watch.Changed(g_iniPath, t);
+            if (on && (ch || g_iniAgain)) { g_iniAgain = false; MergeIni(); }
+        }
         SelfResizeTick(t);
         if (g_running.load())
             g_sysCheck.Tick(g_watchHwnd.load() ? GetAncestor(g_watchHwnd.load(), GA_ROOT) : nullptr,
@@ -9262,8 +9357,9 @@ static HRESULT ResizeOnPresenterQueue(IDXGISwapChain3 *sc, UINT cnt, UINT w, UIN
 // few frames later and logged every 10 s, so their cost can be told apart from the game's.
 namespace gt
 {
+// Q_M0..: inside the game's motion (1.0.77) -- after the HUD mask, the motion texture, the self-tune, the HUD layer
 // Q_B0..: the CRT hand-off's picture made with the frame -- before it, after the pattern, after each kCrtPost pass
-enum { Q_PFX0, Q_PFX1, Q_FIN0, Q_FIN1, Q_P0, Q_P1, Q_P2, Q_P3, Q_P4, Q_B0, kQ = Q_B0 + 2 + kCrtPostN };
+enum { Q_PFX0, Q_PFX1, Q_FIN0, Q_FIN1, Q_P0, Q_P1, Q_P2, Q_P3, Q_P4, Q_M0, Q_M1, Q_M2, Q_M3, Q_B0, kQ = Q_B0 + 2 + kCrtPostN };
 static const int kR = 16;
 static ID3D12QueryHeap *heap = nullptr;
 static ID3D12Resource *rb = nullptr;
@@ -9274,7 +9370,8 @@ static int cur = 0;
 static bool used[kR][kQ] = {};
 static UINT64 fenceOf[kR] = {};
 static bool pending[kR] = {};
-static double sum[6] = {}; static int cnt[6] = {}; static int frames = 0;
+static const int kV = 10;
+static double sum[kV] = {}; static int cnt[kV] = {}; static int frames = 0;
 static double bSum[1 + kCrtPostN] = {}; static int bCnt[1 + kCrtPostN] = {};   // the hand-off's passes: [0] the pattern
 static double logT = 0.0;
 static bool On() { return g_shared.log != 0 && g_device && g_gameQueue && !g_dx11.load(); }
@@ -9316,8 +9413,9 @@ static void Collect()
         if (!pending[r] || fenceOf[r] > done) continue;
         const UINT64 *t = rbMap + (size_t)r * kQ;
         auto d = [&](int a, int b) { return (used[r][a] && used[r][b] && t[b] >= t[a]) ? (double)(t[b] - t[a]) * 1000.0 / freq : -1.0; };
-        const double v[6] = { d(Q_PFX0, Q_PFX1), d(Q_FIN0, Q_FIN1), d(Q_P0, Q_P1), d(Q_P1, Q_P2), d(Q_P2, Q_P3), d(Q_P3, Q_P4) };
-        for (int i = 0; i < 6; i++) if (v[i] >= 0.0 && v[i] < 100.0) { sum[i] += v[i]; cnt[i]++; }
+        const double v[kV] = { d(Q_PFX0, Q_PFX1), d(Q_FIN0, Q_FIN1), d(Q_P0, Q_P1), d(Q_P1, Q_P2), d(Q_P2, Q_P3), d(Q_P3, Q_P4),
+                                d(Q_P1, Q_M0), d(Q_M0, Q_M1), d(Q_M1, Q_M2), d(Q_M2, Q_M3) };
+        for (int i = 0; i < kV; i++) if (v[i] >= 0.0 && v[i] < 100.0) { sum[i] += v[i]; cnt[i]++; }
         // each hand-off pass: from the mark before it (the last one used) to its own
         for (int k = 0, prev = used[r][Q_B0] ? Q_B0 : -1; k <= kCrtPostN && prev >= 0; k++)
         {
@@ -9341,6 +9439,9 @@ static void Collect()
              "the game's motion %.3f (%.0f%%); frame before the effects: at the effects %.3f (%.0f%%), into the slot %.3f (%.0f%%); "
              "CRT hand-off: after the effects %.3f (%.0f%%), at the Present %.3f (%.0f%%)",
              tn - logT, frames, a(2), a(3), n(3), a(0), n(0), a(4), n(4), a(1), n(1), a(5), n(5));
+        if (cnt[7])                                         // the self-tune runs in some frames only: its average is over all of them
+            LOGI("BFI Presenter: the game's motion, its parts (ms per frame it was made for, %.0f%% of frames): HUD mask %.3f, motion %.3f, "
+                 "self-tune / scale check %.3f, HUD layer %.3f", n(7), a(6), a(7), a(8), a(9));
         if (bCnt[0])
         {
             std::string pl;
@@ -9355,7 +9456,7 @@ static void Collect()
             LOGI("BFI Presenter: CRT hand-off, its passes at the Present (ms, %% of frames): %s", pl.c_str());
         }
         for (int k = 0; k <= kCrtPostN; k++) { bSum[k] = 0.0; bCnt[k] = 0; }
-        for (int i = 0; i < 6; i++) { sum[i] = 0.0; cnt[i] = 0; }
+        for (int i = 0; i < kV; i++) { sum[i] = 0.0; cnt[i] = 0; }
         frames = 0; logT = tn;
     }
 }
@@ -12744,6 +12845,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         }
     }
 
+    gt::Mark(list, gt::Q_M0);
+
     // 2. The motion texture
     D3D12_RESOURCE_BARRIER b[4] = {
         Transition(flow[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -12758,6 +12861,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     rh.ptr += (SIZE_T)s * rtvStride;
     list->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     list->DrawInstanced(3, 1, 0, 0);
+    gt::Mark(list, gt::Q_M1);
     // 1.0.76 test (FrameWarpSelfTuneMeasure): every third game frame its motion drawn with Edge dilation one texel less, as
     // set and one more, and the frame kept; at the next game frame, those three scored against it (PSWarpScore). Nothing
     // shown changes. Not with frame generation (a shown frame isn't a whole game frame on) or on a camera cut.
@@ -12894,6 +12998,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     if (prevOk) b[nb++] = Transition(ep.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(nb, b);
     slotPend[s] = true; slotOk[s] = !e.reset; slotDepth[s] = e.hasDepth; slotCut[s] = e.reset; slotLag[s] = lag;
+
+    gt::Mark(list, gt::Q_M2);
 
     // 3. The HUD layer (1.0.59 test): from the game's HUD colour and transparency (1); its transparency with the HUD-less
     // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
@@ -13102,6 +13208,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                  kind == 0 ? (unsigned)hlMap[0] : (unsigned)ulMap[0], kind == 0 ? (unsigned)hlMap[1] : (unsigned)ulMap[1],
                  kind == 0 ? (int)hlFmt : (int)ulFmt, (int)StageFormat());
     }
+    gt::Mark(list, gt::Q_M3);
     if (hl) hl->Release();
     if (ul) ul->Release();
     if (preCmp) preCmp->Release();
@@ -17130,7 +17237,7 @@ static void on_present9(reshade::api::command_queue *, reshade::api::swapchain *
 static void InitDx9(reshade::api::swapchain *swapchain)
 {
     ReleaseDx9();
-    LoadShared();                       // reads (and on first start creates) BFIPresenter.ini
+    LoadSharedOnce();                   // reads (and on first start creates) BFIPresenter.ini
     IDirect3DDevice9 *dev = reinterpret_cast<IDirect3DDevice9 *>(swapchain->get_device()->get_native());
     IDirect3DSwapChain9 *sc9 = reinterpret_cast<IDirect3DSwapChain9 *>(swapchain->get_native());
     if (!dev || !sc9) return;
@@ -17456,7 +17563,7 @@ static HRESULT CreateAddonD3D11(ID3D11Device **dev, ID3D11DeviceContext **ctx, L
 static void InitGl(reshade::api::swapchain *swapchain)
 {
     ReleaseGl();
-    LoadShared();                       // reads (and on first start creates) BFIPresenter.ini
+    LoadSharedOnce();                   // reads (and on first start creates) BFIPresenter.ini
     if (GetPrivateProfileIntA("BFI", "OpenGLSupport", 1, g_iniPath) == 0)
     {
         SetReason(0, "Not managed: OpenGL support is off (OpenGLSupport=0).");
@@ -17686,7 +17793,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     if (api == reshade::api::device_api::d3d11 && !g_dx11.load())
     {
         int dx11 = 1;
-        LoadShared();                                            // read the ini first: DX11Support decides below
+        LoadSharedOnce();                                        // read the ini first: DX11Support decides below
         EnterCriticalSection(&g_cfgLock);
         dx11 = g_shared.dx11;
         LeaveCriticalSection(&g_cfgLock);
@@ -17713,7 +17820,6 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
             SetReason(0, "Not managed: RTSS is hooked into this game (AllowRTSS=0).");
             return;
         }
-        LoadShared();
         InitDx11(swapchain);
         return;
     }
@@ -17820,7 +17926,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     g_firstStaged.store(false);
     g_firstPresented.store(false);
     for (DWORD &t : g_presentThreads) t = 0;
-    LoadShared();
+    LoadSharedOnce();
 
     bool ok = SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_gameFence))) &&
               SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_presFence)));
@@ -18082,6 +18188,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
     EnterCriticalSection(&g_cfgLock);
     st = g_status;
     s = g_shared;
+    const UINT cfgGen = g_cfgGen.load();
     LeaveCriticalSection(&g_cfgLock);
     const Settings before = s;
     const ImVec4 kRed(1.0f, 0.4f, 0.3f, 1.0f), kAmber(1.0f, 0.75f, 0.2f, 1.0f);
@@ -18090,6 +18197,24 @@ static void draw_overlay(reshade::api::effect_runtime *)
     ImGui::TextDisabled("BFI Presenter v" BFI_ADDON_VERSION " (Direct3D 12 / 11 / 9)");
     bool en = s.enabled != 0;
     if (ImGui::Checkbox("BFI enabled (Ctrl+Shift+B)", &en)) s.enabled = en ? 1 : 0;
+    // a fix that switched a value in an existing ini (MigrateDefaults): said here once, with a way back
+    for (DefaultFix &f : g_fixes)
+    {
+        if (!f.note) continue;
+        ImGui::PushID(f.key);
+        ImGui::TextColored(kAmber, "%s was set to %d by this update (it was %d).", f.key, f.now, f.was);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Why: %s.", f.why);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Put back"))
+        {
+            if (f.version == 39) s.reflexAlign = f.was; else s.virtualStats = f.was;
+            IniWriteInt(f.key, f.was);
+            f.note = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("OK")) f.note = false;
+        ImGui::PopID();
+    }
     // The status line and the warnings sit in a box of fixed height (kStatusLines lines; it scrolls if more are
     // showing), so the controls below don't move up and down when they change.
     {
@@ -19175,7 +19300,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                     s.warpLayerDebug = ld ? 1 : 0;
                                     // 1.0.68: turned off, written to the ini at once -- in 1.0.66 and 1.0.67 it was never written, and
                                     // FrameWarpHudLayerDebug=1 in the ini brought the tint back at every start
-                                    if (!ld) WritePrivateProfileStringA("BFI", "FrameWarpHudLayerDebug", "0", g_iniPath);
+                                    if (!ld) IniWriteInt("FrameWarpHudLayerDebug", 0);
                                 }
                                 if (ImGui::IsItemHovered())
                                     ImGui::SetTooltip("Tints the moved flashes where the HUD is held still: green where the HUD layer holds it,\n"
@@ -19504,16 +19629,30 @@ static void draw_overlay(reshade::api::effect_runtime *)
     if (memcmp(&s, &before, sizeof(Settings)) != 0)
     {
         EnterCriticalSection(&g_cfgLock);
-        g_shared = s;
+        // the file was read meanwhile: its values stand, this frame's change in the window is dropped
+        if (cfgGen == g_cfgGen.load()) g_shared = s; else s = g_shared;
         LeaveCriticalSection(&g_cfgLock);
         g_gameCap.store(s.gameCap);
-    g_capPer.store(CapPeriod(s.gameCap, s.frames, s.capDivisor));
+        g_capPer.store(CapPeriod(s.gameCap, s.frames, s.capDivisor));
         if (!s.autoAhead) g_maxAhead.store(s.maxAhead);
         g_virtualStats.store(s.virtualStats);
     }
     if (ImGui::Button("Save to BFIPresenter.ini")) SaveSettings(s);
     ImGui::SameLine();
     if (ImGui::Button("Reload ini")) LoadShared();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything as BFIPresenter.ini has it: changes made here and not saved are dropped.");
+    ImGui::SameLine();
+    bool ar = s.autoReload != 0;
+    if (ImGui::Checkbox("Pick up changes to the ini", &ar))
+    {
+        EnterCriticalSection(&g_cfgLock);
+        g_shared.autoReload = ar ? 1 : 0;
+        LeaveCriticalSection(&g_cfgLock);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("BFIPresenter.ini saved in an editor while the game runs is picked up within a second or two.\n"
+                                                  "Only what you changed in the file is taken: changes made here and not saved stay.\n"
+                                                  "An editor left open from before a Save here still has the old values: saving there\n"
+                                                  "brings them back. AutoReloadIni.");
     KofiButton();
     ImGui::TextDisabled("Use ENABLE_DECAY=0 in CRT-Standalone. Fixed 120 Hz, VRR off.");
 }
