@@ -1235,6 +1235,10 @@ static void DrawTop(HWND hwnd)
     Tooltip("Every setting in plain words, with recommended starting points per game type (PDF). Downloaded from the "
             "newest release on first use and when a release brings a new one; opens in your PDF viewer.");
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Video guide"))
+        ShellExecuteW(nullptr, L"open", L"https://github.com/artzox/BFI-Presenter/blob/main/docs/videos.md", nullptr, nullptr, SW_SHOWNORMAL);
+    Tooltip("BFI and BFI Presenter explained on video. Opens the list of videos in your browser.");
     {
         if (g_app.toolsVer == "?") g_app.toolsVer = CachedToolsVersion();
         const std::string &tv = g_app.toolsVer;
