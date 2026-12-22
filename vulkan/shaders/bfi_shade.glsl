@@ -119,7 +119,11 @@ vec2 WarpShiftGame(vec2 uv)
     if ((pc.warpSrc & 2048u) != 0u && (pc.flags & 65536u) == 0u && bestNear < 0.0 && backNear <= 1.0)
     {
         vec4 o = GameFlowRaw(uv);
-        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return vec2(0.0); }
+        // 1.0.77 (as DX): the ground gets nearer row by row -- compared where it meets the thing, not here (a fixed 3% left a dark
+        // copy of a car's lower edge a few rows down)
+        float ahead = GameFlowRaw(uv + m[0] * L).w;
+        float atEdge = o.w - clamp(ahead - o.w, 0.0, 0.25 * o.w);
+        if (o.w > -0.5 && backNear > atEdge * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return vec2(0.0); }
     }
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before

@@ -28,6 +28,11 @@ layout(push_constant) uniform G
     float dilAhead;   // automatic dilation (flags & 256, 1.0.58): the most a frame was moved lately, in rendered frames' motion
     float pad0;
 } g;
+float GNear(vec2 uv)                                 // how near the point at uv is (0 far .. 1 near)
+{
+    float d = texelFetch(gDepth, clamp(ivec2(uv * g.dMap.xy + g.dMap.zw), ivec2(0), textureSize(gDepth, 0) - 1), 0).r;
+    return (g.flags & 1u) != 0u ? d : 1.0 - d;
+}
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -86,6 +91,26 @@ void main()
         int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
         const ivec2 dirs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
         vec2 dt = 1.0 / g.dMap.xy;
+        // 1.0.77 (as DX): the rim of a contact edge -- ground texels right beside something standing on it hold the last row of
+        // its pixels too: a neighbour at about the same distance that moves differently and is upright, this texel stays with it
+        if (contact && n > 0)
+        {
+            const ivec2 rd[8] = ivec2[8](ivec2(0, -1), ivec2(0, 1), ivec2(1, 0), ivec2(-1, 0), ivec2(1, -1), ivec2(-1, -1), ivec2(1, 1), ivec2(-1, 1));
+            vec2 px = g.dMap.xy * g.perRendered;
+            for (int e = 0; e < 8; e++)
+            {
+                vec2 dir = vec2(rd[e]) * dt, nu = uv + dir;
+                float nn = GNear(nu);
+                if (abs(nn - nearC) > 0.03 * nearC) continue;
+                vec2 mn = texelFetch(gMv, clamp(ivec2(nu * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
+                if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
+                if (length((mn - m0) * g.mvScale * px) < max(1.0, 0.25 * length(m0 * g.mvScale * px))) continue;
+                float here = abs(GNear(uv - dir * 3.0) - nearC), there = abs(GNear(nu + dir * 3.0) - nn);
+                if (here < 0.003 * nearC || there > 0.5 * here) continue;
+                m = mn; nearv = max(nearv, nn); n = 0;
+                break;
+            }
+        }
         for (int r = 1; r <= n; r++)
             for (int k = 0; k < 8; k++)
             {

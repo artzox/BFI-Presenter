@@ -266,6 +266,13 @@ Texture2D<float>  hPrev  : register(t10);  // and the raw difference found at th
 Texture2D<float2> gMvPrev : register(t11); // the vectors of the rendered frame before (same size and format)
 Texture2D<float4> hUi    : register(t12);  // the HUD layer pass (1.0.59): the game's HUD colour and transparency, or its transparency alone (r)
 
+float GNear(float2 uv)                               // how near the point at uv is (0 far .. 1 near)
+{
+    uint w, h;
+    gDepth.GetDimensions(w, h);
+    const float d = gDepth.Load(int3(clamp(int2(uv * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(w, h) - 1), 0));
+    return (gFlags & 1) != 0 ? d : 1.0 - d;
+}
 float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
 {
     // One vector per texel, from the game's vector at its centre (the texture is the size of the game's vectors, or
@@ -301,7 +308,32 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // in front is nearer and its motion was taken over the edge -- the lower outline slid off with the ground)
         const float nearC = nearv;
         const bool contact = (gFlags & 2097152u) != 0;
-        if (Rf > 0.0 && mOk)
+        // 1.0.77: the rim of that edge -- ground texels right beside something standing on it hold the last row of its pixels too
+        // (the vectors are coarser than the frame, and the edge is antialiased), and went off with the ground: a dark line
+        // under a car. A neighbour at about the same distance that moves differently and is upright (its depth stays where
+        // the ground's keeps changing on this side): this texel stays with it.
+        bool rim = false;
+        if (contact && Rf > 0.0 && mOk)
+        {
+            const float2 dt1 = 1.0 / gDepthMap.xy;
+            static const int2 rd[8] = { int2(0, -1), int2(0, 1), int2(1, 0), int2(-1, 0), int2(1, -1), int2(-1, -1), int2(1, 1), int2(-1, 1) };
+            [loop] for (int e = 0; e < 8 * 1 && !rim; e++)
+            {
+                const float2 dir = float2(rd[e & 7]) * dt1;
+                const float2 nu = uv + dir * float((e >> 3) + 1);
+                const float nn = GNear(nu);
+                if (abs(nn - nearC) > 0.03 * nearC) continue;
+                const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
+                const float2 mn = gMv.Load(int3(nm, 0));
+                if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
+                const float2 px = gDepthMap.xy * gPerRendered;
+                if (length((mn - m0) * gMvScale * px) < max(1.0, 0.25 * length(m0 * gMvScale * px))) continue;
+                const float here = abs(GNear(uv - dir * 3.0) - nearC), there = abs(GNear(nu + dir * 3.0) - nn);
+                if (here < 0.003 * nearC || there > 0.5 * here) continue;   // along the ground's own rows nothing tells them apart
+                rim = true; m = mn; nearv = max(nearv, nn);
+            }
+        }
+        if (Rf > 0.0 && mOk && !rim)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
             const int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));

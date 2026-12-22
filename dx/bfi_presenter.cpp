@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.77-t1"
+#define BFI_ADDON_VERSION "1.0.77-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2320,7 +2320,12 @@ float2 WarpShiftGame(float2 uv)
     if (((uint)warpFixMode & 4u) != 0 && (flags & 262144) == 0 && uncovered && backNear <= 1.0)
     {
         const float4 o = GameFlowRaw(uv);
-        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return float2(0.0, 0.0); }
+        // 1.0.77: the ground gets nearer row by row, so a few rows below the edge it was over 3% nearer than the thing and a copy
+        // of the thing's edge was shown there (a dark line under a car, further down the faster the road). Its nearness is
+        // compared where it meets the thing: as much further back as it comes nearer the same way on (even on a flat surface)
+        const float ahead = GameFlowRaw(uv + m[0] * L).w;
+        const float atEdge = o.w - clamp(ahead - o.w, 0.0, 0.25 * o.w);
+        if (o.w > -0.5 && backNear > atEdge * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return float2(0.0, 0.0); }
     }
     gSoftBack = backNear;
     gSoftAxis = (m[0] - backOwn) * abs(warp) * osz;
