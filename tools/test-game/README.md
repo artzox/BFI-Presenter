@@ -1,27 +1,26 @@
 # BFI Test Game
 
-A small Direct3D 12 "game" for trying BFI Presenter's frame warp and interpolation on a known scene: a car to follow, people
-walking, posts, a textured road and a HUD. It hands its motion vectors, depth and picture to a **stand-in for DLSS**
+A small Direct3D 12 "game" for trying BFI Presenter's frame warp and interpolation on known scenes, with a HUD. It hands its motion vectors, depth and picture to a **stand-in for DLSS**
 (`nvngx.dll` next to the program), so the presenter picks up the game's own motion as in a game that calls DLSS directly.
 
 The stand-in is this project's own code, not NVIDIA's DLSS: it copies the picture and does no upscaling. It works on any
 Direct3D 12 GPU. Don't copy it into a real game.
 
-| Key | |
+**F1** (or I) shows all keys, what is set, and what to look at in each scene. The settings are kept for the next start.
+
+| Scene | For |
 |---|---|
-| Up / Down | speed |
-| T | camera turning on / off |
-| C | frame rate cap: off, 30, 45, 60, 90 |
-| H | HUD on / off |
-| U | how the HUD is drawn, 1-3 (below; kept for the next start) |
-| M | motion to the stand-in on / off (the square next to the red bar: green = on, red = off) |
-| V | VSync |
-| F or F11 | fullscreen |
-| Space / Esc | pause / quit |
+| 1 Street: a car ahead | contact edges: the road coming out from under the bumper |
+| 2 Character runs left and right | Edge dilation, Self-tune, Soften uncertain fill, warp against interpolation; T: the camera follows him or stands still |
+| 3 Character with wrong vectors | Measured motion where the game's is wrong: his own movement is missing from the vectors |
+| 4 Fence and fast turns | thin bars, the screen's edges, the moment a turn stops |
+
+Also: the vectors' and depth's size (R: 67%, 50%, 100% of the screen, as DLSS Quality, Performance, DLAA; the picture itself is
+always drawn at the full size), vectors at 2/3 of their length (X), a hitch every 2 seconds (J), frame rate caps (C).
 
 The ten boxes at the bottom left count frames in binary: a repeated frame shows the same boxes twice.
 
-The HUD can be drawn in three ways, as games do it:
+The HUD can be drawn in three ways (U), as games do it:
 
 1. **Own texture**: into a texture of its own, laid over the scene in the last pass (Unreal Engine).
 2. **Into the frame**: over the scene in the frame's texture, then one more pass to the back buffer.
@@ -30,7 +29,7 @@ The HUD can be drawn in three ways, as games do it:
 For 1 and 2, switch on **Capture the HUD from the game's drawing** in the presenter. Restart the test game after changing from
 1 to 2: once the presenter has found a HUD texture it keeps to it for the session.
 
-`BFITestGame.exe --check` draws four frames, tests that every pixel's vector leads to the same thing in the frame before and
-that the depth is right, and writes `check.txt` and `check_frame.bmp`.
+`BFITestGame.exe --check` draws a few frames of every scene, tests that every pixel's vector leads to the same thing in the frame before and
+that the depth is right, and writes `check.txt` and pictures (`check_*.bmp`).
 
 Build: `./build_mingw.sh` (mingw-w64), into `build/`.

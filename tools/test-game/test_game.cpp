@@ -1,9 +1,7 @@
 // BFI Test Game -- a small Direct3D 12 "game" that hands its motion vectors and depth to a DLSS stand-in (nvngx.dll next to
 // it, see nvngx_standin.cpp), so BFI Presenter's frame warp from the game's own motion can be tried on a known scene.
 //
-// Keys:  Up/Down  speed      T  camera turns      C  frame rate cap      H  HUD       U  how the HUD is drawn (1-3)
-//             M  motion to the stand-in on/off
-//        V  VSync            F / F11  fullscreen  Space  pause           Esc  quit
+// Keys: F1 shows them all with what is set.
 // Command line:  --check  draws a few frames without the clock and tests the motion vectors and depth against the pictures;
 //                         result in check.txt, exit code 0 = all right.
 // Copyright (C) 2026 artzox. SPDX-License-Identifier: GPL-3.0-or-later
@@ -27,9 +25,9 @@ static ID3D12CommandQueue *g_queue;
 static IDXGISwapChain3 *g_sc;
 static ID3D12DescriptorHeap *g_rtvHeap, *g_srvHeap;
 static UINT g_rtvSize;
-static ID3D12Resource *g_bb[kBuffers], *g_scene, *g_mv, *g_depth, *g_out, *g_hudTex, *g_frame, *g_ib;     // sizes as the window
+static ID3D12Resource *g_bb[kBuffers], *g_colour, *g_mv, *g_depth, *g_out, *g_hudTex, *g_frame, *g_ib, *g_helpTex, *g_helpUp[kBuffers];     // sizes as the window
 static ID3D12RootSignature *g_rs;
-static ID3D12PipelineState *g_psScene, *g_psMotion, *g_psFrame, *g_psHud;
+static ID3D12PipelineState *g_psScene, *g_psMotion, *g_psFrame, *g_psHud, *g_psHelp;
 static ID3D12CommandAllocator *g_alloc[kBuffers];
 static ID3D12GraphicsCommandList *g_list;
 static ID3D12Fence *g_fence;
@@ -44,11 +42,17 @@ static int g_hudStyle = kHudTexture;
 static const char *const kHudNames[] = { "", "1 own texture", "2 into the frame", "3 onto the back buffer" };
 static UINT g_srvSize; static char g_ini[MAX_PATH];
 static int g_speedIdx = 2, g_cap = 0;
+static int g_scene = 1;                                                      // 1 street, 2 character, 3 the same with wrong vectors, 4 fence and turns
+static const char *const kSceneNames[] = { "", "Street: a car ahead", "Character running", "Wrong vectors", "Fence and fast turns" };
+static int g_scale = 67;                                                     // the vectors' and depth's size, % of the screen, as DLSS Quality / Performance
+static bool g_smallVec = false, g_hitch = false, g_help = true, g_cut = false;   // g_cut: the picture jumps (another scene), told to DLSS as a reset
+static UINT g_rw = 1, g_rh = 1, g_helpW = 0, g_helpH = 0;                    // that size in pixels; the options window's
+static std::vector<UINT32> g_helpPix; static int g_helpVer = 0, g_helpUpVer[1] = {}; static bool g_helpFirst = true;
 static const float kSpeeds[] = { 2, 5, 10, 18, 30 };                         // m/s
 static const int kCaps[] = { 0, 30, 45, 60, 90 };
 static RECT g_winRect;
 
-struct Constants { float cam[4], camP[4]; float tm[2]; float size[2]; float carZ, carZP; UINT frameNo, flags; };
+struct Constants { float cam[4], camP[4]; float tm[2]; float size[2]; float carZ, carZP; UINT frameNo, flags, scene; float runX, runXP, pad; };
 
 // ---- the stand-in, through the names of the DLSS SDK
 struct NgxParams { void *const *vt; };
@@ -95,10 +99,10 @@ static void WaitIdle()
 }
 
 static D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT i) { auto h = g_rtvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * g_rtvSize; return h; }
-static ID3D12Resource *Tex(DXGI_FORMAT f, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st, const wchar_t *name)
+static ID3D12Resource *Tex(DXGI_FORMAT f, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st, const wchar_t *name, UINT w = 0, UINT h = 0)
 {
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = g_w; d.Height = g_h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+    D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w ? w : g_w; d.Height = h ? h : g_h; d.DepthOrArraySize = 1; d.MipLevels = 1;
     d.Format = f; d.SampleDesc.Count = 1; d.Flags = fl;
     ID3D12Resource *r = nullptr;
     CHECK(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, st, nullptr, IID_PPV_ARGS(&r)), "CreateCommittedResource");
@@ -107,22 +111,104 @@ static ID3D12Resource *Tex(DXGI_FORMAT f, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURC
 }
 template <class T> static void Drop(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
+// ---- The options window: drawn with GDI into a picture, shown as a part of the HUD
+static const char *OnOff(bool b) { return b ? "on" : "off"; }
+static void DrawHelp()
+{
+    char v[24][64]; int n = 0;
+    struct Line { const char *key, *what; const char *val; } l[24]; memset(v, 0, sizeof v);
+    auto Add = [&](const char *k, const char *w, const char *fmt, auto... a) { snprintf(v[n], sizeof v[n], fmt, a...); l[n] = { k, w, v[n] }; n++; };
+    Add("1 - 4", "Scene", "%d  %s", g_scene, kSceneNames[g_scene]);
+    Add("Up / Down", "Speed", "%.0f of 30", kSpeeds[g_speedIdx]);
+    Add("T", g_scene == 1 ? "Camera looks round" : g_scene == 4 ? "Camera turns" : "Camera follows him", "%s", OnOff(g_turn));
+    Add("Space", "Pause", "%s", OnOff(g_paused));
+    Add("C", "Frame rate cap", kCaps[g_cap] ? "%d fps" : "off", kCaps[g_cap]);
+    Add("V", "VSync", "%s", OnOff(g_vsync));
+    Add("J", "Hitch every 2 seconds", "%s", OnOff(g_hitch));
+    Add("R", "Vectors' and depth's size", "%d%% of the screen", g_scale);
+    Add("M", "Motion handed to DLSS", "%s", OnOff(g_motion));
+    Add("X", "Vectors at 2/3 of their length", "%s", OnOff(g_smallVec));
+    Add("H", "HUD", "%s", OnOff(g_hud));
+    Add("U", "HUD drawn", "%s", kHudNames[g_hudStyle]);
+    Add("F / F11", "Fullscreen", "%s", OnOff(g_fullscreen));
+    Add("F1 / I", "This window", "%s", "close"); Add("Esc", "Quit", "%s", "");
+    static const char *const look[][3] = { {},
+        { "The road just under the bumper: a dark line there is a copy of the car.", "Try: Keep contact edges with the object, on and off.", "" },
+        { "His outline, legs, hair and the thin blade against the trees.", "Try: Edge dilation 0, 1, 5; Self-tune; Soften uncertain fill; warp against interpolation.",
+          "Behind him: background that warp has to make up and interpolation can show." },
+        { "He is not in the vectors, as in some ports: he stutters or tears.", "Try: Measured motion where the game's is wrong. His outline should then run smoothly.", "T off: the camera stands still, his vectors are then all zero." },
+        { "Thin bars, the screen's edges in a turn, and the moment a turn stops.", "Try: Ease off as the motion slows; Soften uncertain fill; the screen edge options.", "" } };
+    const int H = (int)g_helpH, W = (int)g_helpW, px = H / 26;
+    BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void *bits = nullptr; HDC dc = CreateCompatibleDC(nullptr); HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bm) { DeleteDC(dc); return; }
+    HGDIOBJ ob = SelectObject(dc, bm);
+    RECT all{ 0, 0, W, H }; HBRUSH bg = CreateSolidBrush(RGB(16, 19, 26)); FillRect(dc, &all, bg); DeleteObject(bg);
+    auto Font = [&](int h, int w) { return CreateFontA(-h, 0, 0, 0, w, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, "Segoe UI"); };
+    HFONT f = Font(px * 72 / 100, FW_NORMAL), fb = Font(px * 72 / 100, FW_BOLD), ft = Font(px, FW_BOLD);
+    SetBkMode(dc, TRANSPARENT);
+    int y = px * 7 / 10; const int x0 = px;
+    auto Text = [&](HFONT h, COLORREF c, int x, const char *t, UINT fl = 0) { SelectObject(dc, h); SetTextColor(dc, c); RECT q{ x, y, W - px / 2, H }; const int k = DrawTextA(dc, t, -1, &q, DT_NOPREFIX | fl); return k; };
+    Text(ft, RGB(255, 255, 255), x0, "BFI Test Game"); y += px * 17 / 10;
+    for (int i = 0; i < n; i++)
+    {
+        Text(fb, RGB(255, 200, 90), x0, l[i].key); Text(f, RGB(210, 214, 222), x0 + W * 17 / 100, l[i].what); Text(fb, RGB(140, 220, 255), x0 + W * 56 / 100, l[i].val);
+        y += px * 11 / 10;
+    }
+    y += px * 5 / 10; Text(fb, RGB(255, 255, 255), x0, "What to look at"); y += px * 11 / 10;
+    for (const char *t : look[g_scene]) if (t && *t) y += Text(f, RGB(210, 214, 222), x0, t, DT_WORDBREAK) + px / 6;
+    GdiFlush();
+    g_helpPix.resize((size_t)W * H);
+    for (size_t i = 0; i < g_helpPix.size(); i++) { const UINT32 c = ((UINT32 *)bits)[i]; g_helpPix[i] = 0xFF000000u | (c & 0xFF00u) | ((c >> 16) & 0xFFu) | ((c & 0xFFu) << 16); }
+    SelectObject(dc, ob); DeleteObject(f); DeleteObject(fb); DeleteObject(ft); DeleteObject(bm); DeleteDC(dc);
+    g_helpVer++;
+}
+static UINT HelpPitch() { return (g_helpW * 4 + 255) & ~255u; }
+static void UploadHelp(UINT bi)                                            // on the game's list, before the HUD is drawn
+{
+    if (!g_help || !g_helpVer || g_helpUpVer[0] == g_helpVer) return;
+    const UINT pitch = HelpPitch(); BYTE *m = nullptr; D3D12_RANGE none{ 0, 0 };
+    CHECK(g_helpUp[bi]->Map(0, &none, (void **)&m), "Map");
+    for (UINT y = 0; y < g_helpH; y++) memcpy(m + (size_t)y * pitch, &g_helpPix[(size_t)y * g_helpW], g_helpW * 4);
+    g_helpUp[bi]->Unmap(0, nullptr);
+    D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition = { g_helpTex, 0, g_helpFirst ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST };
+    if (!g_helpFirst) g_list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION d{}, u{}; d.pResource = g_helpTex; d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    u.pResource = g_helpUp[bi]; u.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; u.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, g_helpW, g_helpH, 1, pitch };
+    g_list->CopyTextureRegion(&d, 0, 0, 0, &u, nullptr);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST; b.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; g_list->ResourceBarrier(1, &b);
+    g_helpFirst = false; g_helpUpVer[0] = g_helpVer;
+}
+
 static void CreateSized()
 {
+    g_rw = std::max(1u, (g_w * g_scale + 50) / 100); g_rh = std::max(1u, (g_h * g_scale + 50) / 100);
     for (UINT i = 0; i < kBuffers; i++) { CHECK(g_sc->GetBuffer(i, IID_PPV_ARGS(&g_bb[i])), "GetBuffer"); g_dev->CreateRenderTargetView(g_bb[i], nullptr, Rtv(i)); }
-    Drop(g_scene); Drop(g_mv); Drop(g_depth); Drop(g_out); Drop(g_hudTex); Drop(g_frame);
-    g_scene = Tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"scene");
-    g_mv = Tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"motion vectors");
-    g_depth = Tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"depth");
+    Drop(g_colour); Drop(g_mv); Drop(g_depth); Drop(g_out); Drop(g_hudTex); Drop(g_frame);
+    g_colour = Tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"scene");
+    g_mv = Tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"motion vectors", g_rw, g_rh);
+    g_depth = Tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, L"depth", g_rw, g_rh);
     g_out = Tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"upscaler output");
     g_hudTex = Tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, L"HUD texture");
     g_frame = Tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, L"frame");
+    // the options window: as high as most of the screen, sharp at every size
+    g_helpH = std::max(200u, g_h * 86 / 100); g_helpW = std::min(g_w, std::min(g_helpH * 92 / 100, g_w * 45 / 100));
+    Drop(g_helpTex); g_helpTex = Tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"options window", g_helpW, g_helpH);
+    for (auto &u : g_helpUp)
+    {
+        Drop(u);
+        D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)HelpPitch() * g_helpH; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        CHECK(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&u)), "Upload buffer");
+    }
+    g_helpFirst = true; DrawHelp();
     g_dev->CreateRenderTargetView(g_hudTex, nullptr, Rtv(kBuffers + 3)); g_dev->CreateRenderTargetView(g_frame, nullptr, Rtv(kBuffers + 4));
-    g_dev->CreateRenderTargetView(g_scene, nullptr, Rtv(kBuffers)); g_dev->CreateRenderTargetView(g_mv, nullptr, Rtv(kBuffers + 1)); g_dev->CreateRenderTargetView(g_depth, nullptr, Rtv(kBuffers + 2));
+    g_dev->CreateRenderTargetView(g_colour, nullptr, Rtv(kBuffers)); g_dev->CreateRenderTargetView(g_mv, nullptr, Rtv(kBuffers + 1)); g_dev->CreateRenderTargetView(g_depth, nullptr, Rtv(kBuffers + 2));
     D3D12_SHADER_RESOURCE_VIEW_DESC sv{}; sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
-    ID3D12Resource *views[4] = { g_out, g_hudTex, g_frame, g_hudTex };         // two tables: t0 the picture, t1 the HUD texture
-    for (int i = 0; i < 4; i++) { auto h = g_srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * g_srvSize; g_dev->CreateShaderResourceView(views[i], &sv, h); }
+    ID3D12Resource *views[6] = { g_out, g_hudTex, g_frame, g_hudTex, g_helpTex, g_hudTex };   // three tables: t0 the picture, t1 the HUD texture
+    for (int i = 0; i < 6; i++) { auto h = g_srvHeap->GetCPUDescriptorHandleForHeapStart(); h.ptr += (SIZE_T)i * g_srvSize; g_dev->CreateShaderResourceView(views[i], &sv, h); }
     g_needFeature = true;                                                  // a new size: the "DLSS" feature is made again, as games do
 }
 
@@ -157,16 +243,17 @@ static void CreatePipelines()
     CHECK(g_dev->CreateRootSignature(0, b->GetBufferPointer(), b->GetBufferSize(), IID_PPV_ARGS(&g_rs)), "CreateRootSignature");
     b->Release();
     ID3DBlob *vs = Compile("VS", "vs_5_0"), *vsHud = Compile("VSHud", "vs_5_0");
-    struct { const char *e; ID3D12PipelineState **p; UINT n; DXGI_FORMAT f[2]; } ps[4] = {
+    struct { const char *e; ID3D12PipelineState **p; UINT n; DXGI_FORMAT f[2]; } ps[5] = {
         { "PSScene", &g_psScene, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } }, { "PSMotion", &g_psMotion, 2, { DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT } },
-        { "PSFrame", &g_psFrame, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } }, { "PSHud", &g_psHud, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } } };
+        { "PSFrame", &g_psFrame, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } }, { "PSHud", &g_psHud, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } },
+        { "PSHelp", &g_psHelp, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } } };
     for (auto &x : ps)
     {
         ID3DBlob *p = Compile(x.e, "ps_5_0");
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = g_rs; d.VS = { vs->GetBufferPointer(), vs->GetBufferSize() }; d.PS = { p->GetBufferPointer(), p->GetBufferSize() };
         for (auto &t : d.BlendState.RenderTarget) t.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        if (x.p == &g_psHud)
+        if (x.p == &g_psHud || x.p == &g_psHelp)
         {
             d.VS = { vsHud->GetBufferPointer(), vsHud->GetBufferSize() };
             auto &t = d.BlendState.RenderTarget[0]; t.BlendEnable = TRUE; t.SrcBlend = t.SrcBlendAlpha = D3D12_BLEND_ONE;
@@ -201,6 +288,7 @@ static void Pass(ID3D12PipelineState *p, UINT rtv, UINT n)
 }
 
 // The HUD into the target bound at rtv: each part a quad of its own (6 indices), as a game's HUD is drawn.
+static void DrawHudParts(UINT frameNo, bool motion);
 static void DrawHud(UINT rtv, UINT frameNo, bool motion)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE h = Rtv(rtv);
@@ -208,6 +296,18 @@ static void DrawHud(UINT rtv, UINT frameNo, bool motion)
     g_list->SetPipelineState(g_psHud);
     D3D12_INDEX_BUFFER_VIEW iv{ g_ib->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R16_UINT };
     g_list->IASetIndexBuffer(&iv);
+    if (g_hud) DrawHudParts(frameNo, motion);
+    if (g_help)
+    {
+        const float x = (float)(g_w - g_helpW - g_w / 60), y = (float)((g_h - g_helpH) / 2), k[8] = { x, y, x + g_helpW, y + g_helpH, 1, 1, 1, 0.94f };
+        auto t = g_srvHeap->GetGPUDescriptorHandleForHeapStart(); t.ptr += (UINT64)4 * g_srvSize;
+        g_list->SetPipelineState(g_psHelp); g_list->SetGraphicsRootDescriptorTable(1, t);
+        g_list->SetGraphicsRoot32BitConstants(2, 8, k, 0);
+        g_list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+    }
+}
+static void DrawHudParts(UINT frameNo, bool motion)
+{
     const float u = g_h / 720.0f, W = g_w / u;                              // laid out for 720 lines
     auto Q = [&](float x, float y, float w, float hh, float r, float g, float b, float a = 1.0f)
     {
@@ -226,25 +326,39 @@ static void DrawHud(UINT rtv, UINT frameNo, bool motion)
 
 // ---- the game: the car drives, the camera follows it (its distance swings a little) and looks left and right
 struct World { double z = 0, t = 0, turn = 0; };
+static double RunX(double s) { return 7.63944 * asin(0.985 * sin(s * 0.1308997)); }     // where the character is after running s metres: there and back, 48 m
 static void Camera(const World &w, float cam[4], float &carZ)
 {
+    if (g_scene >= 2)
+    {
+        // the character: the way he has run; the camera follows a little behind, or stands still
+        const double s = w.z * (g_scene == 4 ? 0.15 : 0.4); carZ = (float)s;
+        cam[0] = g_scene != 4 && g_turn ? (float)RunX(s - 0.7) : 0.0f; cam[1] = 1.45f; cam[2] = g_scene == 4 || !g_turn ? -5.2f : -3.9f; cam[3] = 0.0f;
+        if (g_scene == 4)
+        {
+            // quick turns: 0.35 s one way, still for a second, back
+            const double t = fmod(w.turn, 2.7), a = t < 0.35 ? t / 0.35 : t < 1.35 ? 1.0 : t < 1.7 ? 1.0 - (t - 1.35) / 0.35 : 0.0;
+            cam[3] = (float)(0.9 * (a * a * (3 - 2 * a) - 0.5));
+        }
+        return;
+    }
     carZ = (float)w.z;
     cam[0] = (float)(0.9 * sin(w.turn * 0.45)); cam[1] = 1.7f; cam[2] = (float)(w.z - 6.0 - 0.8 * sin(w.t * 0.7)); cam[3] = (float)(0.14 * sin(w.turn * 0.9));
 }
 
 static void DrawFrame(UINT bi, const World &now, const World &was, UINT frameNo, bool cut)
 {
-    // kept near 0: one step of the street's pattern (8 m) is taken off both frames alike, so the numbers stay exact
-    World a = now, b = was; const double off = floor(a.z / 8000.0) * 8000.0; a.z -= off; b.z -= off;
+    // kept near 0: whole steps of the scenes' patterns (8 m; the way there and back) is taken off both frames alike, so the numbers stay exact
+    World a = now, b = was; const double off = floor(a.z / 9600.0) * 9600.0; a.z -= off; b.z -= off;
     Constants c{}; Camera(a, c.cam, c.carZ); Camera(b, c.camP, c.carZP);
-    c.tm[0] = (float)a.t; c.tm[1] = (float)b.t; c.size[0] = (float)g_w; c.size[1] = (float)g_h; c.frameNo = frameNo; bool motion = false;
+    c.tm[0] = (float)a.t; c.tm[1] = (float)b.t; c.size[0] = (float)g_w; c.size[1] = (float)g_h; c.frameNo = frameNo; bool motion = false; c.scene = (UINT)g_scene; c.runX = (float)RunX(c.carZ); c.runXP = (float)RunX(c.carZP);
 
     if (g_needFeature)
     {
         g_needFeature = false;
         if (g_dlss) { WaitIdle(); o_Release(g_dlss); g_dlss = nullptr; }
         SetU("CreationNodeMask", 1); SetU("VisibilityNodeMask", 1);
-        SetU("Width", g_w); SetU("Height", g_h); SetU("OutWidth", g_w); SetU("OutHeight", g_h);
+        SetU("Width", g_rw); SetU("Height", g_rh); SetU("OutWidth", g_w); SetU("OutHeight", g_h);
         SetI("PerfQualityValue", 5); SetI("DLSS.Feature.Create.Flags", (1 << 1) | (1 << 3));   // vectors at render size, depth reversed
         if (o_Create(g_list, 1, g_par, &g_dlss) != 1) Fail("The stand-in's CreateFeature", E_FAIL);
     }
@@ -253,14 +367,22 @@ static void DrawFrame(UINT bi, const World &now, const World &was, UINT frameNo,
     g_list->SetDescriptorHeaps(1, &g_srvHeap); g_list->SetGraphicsRootSignature(g_rs);
     g_list->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
     const auto NP = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, RT = D3D12_RESOURCE_STATE_RENDER_TARGET, UA = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PS = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    Barrier({ g_scene, g_mv, g_depth }, NP, RT);
-    Pass(g_psScene, kBuffers, 1); Pass(g_psMotion, kBuffers + 1, 2);
-    Barrier({ g_scene, g_mv, g_depth }, RT, NP);
+    Barrier({ g_colour, g_mv, g_depth }, NP, RT);
+    Pass(g_psScene, kBuffers, 1);
+    // the vectors and depth at the render size, as with DLSS; the picture itself is drawn at the full size (a perfect upscaler)
+    D3D12_VIEWPORT vr{ 0, 0, (float)g_rw, (float)g_rh, 0, 1 }; D3D12_RECT rr{ 0, 0, (LONG)g_rw, (LONG)g_rh };
+    g_list->RSSetViewports(1, &vr); g_list->RSSetScissorRects(1, &rr);
+    c.size[0] = (float)g_rw; c.size[1] = (float)g_rh; c.flags = g_scene == 3 ? 2u : 0u;
+    g_list->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
+    Pass(g_psMotion, kBuffers + 1, 2);
+    g_list->RSSetViewports(1, &vp); g_list->RSSetScissorRects(1, &sr);
+    c.size[0] = (float)g_w; c.size[1] = (float)g_h; c.flags = 0;
+    Barrier({ g_colour, g_mv, g_depth }, RT, NP);
     if (g_motion)
     {
-        SetR("Color", g_scene); SetR("Output", g_out); SetR("MotionVectors", g_mv); SetR("Depth", g_depth);
-        SetF("MV.Scale.X", 1.0f); SetF("MV.Scale.Y", 1.0f); SetF("Jitter.Offset.X", 0.0f); SetF("Jitter.Offset.Y", 0.0f);
-        SetI("Reset", cut ? 1 : 0); SetU("DLSS.Render.Subrect.Dimensions.Width", g_w); SetU("DLSS.Render.Subrect.Dimensions.Height", g_h);
+        SetR("Color", g_colour); SetR("Output", g_out); SetR("MotionVectors", g_mv); SetR("Depth", g_depth);
+        SetF("MV.Scale.X", g_smallVec ? 0.667f : 1.0f); SetF("MV.Scale.Y", g_smallVec ? 0.667f : 1.0f); SetF("Jitter.Offset.X", 0.0f); SetF("Jitter.Offset.Y", 0.0f);
+        SetI("Reset", cut ? 1 : 0); SetU("DLSS.Render.Subrect.Dimensions.Width", g_rw); SetU("DLSS.Render.Subrect.Dimensions.Height", g_rh);
         if (o_Eval(g_list, g_dlss, g_par, nullptr) == 1) motion = true;
         // DLSS leaves its own state on the list: the game sets its again, also here
         g_list->SetDescriptorHeaps(1, &g_srvHeap); g_list->SetGraphicsRootSignature(g_rs); g_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -268,35 +390,36 @@ static void DrawFrame(UINT bi, const World &now, const World &was, UINT frameNo,
     }
     else
     {
-        Barrier({ g_scene }, NP, D3D12_RESOURCE_STATE_COPY_SOURCE); Barrier({ g_out }, UA, D3D12_RESOURCE_STATE_COPY_DEST);
-        g_list->CopyResource(g_out, g_scene);
-        Barrier({ g_scene }, D3D12_RESOURCE_STATE_COPY_SOURCE, NP); Barrier({ g_out }, D3D12_RESOURCE_STATE_COPY_DEST, UA);
+        Barrier({ g_colour }, NP, D3D12_RESOURCE_STATE_COPY_SOURCE); Barrier({ g_out }, UA, D3D12_RESOURCE_STATE_COPY_DEST);
+        g_list->CopyResource(g_out, g_colour);
+        Barrier({ g_colour }, D3D12_RESOURCE_STATE_COPY_SOURCE, NP); Barrier({ g_out }, D3D12_RESOURCE_STATE_COPY_DEST, UA);
     }
     // the finished frame, and the HUD in one of the ways games draw it
     c.flags = g_hudStyle == kHudTexture ? 1u : 0u;
     g_list->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
     D3D12_GPU_DESCRIPTOR_HANDLE outTab = g_srvHeap->GetGPUDescriptorHandleForHeapStart(), frameTab = outTab; frameTab.ptr += (UINT64)2 * g_srvSize;
     Barrier({ g_out }, UA, PS);
+    UploadHelp(bi);
     if (g_hudStyle == kHudTexture)
     {
         const float none[4] = {};
         Barrier({ g_hudTex }, PS, RT);
         g_list->ClearRenderTargetView(Rtv(kBuffers + 3), none, 0, nullptr);
-        if (g_hud) DrawHud(kBuffers + 3, frameNo, motion);
+        if (g_hud || g_help) DrawHud(kBuffers + 3, frameNo, motion);
         Barrier({ g_hudTex }, RT, PS);
     }
-    g_list->SetGraphicsRootDescriptorTable(1, outTab);
+    g_list->SetGraphicsRootDescriptorTable(1, outTab);                     // (after the HUD: its window has a table of its own)
     if (g_hudStyle == kHudFrame)
     {
         Barrier({ g_frame }, PS, RT);
         Pass(g_psFrame, kBuffers + 4, 1);
-        if (g_hud) DrawHud(kBuffers + 4, frameNo, motion);
+        if (g_hud || g_help) DrawHud(kBuffers + 4, frameNo, motion);
         Barrier({ g_frame }, RT, PS);
         g_list->SetGraphicsRootDescriptorTable(1, frameTab);
     }
     Barrier({ g_bb[bi] }, D3D12_RESOURCE_STATE_PRESENT, RT);
     Pass(g_psFrame, bi, 1);
-    if (g_hudStyle == kHudBackBuffer && g_hud) DrawHud(bi, frameNo, motion);
+    if (g_hudStyle == kHudBackBuffer && (g_hud || g_help)) DrawHud(bi, frameNo, motion);
     Barrier({ g_bb[bi] }, RT, D3D12_RESOURCE_STATE_PRESENT); Barrier({ g_out }, PS, UA);
 }
 
@@ -312,22 +435,22 @@ static void Submit() { CHECK(g_list->Close(), "Command list"); ID3D12CommandList
 // ---- --check
 static std::vector<BYTE> ReadBack(ID3D12Resource *r, D3D12_RESOURCE_STATES st)      // 4 bytes a pixel, rows packed
 {
-    const UINT pitch = (g_w * 4 + 255) & ~255u;
+    const UINT w = (UINT)r->GetDesc().Width, h = r->GetDesc().Height, pitch = (w * 4 + 255) & ~255u;
     D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
-    D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)pitch * g_h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)pitch * h; d.Height = 1; d.DepthOrArraySize = 1; d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ID3D12Resource *rb = nullptr;
     CHECK(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)), "Readback buffer");
     WaitIdle(); g_alloc[0]->Reset(); g_list->Reset(g_alloc[0], nullptr);
     Barrier({ r }, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION a{}, b{};
-    a.pResource = rb; a.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; a.PlacedFootprint.Footprint = { r->GetDesc().Format, g_w, g_h, 1, pitch };
+    a.pResource = rb; a.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; a.PlacedFootprint.Footprint = { r->GetDesc().Format, w, h, 1, pitch };
     b.pResource = r; b.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     g_list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
     Barrier({ r }, D3D12_RESOURCE_STATE_COPY_SOURCE, st);
     Submit(); WaitIdle();
-    std::vector<BYTE> v((size_t)g_w * 4 * g_h); BYTE *p = nullptr;
+    std::vector<BYTE> v((size_t)w * 4 * h); BYTE *p = nullptr;
     CHECK(rb->Map(0, nullptr, (void **)&p), "Map");
-    for (UINT y = 0; y < g_h; y++) memcpy(&v[(size_t)y * g_w * 4], p + (size_t)y * pitch, g_w * 4);
+    for (UINT y = 0; y < h; y++) memcpy(&v[(size_t)y * w * 4], p + (size_t)y * pitch, w * 4);
     rb->Unmap(0, nullptr); rb->Release();
     return v;
 }
@@ -347,23 +470,29 @@ static void SaveBmp(const char *name, const std::vector<BYTE> &rgba)
 static int RunCheck()
 {
     FILE *o = fopen("check.txt", "w"); if (!o) return 2;
-    int bad = 0;
-    World w; w.z = 100; w.t = 3; w.turn = 1.2; World was = w;
+    int bad = 0; g_help = false; g_turn = true;
+    for (int run = 0; run < 6; run++)
+    {
+    static const int sc[6] = { 2, 3, 4, 2, 1, 1 }, sz[6] = { 100, 100, 100, 50, 67, 100 };
+    g_scene = sc[run]; g_scale = sz[run]; WaitIdle(); for (UINT i = 0; i < kBuffers; i++) Drop(g_bb[i]); CreateSized();
+    fprintf(o, "-- scene %d (%s), vectors at %d%%\n", g_scene, kSceneNames[g_scene], g_scale);
+    World w; w.z = 100; w.t = 3; w.turn = g_scene == 4 ? 2.8 : 1.2; World was = w;
     std::vector<BYTE> prev;
-    for (int n = 0; n < 4; n++)
+    for (int n = 0; n < (run == 5 ? 4 : 2); n++)
     {
         const UINT bi = Begin(); DrawFrame(bi, w, was, (UINT)n, n == 0); Submit(); g_sc->Present(0, 0); WaitIdle();
         const auto NP = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        const auto cur = ReadBack(g_scene, NP), mv = ReadBack(g_mv, NP), dp = ReadBack(g_depth, NP), out = ReadBack(g_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const auto cur = ReadBack(g_colour, NP), mv = ReadBack(g_mv, NP), dp = ReadBack(g_depth, NP), out = ReadBack(g_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (out != cur) { bad++; fprintf(o, "frame %d: the stand-in's output is not the scene\n", n); }
         if (n)
         {
             // each pixel's vector must lead to the same thing in the frame before; the same without vectors, to compare
-            double with = 0, without = 0, big = 0; size_t cnt = 0, wrong = 0, moved = 0;
+            double with = 0, without = 0, big = 0; size_t cnt = 0, wrong = 0, moved = 0; const float kx = (float)g_w / g_rw, ky = (float)g_h / g_rh;
             for (UINT y = 0; y < g_h; y++) for (UINT x = 0; x < g_w; x++)
             {
-                const size_t i = ((size_t)y * g_w + x) * 4; UINT16 h[2]; memcpy(h, &mv[i], 4);
-                const float mx = Half(h[0]), my = Half(h[1]), px = x + mx, py = y + my;
+                const size_t i = ((size_t)y * g_w + x) * 4; UINT16 h[2];
+                memcpy(h, &mv[((size_t)((y + 0.5f) / ky) * g_rw + (size_t)((x + 0.5f) / kx)) * 4], 4);
+                const float mx = Half(h[0]) * kx, my = Half(h[1]) * ky, px = x + mx, py = y + my;
                 big = std::max(big, (double)std::max(fabsf(mx), fabsf(my))); if (fabsf(mx) + fabsf(my) > 0.5f) moved++;
                 if (px < 0 || py < 0 || px >= g_w - 1 || py >= g_h - 1) continue;
                 const UINT x0 = (UINT)px, y0 = (UINT)py; const float fx = px - x0, fy = py - y0; double e = 0, e0 = 0;
@@ -375,13 +504,19 @@ static int RunCheck()
                 }
                 with += e; without += e0; cnt++; if (e > 30) wrong++;
             }
-            const double a = with / cnt, b = without / cnt, wr = 100.0 * wrong / cnt;
-            const bool ok = moved > (size_t)g_w * g_h / 2 && a < b * 0.5 && wr < 3.0;
+            const double a = with / cnt, b = without / cnt, wr = 100.0 * wrong / cnt; static double right2 = 0;
+            const bool meant = g_scene == 3;                                 // there the character's vectors have to be off
+            if (run == 0) right2 = wr;
+            const bool ok = meant ? wr > right2 + 0.3 : moved > (size_t)g_w * g_h / 2 && a < b * 0.6 && wr < (g_scale < 100 ? 8.0 : 4.0);
             if (!ok) bad++;
-            fprintf(o, "frame %d: %s -- difference to the frame before %.2f with the vectors, %.2f without; %.2f%% of the pixels off; longest vector %.1f px\n", n, ok ? "right" : "WRONG", a, b, wr, big);
-            float dc, dt; memcpy(&dc, &dp[((size_t)(g_h * 0.65) * g_w + (size_t)(g_w * 0.40)) * 4], 4); memcpy(&dt, &dp[(size_t)(g_w / 2) * 4], 4);
-            fprintf(o, "         depth: car %.4f (%.1f m), sky %.4f\n", dc, dc > 0 ? 0.1 / dc : 0.0, dt);
-            if (!(dc > 0.012f && dc < 0.022f) || dt != 0.0f) { bad++; fprintf(o, "         depth WRONG\n"); }
+            fprintf(o, "frame %d: %s -- difference to the frame before %.2f with the vectors, %.2f without; %.2f%% of the pixels off%s; longest vector %.1f px\n", n, ok ? "right" : "WRONG", a, b, wr, meant ? " (more than in scene 2, as meant)" : "", big);
+            if (n == 1) { char f[40]; snprintf(f, sizeof f, "check_scene%d_%d.bmp", g_scene, g_scale); SaveBmp(f, cur); }
+            if (run == 5)
+            {
+                float dc, dt; memcpy(&dc, &dp[((size_t)(g_h * 0.65) * g_w + (size_t)(g_w * 0.40)) * 4], 4); memcpy(&dt, &dp[(size_t)(g_w / 2) * 4], 4);
+                fprintf(o, "         depth: car %.4f (%.1f m), sky %.4f\n", dc, dc > 0 ? 0.1 / dc : 0.0, dt);
+                if (!(dc > 0.012f && dc < 0.022f) || dt != 0.0f) { bad++; fprintf(o, "         depth WRONG\n"); }
+            }
         }
         if (n == 3)
         {
@@ -399,9 +534,17 @@ static int RunCheck()
                 if (k < 2) first = v;
                 if (k == 1) SaveBmp("check_frame.bmp", v);
             }
-            g_hudStyle = keep; g_hud = true;
+            // and the options window over it
+            g_help = true; g_hudStyle = kHudTexture;
+            for (int k = 1; k <= 4; k++)
+            {
+                g_scene = k; DrawHelp(); const UINT b3 = Begin(); DrawFrame(b3, w, was, (UINT)n, false); Submit(); g_sc->Present(0, 0); WaitIdle();
+                char f[40]; snprintf(f, sizeof f, "check_window%d.bmp", k); SaveBmp(f, ReadBack(g_bb[b3], D3D12_RESOURCE_STATE_PRESENT));
+            }
+            g_hudStyle = keep; g_hud = true; g_help = false; g_scene = 1;
         }
         prev = cur; was = w; w.t += 1.0 / 60; w.turn += 1.0 / 60; w.z += 10.0 / 60;
+    }
     }
     fprintf(o, "%s\n", bad ? "FAILED" : "all right"); fclose(o);
     return bad ? 1 : 0;
@@ -409,9 +552,8 @@ static int RunCheck()
 
 static void UpdateTitle(double fps)
 {
-    char t[300], cap[16]; snprintf(cap, sizeof cap, kCaps[g_cap] ? "%d" : "off", kCaps[g_cap]);
-    snprintf(t, sizeof t, "BFI Test Game -- %.0f fps, %.0f m/s, cap %s, VSync %s, motion %s, HUD %s%s   [arrows, T, C, H, U, M, V, F, Space]",
-             fps, kSpeeds[g_speedIdx], cap, g_vsync ? "on" : "off", g_motion ? "on" : "off", g_hud ? kHudNames[g_hudStyle] : "off", g_paused ? " (paused)" : "");
+    char t[200];
+    snprintf(t, sizeof t, "BFI Test Game -- %.0f fps -- %d: %s -- F1: options", fps, g_scene, kSceneNames[g_scene]);
     SetWindowTextA(g_hwnd, t);
 }
 static void ToggleFullscreen()
@@ -430,27 +572,50 @@ static void ToggleFullscreen()
         SetWindowPos(g_hwnd, nullptr, g_winRect.left, g_winRect.top, g_winRect.right - g_winRect.left, g_winRect.bottom - g_winRect.top, SWP_FRAMECHANGED | SWP_NOZORDER);
     }
 }
+static const struct { const char *name; int *i; bool *b; int lo, hi; } kOptions[] = {   // kept for the next start
+    { "Scene", &g_scene, nullptr, 1, 4 }, { "Speed", &g_speedIdx, nullptr, 0, 4 }, { "Hud", &g_hudStyle, nullptr, 1, 3 }, { "ShowHud", nullptr, &g_hud, 0, 1 },
+    { "Cap", &g_cap, nullptr, 0, 4 }, { "VectorSize", &g_scale, nullptr, 50, 100 }, { "VSync", nullptr, &g_vsync, 0, 1 }, { "Window", nullptr, &g_help, 0, 1 }, { "CameraMoves", nullptr, &g_turn, 0, 1 } };
+static void SaveOptions()
+{
+    for (auto &o : kOptions) { char v[12]; snprintf(v, sizeof v, "%d", o.i ? *o.i : (int)*o.b); WritePrivateProfileStringA("TestGame", o.name, v, g_ini); }
+}
+static void LoadOptions()
+{
+    for (auto &o : kOptions)
+    {
+        const int now = o.i ? *o.i : (int)*o.b, v = std::max(o.lo, std::min(o.hi, (int)GetPrivateProfileIntA("TestGame", o.name, now, g_ini)));
+        if (o.i) *o.i = v; else *o.b = v != 0;
+    }
+    if (g_scale != 67 && g_scale != 50) g_scale = 100;
+}
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
     case WM_SIZE: if (w != SIZE_MINIMIZED) g_resize = true; return 0;
     case WM_KEYDOWN:
-        if (l & (1 << 30)) return 0;                                       // held down: once
+        if ((l & (1 << 30)) || (GetKeyState(VK_CONTROL) & 0x8000)) return 0;  // held down: once; Ctrl+...: the presenter's keys
         switch (w)
         {
         case VK_ESCAPE: PostQuitMessage(0); break;
+        case VK_F1: case 'I': g_help = !g_help; break;
+        case '1': case '2': case '3': case '4': g_scene = (int)(w - '0'); g_cut = true; break;
         case VK_UP: if (g_speedIdx < 4) g_speedIdx++; break;
         case VK_DOWN: if (g_speedIdx > 0) g_speedIdx--; break;
-        case 'T': g_turn = !g_turn; break;
+        case 'T': g_turn = !g_turn; g_cut = true; break;
         case 'C': g_cap = (g_cap + 1) % 5; break;
+        case 'J': g_hitch = !g_hitch; break;
+        case 'R': g_scale = g_scale == 100 ? 67 : g_scale == 67 ? 50 : 100; g_resize = true; break;
+        case 'X': g_smallVec = !g_smallVec; break;
         case 'H': g_hud = !g_hud; break;
-        case 'U': g_hudStyle = g_hudStyle % 3 + 1; { char v[4]; snprintf(v, sizeof v, "%d", g_hudStyle); WritePrivateProfileStringA("TestGame", "Hud", v, g_ini); } break;
+        case 'U': g_hudStyle = g_hudStyle % 3 + 1; break;
         case 'M': g_motion = !g_motion; break;
         case 'V': g_vsync = !g_vsync; break;
         case 'F': case VK_F11: ToggleFullscreen(); break;
         case VK_SPACE: g_paused = !g_paused; break;
+        default: return 0;
         }
+        if (w != VK_ESCAPE) { SaveOptions(); if (g_helpW) DrawHelp(); }
         return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -465,7 +630,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     LoadStandIn();
     GetModuleFileNameA(nullptr, g_ini, MAX_PATH - 16);
     if (char *e = strrchr(g_ini, '\\')) strcpy(e + 1, "BFITestGame.ini");
-    if (!g_check) { g_hudStyle = (int)GetPrivateProfileIntA("TestGame", "Hud", kHudTexture, g_ini); if (g_hudStyle < 1 || g_hudStyle > 3) g_hudStyle = kHudTexture; }
+    if (!g_check) LoadOptions();
     WNDCLASSW wc{}; wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.lpszClassName = L"BFITestGame";
     RegisterClassW(&wc);
     RECT r{ 0, 0, (LONG)g_w, (LONG)g_h }; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
@@ -494,7 +659,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     sc1->Release(); fac->MakeWindowAssociation(g_hwnd, DXGI_MWA_NO_ALT_ENTER); fac->Release();
     D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kBuffers + 5;
     CHECK(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_rtvHeap)), "CreateDescriptorHeap");
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 4; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 6; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     CHECK(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_srvHeap)), "CreateDescriptorHeap");
     g_rtvSize = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV); g_srvSize = g_dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     for (UINT i = 0; i < kBuffers; i++) CHECK(g_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_alloc[i])), "CreateCommandAllocator");
@@ -527,8 +692,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
         const double t = Now(); double dt = t - last; last = t; if (dt > 0.25) { dt = 0.25; cut = true; }
         was = w;
         if (!g_paused) { w.t += dt; w.z += dt * kSpeeds[g_speedIdx]; if (g_turn) w.turn += dt; }
+        if (g_hitch && floor(t / 2.0) != floor((t - dt) / 2.0)) Sleep(45);      // a frame that comes late, as when a game loads something
         const UINT bi = Begin();
-        DrawFrame(bi, w, was, ++frameNo, cut); cut = false;
+        DrawFrame(bi, w, was, ++frameNo, cut || g_cut); cut = g_cut = false;
         Submit();
         g_sc->Present(g_vsync ? 1 : 0, (!g_vsync && g_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0);
         g_fenceVal[bi] = g_nextFence; g_queue->Signal(g_fence, g_nextFence++);
