@@ -6,8 +6,8 @@
 #include <vector>
 #include <functional>
 
-#define MANAGER_VERSION "1.3.25-t2"
-#define MANAGER_VERSION_W L"1.3.25-t2"
+#define MANAGER_VERSION "1.3.25"
+#define MANAGER_VERSION_W L"1.3.25"
 
 namespace bfi {
 
