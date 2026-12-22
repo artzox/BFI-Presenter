@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.77-t8"
+#define BFI_VERSION "1.0.77-t9"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4479,8 +4479,12 @@ static void PresenterThread(Swapchain *sc)
                         double srt[5]; for (int i = 0; i < have; i++) srt[i] = f5[(f5n - 1 - i) % 5];
                         std::sort(srt, srt + have);
                         const double fMed = have >= 5 ? srt[2] : r;
+                        const bool farBelow = cur > 0 && ladder[cur - 1] < 0.85 * r;
+                        // 1.0.77: and below the top rate only when 10% short (Hellraiser: 34 fps of 36 for 3 s took it to 30 and back up 17 s later, four times
+                        // in 4 minutes); game frames skipped still step down below
+                        const double shortF = farBelow && fabs(r - strobe) >= 0.5 ? 0.90 : 0.95;
                         int under = 0;
-                        for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < 0.95 * r) under++;
+                        for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < shortF * r) under++;
                         bool stutter = false;
                         for (int i = 0; i < have; i++) if (f5[(f5n - 1 - i) % 5] < 0.9 * r) stutter = true;
                         double m3 = r;
@@ -4491,8 +4495,7 @@ static void PresenterThread(Swapchain *sc)
                         }
                         const bool settled = t - unsettledT >= 3.0;
                         // t13 (as DX): where the rate below is far (40 -> 30), only under 95% counts and "no time to spare" doesn't step down
-                        const bool farBelow = cur > 0 && ladder[cur - 1] < 0.85 * r;
-                        const double lsF = farBelow ? 0.95 : 0.975;
+                        const double lsF = farBelow ? shortF : 0.975;
                         const bool wellShort = under >= 3, med5Short = have >= 5 && fMed < lsF * r,
                                    littleShort = med5Short || (!stutter && have >= 3 && m3 < lsF * r);
                         shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;

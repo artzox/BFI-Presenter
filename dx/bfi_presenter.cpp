@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.77-t8"
+#define BFI_ADDON_VERSION "1.0.77-t9"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7961,8 +7961,12 @@ static DWORD WINAPI PresenterThread(void *)
                             double srt[5]; for (int i = 0; i < have; i++) srt[i] = f5[i];
                             std::sort(srt, srt + have);
                             const double fMed = have >= 5 ? srt[2] : r;
+                            const bool farBelow = cur > 0 && ladder[cur - 1] < 0.85 * r;
+                            // 1.0.77: and below the top rate only when 10% short (Hellraiser: 34 fps of 36 for 3 s took it to 30 and back up 17 s later, four times
+                            // in 4 minutes); game frames skipped still step down below
+                            const double shortF = farBelow && fabs(r - strobe) >= 0.5 ? 0.90 : 0.95;
                             int under = 0;
-                            for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < 0.95 * r) under++;
+                            for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < shortF * r) under++;
                             const double fMean = fMed;
                             const bool settled = t - unsettledT >= 3.0;
                             // t12: with no stutter in the seconds judged (each at 90% of the rate or more) a small shortfall is judged on
@@ -7979,8 +7983,7 @@ static DWORD WINAPI PresenterThread(void *)
                             // t13: where the rate below is far (40 -> 30: 25% less), a small shortfall is borne -- only under 95% counts, and "no
                             // time to spare" doesn't step down (Riven t12: 40 read 37-39 fps for a few seconds, down to 30, back up 15-30 s later,
                             // about once a minute: the swings looked worse than a repeated frame a second, which Even pacing fills)
-                            const bool farBelow = cur > 0 && ladder[cur - 1] < 0.85 * r;
-                            const double lsF = farBelow ? 0.95 : 0.975;
+                            const double lsF = farBelow ? shortF : 0.975;
                             const bool wellShort = under >= 3,
                                        littleShort = (have >= 5 && fMed < lsF * r) || (!stutter && have >= 3 && m3 < lsF * r);
                             shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
