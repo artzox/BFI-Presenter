@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.78-t3"
+#define BFI_ADDON_VERSION "1.0.78-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7841,7 +7841,7 @@ static DWORD WINAPI PresenterThread(void *)
                     static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
                     static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, tryAct = 0.0, vramT = -100.0;
                     static bool tryVram = false;
-                static unsigned fullBits = 0;                               // 1.0.77 t10: the seconds the GPU was full, the last 4
+                static unsigned fullBits = 0; static int fullShort = 0;   // 1.0.77 t10: the seconds the GPU was full, the last 4
                 static double needMs[30] = {}, needT[30] = {}; static int needI = 0;   // and what the frames took on the GPU, by its load, the last 30 s
                     const double strobe = (modeHz > 1.0 ? modeHz : 120.0) / (s.enabled ? std::max(1, s.frames) : 2);   // 1.0.76: BFI off -- as a 60 Hz strobe (every refresh shows a frame then; the ladder at 120 started at 60 fps, above the 45 set)
                     // 1.0.76 t17: and 3/5 (36 fps at a 60 Hz strobe: 3 game frames per 5 flashes, held 2-2-1) -- a game short of 2/3
@@ -7869,7 +7869,7 @@ static DWORD WINAPI PresenterThread(void *)
                         {
                             const double from = cur >= 0 ? ladder[cur] : 0.0;
                             char wtxt[24] = "";
-                            cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0; fullBits = 0;
+                            cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0; fullBits = 0; fullShort = 0;
                             autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow;
                             // straight to Even pacing: the frames per strobe cycle the new rate gives, for the first 2 s
                             warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;
@@ -8036,6 +8036,10 @@ static DWORD WINAPI PresenterThread(void *)
                             topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
                             const bool topMissed = __builtin_popcount(topMiss) >= 3;
                             if (topMissed) { topMiss = 0; shortSecs = 2; }
+                            // 1.0.78 t4: under 10% short with the GPU full is borne for seconds, not for good (the test game's cap test: 33 of 36 fps at 100%
+                            // for 17 s, and it would have stayed there): 12 s of it step down as well
+                            fullShort = farBelow && settled && fps >= 0.5 * r && fps < 0.95 * r && g_status.gpuLoad >= 97.0 ? fullShort + 1 : std::max(0, fullShort - 2);
+                            if (fullShort >= 12) { fullShort = 0; shortSecs = 2; }
                             // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
                         fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
