@@ -4,6 +4,7 @@
 // Keys: F1 shows them all with what is set.
 // Command line:  --check  draws a few frames without the clock and tests the motion vectors and depth against the pictures;
 //                         result in check.txt, exit code 0 = all right.
+//                --captest  starts the cap test (key P) at once and closes when it is done; --captest=10: ten times as fast, in a tiny window (to test the test).
 // Copyright (C) 2026 artzox. SPDX-License-Identifier: GPL-3.0-or-later
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -55,6 +56,38 @@ static std::vector<UINT32> g_helpPix; static int g_helpVer = 0, g_helpUpVer[1] =
 static const float kSpeeds[] = { 2, 5, 10, 18, 30 };                         // m/s
 static const int kCaps[] = { 0, 30, 45, 60, 90 };
 static RECT g_winRect;
+
+// ---- The load: a GPU or CPU time per game frame that is known, to see which frame rate BFI Presenter's automatic cap settles on.
+enum { kLoadOff, kLoadSteady, kLoadWave, kLoadAreas, kLoadSpikes, kLoadUneven, kLoadCount };
+static const char *const kLoadNames[] = { "off", "steady", "slow wave", "new area every 20 s", "spikes", "uneven frames" };
+static int g_load = kLoadOff, g_loadMs = 20; static bool g_loadCpu = false;
+static ID3D12Resource *g_loadTex, *g_tsBuf; static ID3D12PipelineState *g_psLoad; static ID3D12QueryHeap *g_tsHeap; static double g_tsTick = 0;
+static UINT g_loadUnits[kBuffers]; static double g_unitMs = 0, g_sceneMs = 0, g_gpuMs = 0;   // measured: one round of the load, the scene without it, all of the last frame
+static std::vector<double> g_unitSeen;
+// The cap test (P): the same loads one after the other, the same for every version and setting.
+struct Step { const char *name; int load, ms; bool cpu; int secs; };
+static const Step kSteps[] = {
+    { "light, GPU 11 ms", kLoadSteady, 11, false, 25 }, { "GPU 18 ms", kLoadSteady, 18, false, 30 }, { "GPU 21 ms", kLoadSteady, 21, false, 30 },
+    { "GPU 23 ms", kLoadSteady, 23, false, 30 }, { "GPU 26 ms", kLoadSteady, 26, false, 30 }, { "GPU 31 ms", kLoadSteady, 31, false, 30 },
+    { "light again, GPU 14 ms", kLoadSteady, 14, false, 45 }, { "slow wave, GPU 15-25 ms", kLoadWave, 20, false, 80 }, { "new areas, GPU 12-30 ms", kLoadAreas, 20, false, 120 },
+    { "spikes over GPU 16 ms", kLoadSpikes, 16, false, 40 }, { "CPU 23 ms, GPU light", kLoadSteady, 23, true, 40 }, { "uneven frames, GPU 16 ms", kLoadUneven, 16, false, 40 } };
+static const int kStepCount = (int)(sizeof kSteps / sizeof *kSteps);
+static int g_step = -1; static double g_testSpeed = 0;   // above 0: from the command line
+static double g_stepT = 0; static bool g_testDone = false;
+struct FrameLog { double t, want, gpu, cpu, dt; int step; UINT no; };
+static std::vector<FrameLog> g_log;
+static double LoadAt(int kind, double ms, double t, UINT frameNo)              // ms of work in a frame, t seconds into the load
+{
+    static const double area[] = { 1.0, 1.35, 0.8, 1.15, 0.6, 1.5 };
+    switch (kind)
+    {
+    case kLoadOff: return 0.0;
+    case kLoadWave: return ms * (1.0 + 0.25 * sin(t * 6.2831853 / 40.0));
+    case kLoadAreas: return ms * area[(int)(t / 20.0) % 6];
+    case kLoadSpikes: return fmod(t, 2.0) < 0.06 ? ms * 2.0 : ms;
+    default: (void)frameNo; return ms;
+    }
+}
 
 struct Constants { float cam[4], camP[4]; float tm[2]; float size[2]; float carZ, carZP; UINT frameNo, flags, scene; float runX, runXP, pad; };
 
@@ -117,10 +150,12 @@ template <class T> static void Drop(T *&p) { if (p) { p->Release(); p = nullptr;
 
 // ---- The options window: drawn with GDI into a picture, shown as a part of the HUD
 static const char *OnOff(bool b) { return b ? "on" : "off"; }
+static const double kLadder[] = { 30, 36, 40, 45, 48, 60 };                  // the rates the automatic cap has at a 60 Hz strobe
+static double Holds(double ms) { double b = 0; for (double r : kLadder) if (ms <= 1000.0 / r) b = r; return b; }   // the highest one this load leaves time for
 static void DrawHelp()
 {
-    char v[24][64]; int n = 0;
-    struct Line { const char *key, *what; const char *val; } l[24]; memset(v, 0, sizeof v);
+    char v[26][64]; int n = 0;
+    struct Line { const char *key, *what; const char *val; } l[26]; memset(v, 0, sizeof v);
     auto Add = [&](const char *k, const char *w, const char *fmt, auto... a) { snprintf(v[n], sizeof v[n], fmt, a...); l[n] = { k, w, v[n] }; n++; };
     Add("1 - 4", "Scene", "%d  %s", g_scene, kSceneNames[g_scene]);
     Add("Up / Down", "Speed", "%.0f of 30", kSpeeds[g_speedIdx]);
@@ -135,6 +170,11 @@ static void DrawHelp()
     Add("S", "Shadows", "%s", OnOff(g_shadow));
     Add("H", "HUD", "%s", OnOff(g_hud));
     Add("U", "HUD drawn", "%s", kHudNames[g_hudStyle]);
+    const double worst = g_load == kLoadWave ? 1.25 : g_load == kLoadAreas ? 1.5 : 1.0;
+    if (g_step >= 0) Add("P", "Cap test", "%d of %d: %s", g_step + 1, kStepCount, kSteps[g_step].name);
+    else Add("P", "Cap test", "%s", g_testDone ? "done: see BFITestGame_captest.txt" : "off");
+    Add("L", "Load per frame", g_load ? "%s, holds %.0f fps" : "%s", kLoadNames[g_load], Holds(g_loadMs * worst));
+    Add("Left / Right", "Its time", "%d ms on the %s (B: other)", g_loadMs, g_loadCpu ? "CPU" : "GPU");
     Add("F / F11", "Fullscreen", "%s", OnOff(g_fullscreen));
     Add("F1 / I", "This window", "%s", "close"); Add("Esc", "Quit", "%s", "");
     static const char *const look[][3] = { {},
@@ -143,7 +183,7 @@ static void DrawHelp()
           "Behind him: background that warp has to make up and interpolation can show." },
         { "He is not in the vectors, as in some ports: he stutters or tears.", "Try: Measured motion where the game's is wrong. His outline should then run smoothly.", "T off: the camera stands still, his vectors are then all zero." },
         { "Thin bars, the screen's edges in a turn, and the moment a turn stops.", "Try: Ease off as the motion slows; Soften uncertain fill; the screen edge options.", "T: turn it yourself -- for Ease off on letting go, which goes by your mouse or stick." } };
-    const int H = (int)g_helpH, W = (int)g_helpW, px = H / 26;
+    const int H = (int)g_helpH, W = (int)g_helpW, px = H / 29;
     BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
     void *bits = nullptr; HDC dc = CreateCompatibleDC(nullptr); HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!bm) { DeleteDC(dc); return; }
@@ -248,10 +288,10 @@ static void CreatePipelines()
     CHECK(g_dev->CreateRootSignature(0, b->GetBufferPointer(), b->GetBufferSize(), IID_PPV_ARGS(&g_rs)), "CreateRootSignature");
     b->Release();
     ID3DBlob *vs = Compile("VS", "vs_5_0"), *vsHud = Compile("VSHud", "vs_5_0");
-    struct { const char *e; ID3D12PipelineState **p; UINT n; DXGI_FORMAT f[2]; } ps[5] = {
+    struct { const char *e; ID3D12PipelineState **p; UINT n; DXGI_FORMAT f[2]; } ps[6] = {
         { "PSScene", &g_psScene, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } }, { "PSMotion", &g_psMotion, 2, { DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT } },
         { "PSFrame", &g_psFrame, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } }, { "PSHud", &g_psHud, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } },
-        { "PSHelp", &g_psHelp, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } } };
+        { "PSHelp", &g_psHelp, 1, { DXGI_FORMAT_R8G8B8A8_UNORM } }, { "PSLoad", &g_psLoad, 1, { DXGI_FORMAT_R16G16_FLOAT } } };
     for (auto &x : ps)
     {
         ID3DBlob *p = Compile(x.e, "ps_5_0");
@@ -276,6 +316,15 @@ static void CreatePipelines()
     CHECK(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&g_ib)), "Index buffer");
     const UINT16 ix[6] = { 0, 1, 2, 2, 1, 3 }; void *m = nullptr; D3D12_RANGE none{ 0, 0 };
     CHECK(g_ib->Map(0, &none, &m), "Map"); memcpy(m, ix, sizeof ix); g_ib->Unmap(0, nullptr);
+    // the load's target, and the clock on the GPU: three times a frame (its start, after the load, its end)
+    g_loadTex = Tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, L"load", 256, 256);
+    g_dev->CreateRenderTargetView(g_loadTex, nullptr, Rtv(kBuffers + 5));
+    D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 3 * kBuffers; UINT64 hz = 0;
+    if (SUCCEEDED(g_queue->GetTimestampFrequency(&hz)) && hz && SUCCEEDED(g_dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&g_tsHeap))))
+    {
+        g_tsTick = 1000.0 / (double)hz; hp.Type = D3D12_HEAP_TYPE_READBACK; bd.Width = 24 * kBuffers;
+        CHECK(g_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&g_tsBuf)), "Timestamp buffer");
+    }
 }
 
 static void Barrier(std::initializer_list<ID3D12Resource *> rs, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
@@ -349,6 +398,52 @@ static void Camera(const World &w, float cam[4], float &carZ)
     }
     carZ = (float)w.z;
     cam[0] = (float)(0.9 * sin(w.turn * 0.45)); cam[1] = 1.7f; cam[2] = (float)(w.z - 6.0 - 0.8 * sin(w.t * 0.7)); cam[3] = (float)(0.14 * sin(w.turn * 0.9));
+}
+
+// The load on the GPU, about ms long with the scene: its rounds are measured on the GPU as it runs (its clock speed changes with the load).
+static void Stamp(UINT bi, UINT i) { if (g_tsHeap) g_list->EndQuery(g_tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, bi * 3 + i); }
+static void ReadStamps(UINT bi)                                             // the GPU is done with this buffer's last frame
+{
+    if (!g_tsBuf) return;
+    UINT64 *q = nullptr; D3D12_RANGE rd{ bi * 24, bi * 24 + 24 }, none{ 0, 0 };
+    if (FAILED(g_tsBuf->Map(0, &rd, (void **)&q))) return;
+    const UINT64 a = q[bi * 3], b = q[bi * 3 + 1], c = q[bi * 3 + 2]; g_tsBuf->Unmap(0, &none);
+    if (!a || b < a || c < b) return;
+    g_gpuMs = (c - a) * g_tsTick;
+    const double sc = (c - b) * g_tsTick; g_sceneMs = g_sceneMs > 0 ? g_sceneMs * 0.95 + sc * 0.05 : sc;
+    if (g_loadUnits[bi])
+    {
+        // BFI Presenter's own GPU work can come between: the middle of the last 31, not the mean
+        g_unitSeen.push_back((b - a) * g_tsTick / g_loadUnits[bi]); if (g_unitSeen.size() > 31) g_unitSeen.erase(g_unitSeen.begin());
+        std::vector<double> v = g_unitSeen; std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); g_unitMs = v[v.size() / 2];
+    }
+}
+static void DrawLoad(UINT bi, double ms)
+{
+    // in rounds of the shader's loop: a few to begin with, then what was measured says, at most 4 times as many from frame to frame
+    static double lastN = 10; double n = 0;
+    if (ms > 0)
+    {
+        n = g_unitMs > 0 ? (ms - g_sceneMs) / g_unitMs : 40;
+        n = floor(std::max(10.0, std::min(std::min(n, lastN * 4), 4.0e6))); lastN = n;
+    }
+    g_loadUnits[bi] = (UINT)n;
+    Stamp(bi, 0);
+    if (n > 0)
+    {
+        D3D12_VIEWPORT vp{ 0, 0, 256, 256, 0, 1 }; D3D12_RECT sr{ 0, 0, 256, 256 }; const UINT draws = (UINT)ceil(n / 400);
+        g_list->RSSetViewports(1, &vp); g_list->RSSetScissorRects(1, &sr); g_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        g_list->SetGraphicsRootSignature(g_rs);
+        for (UINT i = 0; i < draws; i++)
+        {
+            const float k[8] = { 0, 0, 0, 0, (float)std::min(400.0, n - i * 400.0), 0, 0, 0 };
+            g_list->SetGraphicsRoot32BitConstants(2, 8, k, 0);
+            Pass(g_psLoad, kBuffers + 5, 1);
+            D3D12_RESOURCE_BARRIER b{}; b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition = { g_loadTex, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE };
+            g_list->ResourceBarrier(1, &b); std::swap(b.Transition.StateBefore, b.Transition.StateAfter); g_list->ResourceBarrier(1, &b);   // one after the other, not side by side
+        }
+    }
+    Stamp(bi, 1);
 }
 
 static void DrawFrame(UINT bi, const World &now, const World &was, UINT frameNo, bool cut)
@@ -555,6 +650,43 @@ static int RunCheck()
     return bad ? 1 : 0;
 }
 
+// ---- the cap test's result
+static void WriteCapTest()
+{
+    char p[MAX_PATH]; strcpy(p, g_ini); char *e = strrchr(p, '\\'); if (!e) return;
+    strcpy(e + 1, "BFITestGame_captest.csv");
+    if (FILE *f = fopen(p, "w"))
+    {
+        fprintf(f, "time_s,frame,step,wanted_ms,gpu_ms,cpu_ms,since_last_ms\n");
+        for (auto &x : g_log) fprintf(f, "%.4f,%u,%d,%.2f,%.2f,%.2f,%.3f\n", x.t, x.no, x.step + 1, x.want, x.gpu, x.cpu, x.dt);
+        fclose(f);
+    }
+    strcpy(e + 1, "BFITestGame_captest.txt");
+    FILE *f = fopen(p, "w"); if (!f) return;
+    fprintf(f, "BFI Test Game: cap test, %ux%u, VSync %s, the game's own cap %d\n\n", g_w, g_h, OnOff(g_vsync), kCaps[g_cap]);
+    fprintf(f, "%-26s %6s %9s %9s %8s %8s %8s %9s %7s\n", "load", "holds", "fps", "last 10s", "settled", "late", "changes", "GPU ms", "wanted");
+    for (int k = 0; k < kStepCount; k++)
+    {
+        std::vector<FrameLog> v; for (auto &x : g_log) if (x.step == k) v.push_back(x);
+        if (v.size() < 60) continue;
+        const double t0 = v.front().t, t1 = v.back().t; double gpu = 0, want = 0, top = 0;
+        for (auto &x : v) { gpu += x.gpu; want += x.want; top = std::max(top, x.want); }
+        // the rate second by second; a change: the next second 2 fps away from what was held
+        std::vector<double> r; std::vector<int> c((size_t)(t1 - t0) + 1); for (auto &x : v) c[(size_t)(x.t - t0)]++;
+        for (size_t i = 0; i + 1 < c.size(); i++) r.push_back(c[i]);
+        int chg = 0; double held = r.empty() ? 0 : r[0]; size_t since = 0;
+        for (size_t i = 1; i + 1 < r.size(); i++) if (fabs(r[i] - held) > 2 && fabs(r[i + 1] - held) > 2) { chg++; held = r[i + 1]; since = i + 1; }
+        double lastN = 0, lastS = 0; for (size_t i = r.size() > 10 ? r.size() - 10 : 0; i < r.size(); i++) { lastN += r[i]; lastS++; }
+        // late: longer than 1.4 times the middle of the 15 frames round it
+        size_t late = 0; for (size_t i = 7; i + 7 < v.size(); i++) { double m[15]; for (int j = 0; j < 15; j++) m[j] = v[i - 7 + j].dt; std::nth_element(m, m + 7, m + 15); if (v[i].dt > 1.4 * m[7]) late++; }
+        const bool steady = kSteps[k].load == kLoadSteady || kSteps[k].load == kLoadUneven;
+        char h[16] = "-", s[16] = "-"; if (steady) { snprintf(h, sizeof h, "%.0f", Holds(top)); snprintf(s, sizeof s, "%u s", (unsigned)since); }
+        fprintf(f, "%-26s %6s %9.1f %9.1f %8s %6.1f %% %8d %9.1f %7.1f\n", kSteps[k].name, h, v.size() / std::max(0.1, t1 - t0), lastS ? lastN / lastS : 0, s, 100.0 * late / v.size(), chg, gpu / v.size(), want / v.size());
+    }
+    fprintf(f, "\nholds: the highest of 30, 36, 40, 45, 48 and 60 fps this load leaves time for. BFI Presenter's own work comes on top, and it\nkeeps some room, so one rate lower is right when the load nearly fills the frame.\n"
+               "settled: when the rate last changed. late: frames that took over 1.4 times as long as those round them.\nGPU ms: measured, what BFI Presenter does in between included; wanted: what the test asked for.\n");
+    fclose(f);
+}
 static void UpdateTitle(double fps)
 {
     char t[200];
@@ -578,7 +710,7 @@ static void ToggleFullscreen()
     }
 }
 static const struct { const char *name; int *i; bool *b; int lo, hi; } kOptions[] = {   // kept for the next start
-    { "Scene", &g_scene, nullptr, 1, 4 }, { "Speed", &g_speedIdx, nullptr, 0, 4 }, { "Hud", &g_hudStyle, nullptr, 1, 3 }, { "ShowHud", nullptr, &g_hud, 0, 1 }, { "Shadows", nullptr, &g_shadow, 0, 1 },
+    { "Scene", &g_scene, nullptr, 1, 4 }, { "Speed", &g_speedIdx, nullptr, 0, 4 }, { "Hud", &g_hudStyle, nullptr, 1, 3 }, { "ShowHud", nullptr, &g_hud, 0, 1 }, { "Shadows", nullptr, &g_shadow, 0, 1 }, { "Load", &g_load, nullptr, 0, kLoadCount - 1 }, { "LoadMs", &g_loadMs, nullptr, 2, 60 }, { "LoadOnCpu", nullptr, &g_loadCpu, 0, 1 },
     { "Cap", &g_cap, nullptr, 0, 4 }, { "VectorSize", &g_scale, nullptr, 50, 100 }, { "VSync", nullptr, &g_vsync, 0, 1 }, { "Window", nullptr, &g_help, 0, 1 }, { "CameraScene1", nullptr, &g_turns[1], 0, 1 }, { "CameraScene2", nullptr, &g_turns[2], 0, 1 }, { "CameraScene3", nullptr, &g_turns[3], 0, 1 }, { "CameraScene4", nullptr, &g_turns[4], 0, 1 } };
 static void SaveOptions()
 {
@@ -618,7 +750,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         break;                                                             // DefWindowProc cleans up
     }
     case WM_KEYDOWN:
-        if ((l & (1 << 30)) || (GetKeyState(VK_CONTROL) & 0x8000)) return 0;  // held down: once; Ctrl+...: the presenter's keys
+        if (((l & (1 << 30)) && w != VK_LEFT && w != VK_RIGHT) || (GetKeyState(VK_CONTROL) & 0x8000)) return 0;  // held down: once; Ctrl+...: the presenter's keys
         switch (w)
         {
         case VK_ESCAPE: PostQuitMessage(0); break;
@@ -628,6 +760,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case VK_DOWN: if (g_speedIdx > 0) g_speedIdx--; break;
         case 'T': g_turn = !g_turn; g_cut = true; break;
         case 'C': g_cap = (g_cap + 1) % 5; break;
+        case 'L': g_load = (g_load + 1) % kLoadCount; g_step = -1; g_stepT = 0; break;
+        case 'B': g_loadCpu = !g_loadCpu; g_step = -1; break;
+        case VK_LEFT: g_loadMs = std::max(2, g_loadMs - 1); break;
+        case VK_RIGHT: g_loadMs = std::min(60, g_loadMs + 1); break;
+        case 'P': g_step = g_step >= 0 ? -1 : 0; g_stepT = 0; g_log.clear(); g_testDone = false; break;
         case 'J': g_hitch = !g_hitch; break;
         case 'R': g_scale = g_scale == 100 ? 67 : g_scale == 67 ? 50 : 100; g_resize = true; break;
         case 'X': g_smallVec = !g_smallVec; break;
@@ -651,6 +788,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
 {
     g_check = wcsstr(cmd, L"--check") != nullptr;
     if (g_check) { g_w = 640; g_h = 360; }
+    if (const wchar_t *a = wcsstr(cmd, L"--captest")) { g_step = 0; g_testSpeed = a[9] == L'=' ? std::max(1.0, wcstod(a + 10, nullptr)) : 1.0; if (g_testSpeed > 1) { g_w = 160; g_h = 90; } }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     LoadStandIn();
     GetModuleFileNameA(nullptr, g_ini, MAX_PATH - 16);
@@ -682,7 +820,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     CHECK(fac->CreateSwapChainForHwnd(g_queue, g_hwnd, &sd, nullptr, nullptr, &sc1), "CreateSwapChainForHwnd");
     CHECK(sc1->QueryInterface(IID_PPV_ARGS(&g_sc)), "IDXGISwapChain3");
     sc1->Release(); fac->MakeWindowAssociation(g_hwnd, DXGI_MWA_NO_ALT_ENTER); fac->Release();
-    D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kBuffers + 5;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kBuffers + 6;
     CHECK(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_rtvHeap)), "CreateDescriptorHeap");
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 6; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     CHECK(g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_srvHeap)), "CreateDescriptorHeap");
@@ -721,8 +859,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
         if (g_scene == 4 && !g_turn) w.look = std::max(-1.1, std::min(1.1, w.look + g_mouse * 0.0012 + StickX() * 2.4 * dt));   // rad, rad/s
         g_mouse = 0.0f;
         if (g_hitch && floor(t / 2.0) != floor((t - dt) / 2.0)) Sleep(45);      // a frame that comes late, as when a game loads something
-        const UINT bi = Begin();
-        DrawFrame(bi, w, was, ++frameNo, cut || g_cut); cut = g_cut = false;
+        // the load of this frame: the cap test's step, or the one set by hand
+        if (g_step >= 0)
+        {
+            if (!g_stepT) g_stepT = t;
+            if (t - g_stepT >= kSteps[g_step].secs / (g_testSpeed > 0 ? g_testSpeed : 1.0)) { g_stepT = t; if (++g_step >= kStepCount) { g_step = -1; g_testDone = true; WriteCapTest(); if (g_testSpeed > 0) PostQuitMessage(0); } if (g_helpW) DrawHelp(); }
+        }
+        else if (!g_stepT) g_stepT = t;
+        const bool test = g_step >= 0, onCpu = test ? kSteps[g_step].cpu : g_loadCpu; const int kind = test ? kSteps[g_step].load : g_load;
+        const double ms = LoadAt(kind, test ? kSteps[g_step].ms : g_loadMs, t - g_stepT, frameNo), c0 = Now();
+        const double cpu = (onCpu ? ms : 0.0) + (kind == kLoadUneven && (frameNo & 1) ? 7.0 : 0.0);   // uneven: every other frame starts 7 ms later
+        while ((Now() - c0) * 1000.0 < cpu) YieldProcessor();
+        if (test) g_log.push_back({ t, ms, g_gpuMs, (Now() - c0) * 1000.0, dt * 1000.0, g_step, frameNo + 1 });
+        const UINT bi = Begin(); ReadStamps(bi); DrawLoad(bi, onCpu ? 0.0 : ms);
+        DrawFrame(bi, w, was, ++frameNo, cut || g_cut);
+        Stamp(bi, 2); if (g_tsHeap) g_list->ResolveQueryData(g_tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, bi * 3, 3, g_tsBuf, bi * 24); cut = g_cut = false;
         Submit();
         g_sc->Present(g_vsync ? 1 : 0, (!g_vsync && g_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0);
         g_fenceVal[bi] = g_nextFence; g_queue->Signal(g_fence, g_nextFence++);

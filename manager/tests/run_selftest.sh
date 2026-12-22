@@ -77,5 +77,5 @@ cp -r "$REL" "$W/release"
 cp ../../shader/BFIPresenter_Shader.fx "$W/release/"
 (cd .. && python3 gen_tested.py >/dev/null)
 x86_64-w64-mingw32-g++ -O1 -std=c++17 -municode -static -I .. selftest.cpp ../core.cpp ../unzip.cpp -o "$B/selftest.exe" \
-    -lwinhttp -lversion -lshell32 -lole32 -ladvapi32
+    -lwinhttp -lversion -lshell32 -lole32 -ladvapi32 -lbcrypt
 WINEDEBUG=-all wine "$B/selftest.exe" "$(winepath -w "$G")" "$(winepath -w "$W/release")"

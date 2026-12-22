@@ -2687,6 +2687,7 @@ std::vector<Game> FindGames(const ScanOptions &opt, const std::function<void(con
     if (opt.bnet) FindBattleNet(out, seen);
     for (auto &f : opt.folders) FindInFolder(f, out, seen);
     if (Exists(MotionTestExe())) AddGame(out, seen, "BFI Motion Test", "Tool", MotionTestDir());
+    if (Exists(TestGameExe())) AddGame(out, seen, "BFI Test Game", "Tool", TestGameDir());
     if (opt.skipVr)
     {
         const size_t before = out.size();
@@ -3894,10 +3895,12 @@ std::wstring ToolsDir()
 }
 std::wstring MotionTestDir() { return Join(ToolsDir(), L"BFIMotionTest"); }
 std::wstring MotionTestExe() { return Join(MotionTestDir(), L"BFIMotionTest.exe"); }
+std::wstring TestGameDir() { return Join(ToolsDir(), L"BFITestGame"); }
+std::wstring TestGameExe() { return Join(TestGameDir(), L"BFITestGame.exe"); }
 std::wstring LogAnalyzerHtml() { return Join(ToolsDir(), L"BFIPresenter-LogAnalyzer.html"); }
 std::string CachedToolsVersion()
 {
-    if (!Exists(MotionTestExe()) && !Exists(LogAnalyzerHtml())) return {};
+    if (!Exists(MotionTestExe()) && !Exists(TestGameExe()) && !Exists(LogAnalyzerHtml())) return {};
     std::string v = ReadText(Join(ToolsDir(), L"version.txt"));
     while (!v.empty() && (v.back() == '\n' || v.back() == '\r' || v.back() == ' ')) v.pop_back();
     return v.empty() ? "0" : v;
@@ -3919,11 +3922,36 @@ static bool FindToolsAsset(std::string &url, std::string &ver, std::string &err)
     err = "No release on GitHub has a tools zip.";
     return false;
 }
+// A tools zip next to the Manager (a test build's, or for a PC without internet): the newest one there.
+static std::wstring LocalToolsZip(std::string &ver)
+{
+    wchar_t self[MAX_PATH * 2] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH * 2 - 1);
+    const std::wstring dir = DirOf(self);
+    std::wstring best;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(dir, L"BFIPresenter-Tools-v*.zip").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return best;
+    do
+    {
+        const std::string n = U8(fd.cFileName);
+        const size_t v = LowerA(n).rfind("-v");      // of the whole name, "1.0.78-t1" keeps its suffix
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || v == std::string::npos || n.size() < v + 7) continue;
+        const std::string x = n.substr(v + 2, n.size() - 4 - (v + 2));
+        if (best.empty() || CompareVersions(x, ver) > 0) { best = Join(dir, fd.cFileName); ver = x; }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return best;
+}
 std::string EnsureTools(const RemoteRelease &r, const std::function<void(const std::string &)> &progress, std::string *note)
 {
     const std::string have = CachedToolsVersion();
-    std::string url = r.toolsUrl, ver = r.toolsVersion, err;
-    if (url.empty())
+    std::string url = r.toolsUrl, ver = r.toolsVersion, err, localVer;
+    const std::wstring local = LocalToolsZip(localVer);
+    const bool useLocal = !local.empty() && (have.empty() || CompareVersions(have, localVer) < 0) &&
+                          (ver.empty() || CompareVersions(localVer, ver) > 0);
+    if (useLocal) { url.clear(); ver = localVer; }
+    else if (url.empty())
     {
         if (progress) progress("Checking GitHub for the tools...");
         if (!FindToolsAsset(url, ver, err))
@@ -3933,10 +3961,10 @@ std::string EnsureTools(const RemoteRelease &r, const std::function<void(const s
         }
     }
     if (!have.empty() && !ver.empty() && CompareVersions(have, ver) >= 0) return {};
-    const std::string name = url.substr(url.find_last_of('/') + 1);
-    if (progress) progress("Downloading " + name);
+    const std::string name = useLocal ? U8(NameOf(local)) : url.substr(url.find_last_of('/') + 1);
+    if (progress) progress((useLocal ? "Reading " : "Downloading ") + name);
     std::string body;
-    if (!HttpGet(W(url), body, err, [&](size_t got, size_t total) {
+    if (!useLocal && !HttpGet(W(url), body, err, [&](size_t got, size_t total) {
             if (progress && total) progress("Downloading " + name + " (" + std::to_string(got * 100 / total) + " %)");
         }))
     {
@@ -3947,13 +3975,14 @@ std::string EnsureTools(const RemoteRelease &r, const std::function<void(const s
     CreateDirectoryW(dl.c_str(), nullptr);
     dl = Join(dl, W(ver.empty() ? std::string("latest") : ver));
     CreateDirectoryW(dl.c_str(), nullptr);
-    const std::wstring zip = Join(dl, W(name));
-    std::ofstream(fs::path(zip), std::ios::binary).write(body.data(), (std::streamsize)body.size());
+    const std::wstring zip = useLocal ? local : Join(dl, W(name));
+    if (!useLocal) std::ofstream(fs::path(zip), std::ios::binary).write(body.data(), (std::streamsize)body.size());
     if (progress) progress("Unpacking " + name);
     std::string e = Extract(zip, dl);
     if (!e.empty()) return e;
-    const std::wstring exe = FindFileBelow(dl, L"BFIMotionTest.exe", 2), html = FindFileBelow(dl, L"BFIPresenter-LogAnalyzer.html", 2);
-    if (exe.empty() && html.empty()) return "The tools zip has neither the motion test nor the log analyzer.";
+    const std::wstring exe = FindFileBelow(dl, L"BFIMotionTest.exe", 2), html = FindFileBelow(dl, L"BFIPresenter-LogAnalyzer.html", 2),
+                       game = FindFileBelow(dl, L"BFITestGame.exe", 3);
+    if (exe.empty() && html.empty() && game.empty()) return "The tools zip has none of the tools in it.";
     CreateDirectoryW(MotionTestDir().c_str(), nullptr);
     std::string failed;
     auto put = [&](const std::wstring &from, const std::wstring &to) {
@@ -3961,10 +3990,17 @@ std::string EnsureTools(const RemoteRelease &r, const std::function<void(const s
     };
     put(exe, MotionTestExe());
     if (!exe.empty()) put(Join(DirOf(exe), L"MotionTest_README.md"), Join(MotionTestDir(), L"MotionTest_README.md"));
+    if (!game.empty())
+    {
+        CreateDirectoryW(TestGameDir().c_str(), nullptr);
+        put(game, TestGameExe());
+        put(Join(DirOf(game), L"nvngx.dll"), Join(TestGameDir(), L"nvngx.dll"));     // the game's stand-in for DLSS: it doesn't start without it
+        put(Join(DirOf(game), L"TestGame_README.md"), Join(TestGameDir(), L"TestGame_README.md"));
+    }
     put(html, LogAnalyzerHtml());
     if (!html.empty()) put(Join(DirOf(html), L"LogAnalyzer_README.md"), Join(ToolsDir(), L"LogAnalyzer_README.md"));
     if (!failed.empty())
-        return "Couldn't replace " + failed + " (is the motion test still running?). Close it and try again.";
+        return "Couldn't replace " + failed + " (is the motion test or the test game still running?). Close it and try again.";
     std::ofstream(fs::path(Join(ToolsDir(), L"version.txt")), std::ios::binary) << ver;
     if (note) *note = have.empty() ? "Tools " + ver + " downloaded." : "Tools updated to " + ver + ".";
     return {};
@@ -4023,16 +4059,17 @@ std::string EnsureGuide(const std::function<void(const std::string &)> &progress
     return {};
 }
 
-Game MotionTestGame()
+Game ToolGame(bool testGame)
 {
     std::vector<Game> v;
-    if (!Exists(MotionTestExe())) return Game();
+    const std::wstring exe = testGame ? TestGameExe() : MotionTestExe();
+    if (!Exists(exe)) return Game();
     Game g;
-    g.name = "BFI Motion Test";
+    g.name = testGame ? "BFI Test Game" : "BFI Motion Test";
     g.store = "Tool";
-    g.root = MotionTestDir();
-    g.exes = { MotionTestExe() };   // the scan picks the exe; this entry is made outside it
-    g.exe = MotionTestExe();
+    g.root = DirOf(exe);
+    g.exes = { exe };   // the scan picks the exe; this entry is made outside it
+    g.exe = exe;
     v.push_back(g);
     DetectAll(v);
     return v.empty() ? Game() : v[0];

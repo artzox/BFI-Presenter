@@ -117,6 +117,7 @@ In the release's `BFIPresenter-Tools` zip:
 
 - [Log analyzer](tools/log-analyzer/README.md): an offline page. Drop in a session's timing logs and `ReShade.log` to see, per setting, how many flashes showed a new frame, repeated or skipped one, the latency, and which setting ran most evenly. **Copy summary** gives Markdown for an issue.
 - [Motion test](tools/motion-test/README.md): `BFIMotionTest.exe`, a small Direct3D 12 program with moving test patterns that ReShade and the presenter hook like a game, to compare settings on the same picture on any display.
+- [Test game](tools/test-game/README.md): `BFITestGame.exe`, a small 3D game with its own motion vectors, for frame warp, interpolation, the HUD and the automatic frame rate cap on known scenes and loads. The `nvngx.dll` with it is a stand-in for NVIDIA DLSS written for this program (it does no upscaling): don't copy it into a real game.
 
 ## Updating many games
 
@@ -131,6 +132,7 @@ The older PowerShell scripts (`scripts/Find-BFIPresenter.ps1`, `scripts/Update-B
 | DX add-on | `dx/build_mingw.sh` | `dx/build_msvc.bat` from an x64 Native Tools prompt |
 | Manager app | `manager/build_mingw.sh` | — |
 | Motion test | `tools/motion-test/build_mingw.sh` | — |
+| Test game | `tools/test-game/build_mingw.sh` | — |
 | Vulkan layer | `vulkan/build_mingw.sh` (64- and 32-bit; recompiles the shaders if `glslangValidator` is installed) | — |
 
 All headers needed are in [`third_party`](third_party/README.md).
@@ -144,7 +146,7 @@ manager/     BFIPresenterManager.exe source (finds games, installs and updates)
 shader/      BFIPresenter_Shader.fx (the BFI shader: game-clocked BFI as a ReShade effect)
 scripts/     Find-/Update-BFIPresenter.ps1 (older command-line updater)
 docs/        tested games, latency estimates
-tools/       log analyzer page, motion test program
+tools/       log analyzer page, motion test program, test game, picture test
 third_party/ ReShade, Dear ImGui and Vulkan headers
 BFIPresenter.example.ini   shared settings reference
 ```

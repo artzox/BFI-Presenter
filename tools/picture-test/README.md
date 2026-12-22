@@ -3,7 +3,7 @@
 Moves frames with BFI Presenter's own shaders (cut out of the sources, DX and Vulkan) and compares each result with the
 exact picture of that moment. No game and no GPU needed: it runs on any Vulkan driver, also Mesa's software one.
 
-`./run.sh` runs everything (about 3 minutes, longer the first time) and prints, per test and part of the picture, the mean
+`./run.sh` runs everything (about 9 minutes on two cores, longer the first time) and prints, per test and part of the picture, the mean
 difference from the exact picture (0-255): the frame shown as it is, the frame moved, and the saved baseline. **WORSE** marks what
 got worse than `baseline.json`; the exit code is then 1.
 
@@ -14,7 +14,8 @@ got worse than `baseline.json`; the exit code is then 1.
 - `--save` makes the results the new baseline, after a change that is meant to alter the picture
 
 **Scenes** (`scenes.py`; colour, motion vectors and depth at any moment): a car from a chase camera, slower and fast (the road under
-the bumper: Keep contact edges with the object, on and off); someone walking past; a camera going round someone; thin bars; a fast
+the bumper: Keep contact edges with the object, on and off), also with its
+shadow on three kinds of road (Keep shadows with the object, off and on); someone walking past; a camera going round someone; thin bars; a fast
 turn, also with vectors at 0.667 of their size.
 
 **HUDs**: panels solid and see-through, thin text, a crosshair, a soft shadow, a glow with no transparency -- found as games hand them

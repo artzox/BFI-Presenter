@@ -6,8 +6,8 @@
 #include <vector>
 #include <functional>
 
-#define MANAGER_VERSION "1.3.25"
-#define MANAGER_VERSION_W L"1.3.25"
+#define MANAGER_VERSION "1.3.26-t1"
+#define MANAGER_VERSION_W L"1.3.26-t1"
 
 namespace bfi {
 
@@ -209,21 +209,24 @@ Source CachedRelease();                        // newest release already downloa
 // Downloads the Manager zip of r and puts its exe in place of the running one (which is renamed to .old).
 // "" = done: start the new exe and quit.
 std::string UpdateManagerExe(const RemoteRelease &r, const std::function<void(const std::string &)> &progress);
-// ----- Tools (motion test, log analyzer), kept in %LOCALAPPDATA%\BFIPresenter\tools.
+// ----- Tools (motion test, test game, log analyzer), kept in %LOCALAPPDATA%\BFIPresenter\tools.
 // The motion test sits in a folder of its own (BFIMotionTest), which the game list shows as "BFI Motion Test" so
-// ReShade and BFI Presenter install there like in a game; updates replace only the exe.
+// ReShade and BFI Presenter install there like in a game; updates replace only the exe. The test game (BFITestGame) likewise,
+// with its stand-in for DLSS (nvngx.dll).
 std::wstring ToolsDir();
 std::wstring MotionTestDir();
 std::wstring MotionTestExe();
+std::wstring TestGameDir();
+std::wstring TestGameExe();
 std::wstring LogAnalyzerHtml();
 std::string CachedToolsVersion();               // "" = not downloaded
 // Downloads the tools zip when it is newer than the copy here (r's, or the newest release that has one; r may be
-// empty). Blocking. "" = the tools are here and current (or GitHub couldn't be asked and a copy is here).
+// empty), or when a newer BFIPresenter-Tools zip lies next to the Manager. Blocking. "" = the tools are here and current (or GitHub couldn't be asked and a copy is here).
 std::string EnsureTools(const RemoteRelease &r, const std::function<void(const std::string &)> &progress, std::string *note);
 // The settings guide PDF (BFIPresenter-Settings-Guide.pdf) of the newest release that has one, downloaded when that
 // release is newer than the copy here. Blocking. "" = *pdf is the file to open (the copy here if GitHub can't be asked).
 std::string EnsureGuide(const std::function<void(const std::string &)> &progress, std::wstring *pdf, std::string *note);
-Game MotionTestGame();                          // detected; root empty if the motion test isn't downloaded
+Game ToolGame(bool testGame);                    // the motion test or the test game, detected; root empty if it isn't downloaded
 void CleanupOldManagerExe();                   // removes the .old exe left by an update
 
 // ----- ReShade (the add-on build from reshade.me)

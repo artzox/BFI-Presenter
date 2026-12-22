@@ -26,7 +26,8 @@ def new(w, h): cnt[0] += 1; return ('%s/o%d.f32' % (T, cnt[0]), w, h)
 def blob(fmt, v): cnt[0] += 1; n = '%s/c%d.bin' % (T, cnt[0]); open(n, 'wb').write(struct.pack('<' + fmt, *v)); return n
 def get(o): return np.fromfile(o[0], np.float32).reshape(o[2], o[1], 4)
 ZERO = None
-KEEPOFF = bool(os.environ.get('NOKEEP')); MH = min(270, H // 2); MW = (W * MH + H // 2) // H
+KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
+MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
 def dx_pass(entry, w, h, consts, reg, texs, nout, lo, fmt='rgba16f'):   # the formats the presenter makes them in
     job.append('pass %s/%s.spv %s frag %d %d' % (T, entry, entry, w, h)); job.append('ubo %d %s' % (200 + reg, consts)); job.append('samp 0 100')
@@ -51,10 +52,10 @@ class DX:
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
         fl = 8192 | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if os.environ.get('NOKEEP') else 16), 0])
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
-        if not KEEPOFF: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
+        if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
         return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 17), 'rgba32f')[0]
 class VK:
     name = 'Vulkan'
@@ -67,11 +68,11 @@ class VK:
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
         fl = 8192 | (65536 if interp else 2048 | 64 << 24); sm = ZERO
-        if not KEEPOFF:
+        if KEEP[0]:
             job.append('pass %s/shademap.spv main comp %d %d' % (T, MW, MH)); job.append('push ' + blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, 256 << 8]))
             for b, x in enumerate((f.cur, flow, f.prev)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
             sm = new(MW, MH); job.append('out 3 %s rgba16f' % sm[0]); job.append('run')
-        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if os.environ.get('NOKEEP') else 8192), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
+        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if not KEEP[0] else 8192), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
         for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, ZERO, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin'), (2, 9, sm, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
         o = new(W, H); job.append('out 1 %s rgba8' % o[0]); job.append('out 2 %s.apl r32f' % o[0]); job.append('run'); return o
 
@@ -164,7 +165,9 @@ def main():
                     for contact in (True, False) if 'car' in s.name else (True,):
                         fl, _ = v.flow(f, contact)
                         for what, k, w, ip in (('warp', ah, ah, False), ('interp', back, back, True)):
-                            todo.append(('%s/%s/%s%s' % (v.name, s.name, what, '' if contact else ' (contact off)'), pic[k], regions(k), v.show(f, fl, w, ip, contact), pic[0.0]))
+                            for KEEP[0] in (False, True) if s.shade and contact else (False,):
+                                todo.append(('%s/%s/%s%s' % (v.name, s.name, what, ' (shadows kept)' if KEEP[0] else '' if contact else ' (contact off)'), pic[k], regions(k), v.show(f, fl, w, ip, contact), pic[0.0]))
+                            KEEP[0] = False
                     if s.name == 'turn':             # vectors at the wrong size must score worse (the test can see it)
                         fl, _ = v.flow(f, scale=0.667); todo.append(('%s/%s/warp (vectors x0.667)' % (v.name, s.name), pic[ah], regions(ah), v.show(f, fl, ah), pic[0.0]))
             if s.name not in ('orbit', 'turn') or t != 10.0 or (only and 'hud' not in only and s.name not in only): flush(); continue

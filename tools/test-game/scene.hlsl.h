@@ -246,4 +246,11 @@ float4 VSHud(uint id : SV_VertexID) : SV_Position
 }
 float4 PSHud(float4 pos : SV_Position) : SV_Target { return float4(colour.rgb * colour.a, colour.a); }
 float4 PSHelp(float4 pos : SV_Position) : SV_Target { return float4(tScene.Load(int3(pos.xy - rect.xy, 0)).rgb * colour.a, colour.a); }   // the options window
+// The load: work with no picture (a small target nobody sees). colour.x: times round, each a few sines.
+float4 PSLoad(float4 pos : SV_Position) : SV_Target
+{
+    float a = pos.x * 0.013, b = pos.y * 0.017; const uint n = (uint)colour.x;
+    [loop] for (uint i = 0; i < n; i++) { a = sin(a * 1.7 + b); b = cos(b * 1.3 + a); }
+    return float4(a, b, 0, 1);
+}
 )HLSL";

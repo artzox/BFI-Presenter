@@ -31,3 +31,6 @@ tools/warp-test/clock_test
 tools/warp-test/gen_constants_vk.h
 tools/warp-test/vk_warp_test
 tools/test-game/build/
+
+# tools/picture-test
+tools/picture-test/__pycache__/

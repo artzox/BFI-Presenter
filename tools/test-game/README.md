@@ -18,6 +18,15 @@ Direct3D 12 GPU. Don't copy it into a real game.
 Also: the vectors' and depth's size (R: 67%, 50%, 100% of the screen, as DLSS Quality, Performance, DLAA; the picture itself is
 always drawn at the full size), shadows on and off (S), vectors at 2/3 of their length (X), a hitch every 2 seconds (J), frame rate caps (C).
 
+**A load of a known size** (L), for the presenter's automatic frame rate cap: steady, a slow wave, a new area every 20 seconds, short spikes, or
+frames that start unevenly (every other one 7 ms late). Left / Right set its time per frame, B puts it on the CPU instead of the GPU. The GPU's
+part is measured as it runs and corrected, so 21 ms stays 21 ms on any card, with the scene included.
+
+**Cap test** (P, about 9 minutes): twelve such loads one after the other, the same every time. Set the presenter up first (Game frame cap: Frame
+rate, Automatic, 60 fps), start it and leave it alone. The result is `BFITestGame_captest.txt` next to the program: for each load the rate it leaves time for, the
+rate it ran at, how long that took to settle, how often it changed and how many frames came late; every frame is in `BFITestGame_captest.csv`.
+Run it once more with a fixed cap or none to compare. `BFITestGame.exe --captest` starts it at once and closes when it is done.
+
 The ten boxes at the bottom left count frames in binary: a repeated frame shows the same boxes twice.
 
 The HUD can be drawn in three ways (U), as games do it:

@@ -155,9 +155,9 @@ struct App {
     std::string mgrErr;                // guarded by lock
     bool restart = false;              // start the updated Manager and quit
     bool toolsDone = false;            // guarded by lock: a tools download finished
-    int  toolsWhich = 0;               // 1 motion test, 2 log analyzer, 3 settings guide
+    int  toolsWhich = 0;               // 1 motion test, 2 log analyzer, 3 settings guide, 4 test game
     std::string toolsErr, toolsNote;   // guarded by lock
-    Game toolsGame;                    // guarded by lock: the motion test, detected
+    Game toolsGame;                    // guarded by lock: the motion test or test game, detected
     std::wstring toolsPdf;             // guarded by lock: the settings guide to open
     std::string toolsVer = "?";        // the tools here ("?" = not read yet, "" = none)
 
@@ -197,7 +197,7 @@ struct App {
     std::string riskVer;                   // ReShade version
     bool openRisk = false;
 
-    // the motion test started from the Tools row: its message is cleared when it closes
+    // the motion test or test game started from the Tools row: its message is cleared when it closes
     HANDLE motionProc = nullptr;
     std::string motionMsg;
     // a message that goes away by itself (the log analyzer's: the browser tab can't be watched)
@@ -526,7 +526,7 @@ static void StartManagerUpdate()
     });
 }
 
-// Motion test / log analyzer: downloaded (or updated) on first use from the newest release with a tools zip.
+// Motion test / test game / log analyzer: downloaded (or updated) on first use from the newest release with a tools zip.
 static void StartTool(int which)
 {
     if (g_app.busy) return;
@@ -536,14 +536,14 @@ static void StartTool(int which)
     {
         std::lock_guard<std::mutex> l(g_app.lock);
         rr = g_app.remote;
-        g_app.busyText = which == 1 ? "Getting the motion test..." : which == 2 ? "Getting the log analyzer..." : "Getting the settings guide...";
+        g_app.busyText = which == 1 ? "Getting the motion test..." : which == 2 ? "Getting the log analyzer..." : which == 4 ? "Getting the test game..." : "Getting the settings guide...";
     }
     g_app.worker = std::thread([rr, which] {
         std::string note;
         std::wstring pdf;
         std::string e = which == 3 ? EnsureGuide(SetBusy, &pdf, &note) : EnsureTools(rr, SetBusy, &note);
         Game g;
-        if (e.empty() && which == 1) g = MotionTestGame();
+        if (e.empty() && (which == 1 || which == 4)) g = ToolGame(which == 4);
         std::lock_guard<std::mutex> l(g_app.lock);
         g_app.toolsErr = e;
         g_app.toolsNote = note;
@@ -610,7 +610,7 @@ static void PollWorker()
         g_app.tempMsg.clear();
         g_app.tempMsgUntil = 0;
     }
-    // The motion test closed: its instructions no longer apply (a newer message stays).
+    // The motion test or test game closed: its instructions no longer apply (a newer message stays).
     if (g_app.motionProc && WaitForSingleObject(g_app.motionProc, 0) == WAIT_OBJECT_0)
     {
         CloseHandle(g_app.motionProc);
@@ -642,6 +642,7 @@ static void PollWorker()
         else if (!g_app.toolsGame.root.empty())
         {
             // In the game list like a game, so ReShade and BFI Presenter install there the usual way.
+            const bool tg = g_app.toolsWhich == 4;
             const Game &mt = g_app.toolsGame;
             int at = -1;
             for (int i = 0; i < (int)g_app.games.size(); i++)
@@ -652,12 +653,12 @@ static void PollWorker()
             {
                 g_app.sel = at;
                 g_app.SetMsg((g_app.toolsNote.empty() ? "" : g_app.toolsNote + " ") +
-                             "BFI Motion Test is in the game list (selected): install ReShade and BFI Presenter for it there, "
-                             "then click Motion test again.", false);
+                             mt.name + " is in the game list (selected): install ReShade and BFI Presenter for it there, "
+                             "then click " + (tg ? "Test game" : "Motion test") + " again.", false);
             }
             else
             {
-                const std::wstring exe = MotionTestExe(), dir = MotionTestDir();
+                const std::wstring exe = tg ? TestGameExe() : MotionTestExe(), dir = tg ? TestGameDir() : MotionTestDir();
                 SHELLEXECUTEINFOW se = { sizeof(se) };
                 se.fMask = SEE_MASK_NOCLOSEPROCESS;
                 se.lpVerb = L"open";
@@ -669,13 +670,15 @@ static void PollWorker()
                     if (g_app.motionProc) CloseHandle(g_app.motionProc);
                     g_app.motionProc = se.hProcess;
                     g_app.SetMsg((g_app.toolsNote.empty() ? "" : g_app.toolsNote + " ") +
-                                 "Motion test started: F for borderless fullscreen, the presenter's settings in the ReShade overlay.", false);
+                                 (tg ? "Test game started: F1 shows its keys, F for borderless fullscreen, P runs the cap test."
+                                     : "Motion test started: F for borderless fullscreen, the presenter's settings in the ReShade overlay."), false);
                     g_app.motionMsg = g_app.msg;
                 }
-                else g_app.SetMsg("The motion test didn't start (error " + std::to_string(GetLastError()) + ").", true);
+                else g_app.SetMsg((tg ? "The test game" : "The motion test") + std::string(" didn't start (error ") + std::to_string(GetLastError()) + ").", true);
             }
         }
-        else g_app.SetMsg("The motion test isn't in the tools that were downloaded.", true);
+        else g_app.SetMsg(g_app.toolsWhich == 4 ? "The test game isn't in the newest tools on GitHub yet (v" + CachedToolsVersion() + "): it comes with the next ones."
+                                                : std::string("The motion test isn't in the tools that were downloaded."), true);
     }
     if (g_app.mgrDone)
     {
@@ -1226,6 +1229,13 @@ static void DrawTop(HWND hwnd)
             "sharpness, cadence and strobe settings on the same picture on every display.\n\n"
             "Downloaded on first use and updated when a release brings a new one. It appears in the game list as "
             "BFI Motion Test, for installing ReShade and BFI Presenter there.");
+    ImGui::SameLine();
+    if (ImGui::Button("Test game")) StartTool(4);
+    Tooltip("A small 3D game for trying frame warp, interpolation and the HUD settings on scenes known to be hard: a car seen from "
+            "behind, a running character, a fence in fast turns. It can also load the GPU or CPU by a set time per frame, "
+            "and its cap test runs through such loads to show what the automatic frame rate cap makes of them.\n\n"
+            "Downloaded on first use. It appears in the game list as BFI Test Game, for installing ReShade and BFI Presenter there.\n"
+            "The nvngx.dll next to it is a stand-in for NVIDIA DLSS written for this game: don't copy it into a real one.");
     ImGui::SameLine();
     if (ImGui::Button("Log analyzer")) StartTool(2);
     Tooltip("An offline page that charts a session from the presenter's timing logs (the CSV files) and ReShade.log: "
