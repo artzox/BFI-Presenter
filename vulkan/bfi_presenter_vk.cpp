@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.77-t9"
+#define BFI_VERSION "1.0.77-t10"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4404,6 +4404,8 @@ static void PresenterThread(Swapchain *sc)
                 static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
                 static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, vramT = -100.0;
                 static bool tryVram = false;
+                static unsigned fullBits = 0;                               // 1.0.77 t10: the seconds the GPU was full, the last 4
+                static double needMs[30] = {}, needT[30] = {}; static int needI = 0;   // and what the frames took on the GPU, by its load, the last 30 s
                 const double strobe = (vb.modeHz > 1.0 ? vb.modeHz : 120.0) / (s.enabled ? std::max(1, s.frames) : 2);   // 1.0.76: BFI off -- as a 60 Hz strobe (every refresh shows a frame then; the ladder at 120 started at 60 fps, above the 45 set)
                 // 1.0.76 (as DX t17): and 3/5 (36 fps at a 60 Hz strobe, held 2-2-1) -- short of 2/3 went down by a quarter (40 -> 30)
                 static const double kFrac[6] = { 0.5, 0.6, 2.0 / 3.0, 0.75, 0.8, 1.0 };
@@ -4428,7 +4430,7 @@ static void PresenterThread(Swapchain *sc)
                     {
                         const double from = cur >= 0 ? ladder[cur] : 0.0;
                         char wtxt[24] = "";
-                        cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0;
+                        cur = k; autoT = t; shortSecs = edgeSecs = roomSecs = roomMiss = 0; fullBits = 0;
                         autoFpsNow = (float)ladder[k]; g_status.autoFps = autoFpsNow; g_autoFps.store(autoFpsNow);
                         g_autoTop.store(ladder[k] >= strobe - 0.5);
                         warpClock.hint = ladder[k] / strobe; warpClock.hintUntil = Now() + 2.0;   // straight to Even pacing for 2 s
@@ -4444,7 +4446,7 @@ static void PresenterThread(Swapchain *sc)
                     if (cur < 0 || cur >= nL)
                     {
                         for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; failWork[i] = 0.0; }
-                        workEma = 0.0;
+                        workEma = 0.0; for (int i = 0; i < 30; i++) needT[i] = -100.0;
                         setRate(nL - 1, "start");
                     }
                     else if (hitchPaused) autoHitchT = t;
@@ -4468,6 +4470,10 @@ static void PresenterThread(Swapchain *sc)
                         if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
                         else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r;
                         if (n > 0) work = std::max(work, 1000.0 / r - capWaitMs);
+                        // 1.0.77 t10: the whole GPU load over the frame time. Reflex's GPU time leaves out what runs beside the game's own frame (the
+                        // presenter's passes, the desktop): Hellraiser 16.6 ms by the reports where the GPU was busy 20 of 23
+                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps : -1.0;
+                        if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
                         static double unsettledT = -100.0;
                         if (fps < 0.5 * r) unsettledT = t;
@@ -4510,7 +4516,11 @@ static void PresenterThread(Swapchain *sc)
                             topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
                         const bool topMissed = __builtin_popcount(topMiss) >= 3;
                         if (topMissed) { topMiss = 0; shortSecs = 2; }
-                        if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3))
+                        // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
+                        // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
+                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
+                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3;
+                        if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                         {
                             int k = cur - 1;
                             if (shortSecs >= 2)
@@ -4519,6 +4529,10 @@ static void PresenterThread(Swapchain *sc)
                                 for (int i = 0; i < std::min(f5n, 4); i++) reads = std::max(reads, f5[(f5n - 1 - i) % 5]);
                                 if (!wellShort) reads = med5Short ? fMed : m3;
                                 while (k > 0 && ladder[k] > 1.01 * reads) k--;
+                                // t10: with some room, not the rate it just about reads (Hellraiser read 47: 48, 45, then 40 -- 17 s of uneven frames); not
+                                // past a rate it reads where the one below is far (36 -> 30)
+                                const double calm = have >= 3 ? std::min(reads, m3) : reads;
+                                while (k > 0 && ladder[k] > 0.935 * calm && ladder[k - 1] >= 0.85 * ladder[k]) k--;
                             }
                             if (t - upT < 20.0 && cur == upFrom + 1)   // the step up just made failed
                             {
@@ -4535,7 +4549,7 @@ static void PresenterThread(Swapchain *sc)
                                 else LOGI("BFI Presenter: automatic frame rate cap: %.0f fps didn't hold -- not tried again for %.0f s (%s; GPU up to %.0f %%)", r, blockUntil[cur] - t,
                                           gpuFell ? "the GPU was the limit: next time its frames must be lighter" : "the GPU had room: the game was held back elsewhere, tried again by time only", tryLoad);
                             }
-                            setRate(k, topMissed ? (atTop ? "strobe cycles missed at one game frame per cycle" : "game frames skipped") : shortSecs >= 2 ? "the game fell short" : "no time to spare");
+                            setRate(k, topMissed ? (atTop ? "strobe cycles missed at one game frame per cycle" : "game frames skipped") : shortSecs >= 2 ? "the game fell short" : gpuFull ? "the GPU is full" : "no time to spare");
                         }
                         else if (cur + 1 < nL)
                         {
@@ -4549,7 +4563,12 @@ static void PresenterThread(Swapchain *sc)
                             if (ok) { roomSecs++; roomMiss = 0; }
                             else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // one second off is forgiven
                             else { roomSecs = 0; roomMiss = 0; }
-                            if (roomSecs >= 15) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryVram = false; setRate(cur + 1, "room for it"); }
+                            // t10: and the heaviest moments of the last 30 s must fit too, not only the average (Hellraiser: 40 tried in a light spot, short 5 s
+                            // later; 9 of the 11 failed tries in the logs so far); the second highest, so one stutter doesn't count. After 60 s with room it is tried anyway
+                            double p1 = 0.0, p2 = 0.0;
+                            for (int i = 0; i < 30; i++) if (t - needT[i] <= 31.0) { if (needMs[i] > p1) { p2 = p1; p1 = needMs[i]; } else if (needMs[i] > p2) p2 = needMs[i]; }
+                            const bool peakFits = p2 < 0.95 * 1000.0 / next || roomSecs >= 60;
+                            if (roomSecs >= 15 && peakFits) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryVram = false; setRate(cur + 1, "room for it"); }
                         }
                     }
                 }
