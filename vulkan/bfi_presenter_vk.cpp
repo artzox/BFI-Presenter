@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.78-t1"
+#define BFI_VERSION "1.0.78-t3"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4598,6 +4598,12 @@ static void PresenterThread(Swapchain *sc)
                             // later; 9 of the 11 failed tries in the logs so far); the second highest, so one stutter doesn't count. After 60 s with room it is tried anyway
                             double p1 = 0.0, p2 = 0.0;
                             for (int i = 0; i < 30; i++) if (t - needT[i] <= 31.0) { if (needMs[i] > p1) { p2 = p1; p1 = needMs[i]; } else if (needMs[i] > p2) p2 = needMs[i]; }
+                            // 1.0.78: heavy moments from before the load fell for good don't count: with 10 s in a row at under 70% of the next rate's time per
+                            // frame only those 10 count (a heavy area left: 24-30 s before the first step up, though 48 had room at once)
+                            double n1 = 0.0, n2 = 0.0; int nn10 = 0;
+                            for (int i = 0; i < 30; i++) if (t - needT[i] <= 10.5) { nn10++; if (needMs[i] > n1) { n2 = n1; n1 = needMs[i]; } else if (needMs[i] > n2) n2 = needMs[i]; }
+                            const bool lighter = nn10 >= 9 && n1 < 0.70 * 1000.0 / next;
+                            if (lighter) p2 = n2;
                             const bool peakFits = p2 < 0.95 * 1000.0 / next || roomSecs >= 60;
                             // 1.0.78: straight to a rate that clearly fits (the average and the heaviest moments of the last 30 s with 20% to spare, 25% at the
                             // top rate), not one rung every 15 s: after a heavy area it took over a minute from 30 back to 48
@@ -4608,7 +4614,7 @@ static void PresenterThread(Swapchain *sc)
                                     const double room = (fabs(ladder[i] - strobe) < 0.5 ? 0.75 : 0.80) * 1000.0 / ladder[i];
                                     if (std::max(workEma, p2) < room && t >= blockUntil[i] && failWork[i] <= 0.0) up = i;
                                 }
-                            if (roomSecs >= 15 && peakFits) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryVram = false; setRate(up, "room for it"); }
+                            if (roomSecs >= (lighter ? 10 : 15) && peakFits) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryVram = false; setRate(up, "room for it"); }
                         }
                     }
                 }
