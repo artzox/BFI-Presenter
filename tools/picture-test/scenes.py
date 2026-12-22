@@ -94,6 +94,8 @@ SCENES = [
     Scene('car', lambda t: (0.0, 1.55, 0.55 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=0.55)], Card(-60, 60, 0, 9, 60, leaves, vz=0.0)),
     # the same at 45 fps and high speed: the road near the bottom moves far and changes its motion along the way
     Scene('fastcar', lambda t: (0.0, 1.55, 1.2 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=1.2)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0)),
+    # the test game's street (tools/test-game): the car drifts nearer and further, the camera sways and looks round (a frame = 1/45 s)
+    Scene('streetcar', lambda t: (0.9*np.sin(t/45*.45+1), 1.7, t*0.4 - 6.0 - 0.8*np.sin(t/45*.7+5.6), 0.14*np.sin(t/45*.9)), [Card(-1, 1, 0.0, 1.4, 0.0, car, carmask, vz=0.4)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0)),
     # someone walks past a camera that stands still
     Scene('walker', lambda t: (0.0, 1.3, 0.0, 0.0), [Card(-0.3, 0.3, 0, 1.8, 3.4, person, personmask, vx=0.07)], Card(-60, 60, 0, 9, 9, bricks)),
     # the camera moves sideways round someone standing: what is near moves more than what is far
