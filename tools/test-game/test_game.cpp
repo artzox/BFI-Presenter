@@ -317,7 +317,7 @@ static void CreatePipelines()
     const UINT16 ix[6] = { 0, 1, 2, 2, 1, 3 }; void *m = nullptr; D3D12_RANGE none{ 0, 0 };
     CHECK(g_ib->Map(0, &none, &m), "Map"); memcpy(m, ix, sizeof ix); g_ib->Unmap(0, nullptr);
     // the load's target, and the clock on the GPU: three times a frame (its start, after the load, its end)
-    g_loadTex = Tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, L"load", 256, 256);
+    g_loadTex = Tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, L"load", 512, 512);
     g_dev->CreateRenderTargetView(g_loadTex, nullptr, Rtv(kBuffers + 5));
     D3D12_QUERY_HEAP_DESC qh{}; qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP; qh.Count = 3 * kBuffers; UINT64 hz = 0;
     if (SUCCEEDED(g_queue->GetTimestampFrequency(&hz)) && hz && SUCCEEDED(g_dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&g_tsHeap))))
@@ -418,6 +418,7 @@ static void ReadStamps(UINT bi)                                             // t
         std::vector<double> v = g_unitSeen; std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); g_unitMs = v[v.size() / 2];
     }
 }
+static void Submit();
 static void DrawLoad(UINT bi, double ms)
 {
     // in rounds of the shader's loop: a few to begin with, then what was measured says, at most 4 times as many from frame to frame
@@ -431,11 +432,19 @@ static void DrawLoad(UINT bi, double ms)
     Stamp(bi, 0);
     if (n > 0)
     {
-        D3D12_VIEWPORT vp{ 0, 0, 256, 256, 0, 1 }; D3D12_RECT sr{ 0, 0, 256, 256 }; const UINT draws = (UINT)ceil(n / 400);
-        g_list->RSSetViewports(1, &vp); g_list->RSSetScissorRects(1, &sr); g_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        g_list->SetGraphicsRootSignature(g_rs);
+        D3D12_VIEWPORT vp{ 0, 0, 512, 512, 0, 1 }; D3D12_RECT sr{ 0, 0, 512, 512 }; const UINT draws = (UINT)ceil(n / 400);
+        // Handed to the GPU in pieces of about 1 ms, as games do (a pass here, a pass there). In one piece of 20 ms BFI Presenter's own work couldn't
+        // get in between: it missed refreshes at loads where games at 98% leave it alone.
+        const UINT pieces = std::max(1u, std::min(40u, (UINT)(ms + 0.5))), per = std::max(1u, (draws + pieces - 1) / pieces);
+        auto State = [&]
+        {
+            g_list->RSSetViewports(1, &vp); g_list->RSSetScissorRects(1, &sr); g_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            g_list->SetGraphicsRootSignature(g_rs);
+        };
+        State();
         for (UINT i = 0; i < draws; i++)
         {
+            if (i && i % per == 0) { Submit(); CHECK(g_list->Reset(g_alloc[bi], nullptr), "Command list"); State(); }
             const float k[8] = { 0, 0, 0, 0, (float)std::min(400.0, n - i * 400.0), 0, 0, 0 };
             g_list->SetGraphicsRoot32BitConstants(2, 8, k, 0);
             Pass(g_psLoad, kBuffers + 5, 1);
@@ -663,7 +672,7 @@ static void WriteCapTest()
     }
     strcpy(e + 1, "BFITestGame_captest.txt");
     FILE *f = fopen(p, "w"); if (!f) return;
-    fprintf(f, "BFI Test Game: cap test, %ux%u, VSync %s\n\n", g_w, g_h, OnOff(g_vsync));
+    fprintf(f, "BFI Test Game (load in pieces): cap test, %ux%u, VSync %s\n\n", g_w, g_h, OnOff(g_vsync));
     fprintf(f, "%-26s %6s %9s %9s %8s %8s %8s %9s %7s\n", "load", "holds", "fps", "last 10s", "settled", "late", "changes", "GPU ms", "wanted");
     for (int k = 0; k < kStepCount; k++)
     {
