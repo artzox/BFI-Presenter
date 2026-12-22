@@ -6,7 +6,7 @@ cbuffer C : register(b0)
     float2 tm;                 // time now and at the frame before
     float2 size;               // of what is drawn
     float carZ, carZP;         // the car, now and before
-    uint frameNo, flags;       // flags: 1 the HUD texture is laid over the frame, 2 the character's vectors leave out his own motion
+    uint frameNo, flags;       // flags: 1 the HUD texture is laid over the frame, 2 the character's vectors leave out his own motion, 4 shadows
     uint scene;                // 1 the street, 2 the character (3 the same with flags 2), 4 the fence
     float runX, runXP;         // where the character is, now and at the frame before
 };
@@ -130,7 +130,16 @@ Hit Trace(float2 px)
     }
     return h;
 }
-float3 Paint(Hit h, float2 px)
+// How much light a place on the ground gets: the car and the character take their shadow with them, and as in a game the vectors
+// know nothing of it (they are the ground's).
+float Shade(float3 p)
+{
+    if (!(flags & 4u)) return 1.0;
+    if (scene >= 2u) { float2 q = float2((p.x - RunX(carZ)) / 0.55, p.z / 0.32); return 1.0 - 0.6 * (1.0 - smoothstep(0.35, 1.0, length(q))); }
+    float2 q = smoothstep(-0.28, 0.28, float2(1.0 - abs(p.x), min(p.z - carZ + 1.0, 4.5 - (p.z - carZ))));
+    return 1.0 - 0.65 * q.x * q.y;
+}
+float3 PaintLit(Hit h, float2 px)
 {
     float3 p = h.p;
     if (h.id == 0) return lerp(float3(0.62, 0.72, 0.85), float3(0.30, 0.45, 0.72), saturate(1.0 - 2.0 * px.y / size.y));
@@ -182,6 +191,7 @@ float3 Paint(Hit h, float2 px)
     if (p.y < 0.85) return float3(0.16, 0.14, 0.13);
     float s = x * 14.0 + p.y * 9.0; return (0.8 + 0.3 * (s - floor(s))) * (h.side < 0.0 ? float3(0.20, 0.32, 0.62) : float3(0.62, 0.50, 0.16));
 }
+float3 Paint(Hit h, float2 px) { float3 c = PaintLit(h, px); return h.id == 1 ? c * Shade(h.p) : c; }
 float4 PSScene(float4 pos : SV_Position) : SV_Target
 {
     float3 c = float3(0, 0, 0);

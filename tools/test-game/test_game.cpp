@@ -48,6 +48,7 @@ static bool g_turns[5] = { true, true, true, true, true };                   // 
 #define g_turn g_turns[g_scene]
 static float g_mouse = 0.0f;                                                 // how far the mouse went sideways since the last frame
 static int g_scale = 67;                                                     // the vectors' and depth's size, % of the screen, as DLSS Quality / Performance
+static bool g_shadow = true;   // the car's and the character's shadow on the ground
 static bool g_smallVec = false, g_hitch = false, g_help = true, g_cut = false;   // g_cut: the picture jumps (another scene), told to DLSS as a reset
 static UINT g_rw = 1, g_rh = 1, g_helpW = 0, g_helpH = 0;                    // that size in pixels; the options window's
 static std::vector<UINT32> g_helpPix; static int g_helpVer = 0, g_helpUpVer[1] = {}; static bool g_helpFirst = true;
@@ -131,12 +132,13 @@ static void DrawHelp()
     Add("R", "Vectors' and depth's size", "%d%% of the screen", g_scale);
     Add("M", "Motion handed to DLSS", "%s", OnOff(g_motion));
     Add("X", "Vectors at 2/3 of their length", "%s", OnOff(g_smallVec));
+    Add("S", "Shadows", "%s", OnOff(g_shadow));
     Add("H", "HUD", "%s", OnOff(g_hud));
     Add("U", "HUD drawn", "%s", kHudNames[g_hudStyle]);
     Add("F / F11", "Fullscreen", "%s", OnOff(g_fullscreen));
     Add("F1 / I", "This window", "%s", "close"); Add("Esc", "Quit", "%s", "");
     static const char *const look[][3] = { {},
-        { "The road just under the bumper: a dark line there is a copy of the car.", "Try: Keep contact edges with the object, on and off.", "" },
+        { "The road just under the bumper: a dark line there is a copy of the car.", "Try: Keep contact edges with the object, on and off.", "The shadow behind the car flickers: try Keep shadows with the object (S: no shadows)." },
         { "His outline, legs, hair and the thin blade against the trees.", "Try: Edge dilation 0, 1, 5; Self-tune; Soften uncertain fill; warp against interpolation.",
           "Behind him: background that warp has to make up and interpolation can show." },
         { "He is not in the vectors, as in some ports: he stutters or tears.", "Try: Measured motion where the game's is wrong. His outline should then run smoothly.", "T off: the camera stands still, his vectors are then all zero." },
@@ -354,7 +356,7 @@ static void DrawFrame(UINT bi, const World &now, const World &was, UINT frameNo,
     // kept near 0: whole steps of the scenes' patterns (8 m; the way there and back) is taken off both frames alike, so the numbers stay exact
     World a = now, b = was; const double off = floor(a.z / 9600.0) * 9600.0; a.z -= off; b.z -= off;
     Constants c{}; Camera(a, c.cam, c.carZ); Camera(b, c.camP, c.carZP);
-    c.tm[0] = (float)a.t; c.tm[1] = (float)b.t; c.size[0] = (float)g_w; c.size[1] = (float)g_h; c.frameNo = frameNo; bool motion = false; c.scene = (UINT)g_scene; c.runX = (float)RunX(c.carZ); c.runXP = (float)RunX(c.carZP);
+    c.tm[0] = (float)a.t; c.tm[1] = (float)b.t; c.size[0] = (float)g_w; c.size[1] = (float)g_h; c.frameNo = frameNo; bool motion = false; c.scene = (UINT)g_scene; c.flags = g_shadow ? 4u : 0u; c.runX = (float)RunX(c.carZ); c.runXP = (float)RunX(c.carZP);
 
     if (g_needFeature)
     {
@@ -576,7 +578,7 @@ static void ToggleFullscreen()
     }
 }
 static const struct { const char *name; int *i; bool *b; int lo, hi; } kOptions[] = {   // kept for the next start
-    { "Scene", &g_scene, nullptr, 1, 4 }, { "Speed", &g_speedIdx, nullptr, 0, 4 }, { "Hud", &g_hudStyle, nullptr, 1, 3 }, { "ShowHud", nullptr, &g_hud, 0, 1 },
+    { "Scene", &g_scene, nullptr, 1, 4 }, { "Speed", &g_speedIdx, nullptr, 0, 4 }, { "Hud", &g_hudStyle, nullptr, 1, 3 }, { "ShowHud", nullptr, &g_hud, 0, 1 }, { "Shadows", nullptr, &g_shadow, 0, 1 },
     { "Cap", &g_cap, nullptr, 0, 4 }, { "VectorSize", &g_scale, nullptr, 50, 100 }, { "VSync", nullptr, &g_vsync, 0, 1 }, { "Window", nullptr, &g_help, 0, 1 }, { "CameraScene1", nullptr, &g_turns[1], 0, 1 }, { "CameraScene2", nullptr, &g_turns[2], 0, 1 }, { "CameraScene3", nullptr, &g_turns[3], 0, 1 }, { "CameraScene4", nullptr, &g_turns[4], 0, 1 } };
 static void SaveOptions()
 {
@@ -629,6 +631,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
         case 'J': g_hitch = !g_hitch; break;
         case 'R': g_scale = g_scale == 100 ? 67 : g_scale == 67 ? 50 : 100; g_resize = true; break;
         case 'X': g_smallVec = !g_smallVec; break;
+        case 'S': g_shadow = !g_shadow; break;
         case 'H': g_hud = !g_hud; break;
         case 'U': g_hudStyle = g_hudStyle % 3 + 1; break;
         case 'M': g_motion = !g_motion; break;

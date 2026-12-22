@@ -10,13 +10,13 @@ Direct3D 12 GPU. Don't copy it into a real game.
 
 | Scene | For |
 |---|---|
-| 1 Street: a car ahead | contact edges: the road coming out from under the bumper |
+| 1 Street: a car ahead | contact edges: the road coming out from under the bumper; the car's shadow, which the road's motion carries off (Keep shadows with the object) |
 | 2 Character runs left and right | Edge dilation, Self-tune, Soften uncertain fill, warp against interpolation; T: the camera follows him or stands still |
 | 3 Character with wrong vectors | Measured motion where the game's is wrong: his own movement is missing from the vectors |
 | 4 Fence and fast turns | thin bars, the screen's edges, the moment a turn stops (Ease off as the motion slows); T: turn it yourself with the mouse or the right stick (Ease off on letting go) |
 
 Also: the vectors' and depth's size (R: 67%, 50%, 100% of the screen, as DLSS Quality, Performance, DLAA; the picture itself is
-always drawn at the full size), vectors at 2/3 of their length (X), a hitch every 2 seconds (J), frame rate caps (C).
+always drawn at the full size), shadows on and off (S), vectors at 2/3 of their length (X), a hitch every 2 seconds (J), frame rate caps (C).
 
 The ten boxes at the bottom left count frames in binary: a repeated frame shows the same boxes twice.
 
