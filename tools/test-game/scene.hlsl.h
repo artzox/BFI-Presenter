@@ -1,4 +1,4 @@
-// The test game's picture, drawn by three pixel shaders: the scene, its motion vectors and depth, and the frame with its HUD.
+// The test game's picture, drawn by a few pixel shaders: the scene, its motion vectors and depth, its HUD, and the finished frame.
 static const char kHlsl[] = R"HLSL(
 cbuffer C : register(b0)
 {
@@ -6,9 +6,10 @@ cbuffer C : register(b0)
     float2 tm;                 // time now and at the frame before
     float2 size;               // of what is drawn
     float carZ, carZP;         // the car, now and before
-    uint frameNo, flags;       // flags: 1 HUD, 2 the stand-in is in use
+    uint frameNo, flags;       // flags: 1 the HUD texture is laid over the frame
 };
 Texture2D<float4> tScene : register(t0);
+Texture2D<float4> tHud : register(t1);
 float4 VS(uint id : SV_VertexID) : SV_Position { return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0); }
 
 float Hash(float2 p) { p = frac(p * float2(0.1031, 0.1030)); p += dot(p, p.yx + 33.33); return frac((p.x + p.y) * p.x); }
@@ -124,19 +125,19 @@ Motion PSMotion(float4 pos : SV_Position)
     }
     return m;
 }
-bool In(float2 p, float x, float y, float w, float h) { return p.x >= x && p.y >= y && p.x < x + w && p.y < y + h; }
+// The frame: the upscaled scene as it is, or with the HUD texture laid over it (flags 1).
 float4 PSFrame(float4 pos : SV_Position) : SV_Target
 {
     float3 c = tScene.Load(int3(pos.xy, 0)).rgb;
-    if (!(flags & 1u)) return float4(c, 1.0);
-    float u = size.y / 720.0; float2 p = pos.xy / u; float W = size.x / u;   // the HUD, laid out for 720 lines
-    if (In(p, W - 300, 40, 250, 110)) c = lerp(c, float3(0.02, 0.05, 0.10), 0.45);                                       // see-through panel
-    if (In(p, W - 286, 56, 90, 6) || In(p, W - 286, 72, 200, 3) || In(p, W - 286, 82, 170, 3)) c = float3(1, 1, 1);
-    if (In(p, 50, 610, 300, 60)) c = float3(0.05, 0.06, 0.08);                                                            // solid panel
-    [loop] for (int b = 0; b < 10; b++) if (In(p, 64 + b * 27, 626, 20, 28)) c = ((frameNo >> b) & 1u) ? float3(0.95, 0.93, 0.85) : float3(0.2, 0.2, 0.22);   // frame number
-    if (In(p, 50, 40, 240, 12)) c = p.x < 50 + 170 ? float3(0.75, 0.12, 0.10) : float3(0.15, 0.05, 0.05);
-    float2 m = abs(p - float2(W * 0.5, 360)); if ((m.x < 0.8 && m.y < 14) || (m.y < 0.8 && m.x < 14)) c = float3(1, 1, 1);  // crosshair
-    if (In(p, 310, 40, 12, 12)) c = (flags & 2u) ? float3(0.1, 0.85, 0.2) : float3(0.95, 0.1, 0.1);                       // the stand-in: green in use, red not
+    if (flags & 1u) { float4 h = tHud.Load(int3(pos.xy, 0)); c = h.rgb + (1.0 - h.a) * c; }
     return float4(c, 1.0);
 }
+// The HUD's parts, one rectangle a draw: colour already multiplied by its cover, blended over what is there.
+cbuffer R : register(b1) { float4 rect, colour; };                     // in pixels: left, top, right, bottom
+float4 VSHud(uint id : SV_VertexID) : SV_Position
+{
+    float2 p = float2((id & 1) ? rect.z : rect.x, (id & 2) ? rect.w : rect.y) / size;
+    return float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+}
+float4 PSHud(float4 pos : SV_Position) : SV_Target { return float4(colour.rgb * colour.a, colour.a); }
 )HLSL";

@@ -13,12 +13,22 @@ Direct3D 12 GPU. Don't copy it into a real game.
 | T | camera turning on / off |
 | C | frame rate cap: off, 30, 45, 60, 90 |
 | H | HUD on / off |
+| U | how the HUD is drawn, 1-3 (below; kept for the next start) |
 | M | motion to the stand-in on / off (the square next to the red bar: green = on, red = off) |
 | V | VSync |
 | F or F11 | fullscreen |
 | Space / Esc | pause / quit |
 
 The ten boxes at the bottom left count frames in binary: a repeated frame shows the same boxes twice.
+
+The HUD can be drawn in three ways, as games do it:
+
+1. **Own texture**: into a texture of its own, laid over the scene in the last pass (Unreal Engine).
+2. **Into the frame**: over the scene in the frame's texture, then one more pass to the back buffer.
+3. **Onto the back buffer**: the presenter's HUD capture can't see this one; only the comparison with DLSS's output is left.
+
+For 1 and 2, switch on **Capture the HUD from the game's drawing** in the presenter. Restart the test game after changing from
+1 to 2: once the presenter has found a HUD texture it keeps to it for the session.
 
 `BFITestGame.exe --check` draws four frames, tests that every pixel's vector leads to the same thing in the frame before and
 that the depth is right, and writes `check.txt` and `check_frame.bmp`.
