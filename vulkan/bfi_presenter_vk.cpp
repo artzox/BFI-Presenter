@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.78-t1"
+#define BFI_VERSION "1.0.78-t2"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3974,8 +3974,11 @@ static void PresenterThread(Swapchain *sc)
                 LOGI("BFI Presenter: QueueDarkRefresh: trying again (try %d of 4)", pairRetries);
             }
             else if (s.queueDark && !pairOff && vblank && s.pacing && !qa && sc->nReal >= 3 && s.enabled && s.frames >= 2 &&
-                     slotNow == 0 && !hitchPaused && swapState == 0 && soften <= 0.0f && !GradualSaverOn(s) && presOk)
+                     slotNow == 0 && swapState == 0 && soften <= 0.0f && !GradualSaverOn(s) && presOk)
             {
+                // 1.0.78: also while the hitch guard has BFI paused (both refreshes show the same frame then). Without the pairs every refresh needed the
+                // GPU in time, so a busy GPU made far more misses in the pause than before it, and they kept it going (the test game at 91% load:
+                // 0.3 missed refreshes a second with BFI on, 8.5 paused; Oblivion, Witcher 3: 6-10% of the time paused)
                 pairNext = true;
                 pairVbT = tVb;
                 pairLitPresS = tPres - tSub;

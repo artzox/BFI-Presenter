@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.78-t1"
+#define BFI_ADDON_VERSION "1.0.78-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7208,8 +7208,11 @@ static DWORD WINAPI PresenterThread(void *)
             LOGI("BFI Presenter: QueueDarkRefresh: trying again (try %d of 4)", pairRetries);
         }
         else if (s.queueDark && !pairOff && tickedAtVb && s.pacing && !s.queueAhead && !vsyncOverridden && n >= 3 && s.enabled &&
-                 s.frames >= 2 && slotNow == 0 && !hitchPaused && swapState == 0 && soften <= 0.0f && !GradualSaverOn(s) && SUCCEEDED(hr))
+                 s.frames >= 2 && slotNow == 0 && swapState == 0 && soften <= 0.0f && !GradualSaverOn(s) && SUCCEEDED(hr))
         {
+            // 1.0.78: also while the hitch guard has BFI paused (both refreshes show the same frame then). Without the pairs every refresh needed the
+            // GPU in time, so a busy GPU made far more misses in the pause than before it, and they kept it going (the test game at 91% load:
+            // 0.3 missed refreshes a second with BFI on, 8.5 paused; Oblivion, Witcher 3: 6-10% of the time paused)
             pairNext = true;
             pairVbT = tVb;
             pairLitPresS = tPres - tSub;
