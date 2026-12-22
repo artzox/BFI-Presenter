@@ -663,7 +663,7 @@ static void WriteCapTest()
     }
     strcpy(e + 1, "BFITestGame_captest.txt");
     FILE *f = fopen(p, "w"); if (!f) return;
-    fprintf(f, "BFI Test Game: cap test, %ux%u, VSync %s, the game's own cap %d\n\n", g_w, g_h, OnOff(g_vsync), kCaps[g_cap]);
+    fprintf(f, "BFI Test Game: cap test, %ux%u, VSync %s\n\n", g_w, g_h, OnOff(g_vsync));
     fprintf(f, "%-26s %6s %9s %9s %8s %8s %8s %9s %7s\n", "load", "holds", "fps", "last 10s", "settled", "late", "changes", "GPU ms", "wanted");
     for (int k = 0; k < kStepCount; k++)
     {
@@ -847,7 +847,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
         if (msg.message == WM_QUIT) break;
         if (IsIconic(g_hwnd)) { Sleep(20); continue; }
         if (g_resize) { g_resize = false; Resize(); cut = true; }
-        if (kCaps[g_cap])
+        if (kCaps[g_cap] && g_step < 0)                                      // the cap test runs without the game's own cap
         {
             const double step = 1.0 / kCaps[g_cap]; double n = Now();
             due += step; if (due < n - step || due > n + step) due = n;
