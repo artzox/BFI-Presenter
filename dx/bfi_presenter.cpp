@@ -12482,7 +12482,7 @@ static void TuneHarvest(UINT s)
         if (tuneStreak >= 3)
         {
             const float was = tuneC;
-            tuneC = std::max(0.0f, std::min(kDilMax, tuneC + 0.5f * (float)want));
+            tuneC = std::max(0.0f, std::min(std::max(5.0f, tuneC), tuneC + 0.5f * (float)want));   // up to 5 (t4-t9: 10): in a real game 10 smears far too much (Oblivion)
             tuneStreak = 0; tuneWant = 0;
             if (tuneC != was)
             {
@@ -19522,7 +19522,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
                                                               "the thing in front moves on the screen (or against what is behind it, if that is less),\n"
                                                               "times how far frames are being moved. A character the camera follows: the edge stays close;\n"
-                                                              "one crossing the screen fast: it reaches further. Set the reach to 10 to let it choose freely.");
+                                                              "one crossing the screen fast: it reaches further. The reach set above is the most it\n"
+                                                              "uses: 2-3 suits most games, 10 smears far too much (Oblivion Remastered).");
                 if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
                 {
                     static const char *const kTuneNames[] = { "Off", "Measure only", "Adjust Edge dilation" };
