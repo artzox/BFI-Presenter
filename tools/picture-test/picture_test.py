@@ -12,10 +12,10 @@ def build():
     rd = lambda p: open(os.path.join(ROOT, p), encoding='utf-8').read()
     cut = lambda s, n: s[s.index('static const char %s[] = R"HLSL(' % n):].split('R"HLSL(', 1)[1].split(')HLSL"', 1)[0]
     main = rd('dx/bfi_presenter.cpp'); open(T + '/main.hlsl', 'w').write(cut(main, 'kShader')); open(T + '/warp.hlsl', 'w').write(cut(rd('dx/bfi_warp.h'), 'kWarpShader'))
-    for f, e in (('main', 'PSMain'), ('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer')):
+    for f, e in (('main', 'PSMain'), ('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
         sh('glslangValidator', '-D', '-V', '-S', 'frag', '-e', e, '--source-entrypoint', e, '--hlsl-offsets', '--stb', 'frag', '0', '--ssb', 'frag', '100', '--scb', 'frag', '200', T + '/%s.hlsl' % f, '-o', T + '/%s.spv' % e)
     open(T + '/v.vert', 'w').write('#version 450\nvoid main(){vec2 u=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);gl_Position=vec4(u*2.0-1.0,0,1);}'); sh('glslangValidator', '-V', T + '/v.vert', '-o', T + '/v.spv')
-    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
+    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
     sh('g++', '-O2', '-std=c++17', '-w', '-I', os.path.join(ROOT, 'third_party/vulkan-headers'), HERE + '/runner.cpp', '-o', T + '/runner', '-ldl')
 job = []; cnt = [0]
 def put(a):
@@ -26,6 +26,7 @@ def new(w, h): cnt[0] += 1; return ('%s/o%d.f32' % (T, cnt[0]), w, h)
 def blob(fmt, v): cnt[0] += 1; n = '%s/c%d.bin' % (T, cnt[0]); open(n, 'wb').write(struct.pack('<' + fmt, *v)); return n
 def get(o): return np.fromfile(o[0], np.float32).reshape(o[2], o[1], 4)
 ZERO = None
+KEEPOFF = bool(os.environ.get('NOKEEP')); MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
 def dx_pass(entry, w, h, consts, reg, texs, nout, lo, fmt='rgba16f'):   # the formats the presenter makes them in
     job.append('pass %s/%s.spv %s frag %d %d' % (T, entry, entry, w, h)); job.append('ubo %d %s' % (200 + reg, consts)); job.append('samp 0 100')
@@ -50,10 +51,11 @@ class DX:
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
         fl = 8192 | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, 4.0 if contact else 0.0, 0])
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if os.environ.get('NOKEEP') else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
-        return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 16), 'rgba32f')[0]
+        if not KEEPOFF: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
+        return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 17), 'rgba32f')[0]
 class VK:
     name = 'Vulkan'
     @staticmethod
@@ -64,9 +66,13 @@ class VK:
         o = new(W // 2, H // 2); job.append('out 2 %s rgba16f' % o[0]); job.append('run'); return o, None
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
-        fl = 8192 | (65536 if interp else 2048 | 64 << 24)
-        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
-        for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, ZERO, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
+        fl = 8192 | (65536 if interp else 2048 | 64 << 24); sm = ZERO
+        if not KEEPOFF:
+            job.append('pass %s/shademap.spv main comp %d %d' % (T, MW, MH)); job.append('push ' + blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, 256 << 8]))
+            for b, x in enumerate((f.cur, flow, f.prev)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
+            sm = new(MW, MH); job.append('out 3 %s rgba16f' % sm[0]); job.append('run')
+        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if os.environ.get('NOKEEP') else 8192), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
+        for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, ZERO, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin'), (2, 9, sm, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
         o = new(W, H); job.append('out 1 %s rgba8' % o[0]); job.append('out 2 %s.apl r32f' % o[0]); job.append('run'); return o
 
 class Frame: pass
@@ -150,6 +156,7 @@ def main():
                     b = i == 3; low = b & ~np.roll(b, -1, 0) & (np.arange(H)[:, None] > H // 2); m = np.zeros_like(b)
                     for n in range(2, 26): m |= np.roll(low, n, 0)
                     r['contact'] = m & ~b
+                if s.shade: r['shadow edge'] = s.shaded(round(t + k, 2))
                 return r
             if not only or any(o != 'hud' for o in only):
                 f.cur, f.prev = put(rgba(q8(pic[0.0]))), put(rgba(q8(pic[-1.0])))
