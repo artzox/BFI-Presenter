@@ -79,16 +79,17 @@ void main()
         // Dilation (FrameWarpGameDilate, 1.0.48, as DX): the vector of the nearest point within R depth texels around
         // this one (8 directions), so the edge of something in front moves with it instead of staying behind with the background.
         // 1.0.56 (as DX): half texels up to 5, the rings spread evenly out to the reach
-        float Rf = float((g.flags >> 4) & 15u) * 0.5;
+        float Rf = float(((g.flags >> 4) & 15u) + ((g.flags & 4096u) != 0u ? 16u : 0u)) * 0.5;   // up to 10 since 1.0.77
         // 1.0.58, automatic (as DX): a nearer point's vector only within 1 texel plus its motion against this point's
-        // times how far the frame is moved, up to Rf; rings every half texel
+        // times how far the frame is moved, up to Rf; rings every half texel, at most 10
+        // 1.0.77 (as DX): or its motion on the screen, where that is less (a character the camera follows)
         bool dAuto = (g.flags & 256u) != 0u;
         vec2 m0 = m;
         // 1.0.76 t26 (flags & 2048, FrameWarpContactEdges): only a point clearly (3%) nearer than this one -- where a car
         // or a foot meets the ground, the ground just in front is a hair nearer and its fast motion was taken over the edge
         float nearC = nearv;
         bool contact = (g.flags & 2048u) != 0u;
-        int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
+        int n = dAuto ? int(min(ceil(Rf * 2.0), 10.0)) : int(ceil(Rf));
         const ivec2 dirs[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1));
         vec2 dt = 1.0 / g.dMap.xy;
         // 1.0.77 (as DX): the rim of a contact edge -- ground texels right beside something standing on it hold the last row of
@@ -131,7 +132,7 @@ void main()
                 }
                 vec2 mn = texelFetch(gMv, clamp(ivec2(nu * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
                 if (mn.x == g.mvInvalid || mn.y == g.mvInvalid || any(isnan(mn))) continue;
-                if (dAuto && dist > 1.0 + length((mn - m0) * g.mvScale * g.dMap.xy) * g.perRendered * g.dilAhead) continue;
+                if (dAuto && dist > 1.0 + min(length((mn - m0) * g.mvScale * g.dMap.xy), length(mn * g.mvScale * g.dMap.xy)) * g.perRendered * g.dilAhead) continue;
                 nearv = nn; m = mn;
             }
     }

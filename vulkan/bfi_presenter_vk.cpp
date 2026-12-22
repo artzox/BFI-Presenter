@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.77-t3"
+#define BFI_VERSION "1.0.77-t4"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -289,6 +289,9 @@ static std::map<std::string, std::string> ReadIni()
 
 // ---------------------------------------------------------------- settings
 // Same keys as the Direct3D 12 add-on, so one BFIPresenter.ini works for both.
+// Edge dilation's reach in the motion pass's flags, in half texels (up to 10 texels since 1.0.77: a fifth bit, away from the four before)
+static const float kDilMax = 10.0f;
+static uint32_t DilBits(float reach) { const uint32_t h = (uint32_t)std::lround(std::max(0.0f, std::min(kDilMax + 1.0f, reach)) * 2.0f); return (h & 15u) << 4 | ((h & 16u) != 0 ? 4096u : 0u); }
 struct Settings
 {
     int   enabled  = 1;       // 0 = passthrough (presenter still owns timing)
@@ -510,7 +513,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.warpMeasFix = KvInt(kv, "FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
     s.warpZoom = std::max(0.0f, std::min(8.0f, KvFloat(kv, "FrameWarpZoom", 0.0f)));
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, KvFloat(kv, "FrameWarpGameMotionEaseStrength", 1.0f)));
-    s.warpDilate = std::round(std::max(0.0f, std::min(5.0f, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
+    s.warpDilate = std::round(std::max(0.0f, std::min(kDilMax, KvFloat(kv, "FrameWarpGameDilate", 1.0f))) * 2.0f) * 0.5f;
     s.warpDilAuto = KvInt(kv, "FrameWarpGameDilateAuto", 0) ? 1 : 0;
     s.warpTune = std::max(0, std::min(2, KvInt(kv, "FrameWarpSelfTune", 0)));
     s.warpScaleChk = KvInt(kv, "FrameWarpGameMotionScaleCheck", 0) ? 1 : 0;
@@ -5070,7 +5073,7 @@ static void PresenterThread(Swapchain *sc)
                     {
                         // A game (window title) read: start from what it learned once its refresh rate is known.
                         learnGen = g; learnApply = true; learnSavedDown = -1; learnMine = LearnRec();
-                        g_tuneDilRead = (learnRead.tuneDil >= 1 && learnRead.tuneDil <= 11) ? learnRead.tuneDil : 0;
+                        g_tuneDilRead = (learnRead.tuneDil >= 1 && learnRead.tuneDil <= 21) ? learnRead.tuneDil : 0;
                     }
                     learnWarm = capOn ? learnWarm + 1 : 0;
                     learnHoldAhead = learnApply && capOn && learnRead.down == 1 && learnRead.frames == s.frames && fabs(learnRead.hz - hzA) < 0.05;
@@ -6358,7 +6361,7 @@ static float TuneCenter()
     const int rd = g_tuneDilRead.load();
     if (tuneC < 0.0f || tuneModeSeen != 2 || rd != tuneReadSeen)
     {
-        tuneC = rd >= 1 ? (float)(rd - 1) * 0.5f : std::min(5.0f, g_shared.warpDilate + g_shared.warpTuneLean);   // so it starts where it is set
+        tuneC = rd >= 1 ? (float)(rd - 1) * 0.5f : std::min(kDilMax, g_shared.warpDilate + g_shared.warpTuneLean);   // so it starts where it is set
         tuneModeSeen = 2; tuneReadSeen = rd; tuneWant = tuneStreak = 0;
         LOGI("BFI Presenter: frame warp self-tune: adjusting Edge dilation -- scores centred on %.1f (%s), used %.1f (lean %.1f)",
              tuneC, rd >= 1 ? "kept for this game" : "as set", std::max(0.0f, tuneC - g_shared.warpTuneLean), g_shared.warpTuneLean);
@@ -6568,7 +6571,7 @@ static void TuneHarvest(uint32_t s)
         if (tuneStreak >= 3)
         {
             const float was = tuneC;
-            tuneC = std::max(0.0f, std::min(5.0f, tuneC + 0.5f * (float)want));
+            tuneC = std::max(0.0f, std::min(kDilMax, tuneC + 0.5f * (float)want));
             tuneStreak = 0; tuneWant = 0;
             if (tuneC != was)
             {
@@ -6662,7 +6665,7 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
         const int kind = nk ? kinds[tuneKindSeq++ % (unsigned)nk] : 0;
         tuneKind[cur] = kind;
         const float c = kind == 0 ? TuneCenter() : DilateUsed();
-        const float cd[3] = { std::max(0.0f, c - 1.0f), c, std::min(7.5f, c + 1.0f) };
+        const float cd[3] = { std::max(0.0f, c - 1.0f), c, std::min(kDilMax + 1.0f, c + 1.0f) };
         d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso);
         for (int k = 0; k < 3; k++)
         {
@@ -6679,7 +6682,7 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
             }
             d->UpdateDescriptorSets(d->device, 6, wr, 0, nullptr);
             GPush gk = gp;
-            if (kind == 0) gk.flags = (gp.flags & ~(15u << 4)) | ((uint32_t)std::lround(cd[k] * 2.0f) << 4);
+            if (kind == 0) gk.flags = (gp.flags & ~((15u << 4) | 4096u)) | DilBits(cd[k]);
             else
             {   // the vectors as handed over times this scale (instead of the scale set); the reach as used
                 const float r = kScaleSet[kind - 1][k] / std::max(0.01f, g_shared.warpGameScale);
@@ -6798,7 +6801,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
-    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | ((uint32_t)std::lround(DilateUsed() * 2.0f) << 4)
+    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(DilateUsed())
              | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
@@ -10319,13 +10322,13 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "it moved (it broke up on filled flashes). Only while an effect is on. Switched on, it\n"
                                                               "takes effect when the game next recreates its swap chain (a resolution or mode change).");
             }
-            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, 5.0f, s.warpDilate > 0.0f ? "%.1f" : "off"))
+            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, kDilMax, s.warpDilate > 0.0f ? "%.1f" : "off"))
                 s.warpDilate = std::round(s.warpDilate * 2.0f) * 0.5f;   // half steps
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: each point takes the motion of the nearest thing within this many of\n"
                                                           "the game's depth texels, so the edges of what is in front move with it instead of staying\n"
                                                           "behind with the background (outlines around characters). Higher reaches further, for\n"
                                                           "things close to the camera; too high and the background next to an edge moves with it\n"
-                                                          "(a halo). Half steps up to 5. 1 by default, 0 = off.");
+                                                          "(a halo), so above 3 switch Automatic edge dilation on. Up to 10. 1 by default, 0 = off.");
             {
                 bool mf = s.warpMeasFix != 0;
                 if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
@@ -10347,9 +10350,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 bool da = s.warpDilAuto != 0;
                 if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
-                                                              "the thing in front moves against what is behind it, times how far frames are being moved\n"
-                                                              "(frame warp's ahead, or interpolation's step back). A slow camera or a small move: the edge\n"
-                                                              "stays close; a fast one: it reaches further. Set the reach to 5 to let it choose freely.");
+                                                              "the thing in front moves on the screen (or against what is behind it, if that is less),\n"
+                                                              "times how far frames are being moved. A character the camera follows: the edge stays close;\n"
+                                                              "one crossing the screen fast: it reaches further. Set the reach to 10 to let it choose freely.");
                 if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
                 {
                     static const char *const kTuneNames[] = { "Off", "Measure only", "Adjust Edge dilation" };

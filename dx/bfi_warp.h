@@ -297,10 +297,14 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // size, so along the edge of something in front the frame's pixels took the background's vector: the edge stayed
         // behind (doubled outlines, a smear on filled flashes). Now the edge moves with what it belongs to.
         // 1.0.56: in half texels up to 5, the rings spread evenly out to the reach
-        const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 5)
+        const float Rf = float(((gFlags >> 16) & 15u) + ((gFlags & 4194304u) != 0 ? 16u : 0u)) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 10; 5 until 1.0.77)
         // 1.0.58, automatic (FrameWarpGameDilateAuto): how far the edge of something in front ends up from where its
         // vector is is its motion against what is behind it, times how far the frame is moved -- a nearer point's
-        // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
+        // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel (at most 10: above a
+        // reach of 5 they spread out)
+        // 1.0.77: or its motion on the screen, where that is less. A character the camera follows stands still on the screen
+        // while the background passes behind him: nothing of him is left behind, and the wide rim only held the background
+        // around him (picture test, 1080p: error 2.1 -> 1.3); crossing the screen he needs all of it
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
         // 1.0.76 test (gFlags & 2097152, FrameWarpContactEdges; as the Vulkan layer t26-t28): only a point clearly (3%) nearer,
@@ -336,7 +340,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         if (Rf > 0.0 && mOk && !rim)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
-            const int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
+            const int n = dAuto ? int(min(ceil(Rf * 2.0), 10.0)) : int(ceil(Rf));
             static const int2 dirs[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
             [loop] for (int r = 1; r <= n; r++)
                 [unroll] for (int k = 0; k < 8; k++)
@@ -359,7 +363,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
-                    if (dAuto && dist > 1.0 + length((mn - m0) * gMvScale * gDepthMap.xy) * gPerRendered * gDilAhead) continue;
+                    if (dAuto && dist > 1.0 + min(length((mn - m0) * gMvScale * gDepthMap.xy), length(mn * gMvScale * gDepthMap.xy)) * gPerRendered * gDilAhead) continue;
                     nearv = nn; m = mn;
                 }
         }
