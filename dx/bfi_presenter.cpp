@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.77-t7"
+#define BFI_ADDON_VERSION "1.0.77-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7917,9 +7917,26 @@ static DWORD WINAPI PresenterThread(void *)
                             // else the GPU load and the presenter's hold. t1 took the frame time less the wait in Reflex's sleep: Reflex
                             // sleeps the CPU until the GPU is ready, so that waited ~20 ms at 40 fps while the GPU was busy 19-22 ms of the
                             // 25 (Oblivion Remastered): 45 was tried every 15-30 s and fell short every time
+                            bool capInSubmit = false;
                             double work = -1.0;
                             if (t - rsLastT < 3.0 && rsLast.frames > 0 && rsLast.gpuActiveMs > 0.0)
-                                work = std::max(rsLast.gpuActiveMs, std::max(rsLast.simMs, rsLast.submitMs));
+                            {
+                                // 1.0.77: a submit (or simulation) as long as the frame itself while the rate holds and the GPU has room is mostly
+                                // the wait for this cap (Hellraiser: submit 27.7 of 27.8 ms at 36 fps, the GPU busy 15-22): counted, no rate above
+                                // ever fitted and it stayed at 36 for good. Left out then: the GPU's time and load decide, with more to spare
+                                const double period = 1000.0 / r;
+                                capInSubmit = fps >= 0.97 * r && rsLast.gpuActiveMs < 0.85 * period && std::max(rsLast.submitMs, rsLast.simMs) > 0.93 * period;
+                                work = rsLast.gpuActiveMs;
+                                if (!capInSubmit || rsLast.submitMs <= 0.93 * period) work = std::max(work, rsLast.submitMs);
+                                if (!capInSubmit || rsLast.simMs <= 0.93 * period) work = std::max(work, rsLast.simMs);
+                                if (capInSubmit && g_status.gpuGame > 0.0) work = std::max(work, g_status.gpuGame / 100.0 * period);
+                                static bool said = false;
+                                if (capInSubmit && !said)
+                                {
+                                    said = true;
+                                    LOGI("BFI Presenter: automatic frame rate cap: the wait for the cap is inside the game's submit (%.1f of %.1f ms, GPU busy %.1f) -- left out when looking for room", rsLast.submitMs, period, rsLast.gpuActiveMs);
+                                }
+                            }
                             else
                             {
                                 if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
@@ -8030,7 +8047,7 @@ static DWORD WINAPI PresenterThread(void *)
                                 // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
                                 // t19: to the top rate (one game frame per strobe cycle) with 15% to spare (a Vulkan test game: stepped up at 14.5-15.5 ms of
                                 // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
-                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : 0.95;
+                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : capInSubmit ? 0.90 : 0.95;
                                 const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
                                 const bool ok = fps >= 0.97 * r && fits && secFrameSkips == 0 &&   /* t21: no frame skipped that second */
                                                     t >= blockUntil[cur + 1] && !vramShort;
