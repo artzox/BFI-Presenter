@@ -14,6 +14,6 @@ x86_64-w64-mingw32-g++ -O2 -std=c++17 -municode -mwindows -static -s \
     "$IG/imgui.cpp" "$IG/imgui_draw.cpp" "$IG/imgui_tables.cpp" "$IG/imgui_widgets.cpp" \
     "$IG/backends/imgui_impl_win32.cpp" "$IG/backends/imgui_impl_dx11.cpp" \
     app_res.o -o BFIPresenterManager.exe \
-    -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lwinhttp -lversion -lshell32 -lole32 -luuid -ladvapi32 -lgdi32 -luser32
+    -ld3d11 -ld3dcompiler -ldxgi -ldwmapi -lwinhttp -lversion -lshell32 -lole32 -luuid -ladvapi32 -lgdi32 -luser32 -lbcrypt
 rm -f app_res.o
 echo "built manager/BFIPresenterManager.exe"

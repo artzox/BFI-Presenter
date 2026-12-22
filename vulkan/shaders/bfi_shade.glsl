@@ -22,6 +22,7 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
 layout(set = 2, binding = 8) uniform sampler2D fixTex;   // 1.0.75 test, FrameWarpMeasuredWhereWrong (measfix.comp): xy measured motion, z how much, w the farther thing's nearness
+layout(set = 2, binding = 9) uniform sampler2D shadeMap;   // 1.0.77 test, FrameWarpKeepShadows (shademap.comp)
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
 // 1.0.49 (as DX): and, while ReShade's window is open (flags & 32768), where it stands still in the finished frames too
@@ -119,7 +120,11 @@ vec2 WarpShiftGame(vec2 uv)
     if ((pc.warpSrc & 2048u) != 0u && (pc.flags & 65536u) == 0u && bestNear < 0.0 && backNear <= 1.0)
     {
         vec4 o = GameFlowRaw(uv);
-        if (o.w > -0.5 && backNear > o.w * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return vec2(0.0); }
+        // 1.0.77 (as DX): the ground gets nearer row by row -- compared where it meets the thing, not here (a fixed 3% left a dark
+        // copy of a car's lower edge a few rows down)
+        float ahead = GameFlowRaw(uv + m[0] * L).w;
+        float atEdge = o.w - clamp(ahead - o.w, 0.0, 0.25 * o.w);
+        if (o.w > -0.5 && backNear > atEdge * 0.97 && length(backOwn * osz) < 0.5 * length(o.xy * osz)) { gContact = true; return vec2(0.0); }
     }
     if ((pc.flags & 131072u) != 0u) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     // Interpolated (warp = -(1 - f)): what the newer frame doesn't show here is about to be covered in it -- the frame before
@@ -223,6 +228,20 @@ vec2 EdgeFade(vec2 cp, vec2 d, vec2 size)
     return d * k;
 }
 // The game's frame moved ahead (Catmull-Rom, 9 bilinear taps). False = show the pixel as rendered.
+// 1.0.77, ReShade's window open (flags & 16777216; as DX): preCur / prePrev are the frames right before it was drawn on them.
+// Where the finished frame differs, it is a window: never moved; reach > 0: or one this near.
+bool RsWindow(vec2 p, float reach)
+{
+    if ((pc.flags & 16777216u) == 0u) return false;
+    ivec2 sz = textureSize(src, 0);
+    for (int i = 0; i < (reach > 0.0 ? 5 : 1); i++)
+    {
+        vec2 o = i == 0 ? vec2(0.0) : vec2((i & 1) != 0 ? -reach : reach, i < 3 ? -reach : reach);
+        ivec2 q = clamp(ivec2(p + o), ivec2(0), sz - 1);
+        if (any(greaterThan(abs(texelFetch(src, q, 0).rgb - texelFetch(preCur, q, 0).rgb), vec3(0.0005)))) return true;
+    }
+    return false;
+}
 bool InOsd(vec2 p)
 {
     if (pc.osdB == 0u) return false;
@@ -234,6 +253,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     c = vec3(0.0);
     vec2 size = vec2(textureSize(src, 0));
     vec2 inv = 1.0 / size;
+    if (RsWindow(fc, 0.0)) return false;                  // ReShade's window: as rendered
     vec2 d = WarpShift(fc * inv) * size;
     if ((pc.flags & 8192u) != 0u) d = EdgeFade(fc, d, size);
     if (pc.warpSnapX > 0.0) d.x = round(d.x / pc.warpSnapX) * pc.warpSnapX;
@@ -250,6 +270,11 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.warpSrc & 255u) != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
     if (Still(ivec2(p), size)) return false;
     gSrcPos = p;
+    if (RsWindow(p, 2.0))                                 // the scene from under ReShade's window: from the frame without it
+    {
+        c = gFromPrev ? textureLod(prePrev, p * inv, 0.0).rgb : textureLod(preCur, p * inv, 0.0).rgb;
+        return true;
+    }
     // 1.0.64, FrameWarpWholePixels (as DX): each pixel taken whole, not blended from its neighbours
     const bool whole = (pc.flags & 2097152u) != 0u;
     const ivec2 pw = clamp(ivec2(floor(p)), ivec2(0), ivec2(size) - 1);
@@ -282,6 +307,24 @@ bool FetchWarped(vec2 fc, out vec3 c)
     // 1.0.56, without splat: not found in the newer frame and not taken from the frame before (the background's motion)
     else if ((pc.flags & 262144u) != 0u && (pc.flags & 131072u) == 0u && gUncov) c = mix(c, vec3(0.0, 1.0, 1.0), 0.5);
     return true;
+}
+// 1.0.77 test, FrameWarpKeepShadows (warpSrc & 8192): a shadow or a reflection that stays with a car (or a character) on screen lies on ground whose
+// motion is the road's, so moved flashes carried it off with the road and the rendered ones had it back: it flickered. The
+// light around the pixel (x) and around the place it is taken from (p), from the map made once per pair of frames (shademap.comp):
+// the step between them was there in the frame before too, and staying fits better than moving with the ground -- then the pixel gets
+// the light of its own place, and only the ground's texture moves. (A mark on the ground between the two has moved past both by then.)
+vec3 KeepShade(vec3 c, vec2 x, vec2 p)
+{
+    vec2 inv = 1.0 / vec2(textureSize(src, 0));
+    vec4 a = textureLod(shadeMap, x * inv, 0.0), b = textureLod(shadeMap, p * inv, 0.0);   // each value times its weight (w)
+    if (min(a.w, b.w) < 0.1) return c;
+    a /= a.w; b /= b.w;
+    float stp = abs(a.x - b.x), stay = a.y + b.y, moved = a.z + b.z;
+    float k = smoothstep(0.45, 0.70, stp / (stp + stay + 0.01)) * smoothstep(0.02, 0.06, stp) * smoothstep(0.35, 0.60, moved / (moved + stay + 0.005));
+    if (k <= 0.0) return c;
+    float r = clamp(exp((a.x - b.x) * k), 0.2, 5.0);
+    if (pc.outType == 2u) return LinToPq(PqToLin(c) * r);
+    return c * r;
 }
 // 1.0.75 (FrameWarpZoom, as DX): the frame read between its pixels, Catmull-Rom as a moved flash is (9 bilinear taps)
 vec3 SampleCR(vec2 p)
@@ -323,7 +366,7 @@ vec3 Fetch(vec2 fc)
     if (pc.warp != 0.0)
     {
         vec3 m;
-        if (FetchWarped(fc, m)) return m;
+        if (FetchWarped(fc, m)) return (pc.warpSrc & 8192u) != 0u && (pc.flags & 262144u) == 0u ? KeepShade(m, fc, gSrcPos) : m;
     }
     gSrcPos = fc;
     if (zoom > 1.0001) return SampleCR(fc);
