@@ -34,7 +34,7 @@ static ID3D12Fence *g_fence;
 static UINT64 g_fenceVal[kBuffers], g_nextFence = 1;
 static HANDLE g_fenceEvt;
 static UINT g_w = 1600, g_h = 900;
-static bool g_resize = false, g_fullscreen = false, g_vsync = true, g_paused = false, g_tearing = false, g_turn = true, g_hud = true, g_motion = true, g_check = false;
+static bool g_resize = false, g_fullscreen = false, g_vsync = true, g_paused = false, g_tearing = false, g_hud = true, g_motion = true, g_check = false;
 // How the HUD is drawn, as games do it: 1 into a texture of its own, laid over the scene in the last pass (Unreal Engine);
 // 2 into the frame after the scene's last full-screen pass, then one more pass to the back buffer; 3 onto the back buffer.
 enum { kHudTexture = 1, kHudFrame = 2, kHudBackBuffer = 3 };
@@ -44,6 +44,9 @@ static UINT g_srvSize; static char g_ini[MAX_PATH];
 static int g_speedIdx = 2, g_cap = 0;
 static int g_scene = 1;                                                      // 1 street, 2 character, 3 the same with wrong vectors, 4 fence and turns
 static const char *const kSceneNames[] = { "", "Street: a car ahead", "Character running", "Wrong vectors", "Fence and fast turns" };
+static bool g_turns[5] = { true, true, true, true, true };                   // T, for each scene its own
+#define g_turn g_turns[g_scene]
+static float g_mouse = 0.0f;                                                 // how far the mouse went sideways since the last frame
 static int g_scale = 67;                                                     // the vectors' and depth's size, % of the screen, as DLSS Quality / Performance
 static bool g_smallVec = false, g_hitch = false, g_help = true, g_cut = false;   // g_cut: the picture jumps (another scene), told to DLSS as a reset
 static UINT g_rw = 1, g_rh = 1, g_helpW = 0, g_helpH = 0;                    // that size in pixels; the options window's
@@ -120,7 +123,7 @@ static void DrawHelp()
     auto Add = [&](const char *k, const char *w, const char *fmt, auto... a) { snprintf(v[n], sizeof v[n], fmt, a...); l[n] = { k, w, v[n] }; n++; };
     Add("1 - 4", "Scene", "%d  %s", g_scene, kSceneNames[g_scene]);
     Add("Up / Down", "Speed", "%.0f of 30", kSpeeds[g_speedIdx]);
-    Add("T", g_scene == 1 ? "Camera looks round" : g_scene == 4 ? "Camera turns" : "Camera follows him", "%s", OnOff(g_turn));
+    Add("T", g_scene == 1 ? "Camera looks round" : g_scene == 4 ? "Camera turned by" : "Camera follows him", "%s", g_scene == 4 ? (g_turn ? "itself" : "you: mouse, right stick") : OnOff(g_turn));
     Add("Space", "Pause", "%s", OnOff(g_paused));
     Add("C", "Frame rate cap", kCaps[g_cap] ? "%d fps" : "off", kCaps[g_cap]);
     Add("V", "VSync", "%s", OnOff(g_vsync));
@@ -137,7 +140,7 @@ static void DrawHelp()
         { "His outline, legs, hair and the thin blade against the trees.", "Try: Edge dilation 0, 1, 5; Self-tune; Soften uncertain fill; warp against interpolation.",
           "Behind him: background that warp has to make up and interpolation can show." },
         { "He is not in the vectors, as in some ports: he stutters or tears.", "Try: Measured motion where the game's is wrong. His outline should then run smoothly.", "T off: the camera stands still, his vectors are then all zero." },
-        { "Thin bars, the screen's edges in a turn, and the moment a turn stops.", "Try: Ease off as the motion slows; Soften uncertain fill; the screen edge options.", "" } };
+        { "Thin bars, the screen's edges in a turn, and the moment a turn stops.", "Try: Ease off as the motion slows; Soften uncertain fill; the screen edge options.", "T: turn it yourself -- for Ease off on letting go, which goes by your mouse or stick." } };
     const int H = (int)g_helpH, W = (int)g_helpW, px = H / 26;
     BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
     void *bits = nullptr; HDC dc = CreateCompatibleDC(nullptr); HBITMAP bm = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
@@ -325,7 +328,7 @@ static void DrawHudParts(UINT frameNo, bool motion)
 }
 
 // ---- the game: the car drives, the camera follows it (its distance swings a little) and looks left and right
-struct World { double z = 0, t = 0, turn = 0; };
+struct World { double z = 0, t = 0, turn = 0, look = 0; };
 static double RunX(double s) { return 7.63944 * asin(0.985 * sin(s * 0.1308997)); }     // where the character is after running s metres: there and back, 48 m
 static void Camera(const World &w, float cam[4], float &carZ)
 {
@@ -338,7 +341,7 @@ static void Camera(const World &w, float cam[4], float &carZ)
         {
             // quick turns: 0.35 s one way, still for a second, back
             const double t = fmod(w.turn, 2.7), a = t < 0.35 ? t / 0.35 : t < 1.35 ? 1.0 : t < 1.7 ? 1.0 - (t - 1.35) / 0.35 : 0.0;
-            cam[3] = (float)(0.9 * (a * a * (3 - 2 * a) - 0.5));
+            cam[3] = g_turn ? (float)(0.9 * (a * a * (3 - 2 * a) - 0.5)) : (float)w.look;
         }
         return;
     }
@@ -470,7 +473,7 @@ static void SaveBmp(const char *name, const std::vector<BYTE> &rgba)
 static int RunCheck()
 {
     FILE *o = fopen("check.txt", "w"); if (!o) return 2;
-    int bad = 0; g_help = false; g_turn = true;
+    int bad = 0; g_help = false;
     for (int run = 0; run < 6; run++)
     {
     static const int sc[6] = { 2, 3, 4, 2, 1, 1 }, sz[6] = { 100, 100, 100, 50, 67, 100 };
@@ -574,7 +577,7 @@ static void ToggleFullscreen()
 }
 static const struct { const char *name; int *i; bool *b; int lo, hi; } kOptions[] = {   // kept for the next start
     { "Scene", &g_scene, nullptr, 1, 4 }, { "Speed", &g_speedIdx, nullptr, 0, 4 }, { "Hud", &g_hudStyle, nullptr, 1, 3 }, { "ShowHud", nullptr, &g_hud, 0, 1 },
-    { "Cap", &g_cap, nullptr, 0, 4 }, { "VectorSize", &g_scale, nullptr, 50, 100 }, { "VSync", nullptr, &g_vsync, 0, 1 }, { "Window", nullptr, &g_help, 0, 1 }, { "CameraMoves", nullptr, &g_turn, 0, 1 } };
+    { "Cap", &g_cap, nullptr, 0, 4 }, { "VectorSize", &g_scale, nullptr, 50, 100 }, { "VSync", nullptr, &g_vsync, 0, 1 }, { "Window", nullptr, &g_help, 0, 1 }, { "CameraScene1", nullptr, &g_turns[1], 0, 1 }, { "CameraScene2", nullptr, &g_turns[2], 0, 1 }, { "CameraScene3", nullptr, &g_turns[3], 0, 1 }, { "CameraScene4", nullptr, &g_turns[4], 0, 1 } };
 static void SaveOptions()
 {
     for (auto &o : kOptions) { char v[12]; snprintf(v, sizeof v, "%d", o.i ? *o.i : (int)*o.b); WritePrivateProfileStringA("TestGame", o.name, v, g_ini); }
@@ -588,11 +591,30 @@ static void LoadOptions()
     }
     if (g_scale != 67 && g_scale != 50) g_scale = 100;
 }
+// The right stick of an Xbox controller (or one that shows itself as one), -1..1, 0 without one.
+static float StickX()
+{
+    struct Pad { DWORD packet; WORD buttons; BYTE lt, rt; SHORT lx, ly, rx, ry; } p{};
+    static DWORD (WINAPI *get)(DWORD, Pad *) = nullptr; static bool tried = false; static double again = 0.0;
+    if (!tried) { tried = true; if (HMODULE m = LoadLibraryA("xinput1_4.dll")) *(void **)&get = (void *)GetProcAddress(m, "XInputGetState"); }
+    const double t = GetTickCount64() * 0.001;
+    if (!get || t < again) return 0.0f;
+    if (get(0, &p) != ERROR_SUCCESS) { again = t + 2.0; return 0.0f; }        // none: asked again every 2 s (asking is slow)
+    const float x = p.rx / 32767.0f, dead = 0.2f;
+    return fabsf(x) < dead ? 0.0f : (x - (x > 0 ? dead : -dead)) / (1.0f - dead);
+}
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     switch (m)
     {
     case WM_SIZE: if (w != SIZE_MINIMIZED) g_resize = true; return 0;
+    case WM_INPUT:
+    {
+        RAWINPUT ri{}; UINT n = sizeof ri;
+        if (GetRawInputData((HRAWINPUT)l, RID_INPUT, &ri, &n, sizeof(RAWINPUTHEADER)) != (UINT)-1 && ri.header.dwType == RIM_TYPEMOUSE && !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE))
+            g_mouse += (float)ri.data.mouse.lLastX;
+        break;                                                             // DefWindowProc cleans up
+    }
     case WM_KEYDOWN:
         if ((l & (1 << 30)) || (GetKeyState(VK_CONTROL) & 0x8000)) return 0;  // held down: once; Ctrl+...: the presenter's keys
         switch (w)
@@ -669,6 +691,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
     g_fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     CreatePipelines(); CreateSized();
     if (g_check) return RunCheck();
+    RAWINPUTDEVICE rid{ 1, 2, 0, g_hwnd }; RegisterRawInputDevices(&rid, 1, sizeof rid);     // the mouse, as games read it
     g_resize = true;                                                       // as in the motion test: BFI starts at the first resize
 
     LARGE_INTEGER fq, q; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&q);
@@ -691,7 +714,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int)
         }
         const double t = Now(); double dt = t - last; last = t; if (dt > 0.25) { dt = 0.25; cut = true; }
         was = w;
-        if (!g_paused) { w.t += dt; w.z += dt * kSpeeds[g_speedIdx]; if (g_turn) w.turn += dt; }
+        if (!g_paused) { w.t += dt; w.z += dt * kSpeeds[g_speedIdx]; if (g_turn || g_scene == 4) w.turn += dt; }
+        if (g_scene == 4 && !g_turn) w.look = std::max(-1.1, std::min(1.1, w.look + g_mouse * 0.0012 + StickX() * 2.4 * dt));   // rad, rad/s
+        g_mouse = 0.0f;
         if (g_hitch && floor(t / 2.0) != floor((t - dt) / 2.0)) Sleep(45);      // a frame that comes late, as when a game loads something
         const UINT bi = Begin();
         DrawFrame(bi, w, was, ++frameNo, cut || g_cut); cut = g_cut = false;
