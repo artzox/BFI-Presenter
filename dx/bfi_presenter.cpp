@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.77-t4"
+#define BFI_ADDON_VERSION "1.0.77-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -262,6 +262,7 @@ struct Settings
     int   warpMeasFix = 0;    // FrameWarpMeasuredWhereWrong (1.0.75 test, as Vulkan): with the game's motion, where it and the
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
+    int   warpShade = 0;      // FrameWarpKeepShadows (1.0.77 test): light and dark that stayed in place on moving ground isn't moved (KeepShade)
     int   warpContact = 1;    // FrameWarpContactEdges (1.0.76 test, as the Vulkan layer): where a foot or a car meets the ground, Edge
                               // dilation takes no motion from the ground, the fit allows 15% of the move, uncovered ground stays put
     int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test): with it, tinted -- orange where the measured motion is
@@ -573,6 +574,7 @@ static void LoadSettings(Settings &s)
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
     s.warpContact = IniInt("FrameWarpContactEdges", 1) ? 1 : 0;
+    s.warpShade = IniInt("FrameWarpKeepShadows", 0) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
     s.warpFillDebug = IniInt("FrameWarpFillUncoveredDebug", 0) ? 1 : 0;
@@ -924,6 +926,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
     I("FrameWarpVectorsDebug", s.warpVecDebug);
     I("FrameWarpContactEdges", s.warpContact);
+    I("FrameWarpKeepShadows", s.warpShade);
     I("FrameWarpFillUncovered", s.warpFillUncovered);
     I("FrameWarpInterpolate", s.warpInterp);
     I("FrameWarpInterpolateByTime", s.warpInterpTime);
@@ -2202,7 +2205,7 @@ cbuffer C : register(b0)
     float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
-    float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug; 1.0.76: +4 FrameWarpContactEdges, +8 its debug
+    float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug; 1.0.76: +4 FrameWarpContactEdges, +8 its debug; 1.0.77: +16 FrameWarpKeepShadows
     float pad69c;
 };
 Texture2D<float4> src : register(t0);
@@ -2728,6 +2731,63 @@ float3 SampleCR(float2 p, float2 inv)
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
     return c;
 }
+float3 PqToLin(float3 e);
+float3 LinToPq(float3 v);
+// 1.0.77 test, FrameWarpKeepShadows (warpFixMode & 16; as the Vulkan layer): a shadow or a reflection that stays with a car (or a character) on screen lies on ground whose
+// motion is the road's, so moved flashes carried it off with the road and the rendered ones had it back: it flickered. Around the
+// pixel (x) and the place it is taken from (p), the brightness is compared with the frame before twice: as if it had stayed on the
+// screen, and as if it had moved with the ground. Where staying fits clearly better, the pixel gets the brightness of its own
+// place: only the ground's texture moves. Taps on anything with another motion (the car itself) and on the HUD don't count.
+float KsLum(float3 c) { return max(dot(c, float3(0.2627, 0.6780, 0.0593)), 0.0); }
+static const float2 kKsTap[12] = { float2(0.25, 0.10), float2(-0.21, 0.23), float2(-0.12, -0.32), float2(0.42, -0.28), float2(0.35, 0.50), float2(-0.62, 0.02),
+                                 float2(-0.30, 0.68), float2(-0.55, -0.55), float2(0.12, -0.80), float2(0.85, 0.12), float2(0.20, 0.95), float2(-0.95, 0.35) };
+float3 KeepShade(float3 c, float2 x, float2 p)
+{
+    uint w, h;
+    src.GetDimensions(w, h);
+    float2 size = float2(w, h), inv = 1.0 / size;
+    float4 g0 = GameFlow(p * inv);
+    float2 toPx = size * warpPrevN, mv = g0.xy * toPx;
+    float ml = length(mv);
+    if (g0.z < 0.5 || g0.w < -0.5 || ml < 3.0) return c;
+    const float R = size.y / 60.0;                        // wide across the motion (a shadow's edge there stays sharp), narrow along it
+    float2 al = mv / ml, ac = float2(-al.y, al.x);
+    float n = 0.0, nm = 0.0;
+    float2 A = float2(0.0, 0.0), B = float2(0.0, 0.0);                    // at x and at p: this frame, and the frame before in the same place
+    float4 M = float4(0.0, 0.0, 0.0, 0.0);                                   // the same places this frame and where that ground was the frame before, where it could be seen
+    [loop] for (int i = 0; i < 12; i++)
+    {
+        float2 o = ac * (kKsTap[i].x * R) + al * (kKsTap[i].y * R * 0.2), a = x + o, b = p + o;
+        if (any(min(a, b) < 0.5) || any(max(a, b) > size - 0.5)) continue;
+        float4 ga = GameFlow(a * inv), gb = GameFlow(b * inv);
+        if (min(ga.z, gb.z) < 0.5 || min(ga.w, gb.w) < -0.5 || max(length(ga.xy * toPx - mv), length(gb.xy * toPx - mv)) > 0.5 * ml) continue;
+        float3 fa3 = src.SampleLevel(linClamp, a * inv, 0.0).rgb, fb3 = src.SampleLevel(linClamp, b * inv, 0.0).rgb, pa3 = srcPrev.SampleLevel(linClamp, a * inv, 0.0).rgb, pb3 = srcPrev.SampleLevel(linClamp, b * inv, 0.0).rgb;
+        if (all(fa3 == pa3) || all(fb3 == pb3)) continue;   // the same to the bit while the ground moves: a HUD nobody told about
+        if ((flags & 2097152) != 0 && (any(hudLayer.SampleLevel(linClamp, a * inv, 0) > 0.0) || any(hudLayer.SampleLevel(linClamp, b * inv, 0) > 0.0))) continue;   // the HUD layer
+        float fa = KsLum(fa3), fb = KsLum(fb3);
+        A += float2(fa, KsLum(pa3));
+        B += float2(fb, KsLum(pb3));
+        n += 1.0;
+        float2 a2 = a - ga.xy * toPx, b2 = b - gb.xy * toPx;
+        float4 gc = GameFlow(a2 * inv), gd = GameFlow(b2 * inv);
+        if (min(gc.z, gd.z) < 0.5 || min(gc.w, gd.w) < -0.5 || max(length(gc.xy * toPx - mv), length(gd.xy * toPx - mv)) > 0.5 * ml) continue;
+        M += float4(fa, fb, KsLum(srcPrev.SampleLevel(linClamp, a2 * inv, 0.0).rgb), KsLum(srcPrev.SampleLevel(linClamp, b2 * inv, 0.0).rgb));
+        nm += 1.0;
+    }
+    if (n < 3.0) return c;
+    A /= n; B /= n; M /= max(nm, 1.0);
+    if (outType == 2) { A = PqToLin(A.xyy).xy; B = PqToLin(B.xyy).xy; M = float4(PqToLin(M.xyz), PqToLin(M.www).x); }
+    float2 la = log(A + 0.002), lb = log(B + 0.002);
+    float4 lm = log(M + 0.002);
+    // the step in brightness between the two places: was it there in the frame before too? A mark on the ground between them has
+    // moved past both by then
+    float stp = abs(la.x - lb.x), stay = abs(la.x - la.y) + abs(lb.x - lb.y);
+    float k = smoothstep(0.45, 0.70, stp / (stp + stay + 0.01)) * smoothstep(0.03, 0.08, stp);
+    if (nm >= 3.0) { float mvd = abs(lm.x - lm.z) + abs(lm.y - lm.w); k *= smoothstep(0.35, 0.60, mvd / (mvd + stay + 0.005)); }
+    float r = clamp(exp((la.x - lb.x) * k), 0.2, 5.0);
+    if (outType == 2) return LinToPq(PqToLin(c) * r);
+    return c * r;
+}
 // The game's frame at output pixel pos. Same size: the pixel itself. Larger (a 5K frame in a 4K window): four bilinear
 // taps across the output pixel's footprint, an area filter for up to 2x.
 float3 FetchIn(float2 pos)
@@ -2746,6 +2806,12 @@ float3 FetchIn(float2 pos)
                 if ((flags & 524288) != 0) { if (gIpDbg == 2 || gIpDbg == 3) m = lerp(m, gIpDbg == 2 ? float3(1.0, 0.0, 1.0) : float3(1.0, 1.0, 0.0), 0.5); }
                 else if (gFromPrev) m = lerp(m, float3(1.0, 0.0, 1.0), 0.5);
                 else if (gFillSeen != 0) m = lerp(m, float3(0.0, 1.0, 1.0), 0.5);
+            }
+            else if (((uint)warpFixMode & 16u) != 0)
+            {
+                // not on the HUD's layer: it is laid over the scene already
+                if ((flags & 2097152) == 0 || (all(hudLayer.Load(int3(int2(pos * srcPerOut), 0)) <= 0.0) && all(hudLayer.Load(int3(int2(gSrcPos), 0)) <= 0.0)))
+                    m = KeepShade(m, pos * srcPerOut, gSrcPos);
             }
             return m;
         }
@@ -6121,6 +6187,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
+            if (c.warpSrc == 1 && s.warpShade) c.warpFixMode += 16.0f;   // 1.0.77 test: FrameWarpKeepShadows
             if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
@@ -19048,6 +19115,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     }
                 }
                 {
+                    bool ks = s.warpShade != 0;
+                    if (ImGui::Checkbox("Keep shadows with the object (test)", &ks)) s.warpShade = ks ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A shadow or a reflection stays with a car or a character while the ground under it moves away, but the\n"
+                                                                  "game's motion is the ground's: moved flashes carried the shadow off, the rendered ones had it back,\n"
+                                                                  "and it flickered behind the car. On: where the light and dark stayed in place between two frames,\n"
+                                                                  "a moved flash keeps it in place and moves only the ground's texture.\n"
+                                                                  "Costs GPU time. A HUD that isn't captured can leave a faint edge beside it on moving ground.\n"
+                                                                  "Needs the game's motion with its depth. FrameWarpKeepShadows, 1.0.77 test.");
+                }
+                {
                     bool ce = s.warpContact != 0;
                     if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth and the ground in\n"
@@ -19671,7 +19748,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
     ImGui::SameLine();
     if (ImGui::Button("Reload ini")) LoadShared();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything as BFIPresenter.ini has it: changes made here and not saved are dropped.");
-    ImGui::SameLine();
     bool ar = s.autoReload != 0;
     if (ImGui::Checkbox("Pick up changes to the ini", &ar))
     {

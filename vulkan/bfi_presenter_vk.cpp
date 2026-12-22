@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.77-t4"
+#define BFI_VERSION "1.0.77-t5"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -346,6 +346,7 @@ struct Settings
     int   warpTune = 0;       // FrameWarpSelfTune (as DX 1.0.76 test): 1 measure only -- Edge dilation one texel less, as used and one
                               // more, each scored against the next game frame near moving depth edges; 2 and adjust it (kept per game)
     float warpTuneLean = 0.5f;// FrameWarpSelfTuneLean: with 2, this many depth texels less than where the scores are best
+    int   warpShade = 0;      // FrameWarpKeepShadows (1.0.77 test, as DX): light and dark that stayed in place on moving ground isn't moved
     int   warpContact = 1;    // FrameWarpContactEdges (1.0.76 test): where a car or a foot meets the ground, Edge dilation only
                               // takes the motion of something clearly in front, and ground uncovered next to it stays in place
     int   warpScaleChk = 0;   // FrameWarpGameMotionScaleCheck (1.0.76 test, measure only): the game's vectors at 0.5, 0.667, 1, 1.5
@@ -518,6 +519,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.warpTune = std::max(0, std::min(2, KvInt(kv, "FrameWarpSelfTune", 0)));
     s.warpScaleChk = KvInt(kv, "FrameWarpGameMotionScaleCheck", 0) ? 1 : 0;
     s.warpContact = KvInt(kv, "FrameWarpContactEdges", 1) ? 1 : 0;
+    s.warpShade = KvInt(kv, "FrameWarpKeepShadows", 0) ? 1 : 0;
     s.warpTuneLean = std::round(std::max(0.0f, std::min(2.0f, KvFloat(kv, "FrameWarpSelfTuneLean", 0.5f))) * 2.0f) * 0.5f;
     s.warpStillPre = KvInt(kv, "FrameWarpStillBeforeEffects", 1) ? 1 : 0;
     s.warpGuard = KvInt(kv, "FrameWarpGuard", 1) ? 1 : 0;
@@ -607,7 +609,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -3559,6 +3561,7 @@ static void PresenterThread(Swapchain *sc)
                     }
                     if (s.warpVecDebug && s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 512u;
                     if (s.warpMeasFix && c.warp != 0.0f && c.warpSrc != 0) c.warpSrc |= 1024u;   // 1.0.75 test: FrameWarpMeasuredWhereWrong (t8: frame interpolation too)
+                    if (s.warpShade && c.warp != 0.0f && (c.warpSrc & 255u) == 1u) c.warpSrc |= 8192u;   // 1.0.77 test: FrameWarpKeepShadows
                     if (s.warpContact && c.warp != 0.0f && (c.warpSrc & 255u) == 1u) c.warpSrc |= 2048u | (s.warpVecDebug ? 4096u : 0u);   // 1.0.76 t26: FrameWarpContactEdges (4096: its debug tint)
                     // frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown
                     if ((c.flags & 65536u) && c.warp < 0.0f && s.warpInterpSplat && R.warp.ipOk && sc->gSlotDepth[pick])
@@ -10164,6 +10167,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     }
                 }
                 {
+                    bool ks = s.warpShade != 0;
+                    if (ImGui::Checkbox("Keep shadows with the object (test)", &ks)) s.warpShade = ks ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A shadow or a reflection stays with a car or a character while the ground under it moves away, but the\n"
+                                                                  "game's motion is the ground's: moved flashes carried the shadow off, the rendered ones had it back,\n"
+                                                                  "and it flickered behind the car. On: where the light and dark stayed in place between two frames,\n"
+                                                                  "a moved flash keeps it in place and moves only the ground's texture.\n"
+                                                                  "Costs GPU time. A HUD that isn't captured can leave a faint edge beside it on moving ground.\n"
+                                                                  "Needs the game's motion with its depth. FrameWarpKeepShadows, 1.0.77 test.");
+                }
+                {
                     bool ce = s.warpContact != 0;
                     if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth: the ground's motion\n"
@@ -10562,7 +10575,6 @@ static void draw_overlay(reshade::api::effect_runtime *)
     ImGui::SameLine();
     if (ImGui::Button("Reload ini")) LoadShared();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything as BFIPresenter.ini has it: changes made here and not saved are dropped.");
-    ImGui::SameLine();
     bool ar = s.autoReload != 0;
     if (ImGui::Checkbox("Pick up changes to the ini", &ar))
     {
