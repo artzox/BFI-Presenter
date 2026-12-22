@@ -18,6 +18,7 @@ if command -v glslangValidator >/dev/null 2>&1; then
     # frame warp's passes (brightness, pyramid level, motion, evening out)
     for n in 0 1 2 3; do glslangValidator -V -DPASS=$n shaders/warp.comp -o "$tmp/warp$n.comp.spv" >/dev/null; done
     glslangValidator -V shaders/measfix.comp -o "$tmp/measfix.comp.spv" >/dev/null   # 1.0.75 test: FrameWarpMeasuredWhereWrong
+    glslangValidator -V shaders/shademap.comp -o "$tmp/shademap.comp.spv" >/dev/null   # 1.0.77 test: FrameWarpKeepShadows
     # CRT hand-off (CrtStandaloneHandoff): the warp into a texture, then CRT-Standalone's own code (HLSL) as compute passes
     glslangValidator -V shaders/crtwarp.comp -o "$tmp/crtwarp.comp.spv" >/dev/null
     python3 tools/crtgen.py ../dx/bfi_crt_gen.h shaders/crt_gen.hlsl

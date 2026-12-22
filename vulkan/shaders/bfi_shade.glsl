@@ -22,6 +22,7 @@ int gIpDbg = 0;   // FrameWarpInterpolateDebug (flags & 262144): 1 pushed forwar
 // drawn by the presenter after frame warp (bfi_crt_vk.h: crtwarp.comp, then crt.hlsl) -- the picture shown instead of Fetch
 layout(set = 2, binding = 7) uniform sampler2D crtFinal;
 layout(set = 2, binding = 8) uniform sampler2D fixTex;   // 1.0.75 test, FrameWarpMeasuredWhereWrong (measfix.comp): xy measured motion, z how much, w the farther thing's nearness
+layout(set = 2, binding = 9) uniform sampler2D shadeMap;   // 1.0.77 test, FrameWarpKeepShadows (shademap.comp)
 vec2 gSrcPos = vec2(0.0);   // where the pixel shown was taken from in the game's frame (pixels): the CRT pattern's halation
                             // and glow are read there, its mask and scanlines at the screen's pixel
 // 1.0.49 (as DX): and, while ReShade's window is open (flags & 32768), where it stands still in the finished frames too
@@ -308,54 +309,20 @@ bool FetchWarped(vec2 fc, out vec3 c)
     return true;
 }
 // 1.0.77 test, FrameWarpKeepShadows (warpSrc & 8192): a shadow or a reflection that stays with a car (or a character) on screen lies on ground whose
-// motion is the road's, so moved flashes carried it off with the road and the rendered ones had it back: it flickered. Around the
-// pixel (x) and the place it is taken from (p), the brightness is compared with the frame before twice: as if it had stayed on the
-// screen, and as if it had moved with the ground. Where staying fits clearly better, the pixel gets the brightness of its own
-// place: only the ground's texture moves. Taps on anything with another motion (the car itself) and on the HUD don't count.
-float KsLum(vec3 c) { return max(dot(c, vec3(0.2627, 0.6780, 0.0593)), 0.0); }
-const vec2 kKsTap[12] = vec2[12](vec2(0.25, 0.10), vec2(-0.21, 0.23), vec2(-0.12, -0.32), vec2(0.42, -0.28), vec2(0.35, 0.50), vec2(-0.62, 0.02),
-                                 vec2(-0.30, 0.68), vec2(-0.55, -0.55), vec2(0.12, -0.80), vec2(0.85, 0.12), vec2(0.20, 0.95), vec2(-0.95, 0.35));
+// motion is the road's, so moved flashes carried it off with the road and the rendered ones had it back: it flickered. The
+// light around the pixel (x) and around the place it is taken from (p), from the map made once per pair of frames (shademap.comp):
+// the step between them was there in the frame before too, and staying fits better than moving with the ground -- then the pixel gets
+// the light of its own place, and only the ground's texture moves. (A mark on the ground between the two has moved past both by then.)
 vec3 KeepShade(vec3 c, vec2 x, vec2 p)
 {
-    vec2 size = vec2(textureSize(src, 0)), inv = 1.0 / size;
-    vec4 g0 = GameFlow(p * inv);
-    vec2 toPx = size * pc.warpPrevN, mv = g0.xy * toPx;
-    float ml = length(mv);
-    if (g0.z < 0.5 || g0.w < -0.5 || ml < 3.0) return c;
-    const float R = size.y / 60.0;                        // wide across the motion (a shadow's edge there stays sharp), narrow along it
-    vec2 al = mv / ml, ac = vec2(-al.y, al.x);
-    float n = 0.0, nm = 0.0;
-    vec2 A = vec2(0.0), B = vec2(0.0);                    // at x and at p: this frame, and the frame before in the same place
-    vec4 M = vec4(0.0);                                   // the same places this frame and where that ground was the frame before, where it could be seen
-    for (int i = 0; i < 12; i++)
-    {
-        vec2 o = ac * (kKsTap[i].x * R) + al * (kKsTap[i].y * R * 0.2), a = x + o, b = p + o;
-        if (any(lessThan(min(a, b), vec2(0.5))) || any(greaterThan(max(a, b), size - 0.5))) continue;
-        vec4 ga = GameFlow(a * inv), gb = GameFlow(b * inv);
-        if (min(ga.z, gb.z) < 0.5 || min(ga.w, gb.w) < -0.5 || max(length(ga.xy * toPx - mv), length(gb.xy * toPx - mv)) > 0.5 * ml) continue;
-        vec3 fa3 = textureLod(srcLin, a * inv, 0.0).rgb, fb3 = textureLod(srcLin, b * inv, 0.0).rgb, pa3 = textureLod(srcPrev, a * inv, 0.0).rgb, pb3 = textureLod(srcPrev, b * inv, 0.0).rgb;
-        if (all(equal(fa3, pa3)) || all(equal(fb3, pb3))) continue;   // the same to the bit while the ground moves: a HUD nobody told about
-        float fa = KsLum(fa3), fb = KsLum(fb3);
-        A += vec2(fa, KsLum(pa3));
-        B += vec2(fb, KsLum(pb3));
-        n += 1.0;
-        vec2 a2 = a - ga.xy * toPx, b2 = b - gb.xy * toPx;
-        vec4 gc = GameFlow(a2 * inv), gd = GameFlow(b2 * inv);
-        if (min(gc.z, gd.z) < 0.5 || min(gc.w, gd.w) < -0.5 || max(length(gc.xy * toPx - mv), length(gd.xy * toPx - mv)) > 0.5 * ml) continue;
-        M += vec4(fa, fb, KsLum(textureLod(srcPrev, a2 * inv, 0.0).rgb), KsLum(textureLod(srcPrev, b2 * inv, 0.0).rgb));
-        nm += 1.0;
-    }
-    if (n < 3.0) return c;
-    A /= n; B /= n; M /= max(nm, 1.0);
-    if (pc.outType == 2u) { A = PqToLin(A.xyy).xy; B = PqToLin(B.xyy).xy; M = vec4(PqToLin(M.xyz), PqToLin(M.www).x); }
-    vec2 la = log(A + 0.002), lb = log(B + 0.002);
-    vec4 lm = log(M + 0.002);
-    // the step in brightness between the two places: was it there in the frame before too? A mark on the ground between them has
-    // moved past both by then
-    float stp = abs(la.x - lb.x), stay = abs(la.x - la.y) + abs(lb.x - lb.y);
-    float k = smoothstep(0.45, 0.70, stp / (stp + stay + 0.01)) * smoothstep(0.03, 0.08, stp);
-    if (nm >= 3.0) { float mvd = abs(lm.x - lm.z) + abs(lm.y - lm.w); k *= smoothstep(0.35, 0.60, mvd / (mvd + stay + 0.005)); }
-    float r = clamp(exp((la.x - lb.x) * k), 0.2, 5.0);
+    vec2 inv = 1.0 / vec2(textureSize(src, 0));
+    vec4 a = textureLod(shadeMap, x * inv, 0.0), b = textureLod(shadeMap, p * inv, 0.0);   // each value times its weight (w)
+    if (min(a.w, b.w) < 0.1) return c;
+    a /= a.w; b /= b.w;
+    float stp = abs(a.x - b.x), stay = a.y + b.y, moved = a.z + b.z;
+    float k = smoothstep(0.45, 0.70, stp / (stp + stay + 0.01)) * smoothstep(0.02, 0.06, stp) * smoothstep(0.35, 0.60, moved / (moved + stay + 0.005));
+    if (k <= 0.0) return c;
+    float r = clamp(exp((a.x - b.x) * k), 0.2, 5.0);
     if (pc.outType == 2u) return LinToPq(PqToLin(c) * r);
     return c * r;
 }

@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.77-t5"
+#define BFI_ADDON_VERSION "1.0.77-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2218,6 +2218,7 @@ Texture2D<float4> flowTex : register(t3); // frame warp: xy = how far the pictur
 Texture2D<float4> ipFlow  : register(t13); // frame interpolation (flags & 524288, 1.0.54 test): the newer frame's motion at the moment shown
                                            // (kIpShader): z = 1 the newer frame shows it, 0.25 the frame before, 0 not known (searched)
 Texture2D<float4> fixTex : register(t15);   // 1.0.75 test (warpFixMode & 1, PSWarpFix): xy measured motion, z how much, w the farther thing's nearness
+Texture2D<float4> shadeMap : register(t16);  // 1.0.77 test (warpFixMode & 16, PSWarpShade): the light on moving ground
 Texture2D<float4> hudLayer : register(t14); // frame warp's HUD layer (flags & 2097152, 1.0.59 test): the HUD's colour (premultiplied)
                                             // and transparency over this frame, from the game's HUD buffers (gmo)
 SamplerState linClamp : register(s0);
@@ -2734,57 +2735,22 @@ float3 SampleCR(float2 p, float2 inv)
 float3 PqToLin(float3 e);
 float3 LinToPq(float3 v);
 // 1.0.77 test, FrameWarpKeepShadows (warpFixMode & 16; as the Vulkan layer): a shadow or a reflection that stays with a car (or a character) on screen lies on ground whose
-// motion is the road's, so moved flashes carried it off with the road and the rendered ones had it back: it flickered. Around the
-// pixel (x) and the place it is taken from (p), the brightness is compared with the frame before twice: as if it had stayed on the
-// screen, and as if it had moved with the ground. Where staying fits clearly better, the pixel gets the brightness of its own
-// place: only the ground's texture moves. Taps on anything with another motion (the car itself) and on the HUD don't count.
-float KsLum(float3 c) { return max(dot(c, float3(0.2627, 0.6780, 0.0593)), 0.0); }
-static const float2 kKsTap[12] = { float2(0.25, 0.10), float2(-0.21, 0.23), float2(-0.12, -0.32), float2(0.42, -0.28), float2(0.35, 0.50), float2(-0.62, 0.02),
-                                 float2(-0.30, 0.68), float2(-0.55, -0.55), float2(0.12, -0.80), float2(0.85, 0.12), float2(0.20, 0.95), float2(-0.95, 0.35) };
+// motion is the road's, so moved flashes carried it off with the road and the rendered ones had it back: it flickered. The
+// light around the pixel (x) and around the place it is taken from (p), from the map made once per pair of frames (PSWarpShade):
+// the step between them was there in the frame before too, and staying fits better than moving with the ground -- then the pixel gets
+// the light of its own place, and only the ground's texture moves. (A mark on the ground between the two has moved past both by then.)
 float3 KeepShade(float3 c, float2 x, float2 p)
 {
     uint w, h;
     src.GetDimensions(w, h);
-    float2 size = float2(w, h), inv = 1.0 / size;
-    float4 g0 = GameFlow(p * inv);
-    float2 toPx = size * warpPrevN, mv = g0.xy * toPx;
-    float ml = length(mv);
-    if (g0.z < 0.5 || g0.w < -0.5 || ml < 3.0) return c;
-    const float R = size.y / 60.0;                        // wide across the motion (a shadow's edge there stays sharp), narrow along it
-    float2 al = mv / ml, ac = float2(-al.y, al.x);
-    float n = 0.0, nm = 0.0;
-    float2 A = float2(0.0, 0.0), B = float2(0.0, 0.0);                    // at x and at p: this frame, and the frame before in the same place
-    float4 M = float4(0.0, 0.0, 0.0, 0.0);                                   // the same places this frame and where that ground was the frame before, where it could be seen
-    [loop] for (int i = 0; i < 12; i++)
-    {
-        float2 o = ac * (kKsTap[i].x * R) + al * (kKsTap[i].y * R * 0.2), a = x + o, b = p + o;
-        if (any(min(a, b) < 0.5) || any(max(a, b) > size - 0.5)) continue;
-        float4 ga = GameFlow(a * inv), gb = GameFlow(b * inv);
-        if (min(ga.z, gb.z) < 0.5 || min(ga.w, gb.w) < -0.5 || max(length(ga.xy * toPx - mv), length(gb.xy * toPx - mv)) > 0.5 * ml) continue;
-        float3 fa3 = src.SampleLevel(linClamp, a * inv, 0.0).rgb, fb3 = src.SampleLevel(linClamp, b * inv, 0.0).rgb, pa3 = srcPrev.SampleLevel(linClamp, a * inv, 0.0).rgb, pb3 = srcPrev.SampleLevel(linClamp, b * inv, 0.0).rgb;
-        if (all(fa3 == pa3) || all(fb3 == pb3)) continue;   // the same to the bit while the ground moves: a HUD nobody told about
-        if ((flags & 2097152) != 0 && (any(hudLayer.SampleLevel(linClamp, a * inv, 0) > 0.0) || any(hudLayer.SampleLevel(linClamp, b * inv, 0) > 0.0))) continue;   // the HUD layer
-        float fa = KsLum(fa3), fb = KsLum(fb3);
-        A += float2(fa, KsLum(pa3));
-        B += float2(fb, KsLum(pb3));
-        n += 1.0;
-        float2 a2 = a - ga.xy * toPx, b2 = b - gb.xy * toPx;
-        float4 gc = GameFlow(a2 * inv), gd = GameFlow(b2 * inv);
-        if (min(gc.z, gd.z) < 0.5 || min(gc.w, gd.w) < -0.5 || max(length(gc.xy * toPx - mv), length(gd.xy * toPx - mv)) > 0.5 * ml) continue;
-        M += float4(fa, fb, KsLum(srcPrev.SampleLevel(linClamp, a2 * inv, 0.0).rgb), KsLum(srcPrev.SampleLevel(linClamp, b2 * inv, 0.0).rgb));
-        nm += 1.0;
-    }
-    if (n < 3.0) return c;
-    A /= n; B /= n; M /= max(nm, 1.0);
-    if (outType == 2) { A = PqToLin(A.xyy).xy; B = PqToLin(B.xyy).xy; M = float4(PqToLin(M.xyz), PqToLin(M.www).x); }
-    float2 la = log(A + 0.002), lb = log(B + 0.002);
-    float4 lm = log(M + 0.002);
-    // the step in brightness between the two places: was it there in the frame before too? A mark on the ground between them has
-    // moved past both by then
-    float stp = abs(la.x - lb.x), stay = abs(la.x - la.y) + abs(lb.x - lb.y);
-    float k = smoothstep(0.45, 0.70, stp / (stp + stay + 0.01)) * smoothstep(0.03, 0.08, stp);
-    if (nm >= 3.0) { float mvd = abs(lm.x - lm.z) + abs(lm.y - lm.w); k *= smoothstep(0.35, 0.60, mvd / (mvd + stay + 0.005)); }
-    float r = clamp(exp((la.x - lb.x) * k), 0.2, 5.0);
+    const float2 inv = 1.0 / float2(w, h);
+    float4 a = shadeMap.SampleLevel(linClamp, x * inv, 0), b = shadeMap.SampleLevel(linClamp, p * inv, 0);   // each value times its weight (w)
+    if (min(a.w, b.w) < 0.1) return c;
+    a /= a.w; b /= b.w;
+    float stp = abs(a.x - b.x), stay = a.y + b.y, moved = a.z + b.z;
+    float k = smoothstep(0.45, 0.70, stp / (stp + stay + 0.01)) * smoothstep(0.02, 0.06, stp) * smoothstep(0.35, 0.60, moved / (moved + stay + 0.005));
+    if (k <= 0.0) return c;
+    float r = clamp(exp((a.x - b.x) * k), 0.2, 5.0);
     if (outType == 2) return LinToPq(PqToLin(c) * r);
     return c * r;
 }
@@ -3580,10 +3546,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "CSIpClear", "CSIpLand", "CSIpWrite", "CSIpResolve",     // frame interpolation (kIpShader, 1.0.54 test)
                                          "PSWarpHudLayer",                                        // the HUD layer (kWarpShader, 1.0.59 test)
                                          "PSWarpFix",                                             // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
-                                         "PSWarpScore" };                                         // self-tune: Edge dilation reaches scored (kWarpShader, 1.0.76 test)
+                                         "PSWarpScore",                                           // self-tune: Edge dilation reaches scored (kWarpShader, 1.0.76 test)
+                                         "PSWarpShade" };                                         // the light on moving ground (kWarpShader, 1.0.77 test)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 18;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 19;
+static const int kShWarpShade = 18;              // FrameWarpKeepShadows (1.0.77 test)
 static const int kShWarpScore = 17;              // FrameWarpSelfTuneMeasure (1.0.76 test)
 static const int kShWarpFix = 16;                // FrameWarpMeasuredWhereWrong's map (1.0.75 test)
 static const int kShWarpHudLayer = 15;           // the HUD layer from the game's HUD buffers (1.0.59 test)
@@ -4930,7 +4898,7 @@ static DWORD WINAPI PresenterThread(void *)
         D3D12_DESCRIPTOR_RANGE rangeLayer = range;
         rangeLayer.BaseShaderRegister = 14;                // t14: the HUD layer (1.0.59 test)
         D3D12_DESCRIPTOR_RANGE rangeFix = range;
-        rangeFix.BaseShaderRegister = 15;                  // t15: where the measured motion replaces the game's (1.0.75 test)
+        rangeFix.BaseShaderRegister = 15; rangeFix.NumDescriptors = 2;                  // t15: where the measured motion replaces the game's (1.0.75 test)
         D3D12_ROOT_PARAMETER params[14] = {};
         params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[0].Constants.ShaderRegister = 0;
@@ -5121,7 +5089,7 @@ static DWORD WINAPI PresenterThread(void *)
     {
         // Frame warp's textures, sized from the game's frames (the staging ring)
         const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
-        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix]))
+        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpShade]))
             LOGW("BFI Presenter: frame warp unavailable (its shaders or textures could not be created)");
         UINT64 freq = 0;
         if (queue && SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq)
@@ -6187,7 +6155,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
-            if (c.warpSrc == 1 && s.warpShade) c.warpFixMode += 16.0f;   // 1.0.77 test: FrameWarpKeepShadows
+            if (c.warpSrc == 1 && s.warpShade && warp.ShadeOk()) c.warpFixMode += 16.0f;   // 1.0.77 test: FrameWarpKeepShadows
             if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
@@ -6526,6 +6494,15 @@ static DWORD WINAPI PresenterThread(void *)
                     gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
                     warp.RecordFix(list, gs);
                 }
+                touched = true;
+            }
+            // 1.0.77 test (FrameWarpKeepShadows): the light on moving ground, once per pair of frames
+            if (c.warp != 0.0f && ((int)c.warpFixMode & 16) && gFlow && warpPrev >= 0 && (warp.shadeNew != pickId || warp.shadeOld != warpPrevId))
+            {
+                D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart(), ps = gs;
+                gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
+                ps.ptr += (UINT64)warpPrev * srvStride;
+                warp.RecordShade(list, srv, gs, ps, pickId, warpPrevId, c.warpPrevN, c.outType == 2, (c.flags & 2097152) != 0);
                 touched = true;
             }
             // The check: the measured motion for this pair too, and both textures copied for reading back.

@@ -1,0 +1,65 @@
+#version 450
+// Frame warp, Vulkan layer, 1.0.77 test (FrameWarpKeepShadows; as DX's PSWarpShade): the light on moving ground, on a small map, once
+// per pair of frames (t5 worked it out at every pixel of every moved flash: 80 reads each). Each cell averages the ground around it --
+// wide across its motion, narrow along it, so a shadow's edge stays while the ground's own marks even out:
+//   x = its brightness in this frame (log), y = how much it changed in the same place since the frame before,
+//   z = how much it changed as if it had moved with the ground (large where that can't be seen), all times w; w = 1 where usable.
+// Points with another motion (the car itself), on the HUD, or the same to the bit in both frames (a HUD nobody told about) don't count.
+// ta = this frame, tb = the game's motion texture, tc = the frame before, dst = the map.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D ta;
+layout(set = 0, binding = 1) uniform sampler2D tb;
+layout(set = 0, binding = 2) uniform sampler2D tc;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D dst;
+layout(push_constant) uniform W
+{
+    vec2 texel;      // 1 / the map's size
+    vec2 texel2;     // 1 / the game frame's size
+    uint wmode;      // 1: the frames are HDR10 (PQ); bits 8..: game frames between the two, in 256ths
+} wc;
+vec4 G(vec2 px)
+{
+    ivec2 s = textureSize(tb, 0);
+    return texelFetch(tb, clamp(ivec2(px * wc.texel2 * vec2(s)), ivec2(0), s - 1), 0);
+}
+float Lum(vec3 c) { return max(dot(c, vec3(0.2627, 0.6780, 0.0593)), 0.0); }
+float Lin(float e)   // PQ to linear (1 = 80 nits)
+{
+    float p = pow(clamp(e, 0.0, 1.0), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125) * 125.0;
+}
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, imageSize(dst)))) return;
+    imageStore(dst, q, vec4(0.0));
+    vec2 size = 1.0 / wc.texel2, x = (vec2(q) + 0.5) * wc.texel * size, toPx = size * (float(wc.wmode >> 8) / 256.0);
+    vec4 g0 = G(x);
+    vec2 mv = g0.xy * toPx;
+    float ml = length(mv);
+    if (g0.z < 0.5 || g0.w < -0.5 || ml < 3.0) return;
+    const float R = size.y / 45.0;
+    vec2 al = mv / ml, ac = vec2(-al.y, al.x), s = vec2(0.0), m = vec2(0.0);
+    float n = 0.0, nm = 0.0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -5; i <= 5; i++)
+        {
+            vec2 a = x + ac * (R * (float(i) + 0.33 * float(j)) / 5.0) + al * (R * 0.12 * float(j));
+            if (any(lessThan(a, vec2(0.5))) || any(greaterThan(a, size - 0.5))) continue;
+            vec4 g = G(a);
+            if (g.z < 0.5 || g.w < -0.5 || length(g.xy * toPx - mv) > 0.5 * ml) continue;
+            vec3 f3 = textureLod(ta, a * wc.texel2, 0.0).rgb, p3 = textureLod(tc, a * wc.texel2, 0.0).rgb;
+            if (f3 == p3) continue;
+            float w = 1.0 - 0.7 * float(i * i) / 25.0, f = Lum(f3);
+            s += w * vec2(f, Lum(p3)); n += w;
+            vec2 b = a - g.xy * toPx;
+            vec4 h = G(b);
+            if (h.z < 0.5 || h.w < -0.5 || length(h.xy * toPx - mv) > 0.5 * ml) continue;
+            m += w * vec2(f, Lum(textureLod(tc, b * wc.texel2, 0.0).rgb)); nm += w;
+        }
+    if (n < 4.0) return;
+    s /= n; m /= max(nm, 1e-3);
+    if ((wc.wmode & 1u) != 0u) { s = vec2(Lin(s.x), Lin(s.y)); m = vec2(Lin(m.x), Lin(m.y)); }
+    vec2 ls = log(s + 0.002), lm = log(m + 0.002);
+    imageStore(dst, q, vec4(ls.x, abs(ls.x - ls.y), nm >= 4.0 ? abs(lm.x - lm.y) : 10.0, 1.0));
+}
