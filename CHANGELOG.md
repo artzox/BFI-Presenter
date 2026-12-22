@@ -7,6 +7,13 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [Manager 1.3.26] — 2026-12-23
+
+- **[Manager] Test game.** A button in the **Tools** row: it gets BFI Test Game on first use, adds it to the game list for installing ReShade and BFI Presenter, and starts it.
+- **[Manager] Tools from a zip next to the Manager.** A `BFIPresenter-Tools` zip in the Manager's folder is used when it is newer than the one on GitHub, e.g. on a PC without internet.
+- **[Tools] BFI Test Game.** A small 3D game with its own motion vectors, for trying frame warp, interpolation and the HUD settings on scenes known to be hard: a car from behind, a running character, a fence in fast turns. It can load the graphics card or the CPU by a set time per frame, and its **cap test** (P, about 9 minutes) runs through twelve such loads and writes down which rate the automatic frame rate cap picked and how soon it settled.
+- **[Tools] Picture test.** For development (`tools/picture-test`): renders known scenes through frame warp and interpolation and compares them with what the picture should have been, against a saved baseline.
+
 ## [1.0.78] — 2026-12-23
 
 **The automatic frame rate cap keeps working while BFI is paused, goes back up sooner, and no longer stays at a rate the game can't quite hold.**
