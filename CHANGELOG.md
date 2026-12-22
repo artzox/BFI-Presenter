@@ -7,6 +7,16 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.78] — 2026-12-23
+
+**The automatic frame rate cap keeps working while BFI is paused, goes back up sooner, and no longer stays at a rate the game can't quite hold.**
+
+- **[DX] [Vulkan] Automatic frame rate cap: steps down while BFI is paused.** The hitch guard pauses BFI when refreshes are missed, and the cap waited until it was over. With the graphics card full that could last: in a test with a known load the cap stayed at 60 with the game at 32 fps, and BFI was off for minutes. After 4 steady seconds with the card full it now steps down during the pause too, and BFI comes back.
+- **[DX] [Vulkan] Automatic frame rate cap: goes up in one step.** It went up one rate every 15 s, over a minute from 30 back to 48 fps after a heavy area. It now goes straight to a higher rate that clearly fits (20% to spare, 25% at the strobe rate).
+- **[DX] [Vulkan] Automatic frame rate cap: goes up sooner once the load has fallen.** The heaviest moments of the last 30 s also counted when they were from before the game got lighter. After 10 s in a row with clearly lighter frames only those 10 s count now, so the first step up comes after about 10 s instead of 24-30.
+- **[DX] [Vulkan] Automatic frame rate cap: doesn't stay just short of 36 fps.** Where the next rate is far below (36 to 30 fps) a game up to 10% short is left alone, so that a short dip doesn't cost a rate, but it stayed at 33 of 36 fps with the graphics card full for as long as the load did. After 12 s of that it now steps down.
+- **[Docs]** Settings guide and example ini: the automatic frame rate cap's new rules. Tested games: The Witcher 3 and Oblivion Remastered.
+
 ## [1.0.77] — 2026-12-22 (Manager 1.3.25)
 
 **The automatic frame rate cap reacts to a full graphics card and settles sooner, shadows can stay with a car or a character, and what you change in the settings window is no longer lost.**
