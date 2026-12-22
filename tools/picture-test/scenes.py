@@ -46,7 +46,7 @@ def rail(x, y): return rgb(*(3 * [0.12 + 0.05 * np.sin(y * 9)]))
 def bars(x, y): return ((x % 0.30) < 0.035) | (np.abs(y - 1.35) < 0.03) | (np.abs(y - 0.25) < 0.03)
 
 class Scene:
-    def __init__(s, name, cam, cards, back, dil=2.0): s.name, s.cam, s.cards, s.back, s.dil = name, cam, cards, back, dil
+    def __init__(s, name, cam, cards, back, dil=2.0, shade=None): s.name, s.cam, s.cards, s.back, s.dil, s.shade = name, cam, cards, back, dil, shade
     def rays(s, t, xs, ys):
         cx, cy, cz, yaw = s.cam(t); dx = (xs / W * 2 - 1) * FOV; dy = (1 - ys / H * 2) * FOV * H / W
         c, n = np.cos(yaw), np.sin(yaw); return cx, cy, cz, dx * c + n, dy, c - dx * n
@@ -61,7 +61,7 @@ class Scene:
             for p, o, v in zip(P, (cx, cy, cz), (dx, dy, dz)): p[m] = (o + v * d)[m]
             if colour: C[m] = col()[m]
         with np.errstate(all='ignore'):
-            d = np.where(dy < -1e-6, -cy / dy, -1.0); hit(d > 0, d, 1, lambda: ground(cx + dx * d, cz + dz * d, np.maximum(d, 1)))
+            d = np.where(dy < -1e-6, -cy / dy, -1.0); hit(d > 0, d, 1, lambda: ground(cx + dx * d, cz + dz * d, np.maximum(d, 1)) * (1 if s.shade is None else s.shade(cx + dx * d, cz + dz * d, t)[..., None]))
             for k, q in enumerate([s.back] + s.cards):
                 ox, oz = q.off(t); d = np.where(np.abs(dz) > 1e-6, (q.z + oz - cz) / dz, -1.0); x, y = cx + dx * d - ox, cy + dy * d
                 m = (x >= q.x0) & (x <= q.x1) & (y >= q.y0) & (y <= q.y1)
@@ -86,8 +86,17 @@ class Scene:
             a, b = q.off(t), q.off(t - 1); m = I == 2 + k; X[m] -= a[0] - b[0]; Z[m] -= a[1] - b[1]
         px, py = s.project(t - 1, X, Y, Z); mv = np.stack([(px - xs) / W, (py - ys) / H], -1); mv[I == 0] = 0
         return mv, np.where(D < 1e8, 0.1 / D, 0.0)
+    def shaded(s, t):       # where the shadow's edge is on the ground
+        ys, xs = np.mgrid[0:H, 0:W].astype(float); _, D, I, P = s.trace(t, xs + .5, ys + .5, False)
+        with np.errstate(all='ignore'): a = s.shade(P[0], P[2], t); b = np.minimum(s.shade(P[0], P[2] - 0.8, t), s.shade(P[0], P[2] + 0.8, t)); c = np.maximum(s.shade(P[0], P[2] - 0.8, t), s.shade(P[0], P[2] + 0.8, t))
+        return (I == 1) & (c - b > 0.05)
     def ids(s, t): ys, xs = np.mgrid[0:H, 0:W].astype(float); return s.trace(t, xs + .5, ys + .5, False)[2]
 
+def under(v, soft, side=0.0):   # a car's shadow on the road, which the game's vectors know nothing of: it stays with the car, the road moves on
+    def f(x, z, t):
+        z = z - 5.2 - v * t; g = lambda a: np.clip(a / soft + 0.5, 0, 1); q = lambda a: a * a * (3 - 2 * a)
+        return 1 - 0.65 * q(g(x + 1.0)) * q(g(1.0 + side - x)) * q(g(z + 0.45)) * q(g(4.5 - z))
+    return f
 WALL = lambda z: Card(-60, 60, 0, 9, z, leaves)
 SCENES = [
     # a car seen from behind at speed: it stays put on screen while the road runs under it
@@ -96,6 +105,9 @@ SCENES = [
     Scene('fastcar', lambda t: (0.0, 1.55, 1.2 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=1.2)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0)),
     # the test game's street (tools/test-game): the car drifts nearer and further, the camera sways and looks round (a frame = 1/45 s)
     Scene('streetcar', lambda t: (0.9*np.sin(t/45*.45+1), 1.7, t*0.4 - 6.0 - 0.8*np.sin(t/45*.7+5.6), 0.14*np.sin(t/45*.9)), [Card(-1, 1, 0.0, 1.4, 0.0, car, carmask, vz=0.4)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0)),
+    # the car with its shadow: soft, and sharp from a low sun beside it
+    Scene('shadowcar', lambda t: (0.0, 1.55, 0.55 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=0.55)], Card(-60, 60, 0, 9, 60, leaves, vz=0.0), shade=under(0.55, 0.5)),
+    Scene('suncar', lambda t: (0.0, 1.55, 0.9 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=0.9)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0), shade=under(0.9, 0.1, 1.2)),
     # someone walks past a camera that stands still
     Scene('walker', lambda t: (0.0, 1.3, 0.0, 0.0), [Card(-0.3, 0.3, 0, 1.8, 3.4, person, personmask, vx=0.07)], Card(-60, 60, 0, 9, 9, bricks)),
     # the camera moves sideways round someone standing: what is near moves more than what is far

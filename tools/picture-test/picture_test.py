@@ -50,7 +50,7 @@ class DX:
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
         fl = 8192 | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, 4.0 if contact else 0.0, 0])
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if os.environ.get('NOKEEP') else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
         return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 16), 'rgba32f')[0]
@@ -65,7 +65,7 @@ class VK:
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
         fl = 8192 | (65536 if interp else 2048 | 64 << 24)
-        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
+        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if os.environ.get('NOKEEP') else 8192), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
         for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, ZERO, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
         o = new(W, H); job.append('out 1 %s rgba8' % o[0]); job.append('out 2 %s.apl r32f' % o[0]); job.append('run'); return o
 
@@ -150,6 +150,7 @@ def main():
                     b = i == 3; low = b & ~np.roll(b, -1, 0) & (np.arange(H)[:, None] > H // 2); m = np.zeros_like(b)
                     for n in range(2, 26): m |= np.roll(low, n, 0)
                     r['contact'] = m & ~b
+                if s.shade: r['shadow edge'] = s.shaded(round(t + k, 2))
                 return r
             if not only or any(o != 'hud' for o in only):
                 f.cur, f.prev = put(rgba(q8(pic[0.0]))), put(rgba(q8(pic[-1.0])))
