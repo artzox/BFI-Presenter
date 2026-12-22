@@ -1,12 +1,13 @@
 // BFI Presenter Manager -- game discovery, detection and install actions (no UI).
 // Copyright (C) 2026 artzox. SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <atomic>
 #include <string>
 #include <vector>
 #include <functional>
 
-#define MANAGER_VERSION "1.3.24"
-#define MANAGER_VERSION_W L"1.3.24"
+#define MANAGER_VERSION "1.3.25"
+#define MANAGER_VERSION_W L"1.3.25"
 
 namespace bfi {
 
@@ -185,6 +186,13 @@ PrioState RealtimeGpuPriorityState();                       // this process's to
 std::string GrantRealtimeGpuPriority(const std::wstring &sid, bool remove = false);   // elevated only
 bool ExeRunsAsAdmin(const std::wstring &exe);    // "Run this program as an administrator" set for it
 std::wstring BackupDir();
+// Backups kept per game (0 = all), what there is, and deleting it: those beyond the number kept, or all of them.
+int BackupsToKeep();
+extern std::atomic<unsigned> g_backupGen;
+struct BackupTotals { int count = 0, oldCount = 0; unsigned long long bytes = 0, oldBytes = 0; };
+BackupTotals CountBackups(int keep);
+unsigned long long DeleteOldBackups(int keep);
+unsigned long long DeleteAllBackups();
 std::wstring LogPath();
 
 // ----- GitHub releases

@@ -138,6 +138,8 @@ struct App {
     // background work
     std::mutex lock;
     std::thread worker;
+    bool bkDone = false;                 // backups deleted by the worker: how much was freed
+    unsigned long long bkFreed = 0;
     std::atomic<bool> busy{ false };
     std::string busyText;              // guarded by lock
     bool scanDone = false;             // guarded by lock
@@ -414,6 +416,30 @@ static void StartReShade(const std::string &ver, const std::vector<std::wstring>
         g_app.rsErr = e;
         g_app.rsPendingVer = ver;
         g_app.rsDone = true;
+        g_app.busy = false;
+    });
+}
+
+static std::string SizeText(unsigned long long b)
+{
+    char t[32];
+    if (b >= 1000000000ull) snprintf(t, sizeof(t), "%.1f GB", b / 1e9);
+    else snprintf(t, sizeof(t), b && b < 1000000ull ? "under 1 MB" : "%.0f MB", b / 1e6);
+    return t;
+}
+
+// all: every backup; else those beyond the number kept per game.
+static void StartDeleteBackups(bool all, int keep)
+{
+    if (g_app.busy) return;
+    JoinWorker();
+    g_app.busy = true;
+    SetBusy("Deleting backups...");
+    g_app.worker = std::thread([all, keep] {
+        const unsigned long long f = all ? DeleteAllBackups() : DeleteOldBackups(keep);
+        std::lock_guard<std::mutex> l(g_app.lock);
+        g_app.bkFreed = f;
+        g_app.bkDone = true;
         g_app.busy = false;
     });
 }
@@ -800,6 +826,69 @@ static void Tooltip(const char *t)
     }
 }
 
+static void BackupsRow()
+{
+    static BackupTotals tot;
+    static unsigned gen = 0;
+    static int keep = BackupsToKeep(), counted = -1;
+    {
+        bool done = false;
+        unsigned long long f = 0;
+        { std::lock_guard<std::mutex> l(g_app.lock); std::swap(done, g_app.bkDone); f = g_app.bkFreed; }
+        if (done) g_app.SetMsg("Backups deleted: " + SizeText(f) + " freed.", false);
+    }
+    if (!g_app.busy && !g_job.active && (gen != g_backupGen.load() || counted != keep))
+    {
+        gen = g_backupGen.load(); counted = keep;
+        tot = CountBackups(keep);
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(kGrey, "Backups");
+    ImGui::SameLine(ImGui::CalcTextSize("Vulkan layer").x + ImGui::GetFontSize() * 1.5f);
+    ImGui::Text("%s, %d backup%s", tot.count ? SizeText(tot.bytes).c_str() : "none", tot.count, tot.count == 1 ? "" : "s");
+    Tooltip("Every file the Manager replaces or removes in a game is copied first, so Undo last change can put it back. "
+            "They are kept in %LOCALAPPDATA%\\BFIPresenter\\backups.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(g_app.busy || g_job.active);
+    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Keep last 20").x + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f);
+    static const int kKeep[] = { 1, 2, 3, 5, 10, 20, 0 };
+    char cur[24];
+    if (keep) snprintf(cur, sizeof(cur), "Keep last %d", keep); else snprintf(cur, sizeof(cur), "Keep all");
+    if (ImGui::BeginCombo("##keepbackups", cur))
+    {
+        for (int k : kKeep)
+        {
+            char t[24];
+            if (k) snprintf(t, sizeof(t), "Keep last %d", k); else snprintf(t, sizeof(t), "Keep all");
+            if (ImGui::Selectable(t, k == keep)) { keep = k; SaveSetting(L"BackupsToKeep", std::to_wstring(k)); }
+        }
+        ImGui::EndCombo();
+    }
+    Tooltip("How many changes back each game can be undone. When a change to a game goes through, that game's older backups "
+            "are deleted. Updating the add-on, its shader or ReShade are separate changes. Choosing a number deletes nothing "
+            "by itself: use Delete old.");
+    ImGui::SameLine();
+    ImGui::BeginDisabled(tot.oldCount == 0);
+    if (ImGui::Button("Delete old")) StartDeleteBackups(false, keep);
+    ImGui::EndDisabled();
+    if (tot.oldCount) Tooltip(("Deletes " + std::to_string(tot.oldCount) + " backups beyond the last " + std::to_string(keep) + " of each game (" +
+                               SizeText(tot.oldBytes) + ").").c_str());
+    ImGui::SameLine();
+    ImGui::BeginDisabled(tot.count == 0);
+    if (ImGui::Button("Delete all...")) ImGui::OpenPopup("Delete all backups");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if (ImGui::BeginPopupModal("Delete all backups", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings))
+    {
+        ImGui::Text("Delete all %d backups (%s)?", tot.count, SizeText(tot.bytes).c_str());
+        ImGui::TextColored(kGrey, "Undo last change won't be possible for changes made until now. The games themselves aren't touched.");
+        if (ImGui::Button("Delete all")) { ImGui::CloseCurrentPopup(); StartDeleteBackups(true, 0); }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+}
+
 static std::string CapFirst(std::string t) { if (!t.empty()) t[0] = (char)toupper((unsigned char)t[0]); return t; }
 static void WarnWrapped(const char *fmt, ...)
 {
@@ -1146,11 +1235,17 @@ static void DrawTop(HWND hwnd)
     Tooltip("Every setting in plain words, with recommended starting points per game type (PDF). Downloaded from the "
             "newest release on first use and when a release brings a new one; opens in your PDF viewer.");
     ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Video guide"))
+        ShellExecuteW(nullptr, L"open", L"https://github.com/artzox/BFI-Presenter/blob/main/docs/videos.md", nullptr, nullptr, SW_SHOWNORMAL);
+    Tooltip("BFI and BFI Presenter explained on video. Opens the list of videos in your browser.");
     {
         if (g_app.toolsVer == "?") g_app.toolsVer = CachedToolsVersion();
         const std::string &tv = g_app.toolsVer;
         if (!tv.empty() && tv != "0") { ImGui::SameLine(); ImGui::TextColored(kGrey, "(v%s)", tv.c_str()); }
     }
+
+    BackupsRow();
 
     // GPU priority: whether games get the presenter's realtime GPU queue
     {

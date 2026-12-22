@@ -50,7 +50,7 @@ Avoid Smooth at the Refresh cap: it adds a refresh of latency and doesn't make 1
 
 ## The overlay
 
-Settings apply immediately. **Save to BFIPresenter.ini** keeps them; **Reload ini** reads the file again.
+Settings apply immediately. **Save to BFIPresenter.ini** keeps them (it writes only what you changed); **Reload ini** reads the whole file again and drops unsaved changes. With **Pick up changes to the ini** (`AutoReloadIni`, on by default) an edit saved in the file while the game runs is picked up within a second or two: only what changed in the file is taken.
 
 ### Top
 

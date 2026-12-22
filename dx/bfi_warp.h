@@ -266,6 +266,13 @@ Texture2D<float>  hPrev  : register(t10);  // and the raw difference found at th
 Texture2D<float2> gMvPrev : register(t11); // the vectors of the rendered frame before (same size and format)
 Texture2D<float4> hUi    : register(t12);  // the HUD layer pass (1.0.59): the game's HUD colour and transparency, or its transparency alone (r)
 
+float GNear(float2 uv)                               // how near the point at uv is (0 far .. 1 near)
+{
+    uint w, h;
+    gDepth.GetDimensions(w, h);
+    const float d = gDepth.Load(int3(clamp(int2(uv * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(w, h) - 1), 0));
+    return (gFlags & 1) != 0 ? d : 1.0 - d;
+}
 float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
 {
     // One vector per texel, from the game's vector at its centre (the texture is the size of the game's vectors, or
@@ -290,10 +297,14 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // size, so along the edge of something in front the frame's pixels took the background's vector: the edge stayed
         // behind (doubled outlines, a smear on filled flashes). Now the edge moves with what it belongs to.
         // 1.0.56: in half texels up to 5, the rings spread evenly out to the reach
-        const float Rf = float((gFlags >> 16) & 15u) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 5)
+        const float Rf = float(((gFlags >> 16) & 15u) + ((gFlags & 4194304u) != 0 ? 16u : 0u)) * 0.5;   // how far, in depth texels (FrameWarpGameDilate: 0 off .. 10; 5 until 1.0.77)
         // 1.0.58, automatic (FrameWarpGameDilateAuto): how far the edge of something in front ends up from where its
         // vector is is its motion against what is behind it, times how far the frame is moved -- a nearer point's
-        // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel
+        // vector is taken only within 1 texel (the render size) plus that, up to Rf; rings every half texel (at most 10: above a
+        // reach of 5 they spread out)
+        // 1.0.77: or its motion on the screen, where that is less. A character the camera follows stands still on the screen
+        // while the background passes behind him: nothing of him is left behind, and the wide rim only held the background
+        // around him (picture test, 1080p: error 2.1 -> 1.3); crossing the screen he needs all of it
         const bool dAuto = (gFlags & 1048576u) != 0;
         const float2 m0 = m;
         // 1.0.76 test (gFlags & 2097152, FrameWarpContactEdges; as the Vulkan layer t26-t28): only a point clearly (3%) nearer,
@@ -301,10 +312,35 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         // in front is nearer and its motion was taken over the edge -- the lower outline slid off with the ground)
         const float nearC = nearv;
         const bool contact = (gFlags & 2097152u) != 0;
-        if (Rf > 0.0 && mOk)
+        // 1.0.77: the rim of that edge -- ground texels right beside something standing on it hold the last row of its pixels too
+        // (the vectors are coarser than the frame, and the edge is antialiased), and went off with the ground: a dark line
+        // under a car. A neighbour at about the same distance that moves differently and is upright (its depth stays where
+        // the ground's keeps changing on this side): this texel stays with it.
+        bool rim = false;
+        if (contact && Rf > 0.0 && mOk)
+        {
+            const float2 dt1 = 1.0 / gDepthMap.xy;
+            static const int2 rd[8] = { int2(0, -1), int2(0, 1), int2(1, 0), int2(-1, 0), int2(1, -1), int2(-1, -1), int2(1, 1), int2(-1, 1) };
+            [loop] for (int e = 0; e < 8 * 1 && !rim; e++)
+            {
+                const float2 dir = float2(rd[e & 7]) * dt1;
+                const float2 nu = uv + dir * float((e >> 3) + 1);
+                const float nn = GNear(nu);
+                if (abs(nn - nearC) > 0.03 * nearC) continue;
+                const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
+                const float2 mn = gMv.Load(int3(nm, 0));
+                if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
+                const float2 px = gDepthMap.xy * gPerRendered;
+                if (length((mn - m0) * gMvScale * px) < max(1.0, 0.25 * length(m0 * gMvScale * px))) continue;
+                const float here = abs(GNear(uv - dir * 3.0) - nearC), there = abs(GNear(nu + dir * 3.0) - nn);
+                if (here < 0.003 * nearC || there > 0.5 * here) continue;   // along the ground's own rows nothing tells them apart
+                rim = true; m = mn; nearv = max(nearv, nn);
+            }
+        }
+        if (Rf > 0.0 && mOk && !rim)
         {
             const float2 dt = 1.0 / gDepthMap.xy;          // one depth texel, in screen uv
-            const int n = dAuto ? int(ceil(Rf * 2.0)) : int(ceil(Rf));
+            const int n = dAuto ? int(min(ceil(Rf * 2.0), 10.0)) : int(ceil(Rf));
             static const int2 dirs[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
             [loop] for (int r = 1; r <= n; r++)
                 [unroll] for (int k = 0; k < 8; k++)
@@ -327,7 +363,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                     const int2 nm = clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
                     const float2 mn = gMv.Load(int3(nm, 0));
                     if (mn.x == gMvInvalid || mn.y == gMvInvalid || any(isnan(mn))) continue;
-                    if (dAuto && dist > 1.0 + length((mn - m0) * gMvScale * gDepthMap.xy) * gPerRendered * gDilAhead) continue;
+                    if (dAuto && dist > 1.0 + min(length((mn - m0) * gMvScale * gDepthMap.xy), length(mn * gMvScale * gDepthMap.xy)) * gPerRendered * gDilAhead) continue;
                     nearv = nn; m = mn;
                 }
         }
@@ -791,6 +827,53 @@ float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
     return float4(f, lerp(oz, raw, 0.5), far);
 }
 
+// 1.0.77 test (FrameWarpKeepShadows; as the Vulkan layer's shademap.comp, more there): the light on moving ground, on a small map, once
+// per pair of frames. x = the ground's brightness around the place (log), y = how much it changed in the same place since the
+// frame before, z = as if it had moved with the ground (large where that can't be seen), all times w; w = 1 where usable.
+// ta = this frame, tb = the game's motion texture, tc = the frame before. wmode: 1 HDR10 (PQ), 2 a HUD layer; bits 8..: game
+// frames between the two, in 256ths.
+Texture2D<float4> wLayer : register(t14);
+float WShLum(float3 c) { return max(dot(c, float3(0.2627, 0.6780, 0.0593)), 0.0); }
+float WShLin(float e)   // PQ to linear (1 = 80 nits)
+{
+    float p = pow(saturate(e), 1.0 / 78.84375);
+    return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125) * 125.0;
+}
+float4 PSWarpShade(float4 pos : SV_Position) : SV_Target
+{
+    const float4 none = float4(0.0, 0.0, 0.0, 0.0);
+    float2 size = 1.0 / texel2, x = pos.xy * texel * size, toPx = size * (float(wmode >> 8) / 256.0);
+    float4 g0 = WFixGame(texel2 * x);
+    float2 mv = g0.xy * toPx;
+    float ml = length(mv);
+    if (g0.z < 0.5 || g0.w < -0.5 || ml < 3.0) return none;
+    const float R = size.y / 45.0;
+    float2 al = mv / ml, ac = float2(-al.y, al.x), s = float2(0.0, 0.0), m = float2(0.0, 0.0);
+    float n = 0.0, nm = 0.0;
+    [loop] for (int j = -1; j <= 1; j++)
+        [loop] for (int i = -5; i <= 5; i++)
+        {
+            float2 a = x + ac * (R * (float(i) + 0.33 * float(j)) / 5.0) + al * (R * 0.12 * float(j));
+            if (any(a < 0.5) || any(a > size - 0.5)) continue;
+            float4 g = WFixGame(texel2 * a);
+            if (g.z < 0.5 || g.w < -0.5 || length(g.xy * toPx - mv) > 0.5 * ml) continue;
+            float3 f3 = ta.SampleLevel(linClamp, a * texel2, 0).rgb, p3 = tc.SampleLevel(linClamp, a * texel2, 0).rgb;
+            if (all(f3 == p3)) continue;
+            if ((wmode & 2u) != 0u && any(wLayer.SampleLevel(linClamp, a * texel2, 0) > 0.0)) continue;   // the HUD layer
+            float w = 1.0 - 0.7 * float(i * i) / 25.0, f = WShLum(f3);
+            s += w * float2(f, WShLum(p3)); n += w;
+            float2 b = a - g.xy * toPx;
+            float4 h = WFixGame(texel2 * b);
+            if (h.z < 0.5 || h.w < -0.5 || length(h.xy * toPx - mv) > 0.5 * ml) continue;
+            m += w * float2(f, WShLum(tc.SampleLevel(linClamp, b * texel2, 0).rgb)); nm += w;
+        }
+    if (n < 4.0) return none;
+    s /= n; m /= max(nm, 1e-3);
+    if ((wmode & 1u) != 0u) { s = float2(WShLin(s.x), WShLin(s.y)); m = float2(WShLin(m.x), WShLin(m.y)); }
+    float2 ls = log(s + 0.002), lm = log(m + 0.002);
+    return float4(ls.x, abs(ls.x - ls.y), nm >= 4.0 ? abs(lm.x - lm.y) : 10.0, 1.0);
+}
+
 // 1.0.76 test (FrameWarpSelfTuneMeasure): how well three Edge dilation reaches predict the next game frame. Each candidate's
 // motion texture (PSWarpGame with that reach, for game frame N: its motion from N-1 to N) moves frame N on by one whole game
 // frame -- where frame warp's own search (as WarpShiftGame: three steps, each checked, the nearest that fits) takes each
@@ -894,6 +977,11 @@ struct WarpGpu
     // 1.0.75 test (FrameWarpMeasuredWhereWrong, PSWarpFix): where the measured motion replaces the game's, at 1/8, two in
     // turn (each pass reads the one before); the per-refresh shader reads fix[fixCur] as t15
     ID3D12Resource       *fix[2] = {};
+    // 1.0.77 test (FrameWarpKeepShadows, PSWarpShade): the light on moving ground, 270 rows; next to fix[fixCur] as t16
+    ID3D12Resource       *shade = nullptr;
+    ID3D12PipelineState  *psoShade = nullptr;
+    UINT   shW = 0, shH = 0;
+    UINT64 shadeNew = 0, shadeOld = 0;                  // the pair of frames it was made for
     ID3D12PipelineState  *psoFix = nullptr;
     int   fixCur = 0;
     ID3D12Device         *device = nullptr;             // the presenter's (not owned)
@@ -909,7 +997,7 @@ struct WarpGpu
     UINT64 outNew = 0;                                  // 1.0.62: the newer frame of the pair flowOut[Out()] holds
     bool  ok = false;
 
-    static const UINT kSrvCount = 4 * kLevels + 2;  // descriptors it takes in the presenter's SRV heap (+ 2: the fix maps, 1.0.75)
+    static const UINT kSrvCount = 4 * kLevels + 4;  // descriptors it takes in the presenter's SRV heap (+ 4: each fix map (1.0.75) with the light map (1.0.77) after it)
 
     static D3D12_RESOURCE_BARRIER Tr(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
     {
@@ -935,8 +1023,9 @@ struct WarpGpu
     static int Last() { return 1; }                     // the level the motion is refined down to (1/8)
     static int Out() { return 3; }                      // the size of the texture the per-refresh shader reads (1/32)
     D3D12_GPU_DESCRIPTOR_HANDLE FlowSrv() const { return Srv((UINT)(3 * kLevels + Out())); }
-    D3D12_GPU_DESCRIPTOR_HANDLE FixSrv() const { return Srv((UINT)(4 * kLevels + fixCur)); }   // 1.0.75 test
+    D3D12_GPU_DESCRIPTOR_HANDLE FixSrv() const { return Srv((UINT)(4 * kLevels + 2 * fixCur)); }   // 1.0.75 test
     bool FixOk() const { return ok && psoFix && fix[0] && fix[1]; }
+    bool ShadeOk() const { return ok && psoShade && shade; }
     D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT i) const
     {
         D3D12_CPU_DESCRIPTOR_HANDLE hnd = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -946,7 +1035,7 @@ struct WarpGpu
 
     // psBlobs: PSWarpLuma, PSWarpDown, PSWarpFlow, PSWarpSmooth. heap/base: kSrvCount free descriptors in the presenter's SRV heap.
     bool Init(ID3D12Device *dev, ID3D12RootSignature *rootSig, ID3DBlob *vs, ID3DBlob *const *psBlobs,
-              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr)
+              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr, ID3DBlob *psShadeBlob = nullptr)
     {
         ok = false;
         if (!dev || !rootSig || !vs || !psBlobs[0] || !psBlobs[1] || !psBlobs[2] || !psBlobs[3] || !heap || frameW < 64 || frameH < 64) return false;
@@ -984,10 +1073,15 @@ struct WarpGpu
             pd.PS = { psFixBlob->GetBufferPointer(), psFixBlob->GetBufferSize() };
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoFix)))) psoFix = nullptr;
         }
+        if (m && psShadeBlob)   // optional (1.0.77 test)
+        {
+            pd.PS = { psShadeBlob->GetBufferPointer(), psShadeBlob->GetBufferSize() };
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoShade)))) psoShade = nullptr;
+        }
 
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 4 * kLevels + 2;   // + 2: the fix maps (1.0.75)
+        hd.NumDescriptors = 4 * kLevels + 3;   // + 3: the fix maps (1.0.75), the light map (1.0.77)
         m = m && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
 
         D3D12_HEAP_PROPERTIES hp = {};
@@ -1036,7 +1130,7 @@ struct WarpGpu
             dev->CreateRenderTargetView(fix[i], nullptr, Rtv((UINT)(4 * kLevels + i)));
             sv.Format = rd.Format;
             D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
-            sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + (UINT)i) * srvStride;
+            sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + 2 * (UINT)i) * srvStride;
             dev->CreateShaderResourceView(fix[i], &sv, sh);
         }
         if (!(fix[0] && fix[1]))   // the per-refresh shader still reads t15: both views on the evened-out motion
@@ -1047,10 +1141,31 @@ struct WarpGpu
             {
                 sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
                 D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
-                sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + (UINT)i) * srvStride;
+                sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + 2 * (UINT)i) * srvStride;
                 dev->CreateShaderResourceView(flowOut[Out()], &sv, sh);
             }
         }
+        shH = frameH / 2 < 270 ? frameH / 2 : 270; shW = (frameW * shH + frameH / 2) / frameH;
+        if (psoShade)
+        {
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = shW; rd.Height = shH; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            D3D12_CLEAR_VALUE cv = {};
+            cv.Format = rd.Format;
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, IID_PPV_ARGS(&shade)))) shade = nullptr;
+            else { shade->SetName(L"BFI frame warp: the light on moving ground"); dev->CreateRenderTargetView(shade, nullptr, Rtv((UINT)(4 * kLevels + 2))); }
+        }
+        for (int i = 0; i < 2; i++)   // without it the evened-out motion stands in (never read then)
+        {
+            sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
+            sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + 2 * (UINT)i + 1) * srvStride;
+            dev->CreateShaderResourceView(shade ? shade : flowOut[Out()], &sv, sh);
+        }
+        shadeNew = shadeOld = 0;
         fixCur = 0;
         cur = 0; id[0] = id[1] = 0; t[0] = t[1] = 0.0; flowNew = flowOld = 0; outNew = 0;
         ok = true;
@@ -1089,6 +1204,8 @@ struct WarpGpu
     {
         for (int i = 0; i < 2; i++) if (fix[i]) { fix[i]->Release(); fix[i] = nullptr; }
         if (psoFix) { psoFix->Release(); psoFix = nullptr; }
+        if (shade) { shade->Release(); shade = nullptr; }
+        if (psoShade) { psoShade->Release(); psoShade = nullptr; }
         for (int i = 0; i < kLevels; i++) if (flowOut[i]) { flowOut[i]->Release(); flowOut[i] = nullptr; }
         if (psoSmooth) { psoSmooth->Release(); psoSmooth = nullptr; }
         for (int p = 0; p < 2; p++)
@@ -1102,7 +1219,7 @@ struct WarpGpu
     }
 
     // Forget the frames seen (frame warp switched off and on again, a gap in the frames).
-    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; outNew = 0; }
+    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; outNew = 0; shadeNew = shadeOld = 0; }
 
     // The frame the motion of `frameId` would be measured from, if that frame were shown now: 0 = none usable.
     // (The frame before it must be the one shown just before, at most 4 game frames and a quarter second older.)
@@ -1200,7 +1317,24 @@ struct WarpGpu
         wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH;
         list->SetGraphicsRootDescriptorTable(1, FlowSrvAt(Last()));
         list->SetGraphicsRootDescriptorTable(2, gameSrv);
-        list->SetGraphicsRootDescriptorTable(3, Srv((UINT)(4 * kLevels + prev)));
+        list->SetGraphicsRootDescriptorTable(3, Srv((UINT)(4 * kLevels + 2 * prev)));
         Pass(list, psoFix, fix[fixCur], (UINT)(4 * kLevels + fixCur), w[Last()], h[Last()], wc);
+    }
+
+    // 1.0.77 test (FrameWarpKeepShadows): the light on moving ground (PSWarpShade) from this frame, the game's motion texture for it and
+    // the frame shown before. Sets t0-t2; the caller sets its own again after.
+    void RecordShade(ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE frame, D3D12_GPU_DESCRIPTOR_HANDLE gameSrv, D3D12_GPU_DESCRIPTOR_HANDLE before,
+                     UINT64 idNew, UINT64 idOld, float framesApart, bool pq, bool layer)
+    {
+        if (!ShadeOk()) return;
+        WarpConstants wc = {};
+        wc.texelX = 1.0f / (float)shW; wc.texelY = 1.0f / (float)shH;
+        wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH;
+        wc.mode = (pq ? 1u : 0u) | (layer ? 2u : 0u) | (uint32_t)(framesApart * 256.0f + 0.5f) << 8;
+        list->SetGraphicsRootDescriptorTable(1, frame);
+        list->SetGraphicsRootDescriptorTable(2, gameSrv);
+        list->SetGraphicsRootDescriptorTable(3, before);
+        Pass(list, psoShade, shade, (UINT)(4 * kLevels + 2), shW, shH, wc);
+        shadeNew = idNew; shadeOld = idOld;
     }
 };

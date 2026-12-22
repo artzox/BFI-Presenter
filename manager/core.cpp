@@ -9,6 +9,7 @@
 #include <winhttp.h>
 #include <ntsecapi.h>
 #include <sddl.h>
+#include <bcrypt.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -16,6 +17,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <map>
 #include <set>
 #include <mutex>
@@ -2992,22 +2994,134 @@ static std::wstring GameBackupRoot(const Game &g)
     return d;
 }
 
+std::atomic<unsigned> g_backupGen{1};         // changes with every backup made or deleted (the window counts them again)
+// How many changes back each game can be undone (BackupsToKeep in manager.ini; 0 = all are kept).
+int BackupsToKeep() { return std::max(0, std::min(100, _wtoi(LoadSetting(L"BackupsToKeep", L"3").c_str()))); }
+
+static std::vector<std::wstring> SubDirs(const std::wstring &d)
+{
+    std::vector<std::wstring> v;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(d, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return v;
+    do
+    {
+        const std::wstring n = fd.cFileName;
+        if (n != L"." && n != L".." && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            v.push_back(n);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(v.begin(), v.end());
+    return v;
+}
+// The files of one backup (it has no folders inside), then its folder. Returns the bytes freed.
+static unsigned long long DeleteBackup(const std::wstring &dir)
+{
+    unsigned long long freed = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(Join(dir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    std::vector<std::pair<std::wstring, unsigned long long>> f;
+    do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+           f.push_back({ fd.cFileName, ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow });
+    while (FindNextFileW(h, &fd));
+    FindClose(h);
+    // the list last: a backup only partly deleted (a file in use) still has it and is tried again next time
+    std::stable_sort(f.begin(), f.end(), [](auto &a, auto &b) { return (a.first == L"manifest.txt") < (b.first == L"manifest.txt"); });
+    for (auto &e : f)
+    {
+        const std::wstring p = Join(dir, e.first);
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+        if (!DeleteFileW(p.c_str())) return freed;
+        freed += e.second;
+    }
+    RemoveDirectoryW(dir.c_str());
+    return freed;
+}
+// One game's backups are folders named by date and time, each with a manifest.txt: only those are touched. The order is
+// LastTxn's (the one Undo last change takes is the last). keep 0 = nothing is deleted.
+static unsigned long long PruneBackups(const std::wstring &root, int keep)
+{
+    if (keep <= 0) return 0;
+    std::vector<std::wstring> b;
+    for (auto &n : SubDirs(root)) if (Exists(Join(Join(root, n), L"manifest.txt"))) b.push_back(n);
+    unsigned long long freed = 0;
+    for (size_t i = 0; i + (size_t)keep < b.size(); i++) freed += DeleteBackup(Join(root, b[i]));
+    return freed;
+}
+BackupTotals CountBackups(int keep)
+{
+    BackupTotals t;
+    for (auto &g : SubDirs(BackupDir()))
+    {
+        const std::wstring root = Join(BackupDir(), g);
+        std::vector<unsigned long long> sizes;
+        for (auto &n : SubDirs(root))
+        {
+            const std::wstring d = Join(root, n);
+            if (!Exists(Join(d, L"manifest.txt"))) continue;
+            unsigned long long sz = 0;
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileW(Join(d, L"*").c_str(), &fd);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) sz += ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+                while (FindNextFileW(h, &fd));
+                FindClose(h);
+            }
+            sizes.push_back(sz);
+        }
+        t.count += (int)sizes.size();
+        for (size_t i = 0; i < sizes.size(); i++)
+        {
+            t.bytes += sizes[i];
+            if (keep > 0 && i + (size_t)keep < sizes.size()) { t.oldCount++; t.oldBytes += sizes[i]; }
+        }
+    }
+    return t;
+}
+unsigned long long DeleteOldBackups(int keep)
+{
+    unsigned long long freed = 0;
+    for (auto &g : SubDirs(BackupDir())) freed += PruneBackups(Join(BackupDir(), g), keep);
+    g_backupGen++;
+    return freed;
+}
+unsigned long long DeleteAllBackups()
+{
+    unsigned long long freed = 0;
+    for (auto &g : SubDirs(BackupDir()))
+    {
+        const std::wstring root = Join(BackupDir(), g);
+        for (auto &n : SubDirs(root)) if (Exists(Join(Join(root, n), L"manifest.txt"))) freed += DeleteBackup(Join(root, n));
+        RemoveDirectoryW(root.c_str());                      // only when empty
+    }
+    g_backupGen++;
+    return freed;
+}
+
 // One "transaction" per action: every file it touches is listed in manifest.txt
 // (destination \t backup copy, or \t* when the file didn't exist before).
 struct Txn {
-    std::wstring dir;
+    std::wstring dir, root;
     std::ofstream manifest;
-    int n = 0;
+    int n = 0, entries = 0;                                 // files copied; files listed
     explicit Txn(const Game &g)
     {
-        dir = Join(GameBackupRoot(g), W(Now(true)));
-        for (int i = 2; DirExists(dir); i++) dir = Join(GameBackupRoot(g), W(Now(true)) + L"_" + std::to_wstring(i));
+        root = GameBackupRoot(g);
+        // always after the newest one by name, also within the same second or with the clock set back (summer time): the
+        // names are the order Undo last change and the number of backups kept go by
+        std::wstring name = W(Now(true)), last;
+        for (auto &d : SubDirs(root)) if (Exists(Join(Join(root, d), L"manifest.txt")) && d > last) last = d;
+        if (name <= last) name = last + L"_1";
+        dir = Join(root, name);
         CreateDirectoryW(dir.c_str(), nullptr);
         manifest.open(fs::path(Join(dir, L"manifest.txt")), std::ios::binary);
     }
     // call before changing or deleting dest
     bool Keep(const std::wstring &dest)
     {
+        entries++;
         if (Exists(dest))
         {
             std::wstring b = Join(dir, std::to_wstring(n++) + L"_" + NameOf(dest));
@@ -3018,15 +3132,20 @@ struct Txn {
         manifest.flush();
         return true;
     }
-    void Finish()
+    // ok: the action went through -- then this game's oldest backups beyond the number kept go. A failed action never pushes
+    // a good backup out, and one that failed at its first file (the game is running) changed nothing: its backup goes.
+    void Finish(bool ok)
     {
         manifest.close();
+        g_backupGen++;
+        if (!ok && entries <= 1) { DeleteBackup(dir); return; }
         if (n == 0)
         {
             // nothing to put back but new files: still keep it so Revert can delete them
             std::ifstream in{fs::path(Join(dir, L"manifest.txt"))};
-            if (in.peek() == EOF) { in.close(); DeleteFileW(Join(dir, L"manifest.txt").c_str()); RemoveDirectoryW(dir.c_str()); }
+            if (in.peek() == EOF) { in.close(); DeleteFileW(Join(dir, L"manifest.txt").c_str()); RemoveDirectoryW(dir.c_str()); return; }
         }
+        if (ok) PruneBackups(root, BackupsToKeep());
     }
 };
 
@@ -3100,7 +3219,7 @@ std::string InstallOrUpdate(Game &g, const Source &src)
         if (!g.addonPath.empty())
             for (auto n : { L"BFIPresenter.addon64", L"BFIPresenter.addon32", L"BFIPresenter.addon" })
                 if (err.empty()) err = DeleteKept(t, Join(DirOf(g.addonPath), n));
-        t.Finish();
+        t.Finish(err.empty());
         if (err.empty()) Log(oldV.empty() ? "install shader" : "update shader", g.name, dest, oldV, src.shaderVersion);
     }
     else if (g.route == Route::Addon64 || g.route == Route::Addon32)
@@ -3117,7 +3236,7 @@ std::string InstallOrUpdate(Game &g, const Source &src)
         if (err.empty()) err = DeleteKept(t, other);
         if (err.empty()) err = DeleteKept(t, Join(dir, L"BFIPresenter.addon"));
         if (err.empty()) err = RemoveShader(t, g);
-        t.Finish();
+        t.Finish(err.empty());
         if (err.empty()) Log(oldV.empty() ? "install" : "update", g.name, Join(dir, name), oldV, src.dxVersion);
         // Games the tested list says never resize their swap chain on their own: BFI starts only with PresenterResize.
         // Set once; a value the user chose (0, 1 or 2) is left alone. 2 where the list says so: the game recreates its
@@ -3145,7 +3264,7 @@ std::string InstallOrUpdate(Game &g, const Source &src)
             Txn t(g);
             std::wstring dest = Join(g.remixDir.empty() ? DirOf(g.exe) : g.remixDir, L"BFIPresenter.ini");
             err = CopyIn(t, Join(src.vkDir, L"BFIPresenter.ini"), dest);
-            t.Finish();
+            t.Finish(err.empty());
             if (err.empty()) Log("install", g.name, dest, "", src.vkVersion);
         }
     }
@@ -3168,7 +3287,7 @@ std::string Remove(Game &g, bool alsoIni)
     if (err.empty() && g.ini && (alsoIni || g.route == Route::Vulkan)) err = DeleteKept(t, g.iniPath);
     std::wstring shader = g.shaderPath;
     if (err.empty()) err = RemoveShader(t, g);
-    t.Finish();
+    t.Finish(err.empty());
     if (err.empty()) Log("remove", g.name, !g.addonPath.empty() ? g.addonPath : !shader.empty() ? shader : g.iniPath, oldV, "");
     Detect(g);
     return err;
@@ -3220,6 +3339,7 @@ std::string Revert(Game &g)
     for (auto &i : items) if (i.second != L"*") DeleteFileW(i.second.c_str());
     DeleteFileW(Join(dir, L"manifest.txt").c_str());
     RemoveDirectoryW(dir.c_str());
+    g_backupGen++;
     Detect(g);
     Log("revert", g.name, items.empty() ? L"" : items[0].first, oldV, g.addonVersion);
     return {};
@@ -3255,7 +3375,7 @@ std::string InstallVulkanLayer(const Source &src)
     std::string err;
     for (auto n : { L"BFIPresenterVK.dll", L"BFIPresenterVK32.dll", L"VkLayer_BFI_presenter.json", L"VkLayer_BFI_presenter32.json" })
         if (err.empty()) err = CopyIn(t, Join(src.vkDir, n), Join(dest, n));
-    t.Finish();
+    t.Finish(err.empty());
     if (!err.empty()) return err;
     HKEY k;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kVkKey, 0, nullptr, 0, KEY_READ | KEY_WRITE, nullptr, &k, nullptr) != ERROR_SUCCESS)
@@ -3312,6 +3432,59 @@ std::string UninstallVulkanLayer()
 
 // ------------------------------------------------------------------ GitHub
 
+// The SHA-256 GitHub gives for each release file (its API's "digest"), by download address: noted whenever a release is
+// looked up, checked when that file is downloaded (1.3.25).
+static std::mutex g_digestLock;
+static std::map<std::string, std::string> g_digests;
+void NoteDigests(const std::string &json)
+{
+    std::lock_guard<std::mutex> l(g_digestLock);
+    size_t prev = 0;
+    for (size_t p = 0; (p = json.find("\"browser_download_url\"", p)) != std::string::npos; prev = p, p += 10)
+    {
+        const size_t d = json.rfind("\"digest\"", p);
+        const std::string u = JsonString(json.substr(p, 2048), "browser_download_url");
+        if (u.empty()) continue;
+        const std::string v = d != std::string::npos && d >= prev ? LowerA(JsonString(json.substr(d, 200), "digest")) : "";
+        if (v.rfind("sha256:", 0) == 0 && v.size() == 71) g_digests[u] = v.substr(7);
+        else g_digests.erase(u);                             // none given for this file: only its size is checked
+    }
+}
+std::string Sha256(const std::string &data)
+{
+    BCRYPT_ALG_HANDLE a = nullptr;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    unsigned char out[32] = {};
+    bool ok = BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+              BCryptCreateHash(a, &h, nullptr, 0, nullptr, 0, 0) == 0;
+    for (size_t p = 0; ok && p < data.size(); p += 1u << 20)
+        ok = BCryptHashData(h, (PUCHAR)data.data() + p, (ULONG)std::min<size_t>(data.size() - p, 1u << 20), 0) == 0;
+    ok = ok && BCryptFinishHash(h, out, 32, 0) == 0;
+    if (h) BCryptDestroyHash(h);
+    if (a) BCryptCloseAlgorithmProvider(a, 0);
+    if (!ok) return {};
+    std::string s;
+    char b[4];
+    for (unsigned char c : out) { snprintf(b, sizeof(b), "%02x", c); s += b; }
+    return s;
+}
+// "" = the download is whole; else what is wrong with it. total: the size the server announced (0 = it didn't).
+std::string CheckDownload(const std::string &url, const std::string &body, size_t total, bool broken)
+{
+    if (broken || (total && body.size() != total))
+        return "the download was cut off (" + std::to_string(body.size()) + (total ? " of " + std::to_string(total) : std::string()) + " bytes). Try again.";
+    std::string want;
+    {
+        std::lock_guard<std::mutex> l(g_digestLock);
+        auto it = g_digests.find(url);
+        if (it != g_digests.end()) want = it->second;
+    }
+    if (want.empty()) return {};
+    const std::string got = Sha256(body);
+    if (got.empty() || got == want) return {};               // no SHA-256 on this Windows: the size was right
+    return "the downloaded file isn't the one GitHub lists (its SHA-256 differs). Try again.";
+}
+
 // redirectTo: don't follow a redirect; a 3xx answer returns true with its Location here (empty if none).
 static bool HttpGet(const std::wstring &url, std::string &body, std::string &err,
                     const std::function<void(size_t, size_t)> &prog, const std::wstring &extraHeaders,
@@ -3351,15 +3524,17 @@ static bool HttpGet(const std::wstring &url, std::string &body, std::string &err
             wchar_t lenBuf[32]{};
             DWORD lsz = sizeof(lenBuf);
             size_t total = 0;
+            bool broken = false;
             if (WinHttpQueryHeaders(r, WINHTTP_QUERY_CONTENT_LENGTH, nullptr, lenBuf, &lsz, nullptr)) total = (size_t)_wtoi64(lenBuf);
             for (;;)
             {
                 DWORD avail = 0;
-                if (!WinHttpQueryDataAvailable(r, &avail) || avail == 0) break;
+                if (!WinHttpQueryDataAvailable(r, &avail)) { broken = true; break; }
+                if (avail == 0) break;
                 size_t old = body.size();
                 body.resize(old + avail);
                 DWORD got = 0;
-                if (!WinHttpReadData(r, body.data() + old, avail, &got)) break;
+                if (!WinHttpReadData(r, body.data() + old, avail, &got)) { body.resize(old); broken = true; break; }
                 body.resize(old + got);
                 if (prog) prog(body.size(), total);
             }
@@ -3373,6 +3548,12 @@ static bool HttpGet(const std::wstring &url, std::string &body, std::string &err
                 ok = true;
             }
             if (!ok) err = "HTTP " + std::to_string(status);
+            else if (!redirectTo)
+            {
+                err = CheckDownload(U8(url), body, total, broken);
+                if (!err.empty()) { ok = false; body.clear(); }
+                else if (Lower(host) == L"api.github.com") NoteDigests(body);
+            }
         }
         else err = "Couldn't reach " + U8(host) + " (error " + std::to_string(GetLastError()) + ")";
     }
@@ -3993,7 +4174,7 @@ std::string InstallReShade(Game &g, const std::string &version, std::string *not
     }
     Txn t(g);
     std::string err = CopyIn(t, src, dest);
-    t.Finish();
+    t.Finish(err.empty());
     if (!err.empty()) return err;
     Log(oldV.empty() ? "install ReShade" : "change ReShade", g.name, dest, oldV, version);
     if (g.optiscaler && !g.reshade && note)
@@ -4066,7 +4247,7 @@ std::string SetReShadeVulkan(Game &g, bool on, std::string *note)
         }
     }
     else if (!on) err = DeleteKept(t, ini);
-    t.Finish();
+    t.Finish(err.empty());
     if (!err.empty()) return err;
     if (!ReShadeAppsEdit(g.exe, on) && note)
         *note = "(ReShade's setup list ReShadeApps.ini wasn't updated -- it needs administrator rights or doesn't exist; "
@@ -4131,7 +4312,7 @@ std::string InstallREFramework(Game &g, const std::string &tag)
     const std::string oldV = g.reframework ? (g.reframeworkVersion.empty() ? "REFramework" : g.reframeworkVersion) : "";
     Txn t(g);
     std::string err = CopyIn(t, src, dest);
-    t.Finish();
+    t.Finish(err.empty());
     if (!err.empty()) return err;
     SaveSetting((L"REF_" + PathKey(g.root)).c_str(), W(tag));
     Log(oldV.empty() ? "install REFramework" : "update REFramework", g.name, dest, oldV, tag);

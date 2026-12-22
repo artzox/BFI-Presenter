@@ -1,6 +1,12 @@
 # BFI Presenter
 
-[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/artzox)
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/artzox) [![YouTube: @artzoxs](https://img.shields.io/badge/YouTube-%40artzoxs-FF0000?style=for-the-badge&logo=youtube&logoColor=white)](https://youtube.com/@artzoxs)
+
+**New to BFI? Watch the explanation first:**
+
+[<img src="https://img.youtube.com/vi/BK8gqKJGqdE/maxresdefault.jpg" alt="Video: BFI explained" width="480">](https://youtu.be/BK8gqKJGqdE)
+
+[More videos](docs/videos.md)
 
 **Variable MPRT strobing for PC games on fixed-refresh displays: the motion clarity of black frame insertion without giving up brightness.** Developed and tested on a 120 Hz OLED (Sony A95L); higher refresh rates work the same way, with more refreshes per strobe cycle and a real rolling band for rolling scan at 240 Hz and above.
 
@@ -100,6 +106,7 @@ If you use a CRT shader with its own BFI (for example CRT-Standalone), turn that
 - [DX add-on reference](dx/README.md): how it works, every overlay setting, ini-only keys, hotkeys, files written, known limits.
 - [Vulkan layer reference](vulkan/README.md): install, DXVK, log checks, Vulkan-only keys.
 - [Settings guide](docs/settings-guide.md): every setting in plain words, what you'd notice and when to change it.
+- [Videos](docs/videos.md): BFI and BFI Presenter explained.
 - [Tested games](docs/tested-games.md) and per-game notes.
 - [Latency estimates](docs/latency.md) for the main setups.
 - [Changelog](CHANGELOG.md).
