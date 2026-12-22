@@ -18,8 +18,9 @@ class Card:                 # an upright flat thing facing the camera's side: x0
     def __init__(s, x0, x1, y0, y1, z, paint, mask=None, vx=0.0, vz=0.0): s.__dict__.update(locals())
     def off(s, t): return s.vx * t, s.vz * t
 
-def ground(x, z, d):
+def ground(x, z, d, rough=0):
     k = np.clip(18.0 / d, 0, 1)
+    if rough: a = 0.17 * np.exp(rough * k * ((tex(N1, x * 25, z * 25 / 1) - 0.5) * 3 + (tex(N2, x * 40, z * 12) - 0.5) * 2)); return rgb(a, a, a * 1.05)
     a = 0.30 + k * (0.22 * (tex(N1, x * 60, z * 60) - 0.5) + 0.12 * (tex(N2, x * 30, z * 30) - 0.5))
     line = (np.abs((np.abs(x) - 1.9)) < 0.07) & ((z % 4.0) < 2.2)
     a = np.where(line, 0.85, a); return rgb(a, a, a * 1.05)
@@ -46,7 +47,7 @@ def rail(x, y): return rgb(*(3 * [0.12 + 0.05 * np.sin(y * 9)]))
 def bars(x, y): return ((x % 0.30) < 0.035) | (np.abs(y - 1.35) < 0.03) | (np.abs(y - 0.25) < 0.03)
 
 class Scene:
-    def __init__(s, name, cam, cards, back, dil=2.0, shade=None): s.name, s.cam, s.cards, s.back, s.dil, s.shade = name, cam, cards, back, dil, shade
+    def __init__(s, name, cam, cards, back, dil=2.0, shade=None, rough=0): s.rough = rough; s.name, s.cam, s.cards, s.back, s.dil, s.shade = name, cam, cards, back, dil, shade
     def rays(s, t, xs, ys):
         cx, cy, cz, yaw = s.cam(t); dx = (xs / W * 2 - 1) * FOV; dy = (1 - ys / H * 2) * FOV * H / W
         c, n = np.cos(yaw), np.sin(yaw); return cx, cy, cz, dx * c + n, dy, c - dx * n
@@ -61,7 +62,7 @@ class Scene:
             for p, o, v in zip(P, (cx, cy, cz), (dx, dy, dz)): p[m] = (o + v * d)[m]
             if colour: C[m] = col()[m]
         with np.errstate(all='ignore'):
-            d = np.where(dy < -1e-6, -cy / dy, -1.0); hit(d > 0, d, 1, lambda: ground(cx + dx * d, cz + dz * d, np.maximum(d, 1)) * (1 if s.shade is None else s.shade(cx + dx * d, cz + dz * d, t)[..., None]))
+            d = np.where(dy < -1e-6, -cy / dy, -1.0); hit(d > 0, d, 1, lambda: ground(cx + dx * d, cz + dz * d, np.maximum(d, 1), s.rough) * (1 if s.shade is None else s.shade(cx + dx * d, cz + dz * d, t)[..., None]))
             for k, q in enumerate([s.back] + s.cards):
                 ox, oz = q.off(t); d = np.where(np.abs(dz) > 1e-6, (q.z + oz - cz) / dz, -1.0); x, y = cx + dx * d - ox, cy + dy * d
                 m = (x >= q.x0) & (x <= q.x1) & (y >= q.y0) & (y <= q.y1)
@@ -108,6 +109,8 @@ SCENES = [
     # the car with its shadow: soft, and sharp from a low sun beside it
     Scene('shadowcar', lambda t: (0.0, 1.55, 0.55 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=0.55)], Card(-60, 60, 0, 9, 60, leaves, vz=0.0), shade=under(0.55, 0.5)),
     Scene('suncar', lambda t: (0.0, 1.55, 0.9 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=0.9)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0), shade=under(0.9, 0.1, 1.2)),
+    # as in DriveClub: a dark, rough road and a shadow that fades out slowly behind the car
+    Scene('roughcar', lambda t: (0.0, 1.55, 0.9 * t, 0.0), [Card(-1, 1, 0.0, 1.4, 5.2, car, carmask, vz=0.9)], Card(-60, 60, 0, 9, 90, leaves, vz=0.0), shade=under(0.9, 1.6), rough=0.8),
     # someone walks past a camera that stands still
     Scene('walker', lambda t: (0.0, 1.3, 0.0, 0.0), [Card(-0.3, 0.3, 0, 1.8, 3.4, person, personmask, vx=0.07)], Card(-60, 60, 0, 9, 9, bricks)),
     # the camera moves sideways round someone standing: what is near moves more than what is far
