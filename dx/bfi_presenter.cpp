@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.77-t2"
+#define BFI_ADDON_VERSION "1.0.77-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1339,6 +1339,7 @@ static UINT                   g_cur = 0;
 static ID3D12Resource        *g_stage[kStage] = {};
 static ID3D12Resource        *g_pre[kStage] = {};         // FrameWarpStillBeforeEffects: each slot's frame from before ReShade's effects
 static bool                   g_preOk[kStage] = {};       // and whether the slot's frame has one
+static bool                   g_preWin[kStage] = {};      // it is from right before ReShade's window (open), with the effects (1.0.77)
 static std::atomic<UINT>      g_preGen{0};                // counts g_pre being made or released (the presenter rewrites its views)
 static UINT64                 g_stageFence[kStage] = {};   // game-queue fence value of the copy
 static UINT64                 g_stageId[kStage] = {};      // game frame number (0 = empty)
@@ -2484,6 +2485,21 @@ bool Still(int2 q, float2 size)
     return StillIn(q, size);
 }
 
+// 1.0.77, ReShade's window open (flags & 134217728): preCur / prePrev are the frames right before it was drawn on them. Where the
+// finished frame differs, it is a window (or an add-on's display): never moved; reach > 0: or one this near.
+bool RsWindow(float2 p, float reach)
+{
+    if ((flags & 134217728u) == 0) return false;
+    uint w, h;
+    src.GetDimensions(w, h);
+    [loop] for (int i = 0; i < (reach > 0.0 ? 5 : 1); i++)
+    {
+        const float2 o = i == 0 ? float2(0.0, 0.0) : float2((i & 1) != 0 ? -reach : reach, i < 3 ? -reach : reach);
+        const int3 q = int3(clamp(int2(p + o), int2(0, 0), int2(w, h) - 1), 0);
+        if (any(abs(src.Load(q).rgb - preCur.Load(q).rgb) > 0.0005)) return true;
+    }
+    return false;
+}
 bool InOsd(float2 p) { return osdX1 > osdX0 && p.x >= osdX0 && p.x < osdX1 && p.y >= osdY0 && p.y < osdY1; }
 
 // The game's frame moved ahead: each output pixel is taken from where its part of the picture is in the frame.
@@ -2506,6 +2522,7 @@ bool FetchWarped(float2 pos, out float3 c)
     float2 size = float2(w, h);
     float2 inv = 1.0 / size;
     float2 cp = pos * srcPerOut;
+    if (RsWindow(cp, 0.0)) return false;                  // ReShade's window: as rendered
     const bool layer = (flags & 2097152) != 0;
     float4 lHere = float4(0.0, 0.0, 0.0, 0.0);
     if (layer)
@@ -2546,6 +2563,11 @@ bool FetchWarped(float2 pos, out float3 c)
         if (Still(int2(p), size)) return false;
     }
     gSrcPos = p;
+    if (RsWindow(p, 2.0))                                 // the scene from under ReShade's window: from the frame without it
+    {
+        c = gFromPrev ? prePrev.SampleLevel(linClamp, p * inv, 0).rgb : preCur.SampleLevel(linClamp, p * inv, 0).rgb;
+        return true;
+    }
     if (gFromPrev)                                        // interpolation: from the frame before
     {
         if (layer && (lHere.a > 0.0 || lThere.a > 0.0)) return false;   // its HUD layer isn't kept
@@ -3317,7 +3339,7 @@ namespace hp { static void AtPresent(); static void Start(); static bool Running
 namespace hc { static void AtPresent(); static void SetBB11(uint64_t); static bool UiTexture(); }
 static ID3D11Texture2D *Stage11(UINT s);   // DX11: the staging frame on the game's device (1.0.60, the HUD layer)
 // (hc: HUD capture, 1.0.60 test, dx/bfi_hudcap.h; hp: its probe, dx/bfi_hudprobe.h)
-namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(); static ID3D11Texture2D *Take11(); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
+namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(bool *window); static ID3D11Texture2D *Take11(bool *window); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
 // ABL guard: the screen average of the brightest refresh in the cycle when
 // every 32x18 cell's lit value is capped at C. Plain strobe: the lit refresh.
@@ -6050,7 +6072,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
-                    c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);
+                    c.flags |= 32768u | (g_preWin[pick] && g_preWin[warpPrev] ? 134217728u : pfx::OverlayOpen() ? 131072u : 0u);
                 if (s.osd && Now() - Osd::drawnT.load() < 0.5)
                 { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
                 const char *pauseWhy = nullptr;
@@ -6102,7 +6124,7 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpFillDebug) c.flags |= 16384u;             // and where that applies, tinted (FrameWarpFillUncoveredDebug)
             // what stands still, found in the frames from before ReShade's effects (FrameWarpStillBeforeEffects)
             if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
-                c.flags |= 32768u | (pfx::OverlayOpen() ? 131072u : 0u);   // ReShade's window open: the finished frames too
+                c.flags |= 32768u | (g_preWin[pick] && g_preWin[warpPrev] ? 134217728u : pfx::OverlayOpen() ? 131072u : 0u);   // ReShade's window open: the finished frames too
             if (s.osd && Now() - Osd::drawnT.load() < 0.5)    // the BFI OSD on the frame: never moved (its background is see-through)
             {
                 c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3];
@@ -9626,8 +9648,8 @@ static HRESULT SubmitGameFrameLocked()
     gt::Mark(g_copyList, gt::Q_P2);
     {
         // FrameWarpStillBeforeEffects: the frame from before ReShade's effects, kept with the slot (dx/bfi_prefx.h)
-        bool preOk = false;
-        ID3D12Resource *pre = pfx::Take12();
+        bool preOk = false, preWin = false;
+        ID3D12Resource *pre = pfx::Take12(&preWin);
         if (pre && !g_pre[s])
         {
             D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -9647,7 +9669,7 @@ static HRESULT SubmitGameFrameLocked()
             g_copyList->ResourceBarrier(2, pb);
             preOk = true;
         }
-        g_preOk[s] = preOk;
+        g_preOk[s] = preOk; g_preWin[s] = preOk && preWin;
     }
     gt::Mark(g_copyList, gt::Q_P3);
     {
@@ -16467,8 +16489,8 @@ static HRESULT SubmitFrame11Core(GetFrame getFrame, ShowOwn showOwn)
     {
         // FrameWarpStillBeforeEffects: the frame from before ReShade's effects, kept with the slot (dx/bfi_prefx.h). The
         // slot's own texture is made on the add-on's D3D12 device and shared with the game's, as the stage frames are.
-        bool preOk = false;
-        ID3D11Texture2D *pre = pfx::Take11();
+        bool preOk = false, preWin = false;
+        ID3D11Texture2D *pre = pfx::Take11(&preWin);
         if (pre && !g_pre11[s])
         {
             D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -16487,7 +16509,7 @@ static HRESULT SubmitFrame11Core(GetFrame getFrame, ShowOwn showOwn)
             pre->GetDesc(&a); g_pre11[s]->GetDesc(&b);
             if (a.Width == b.Width && a.Height == b.Height) { g_ctx11->CopyResource(g_pre11[s], pre); preOk = true; }
         }
-        g_preOk[s] = preOk;
+        g_preOk[s] = preOk; g_preWin[s] = preOk && preWin;
     }
     gmo::AtPresent11(s);                                 // frame warp: this frame's motion from the game's own vectors (1.0.58)
     g_ctx11->Signal(g_gameFence11, ++g_gameFenceVal);

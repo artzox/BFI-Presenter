@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.77-t2"
+#define BFI_VERSION "1.0.77-t3"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -1118,6 +1118,8 @@ struct Swapchain
     bool           preOk[kStage] = {};          // the slot's frame has one
     VkImage        clean = VK_NULL_HANDLE;
     VkDeviceMemory cleanMem = VK_NULL_HANDLE;
+    std::atomic<bool> preCapturedWin{false};    // it is from right before ReShade's window (open), with the effects (1.0.77)
+    bool           preWin[kStage] = {};         // and which slots' copies are
     std::atomic<bool> preCaptured{false};       // `clean` holds this frame's (set at reshade_begin_effects, taken at present)
 
     // CRT hand-off (CrtStandaloneHandoff, 1.0.54 test; bfi_crt_vk.h): CRT-Standalone's halation, glow and wide glow --
@@ -3340,7 +3342,7 @@ static void PresenterThread(Swapchain *sc)
         if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
         // what stands still, found in the frames from before ReShade's effects (FrameWarpStillBeforeEffects)
         if (s.warpStillPre && warpPrev >= 0 && sc->pre[pick] && sc->preOk[pick] && sc->preOk[warpPrev])
-            c.flags |= 16384u | (g_rsOverlayOpen.load() ? 32768u : 0u);   // ReShade's window open: the finished frames too
+            c.flags |= 16384u | (sc->preWin[pick] && sc->preWin[warpPrev] ? 16777216u : g_rsOverlayOpen.load() ? 32768u : 0u);   // ReShade's window open: the finished frames too
         if (s.osd && Now() - Osd::drawnT.load() < 0.5)    // the BFI OSD on the frame: never moved (its background is see-through)
         {
             auto px = [](float v) { return (uint32_t)std::max(0.0f, std::min(65535.0f, v)); };
@@ -7175,7 +7177,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 2, br);
     // FrameWarpStillBeforeEffects: this frame from before ReShade's effects, into the slot's own image
     {
-        const bool pc = sc->preCaptured.exchange(false);
+        const bool pc = sc->preCaptured.exchange(false), pw = sc->preCapturedWin.exchange(false);
         bool preOk = false;
         if (pc && sc->pre[slot] && sc->clean && g_shared.warpStillPre)
         {
@@ -7186,7 +7188,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
             d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &pb);
             preOk = true;
         }
-        sc->preOk[slot] = preOk;
+        sc->preOk[slot] = preOk; sc->preWin[slot] = preOk && pw;
     }
     gvk::AtPresent(d, sc, (uint32_t)slot, cb);       // frame warp: the game's own motion for this frame
     hcv::AtPresent(sc->extent);                       // the HUD capture: a new frame
@@ -8989,6 +8991,59 @@ static bool RelimiterLoaded()
 // COLOR_ATTACHMENT_OPTIMAL there, as ReShade has it for its effects). 64-bit: ReShade's back buffer call returns its
 // resource through a hidden pointer (MSVC), called through the vtable as ReShade expects.
 static bool on_open_overlay(reshade::api::effect_runtime *, bool open, reshade::api::input_source) { g_rsOverlayOpen = open; return false; }
+#ifdef _WIN64
+// The game's frame as it is now, into the swap chain's `clean` image (on ReShade's command buffer). present: ReShade has the
+// back buffer in the present layout there (reshade_overlay), else as a render target (its effects).
+static bool CopyClean(reshade::api::effect_runtime *rt, reshade::api::command_list *cmd, bool present, Swapchain **out)
+{
+    const VkImageLayout bl = present ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    Swapchain *sc = GetSC((VkSwapchainKHR)rt->get_native());
+    if (!sc || !sc->clean || !sc->d) return false;
+    typedef reshade::api::resource *(*Fn)(reshade::api::effect_runtime *self, reshade::api::resource *ret, uint32_t index);
+    reshade::api::resource r = {};
+    void **vt = *reinterpret_cast<void ***>(rt);
+    reinterpret_cast<Fn>(vt[5])(rt, &r, rt->get_current_back_buffer_index());
+    VkImage bb = (VkImage)r.handle;
+    bool ours = false;
+    for (uint32_t i = 0; i < sc->nVirt; i++) if (sc->virt[i] == bb) ours = true;
+    if (!ours) return false;                                  // not one of the stand-in images the game renders to
+    DeviceData *d = sc->d;
+    VkCommandBuffer cb = (VkCommandBuffer)cmd->get_native();
+    VkImageMemoryBarrier b[2] = {
+        ImgBarrier(bb, bl, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+        ImgBarrier(sc->clean, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT) };
+    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+    VkImageCopy ic = {};
+    ic.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    ic.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    ic.extent = { sc->extent.width, sc->extent.height, 1 };
+    d->CmdCopyImage(cb, bb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->clean, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    b[0] = ImgBarrier(bb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bl, VK_ACCESS_TRANSFER_READ_BIT,
+                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    b[1] = ImgBarrier(sc->clean, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+    *out = sc;
+    return true;
+}
+#endif
+// 1.0.77, ReShade's window (as DX, dx/bfi_prefx.h on_overlay): while it is open, the frame right before ReShade draws it, with
+// the effects on it, instead of the one from before them: where the finished frame differs, it is a window -- never moved.
+static void on_overlay_window(reshade::api::effect_runtime *rt)
+{
+#ifdef _WIN64
+    if (!g_rsOverlayOpen.load() || !rt || !g_shared.frameWarp || !g_shared.warpStillPre) return;
+    if (g_status.warpOn == 1 && !g_status.ipCan) return;
+    reshade::api::command_queue *q = rt->get_command_queue();
+    reshade::api::command_list *cmd = q ? q->get_immediate_command_list() : nullptr;
+    Swapchain *sc = nullptr;
+    if (!cmd || !CopyClean(rt, cmd, true, &sc)) return;
+    sc->preCaptured = true; sc->preCapturedWin = true;
+    static bool told = false;
+    if (!told) { told = true; LOGI("BFI Presenter: frame warp: ReShade's window open -- kept still, found with the frame from before it is drawn"); }
+#else
+    (void)rt;
+#endif
+}
 static void on_begin_effects(reshade::api::effect_runtime *rt, reshade::api::command_list *cmd, reshade::api::resource_view, reshade::api::resource_view)
 {
 #ifdef _WIN64
@@ -9005,31 +9060,9 @@ static void on_begin_effects(reshade::api::effect_runtime *rt, reshade::api::com
         }
         if (on == 0) return;
     }
-    Swapchain *sc = GetSC((VkSwapchainKHR)rt->get_native());
-    if (!sc || !sc->clean || !sc->d) return;
-    typedef reshade::api::resource *(*Fn)(reshade::api::effect_runtime *self, reshade::api::resource *ret, uint32_t index);
-    reshade::api::resource r = {};
-    void **vt = *reinterpret_cast<void ***>(rt);
-    reinterpret_cast<Fn>(vt[5])(rt, &r, rt->get_current_back_buffer_index());
-    VkImage bb = (VkImage)r.handle;
-    bool ours = false;
-    for (uint32_t i = 0; i < sc->nVirt; i++) if (sc->virt[i] == bb) ours = true;
-    if (!ours) return;                                  // not one of the stand-in images the game renders to
-    DeviceData *d = sc->d;
-    VkCommandBuffer cb = (VkCommandBuffer)cmd->get_native();
-    VkImageMemoryBarrier b[2] = {
-        ImgBarrier(bb, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT),
-        ImgBarrier(sc->clean, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT) };
-    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
-    VkImageCopy ic = {};
-    ic.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    ic.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-    ic.extent = { sc->extent.width, sc->extent.height, 1 };
-    d->CmdCopyImage(cb, bb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc->clean, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-    b[0] = ImgBarrier(bb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
-                      VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
-    b[1] = ImgBarrier(sc->clean, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 2, b);
+    Swapchain *sc = nullptr;
+    if (!CopyClean(rt, cmd, false, &sc)) return;
+    sc->preCapturedWin = false;
     sc->preCaptured = true;
     static bool logged = false;
     if (!logged) { logged = true; LOGI("BFI Presenter: frame warp: what stands still is found in the frame from before ReShade's effects"); }
@@ -10585,6 +10618,7 @@ static void TryRegisterReShade()
     {
         ev(reshade::addon_event::reshade_overlay, (void *)&on_osd);
         ev(reshade::addon_event::reshade_begin_effects, (void *)&on_begin_effects);   // FrameWarpStillBeforeEffects
+        ev(reshade::addon_event::reshade_overlay, (void *)&on_overlay_window);               // and while ReShade's window is open
         ev(reshade::addon_event::reshade_finish_effects, (void *)&crtvk::on_finish);   // CRT hand-off
         ev(reshade::addon_event::reshade_open_overlay, (void *)&on_open_overlay);
     }
@@ -10612,6 +10646,7 @@ static void UnregisterReShade()
     {
         uev(reshade::addon_event::reshade_overlay, (void *)&on_osd);
         uev(reshade::addon_event::reshade_begin_effects, (void *)&on_begin_effects);
+        uev(reshade::addon_event::reshade_overlay, (void *)&on_overlay_window);
         uev(reshade::addon_event::reshade_finish_effects, (void *)&crtvk::on_finish);
         uev(reshade::addon_event::reshade_open_overlay, (void *)&on_open_overlay);
     }

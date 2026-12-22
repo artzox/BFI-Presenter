@@ -227,6 +227,20 @@ vec2 EdgeFade(vec2 cp, vec2 d, vec2 size)
     return d * k;
 }
 // The game's frame moved ahead (Catmull-Rom, 9 bilinear taps). False = show the pixel as rendered.
+// 1.0.77, ReShade's window open (flags & 16777216; as DX): preCur / prePrev are the frames right before it was drawn on them.
+// Where the finished frame differs, it is a window: never moved; reach > 0: or one this near.
+bool RsWindow(vec2 p, float reach)
+{
+    if ((pc.flags & 16777216u) == 0u) return false;
+    ivec2 sz = textureSize(src, 0);
+    for (int i = 0; i < (reach > 0.0 ? 5 : 1); i++)
+    {
+        vec2 o = i == 0 ? vec2(0.0) : vec2((i & 1) != 0 ? -reach : reach, i < 3 ? -reach : reach);
+        ivec2 q = clamp(ivec2(p + o), ivec2(0), sz - 1);
+        if (any(greaterThan(abs(texelFetch(src, q, 0).rgb - texelFetch(preCur, q, 0).rgb), vec3(0.0005)))) return true;
+    }
+    return false;
+}
 bool InOsd(vec2 p)
 {
     if (pc.osdB == 0u) return false;
@@ -238,6 +252,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     c = vec3(0.0);
     vec2 size = vec2(textureSize(src, 0));
     vec2 inv = 1.0 / size;
+    if (RsWindow(fc, 0.0)) return false;                  // ReShade's window: as rendered
     vec2 d = WarpShift(fc * inv) * size;
     if ((pc.flags & 8192u) != 0u) d = EdgeFade(fc, d, size);
     if (pc.warpSnapX > 0.0) d.x = round(d.x / pc.warpSnapX) * pc.warpSnapX;
@@ -254,6 +269,11 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.warpSrc & 255u) != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;
     if (Still(ivec2(p), size)) return false;
     gSrcPos = p;
+    if (RsWindow(p, 2.0))                                 // the scene from under ReShade's window: from the frame without it
+    {
+        c = gFromPrev ? textureLod(prePrev, p * inv, 0.0).rgb : textureLod(preCur, p * inv, 0.0).rgb;
+        return true;
+    }
     // 1.0.64, FrameWarpWholePixels (as DX): each pixel taken whole, not blended from its neighbours
     const bool whole = (pc.flags & 2097152u) != 0u;
     const ivec2 pw = clamp(ivec2(floor(p)), ivec2(0), ivec2(size) - 1);
