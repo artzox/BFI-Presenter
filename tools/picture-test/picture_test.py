@@ -45,6 +45,7 @@ class DX:
         lay = None
         if mask: 
             ma, lay = mask
+            if lay: fl |= lay[2] & 134217728
             if ma: hm = dx_pass('PSWarpHud', W // 2, H // 2, g(fl, *ma[2:]), 1, {8: ma[0], 9: ma[1], 10: f.ones, 7: f.zero, **m}, 2, (5, 13)); m[7] = hm[f.maskout]; fl |= 4
         o = dx_pass('PSWarpGame', W // 2, H // 2, g(fl), 1, m, 1, (5, 13))[0]
         if lay: kind, tx, extra, thr = lay; lay = dx_pass('PSWarpHudLayer', W, H, g(fl | extra, thr, 0, float(kind)), 1, tx, 1, (5, 13))[0]
@@ -123,11 +124,14 @@ class TextureSceneRimHdr(Texture):                                              
     def dx(s, f, sc):
         u = q8(rgba(hc + hglow, ra)); return (None, (6, {8: put(u), 9: put(rgba(hdr(sc))), 10: put(u[..., 3:]), 11: put(u[..., [1, 0]]), 12: f.cur}, 16777216 | 134217728, 0.04))
     vk = None
+class TextureSceneRimHdrMask(TextureSceneRimHdr):                                # and with the HUD mask beside the layer, from the same scene copy (Oblivion)
+    name = 'texture+scene, dark rim HDR10+mask'
+    def dx(s, f, sc): return ((f.cur, put(rgba(hdr(sc))), 0.04, 0), TextureSceneRimHdr.dx(s, f, sc)[1])
 class TextureSceneRim(TextureRim):
     name = 'texture+scene, dark rim'
     def dx(s, f, sc):
         u = q8(rgba(hc + hglow, ra)); return (None, (6, {8: put(u), 9: put(rgba(q8(sc))), 10: put(u[..., 3:]), 11: put(u[..., [1, 0]]), 12: f.cur}, 16777216, 0.04))
-HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim(), TextureSceneRimHdr()]
+HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim(), TextureSceneRimHdr(), TextureSceneRimHdrMask()]
 
 def near(m, r): return binary_dilation(m, iterations=r)
 def main():

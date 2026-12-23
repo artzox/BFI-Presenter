@@ -507,6 +507,55 @@ float HudByStructure(float2 uv, uint fw, uint fh, uint lw, uint lh)
     return cv / (df * ds) < 0.4 ? 1.0 : 0.0;             // structure that doesn't follow the scene's
 }
 
+float WLin(float3 v)     // brightness of a coded colour (gFlags: 8 linear, 134217728 HDR10, else gamma)
+{
+    v = max(v, 0.0);
+    if ((gFlags & 134217728u) != 0)
+    {
+        const float3 q = pow(saturate(v), 1.0 / 78.84375);
+        v = pow(max(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q), 1.0 / 0.1593017578125) * 125.0;
+    }
+    else if ((gFlags & 8) == 0) v = pow(v, 2.2);
+    return dot(v, float3(0.25, 0.65, 0.1));
+}
+// 1.0.79 t9: the frame against its HUD-less picture (hFinal, hLess): is there a dark rim over the whole screen (darker in at least
+// two corners, not in more than one of the others), and is this place only the scene made darker by it? < 0 no, else the light it
+// lets through. tol: how far the points around may be from one another. (Oblivion, sneaking, HDR10: the mask took the rim for HUD
+// where the scene is bright -- the sky stood still outside an ellipse, dark ground didn't.)
+float RimLight(float2 uv, float tol)
+{
+    uint fw, fh, lw, lh;
+    hFinal.GetDimensions(fw, fh);
+    hLess.GetDimensions(lw, lh);
+    static const float2 o[9] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1), float2(0, 0) };
+    int dark = 0, not_ = 0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        const float2 cu = float2((i & 1) != 0 ? 0.985 : 0.015, (i & 2) != 0 ? 0.985 : 0.015);
+        float a = 0.0, b = 0.0;
+        [unroll] for (int j = 4; j < 9; j++)
+        {
+            a += WLin(hFinal.Load(int3(int2(cu * float2(fw, fh) + o[j] * 3.0), 0)).rgb);
+            b += WLin(hLess.Load(int3(int2((cu + o[j] * 3.0 / float2(fw, fh)) * gHMap.xy + gHMap.zw), 0)).rgb);
+        }
+        if (b < 5.0 * 0.0005) continue;                   // black: tells nothing
+        if (a < 0.985 * b) dark++; else not_++;
+    }
+    if (dark < 2 || not_ > 1) return -1.0;
+    float x[9], y[9], xs = 0.0, ys = 0.0;
+    [unroll] for (int n = 0; n < 9; n++)
+    {
+        const float2 u = uv + o[n] * (n < 4 ? 2.0 : 5.0) / float2(fw, fh);
+        x[n] = WLin(hLess.Load(int3(clamp(int2(u * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb);
+        y[n] = WLin(hFinal.Load(int3(clamp(int2(u * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).rgb);
+        xs += x[n]; ys += y[n];
+    }
+    if (xs < 9.0 * 0.0005) return ys < 9.0 * 0.0005 ? 1.0 : -1.0;
+    const float r = ys / xs;
+    if (r > 1.05) return -1.0;
+    [unroll] for (int m = 0; m < 9; m++) if (abs(y[m] - r * x[m]) > tol * r * x[m] + 0.02 * r * xs / 9.0 + 0.002) return -1.0;
+    return max(r, 0.02);
+}
 HudOut PSWarpHud(float4 pos : SV_Position)
 {
     float2 uv = pos.xy * gOutTexel;
@@ -537,6 +586,7 @@ HudOut PSWarpHud(float4 pos : SV_Position)
             }
         HudOut o4;
         o4.raw = d4 > gHudThr * 0.5 ? 1.0 : 0.0;
+        [branch] if (o4.raw > 0.5 && RimLight(uv, 0.4) >= 0.0) o4.raw = 0.0;
         o4.hud = (o4.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
         return o4;
     }
@@ -572,6 +622,7 @@ HudOut PSWarpHud(float4 pos : SV_Position)
     }
     HudOut o;
     o.raw = d > gHudThr ? 1.0 : 0.0;
+    [branch] if (o.raw > 0.5 && gHudMode == 0 && RimLight(uv, 0.4) >= 0.0) o.raw = 0.0;
     o.hud = (o.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
     return o;
 }
@@ -606,17 +657,6 @@ float WashAlpha(float2 uv, float2 off, int kind)
     }
     return saturate(a);
 }
-float WLin(float3 v)     // brightness of a coded colour (gFlags: 8 linear, 134217728 HDR10, else gamma)
-{
-    v = max(v, 0.0);
-    if ((gFlags & 134217728u) != 0)
-    {
-        const float3 q = pow(saturate(v), 1.0 / 78.84375);
-        v = pow(max(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q), 1.0 / 0.1593017578125) * 125.0;
-    }
-    else if ((gFlags & 8) == 0) v = pow(v, 2.2);
-    return dot(v, float3(0.25, 0.65, 0.1));
-}
 // 1 where nothing is taken from the light, 0 all of it; below 0: no such rim here. The scene moves under it, and is made as dark
 // as this place is (t8: in linear light, as strong as the game made it -- its scene copy against its frame, kind 6; t7 divided
 // the coded values, which is right for SDR only: in HDR10 the moved flashes had another brightness toward the edges).
@@ -633,7 +673,7 @@ float HudWash(float2 uv, float a, int kind)
     // a soft step of 1 % for each pixel is more than such a rim has, less than the softest shadow of text
     bool smooth_ = a <= 0.98;
     [unroll] for (int j = 0; j < 8; j++)
-        if (abs(WashAlpha(uv, o[j] * 3.0, kind) - a) > 0.03 || abs(WashAlpha(uv, o[j] * 10.0, kind) - a) > 0.08) smooth_ = false;
+        if (abs(WashAlpha(uv, o[j] * 3.0, kind) - a) > 0.06 || abs(WashAlpha(uv, o[j] * 10.0, kind) - a) > 0.15) smooth_ = false;
     const float model = (gFlags & (8u | 134217728u)) != 0 ? 1.0 - a : pow(saturate(1.0 - a), 2.2);
     if (kind != 6) return smooth_ ? max(model, 0.02) : -1.0;
     // the frame (before ReShade's effects where given) against the scene right before the HUD went over it
@@ -660,7 +700,7 @@ float HudWash(float2 uv, float a, int kind)
     bool fits = r <= 1.05;
     [unroll] for (int m = 0; m < 9; m++) if (abs(y[m] - r * x[m]) > 0.2 * r * x[m] + 0.02 * r * hs.x / 9.0 + 0.002) fits = false;
     if (!smooth_ && !fits) return -1.0;
-    return clamp(r, 0.02, 1.0);
+    return clamp(r, 0.02, 2.0);
 }
 // For the presenter (dx/bfi_presenter.cpp, UnderWash): red -1 = such a rim, alpha = the light it takes.
 float4 WashLayer(float k) { return float4(-1.0, 0.0, 0.0, 1.0 - k); }
@@ -910,6 +950,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 dn = max(dn, m);
             }
         if (dn <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+        { const float rl = RimLight(uv, 0.2); [branch] if (rl >= 0.0) return float4(-1.0, 0.0, 0.0, 1.0 - rl); }
         return float4(max(f, 0.0), 1.0);
     }
     if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);

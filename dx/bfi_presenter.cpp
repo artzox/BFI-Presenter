@@ -267,7 +267,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t8"
+#define BFI_ADDON_VERSION "1.0.79-t9"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2640,7 +2640,7 @@ bool FetchWarped(float2 pos, out float3 c)
     }
     if (!soft && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
-    if (Still(int2(cp), size)) return false;
+    if (lHere.r >= 0.0 && Still(int2(cp), size)) return false;   // under a dark rim (red below 0) an even sky is the same in every frame
     float2 p = cp - d;
     const float2 pRaw = p;                                // before it is kept inside the frame (Soften uncertain fill, the screen's edge)
     if ((flags & 4096) != 0) p = EdgeMirror(p, size);
@@ -2654,13 +2654,13 @@ bool FetchWarped(float2 pos, out float3 c)
         lThere = hudLayer.SampleLevel(linClamp, p * inv, 0);
         if (lThere.r < 0.0 && lThere.r > -0.99) lThere = hudLayer.Load(int3(int2(p), 0));   // beside the rim's end or HUD on it: one or the other
         if (lThere.a > kLayerSolid && lThere.r >= 0.0) return false;         // the scene there is hidden under solid HUD: as rendered
-        if (lThere.a <= 0.0 && Still(int2(p), size)) return false;
+        if (lThere.a <= 0.0 && lThere.r >= 0.0 && Still(int2(p), size)) return false;
         // t23: HUD added on with no alpha (glow) counts as HUD there and here as well
-        if (lThere.a <= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
-        if (lHere.a <= 0.0 && any(lHere.rgb > 0.0)) lHere.a = 1e-4;
+        if (lThere.a <= 0.0 && lThere.r >= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
+        if (lHere.a <= 0.0 && lHere.r >= 0.0 && any(lHere.rgb > 0.0)) lHere.a = 1e-4;
         // t37: where the layer has nothing, the HUD mask still holds -- HUD the layer's source leaves out (Returnal: the
         // captured texture held little of its HUD, and its item boxes and text were moved with the scene, doubled)
-        if (warpSrc != 0 && ((lHere.a <= 0.0 && GameFlow(cp * inv).w < -0.5) || (lThere.a <= 0.0 && GameFlow(p * inv).w < -0.5))) return false;
+        if (warpSrc != 0 && ((lHere.a <= 0.0 && lHere.r >= 0.0 && GameFlow(cp * inv).w < -0.5) || (lThere.a <= 0.0 && lThere.r >= 0.0 && GameFlow(p * inv).w < -0.5))) return false;
     }
     else
     {
@@ -2927,7 +2927,15 @@ float3 Fetch(float2 pos)
         else if (m.w < -0.5) r = lerp(r, float3(1.0, 1.0, 0.0), 0.5);
     }
     if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
-        r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
+    {
+        // green: held as HUD; blue: a dark rim, the scene moves under it; magenta: the HUD mask holds it although the layer doesn't
+        const float4 l = hudLayer.Load(int3(int2(pos * srcPerOut), 0));
+        uint w, h;
+        src.GetDimensions(w, h);
+        if (l.r < 0.0) r = lerp(r, float3(0.0, 0.2, 1.0), 0.35);
+        else r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(l.a));
+        if (warpSrc != 0 && (l.r < 0.0 || l.a <= 0.0) && GameFlow(pos * srcPerOut / float2(w, h)).w < -0.5) r = lerp(r, float3(1.0, 0.0, 1.0), 0.5);
+    }
     // 1.0.63: without a HUD layer, the HUD mask (the game's motion: w = -1) tinted magenta
     else if ((flags & 4194304) != 0 && warpSrc != 0)
     {
