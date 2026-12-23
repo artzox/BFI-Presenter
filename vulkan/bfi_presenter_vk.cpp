@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.78"
+#define BFI_VERSION "1.0.79-t1"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -6904,7 +6904,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(DilateUsed())
-             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u);
+             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp ? 0u : 8192u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion

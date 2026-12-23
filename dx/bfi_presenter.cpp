@@ -219,7 +219,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.78"
+#define BFI_ADDON_VERSION "1.0.79-t1"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2283,9 +2283,10 @@ float2 WarpShiftGame(float2 uv)
     // the whole texel, so in fine detail with gaps (hair against the sky as the camera turns) blocks moved with the character.
     float2 m[8];
     int n = 3;
-    m[0] = GameFlow(uv).xy;
-    m[1] = GameFlow(uv - m[0] * L).xy;
-    m[2] = GameFlow(uv - m[1] * L).xy;
+    float3 mk;                                            // and how much each kept up: a filled gap goes by its own motion's (1.0.79)
+    float4 mg = GameFlow(uv);    m[0] = mg.xy; mk.x = saturate(mg.z - 1.0);
+    mg = GameFlow(uv - m[0] * L); m[1] = mg.xy; mk.y = saturate(mg.z - 1.0);
+    mg = GameFlow(uv - m[1] * L); m[2] = mg.xy; mk.z = saturate(mg.z - 1.0);
     m[3] = m[4] = m[5] = m[6] = m[7] = float2(0.0, 0.0);
     float4 sp = float4(0.0, 0.0, 0.0, 0.0);
     if ((flags & 524288) != 0)
@@ -2305,6 +2306,7 @@ float2 WarpShiftGame(float2 uv)
     float2 best = float2(0.0, 0.0), back = float2(0.0, 0.0), front = float2(0.0, 0.0), backOwn = float2(0.0, 0.0);
     float bestNear = -1.0, backNear = 2.0, frontNear = -1.0, bestK = 1.0, backK = 1.0;
     int bestI = -1;
+    float bestFit = 1e9;
     [unroll] for (int i = 0; i < 8; i++)
     {
         if (i >= n) break;
@@ -2314,8 +2316,12 @@ float2 WarpShiftGame(float2 uv)
         // perspective changes its motion along the move itself, so a fixed 2 pixels found none of it at speed (t24-t26 kept it
         // apart as a fallback on a wrong lead -- the Oblivion speckles were the HUD mask's -- and DriveClub's HUD grew less steady)
         const float tol = (((uint)warpFixMode & 4u) != 0) ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
-        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
-        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
+        // 1.0.79: the nearest wins only where it is clearly nearer (3%); on one surface (a wall, a road) the guess that fits best --
+        // the nearest of them could be up to 15% of the move off
+        const float fit = length((g.xy - m[i]) * abs(L) * osz);
+        if (fit < tol && (g.w > bestNear * 1.03 || (g.w > bestNear * 0.97 && fit < bestFit)))
+        { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; bestFit = fit; }
+        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = i == 0 ? mk.x : i == 1 ? mk.y : mk.z; }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
@@ -12944,7 +12950,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(DilateUsed())
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
@@ -13849,7 +13855,7 @@ static void AtPresent11(UINT s)
     gc.pad[1] = prevOk ? 1.0f : 0.0f;
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(g_shared.warpDilate)
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;

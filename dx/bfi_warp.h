@@ -399,7 +399,26 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
             // 1.0.78: up to 20% slower isn't slowing down: a game's frames take a little longer and shorter by turns, so its steps
             // do too, and every shorter one was cut (one-sided: a longer one isn't raised), which shook a steady pan. Below that it
             // falls quicker, so a stop overshoots no more than before.
-            if (b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; }
+            // 1.0.79: and a point that stands still has nothing to ease: beside a character who moved off it read "stopped", and
+            // the gap behind him wasn't filled (a copy of his edge stayed there).
+            if (a > 0.5 && b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; }
+        }
+    }
+    // 1.0.79 (gFlags & 8388608): a moved frame carries on where this point is heading, and there the motion differs a little:
+    // in a turn by the perspective, on a road as it gets nearer. Going straight on at the last step missed by up to 10% of the
+    // move. The vectors there say how things move there, so they are taken (0.8 of a frame on: moves are 0.4-0.8 of one), where
+    // it is the same surface: a similar vector and distance. Not with interpolation: there the motion is known.
+    if ((gFlags & 8388608u) != 0 && (gFlags & 2) != 0)
+    {
+        const float2 to = uv - m * gMvScale * gPerRendered * 0.8;
+        if (all(to > 0.0) && all(to < 1.0))
+        {
+            uint tw, th; gDepth.GetDimensions(tw, th);
+            const float2 mt = gMv.Load(int3(clamp(int2(to * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1), 0));
+            const float dt = gDepth.Load(int3(clamp(int2(to * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(tw, th) - 1), 0));
+            const float nt = (gFlags & 1) != 0 ? dt : 1.0 - dt;
+            if (mt.x != gMvInvalid && mt.y != gMvInvalid && !any(isnan(mt)) &&
+                length((mt - m) * gMvScale / gOutTexel) < 0.3 * length(m * gMvScale / gOutTexel) && abs(nt - nearv) < 0.25 * max(nt, nearv)) m = mt;
         }
     }
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.

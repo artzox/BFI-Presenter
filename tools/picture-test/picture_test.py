@@ -39,8 +39,8 @@ def dx_pass(entry, w, h, consts, reg, texs, nout, lo, fmt='rgba16f'):   # the fo
 class DX:
     name = 'DX'
     @staticmethod
-    def flow(f, contact=True, scale=1.0, mask=None):
-        fl = 1 | 2 | int(round(f.dil * 2)) << 16 | (2097152 if contact else 0); m = {5: f.mv, 6: f.depth, 11: f.mvp}
+    def flow(f, contact=True, scale=1.0, mask=None, interp=False):   # interpolation: the vectors as they are (no 8388608)
+        fl = 1 | 2 | int(round(f.dil * 2)) << 16 | (2097152 if contact else 0) | (0 if interp else 8388608); m = {5: f.mv, 6: f.depth, 11: f.mvp}
         def g(flags, thr=0.04, mode=0, kind=0.0): return blob('4f4f4ffI2f4ffIff4f4f4f', [2 / W, 2 / H, scale, scale] + HALF + HALF + [1e9, flags, 1.0, 1.0] + FULL + [thr, mode, 1.0, kind] + FULL + [0.0] * 4 + [1, 1, 0, 0])
         lay = None
         if mask: 
@@ -60,8 +60,8 @@ class DX:
 class VK:
     name = 'Vulkan'
     @staticmethod
-    def flow(f, contact=True, scale=1.0, mask=None):
-        fl = 1 | 2 | int(round(f.dil * 2)) << 4 | (2048 if contact else 0) | (512 | mask[2] if mask else 0)
+    def flow(f, contact=True, scale=1.0, mask=None, interp=False):
+        fl = 1 | 2 | int(round(f.dil * 2)) << 4 | (2048 if contact else 0) | (0 if interp else 8192) | (512 | mask[2] if mask else 0)
         p = blob('4f4f4fI5f', [2 / W, 2 / H, scale, scale] + HALF + HALF + [fl, 1e9, 1, 1, 1, 0]); job.append('pass %s/gameflow.spv main comp %d %d' % (T, W // 2, H // 2)); job.append('push ' + p)
         for b, t in ((0, f.mv), (1, f.depth), (3, f.mvp), (4, mask[0] if mask else ZERO), (5, mask[1] if mask else ZERO)): job.append('csamp 0 %d %s %d %d near' % (b, *t))
         o = new(W // 2, H // 2); job.append('out 2 %s rgba16f' % o[0]); job.append('run'); return o, None
@@ -163,8 +163,8 @@ def main():
                 f.cur, f.prev = put(rgba(q8(pic[0.0]))), put(rgba(q8(pic[-1.0])))
                 for v in (DX, VK):
                     for contact in (True, False) if 'car' in s.name else (True,):
-                        fl, _ = v.flow(f, contact)
                         for what, k, w, ip in (('warp', ah, ah, False), ('interp', back, back, True)):
+                            fl, _ = v.flow(f, contact, interp=ip)
                             for KEEP[0] in (False, True) if s.shade and contact else (False,):
                                 todo.append(('%s/%s/%s%s' % (v.name, s.name, what, ' (shadows kept)' if KEEP[0] else '' if contact else ' (contact off)'), pic[k], regions(k), v.show(f, fl, w, ip, contact), pic[0.0]))
                             KEEP[0] = False
