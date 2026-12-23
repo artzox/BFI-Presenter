@@ -792,6 +792,31 @@ static bool TakeBlobs(UINT *gen, ID3DBlob *out[kBlobN])
     for (int e = 0; e < kBlobN; e++) { out[e] = blobs[e]; if (out[e]) out[e]->AddRef(); }
     return true;
 }
+static DWORD WINAPI PsoThread(void *p)
+{
+    std::shared_ptr<PsoJob> *h = (std::shared_ptr<PsoJob> *)p;
+    (*h)->Run();
+    delete h;
+    return 0;
+}
+// Takes over the references in cbs; the blob at `first` and later ones are made.
+static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt)
+{
+    std::shared_ptr<PsoJob> j;
+    if (vs && root && cbs[first])
+    {
+        j = std::make_shared<PsoJob>();
+        j->dev = g_device; j->dev->AddRef();
+        j->root = root; root->AddRef();
+        j->vs = vs; vs->AddRef();
+        for (int e = first; e < kBlobN; e++) { j->ps[e] = cbs[e]; cbs[e] = nullptr; j->fmt[e] = e == 0 ? mainFmt : passFmt; }
+        std::shared_ptr<PsoJob> *h = new std::shared_ptr<PsoJob>(j);
+        HANDLE t = CreateThread(nullptr, 0, PsoThread, h, 0, nullptr);
+        if (t) CloseHandle(t); else PsoThread(h);
+    }
+    for (int e = 0; e < kBlobN; e++) SafeRelease(cbs[e]);
+    return j;
+}
 static bool PostIsGrainRaw(int k) { return !strcmp(kCrtPost[k].entry, "PSCrtGrainRaw"); }
 // Pass k of kCrtPost would change the picture with these settings (cp, as ParamsFor gives them): one at its off value
 // (the shader's own test: it then leaves the picture as it is) isn't drawn.
@@ -853,6 +878,8 @@ static const UINT kBakeCbStride = (UINT)((kCrtSlots * 16 + 255) & ~255);
 static ID3D12RootSignature *bRoot = nullptr;
 static ID3D12PipelineState *bPso[1 + kCrtPostN] = {};
 static UINT bBlobGen = 0;
+static std::shared_ptr<PsoJob> bJob;              // being made by the driver, on its own thread
+static DXGI_FORMAT bPsoFmt = DXGI_FORMAT_UNKNOWN;   // what bPso draw into
 static ID3D12DescriptorHeap *bHeap = nullptr, *bRtvHeap = nullptr;
 static ID3D12Resource *bRt[4] = {};                 // [0] [1] in turn (the game's queue only), [2] [3] grain's in turn
 // Grain's first half, kept for the presenter (1.0.50): a flash moved by frame warp takes its frame's grain from here
@@ -953,33 +980,26 @@ static bool BakeSetup()
         bRtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
     ID3DBlob *cbs[kBlobN] = {};
-    if (bPso[0] && bFmt != PassFormat()) bBlobGen = 0;   // the frame's format changed: made again
+    if ((bPso[0] || bJob) && bFmt != PassFormat()) bBlobGen = 0;   // the frame's format changed: made again
     if (TakeBlobs(&bBlobGen, cbs))
     {
-        for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
-        ID3DBlob *vsb = g_shBlob[0];
-        bool ok = vsb != nullptr && cbs[1] != nullptr;
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-        pd.pRootSignature = bRoot;
-        if (vsb) pd.VS = { vsb->GetBufferPointer(), vsb->GetBufferSize() };
-        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        pd.SampleMask = UINT_MAX;
-        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        pd.RasterizerState.DepthClipEnable = TRUE;
-        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pd.NumRenderTargets = 1; pd.RTVFormats[0] = PassFormat();
-        pd.SampleDesc.Count = 1;
         bFmt = PassFormat();
-        for (int e = 1; e < kBlobN && ok; e++)
+        bJob = StartPsos(bRoot, g_shBlob[0], cbs, 1, PassFormat(), PassFormat());
+        if (!bJob && bPso[0])                                        // nothing to draw with these switches
         {
-            if (!cbs[e]) continue;
-            pd.PS = { cbs[e]->GetBufferPointer(), cbs[e]->GetBufferSize() };
-            if (FAILED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&bPso[e - 1])))) { bPso[e - 1] = nullptr; ok = false; }
+            WaitGame();
+            for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
         }
-        if (!ok) for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
-        for (int e = 0; e < kBlobN; e++) SafeRelease(cbs[e]);
     }
+    if (bJob && bJob->done.load(std::memory_order_acquire))
+    {
+        if (bPso[0]) WaitGame();                                     // the old ones may still be drawing
+        for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
+        if (bJob->ok) for (int k = 0; k <= kCrtPostN; k++) std::swap(bPso[k], bJob->out[k + 1]);
+        bPsoFmt = bFmt;
+        bJob.reset();
+    }
+    if (bPso[0] && bPsoFmt != PassFormat()) return false;            // the old ones, for another format: not used
     return bPso[0] != nullptr;
 }
 
@@ -1293,6 +1313,7 @@ static UINT RingGen() { return bRingGen.load(); }
 static UINT BakeGen() { return bOutGen.load(); }
 static void BakeRelease()
 {
+    bJob.reset();
     for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
     for (int g = 0; g < 2; g++) bGrainTag[g] = 0;
     for (UINT j = 0; j < kStage; j++) bSlotTag[j] = 0;

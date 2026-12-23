@@ -43,6 +43,7 @@
 #include <d3d9.h>
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <vector>
 #include <string>
 #include <mutex>
@@ -220,7 +221,53 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.79-t5"
+namespace crt
+{
+// The driver's own compile of the CRT shaders (CreateGraphicsPipelineState) takes seconds the first time (Hellraiser: 2.5 s,
+// a black screen, as the presenter made them between two flashes): on its own thread, the old ones in use until then.
+// The add-on is pinned in memory, so a job nobody waits for any more just finishes and frees what it holds.
+struct PsoJob
+{
+    ID3D12Device *dev = nullptr; ID3D12RootSignature *root = nullptr; ID3DBlob *vs = nullptr;
+    ID3DBlob *ps[kBlobN] = {}; DXGI_FORMAT fmt[kBlobN] = {};
+    ID3D12PipelineState *out[kBlobN] = {};
+    bool ok = false; double ms = 0.0;
+    std::atomic<bool> done{false};
+    ~PsoJob()
+    {
+        for (int e = 0; e < kBlobN; e++) { SafeRelease(out[e]); SafeRelease(ps[e]); }
+        SafeRelease(vs); SafeRelease(root); SafeRelease(dev);
+    }
+    void Run()
+    {
+        const double t0 = Now();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = root;
+        pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.SampleDesc.Count = 1;
+        ok = true;
+        for (int e = 0; e < kBlobN && ok; e++)
+        {
+            if (!ps[e]) continue;
+            pd.PS = { ps[e]->GetBufferPointer(), ps[e]->GetBufferSize() };
+            pd.RTVFormats[0] = fmt[e];
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&out[e])))) { out[e] = nullptr; ok = false; }
+        }
+        ms = (Now() - t0) * 1000.0;
+        done.store(true, std::memory_order_release);
+    }
+};
+static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
+}
+
+#define BFI_ADDON_VERSION "1.0.79-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4811,6 +4858,7 @@ static DWORD WINAPI PresenterThread(void *)
     const UINT kPreSrv = kGameFlowSrv + kStage;                  // the frames from before ReShade's effects (g_pre)
     const UINT kCrtSrv = kPreSrv + kStage;                       // CRT hand-off: each slot's halation, glow, wide glow and frame before ReShade's window (4 each)
     UINT   crtGenSeen = ~0u, crtBlobGen = 0;
+    std::shared_ptr<crt::PsoJob> crtJob; bool crtDrop = false;   // its pipelines, being made on their own thread
     ID3D12PipelineState *psoCrt = nullptr;                       // the main shader's CRT build (dx/bfi_crt.h)
     // CRT hand-off with passes after the pattern (sharpen, scanline soften, grain ...; 1.0.49): the pattern and each
     // pass drawn into textures the game frame's size (two in turn, and grain's own), the main shader reads the last
@@ -6260,36 +6308,36 @@ static DWORD WINAPI PresenterThread(void *)
             ID3DBlob *cbs[crt::kBlobN] = {};
             if (crt::TakeBlobs(&crtBlobGen, cbs))
             {
+                const bool any = cbs[0] != nullptr;
+                crtJob = crt::StartPsos(rootSig, vs, cbs, 0, g_desc.Format, crt::PassFormat());
+                if (!any) crtDrop = true;                        // these switches didn't compile: as without the hand-off
+            }
+            const bool crtJobDone = crtJob && crtJob->done.load(std::memory_order_acquire);
+            if (crtJobDone || crtDrop)
+            {
+                if (psoCrt)
+                {
+                    // the ones in use may still be drawing: once the presenter's work so far is done
+                    EnterCriticalSection(&g_lock);
+                    const UINT64 v = ++g_presFenceVal;
+                    LeaveCriticalSection(&g_lock);
+                    queue->Signal(g_presFence, v);
+                    WaitFence(g_presFence, v, ev);
+                }
                 SafeRelease(psoCrt);
                 for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
-                D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-                pd.pRootSignature = rootSig;
-                pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-                pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                pd.SampleMask = UINT_MAX;
-                pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-                pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-                pd.RasterizerState.DepthClipEnable = TRUE;
-                pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-                pd.NumRenderTargets = 1;
-                pd.SampleDesc.Count = 1;
-                bool pok = cbs[0] != nullptr;
-                for (int e = 0; e < crt::kBlobN && pok; e++)
+                if (crtJobDone)
                 {
-                    if (!cbs[e]) continue;
-                    pd.PS = { cbs[e]->GetBufferPointer(), cbs[e]->GetBufferSize() };
-                    pd.RTVFormats[0] = e == 0 ? g_desc.Format : crt::PassFormat();
-                    ID3D12PipelineState **dst = e == 0 ? &psoCrt : &psoCrtPass[e - 1];
-                    if (FAILED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(dst)))) { *dst = nullptr; pok = false; }
+                    if (crtJob->ok)
+                    {
+                        std::swap(psoCrt, crtJob->out[0]);
+                        for (int k = 0; k <= kCrtPostN; k++) std::swap(psoCrtPass[k], crtJob->out[k + 1]);
+                        LOGI("BFI Presenter: CRT hand-off: the driver made its pipelines in %.0f ms, in the background", crtJob->ms);
+                    }
+                    else LOGE("BFI Presenter: CRT hand-off: its pipeline could not be made");
+                    crtJob.reset();
                 }
-                if (cbs[1] && !psoCrtPass[0]) pok = false;
-                if (!pok)
-                {
-                    SafeRelease(psoCrt);
-                    for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
-                    if (cbs[0]) LOGE("BFI Presenter: CRT hand-off: its pipeline could not be made");
-                }
-                for (int e = 0; e < crt::kBlobN; e++) SafeRelease(cbs[e]);
+                crtDrop = false;
             }
             if (!crtCb)
             {
