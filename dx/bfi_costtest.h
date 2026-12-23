@@ -1,27 +1,22 @@
-// BFI Presenter -- cost test (test, 1.0.79 t10, t11; part of bfi_presenter.cpp). Ctrl+Shift+T while standing still in the game: the
-// parts of the presenter are switched off one after another, 8 s each, and the game's frame rate and GPU times under each are
+// BFI Presenter -- cost test (test, 1.0.79 t10-t12; part of bfi_presenter.cpp). Ctrl+Shift+T while standing still in the game: the
+// parts of the presenter are switched off one after another, 14 s each, and the game's frame rate and GPU times under each are
 // written to the log and to BFIPresenter_cost_<date>_<time>.txt beside it. The settings are put back at the end (or when the keys
 // are pressed again); nothing is saved to the ini. Everything runs on the presenter thread, once a second.
 namespace cost
 {
-struct Step { const char *name; bool noCap, allOff, noWarp, noCrt, darkClear, noDraw, noReflex, latency3; };
+struct Step { const char *name; bool noCap, allOff, noWarp, noCrt, darkClear, noDraw, noReflex, latency3, ownPace, drvPace; };
 static const Step kSteps[] = {                           // allOff: the cap, frames ahead, warp, hand-off, HUD capture and BFI off
-    { "as set",                                          false, false, false, false, false, false, false, false },
-    { "cap off",                                         true, false, false, false, false, false, false, false },
-    { "cap off, dark refreshes left black",              true, false, false, false, true, false, false, false },
-    { "cap off, frame warp off",                         true, false, true, false, false, false, false, false },
-    { "cap off, CRT hand-off off",                       true, false, false, true, false, false, false, false },
-    { "cap off, the game's Reflex off",                  true, false, false, false, false, false, true, false },
-    { "cap off, 2 more frames of latency",               true, false, false, false, false, false, false, true },
-    { "all off",                                         true, true, false, false, false, false, false, false },
-    { "all off, nothing drawn",                          true, true, false, false, false, true, false, false },
-    { "all off, the game's Reflex off",                  true, true, false, false, false, false, true, false },
-    { "all off, 2 more frames of latency",               true, true, false, false, false, false, false, true },
-    { "all off, nothing drawn, no Reflex, latency",      true, true, false, false, false, true, true, true },
-    { "as set, again",                                   false, false, false, false, false, false, false, false },
+    { "the driver's Reflex",                             false, false, false, false, false, false, false, false, false, true },
+    { "paced by the presenter",                          false, false, false, false, false, false, false, false, true, false },
+    { "cap off, the driver's Reflex",                    true, false, false, false, false, false, false, false, false, true },
+    { "cap off, paced by the presenter",                 true, false, false, false, false, false, false, false, true, false },
+    { "cap off, paced, CRT hand-off off",                true, false, false, true, false, false, false, false, true, false },
+    { "cap off, paced, dark refreshes left black",       true, false, false, false, true, false, false, false, true, false },
+    { "cap off, no Reflex at all",                       true, false, false, false, false, false, true, false, false, true },
+    { "paced by the presenter, again",                   false, false, false, false, false, false, false, false, true, false },
 };
 constexpr int kStepN = (int)(sizeof(kSteps) / sizeof(kSteps[0]));
-constexpr int kSecs = 8, kSettle = 4;                    // each step: seconds, and how many of them aren't counted
+constexpr int kSecs = 14, kSettle = 8;                  // each step: seconds, and how many of them aren't counted
 struct Sum
 {
     double v[9] = {}; int n[9] = {};
@@ -48,7 +43,7 @@ static void Ask() { asked = true; }
 static void Parts(Settings &b, const Settings &a)
 {
     b.gameCap = a.gameCap; b.autoCap = a.autoCap; b.maxAhead = a.maxAhead; b.autoAhead = a.autoAhead; b.frameWarp = a.frameWarp;
-    b.crtHandoff = a.crtHandoff; b.warpGameHud = a.warpGameHud; b.hudLayer = a.hudLayer; b.hudCapture = a.hudCapture; b.enabled = a.enabled;
+    b.crtHandoff = a.crtHandoff; b.warpGameHud = a.warpGameHud; b.hudLayer = a.hudLayer; b.hudCapture = a.hudCapture; b.enabled = a.enabled; b.rfxOwnPace = a.rfxOwnPace;
 }
 static void Use(int k)
 {
@@ -60,6 +55,8 @@ static void Use(int k)
         n.maxAhead = 0; n.autoAhead = 0;
         n.frameWarp = 0; n.crtHandoff = 0; n.warpGameHud = n.hudLayer = n.hudCapture = 0; n.enabled = 0;
     }
+    if (p.ownPace) n.rfxOwnPace = 1;
+    if (p.drvPace) n.rfxOwnPace = 0;
     if (p.noWarp) n.frameWarp = 0;
     if (p.noCrt)  n.crtHandoff = 0;
     darkClear = p.darkClear; noDraw = p.noDraw; noReflex = p.noReflex;

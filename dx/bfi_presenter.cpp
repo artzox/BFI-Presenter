@@ -46,6 +46,7 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <deque>
 #include <mutex>
 #include <map>
 #include <cstdarg>
@@ -267,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t11"
+#define BFI_ADDON_VERSION "1.0.79-t12"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -419,6 +420,7 @@ struct Settings
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
     int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
+    int   rfxOwnPace = 0;     // ReflexOwnPacing (1.0.79 test): the frame start paced by the presenter instead of the driver's Reflex (dx/bfi_simpace.h)
     int   capFpsAuto = 0;     // 1.0.74 (test): the frame rate cap picks its rate itself, from a ladder at simple fractions of the strobe rate
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
     int   learnPerGame = 1;      // LearnPerGame: the automatic frame cap starts from what it found for the game last time
@@ -678,6 +680,7 @@ static void LoadSettings(Settings &s)
     s.autoCap = IniInt("AutoFrameCap", 1) ? 1 : 0;
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
     s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
+    s.rfxOwnPace = IniInt("ReflexOwnPacing", 0) ? 1 : 0;
     s.capFpsAuto = IniInt("CapFpsAuto", 0) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
     s.reflexAlignCoarse = IniInt("ReflexAlignCoarse", 1) ? 1 : 0;
@@ -1027,6 +1030,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("AutoFrameCap", s.autoCap);
     I("CapWithReflex", s.capReflex);
     I("CapFpsWithReflex", s.capFpsReflex);
+    I("ReflexOwnPacing", s.rfxOwnPace);
     I("CapFpsAuto", s.capFpsAuto);
     I("ReflexAlign", s.reflexAlign);
     I("ReflexAlignCoarse", s.reflexAlignCoarse);
@@ -4670,6 +4674,7 @@ struct ReflexSecond
     int    limitUs = 0;          // Reflex frame limit in effect
 };
 #include "bfi_costtest.h"
+namespace pace { static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
 static std::mutex g_rfx11Lk;
@@ -9330,6 +9335,7 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxLimitUs = rs.limitUs;
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
+                pace::Learn(rs, stNow.gameFps);
                 cost::Tick(stNow, rs);
                 if (rfxf)
                 {
@@ -9406,6 +9412,7 @@ static DWORD WINAPI PresenterThread(void *)
         WaitFence(g_presFence, v, ev);
     }
     cost::Stop();
+    pace::Stop();
     if (logf) fclose(logf);
     if (rfxf) fclose(rfxf);
     SafeRelease(output);
@@ -10042,6 +10049,7 @@ static HRESULT SubmitGameFrameLocked()
             crt::BakeSubmitted(s, g_gameFenceVal);
         }
     }
+    pace::Submitted(g_gameFence, g_gameFenceVal);
     g_gtCopy = Now();
 
     g_stageNext = (s + 1) % kStage;
@@ -10879,6 +10887,7 @@ static int                  g_rfxHooked = 0;                 // 0 not tried, 1 h
 static std::atomic<int>     g_rfxWantLimitUs{0};             // 0 = no limit from the presenter
 static UINT64               g_rfxLastReport = 0;
 
+#include "bfi_simpace.h"
 static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
 {
     if (!p) return o_NvSetSleepMode(dev, p);
@@ -10896,7 +10905,7 @@ static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
     const bool strip = us <= 0 && (g_rfxLimitBad.load() || g_sleepActive.load() || g_sleepLimitUs.load() > 0 || g_sleepFgStrip.load()) && p->minIntervalUs > 0;
     if (us > 0) q.minIntervalUs = (uint32_t)us;
     if (strip) q.minIntervalUs = 0;
-    const bool noRfx = cost::noReflex;                   // cost test: the game's Reflex switched off
+    const bool noRfx = cost::noReflex || pace::on;       // the frame start paced by the presenter (or the cost test)
     if (noRfx) { q.lowLatency = q.boost = 0; q.minIntervalUs = 0; }
     if (us > 0) { g_rfxApplied = q; g_rfxAppliedValid = true; }
     ReleaseSRWLockExclusive(&g_rfxLock);
@@ -10931,6 +10940,12 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
         ReleaseSRWLockExclusive(&g_rfxLock);
         LOGI("BFI Presenter: game Reflex: the game calls its Reflex sleep (device %p)%s", (void *)dev,
              took ? " -- its sleep mode was set before the hook: the reports are read with this device" : "");
+    }
+    if (pace::on.load())
+    {
+        static thread_local HANDLE ptimer = nullptr;
+        if (!ptimer) ptimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+        pace::Wait(ptimer);
     }
     const int us = g_sleepLimitUs.load();
     if (us > 0)
@@ -14616,6 +14631,7 @@ static void RfxTakeDev(IUnknown *dev)
 }
 static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
 {
+    pace::Marker(p);
     const int r = o_NvMarker(dev, p);
     if (g_rfxMarkerCalls.load() == 0) RfxTakeDev(dev);
     if (g_rfxMarkerCalls.fetch_add(1) == 0)
@@ -14720,6 +14736,14 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
             }
         }
         g_sleepActive.store(want && oneCall && g_sleepHooked == 1 && sleeping && !g_rfxLimitBad.load() && g_sleepFgFactor.load() == 1);
+        {
+            EnterCriticalSection(&g_cfgLock);
+            const bool own = g_shared.rfxOwnPace != 0;
+            LeaveCriticalSection(&g_cfgLock);
+            const bool fg = g_sleepFgFactor.load() > 1 || g_status.fgActive;
+            pace::Decide(own && !g_dx11.load() && want && oneCall && g_sleepHooked == 1 && sleeping && !fg && o_NvMarker,
+                         !own ? "switched off" : fg ? "frame generation is active" : g_dx11.load() ? "not in DirectX 11" : "the game doesn't call Reflex's sleep once a frame");
+        }
         // With frame generation a game's (or injector's) own Reflex limit would collapse behind the presenter in the
         // driver, so it is taken out, as 1.0.18 ended up doing after its collapse check: frame generation then runs
         // freely and the automatic frame cap's own limit (at the sleep point) paces it.
@@ -14873,10 +14897,11 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
                      "off: the game's own setting", r);
         }
     }
-    // Cost test: the game's Reflex off for a step, and its own setting back after it.
+    // The driver's Reflex off while the presenter paces the frame start (or for a step of the cost test), and the game's own
+    // setting back after it.
     {
         static bool was = false;
-        const bool now = cost::noReflex;
+        const bool now = cost::noReflex || pace::on;
         if (now != was && seen)
         {
             was = now;
@@ -14885,7 +14910,7 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             if (now) { want.lowLatency = want.boost = 0; want.minIntervalUs = 0; }
             PFN_NvSetSleepMode set = o_NvSetSleepMode ? o_NvSetSleepMode : g_nvSetSleepMode;
             const int r = set(dev, &want);
-            LOGI("BFI Presenter: cost test: the game's Reflex %s (%d)", now ? "off" : "as it set it", r);
+            LOGI("BFI Presenter: the driver's Reflex mode %s (%d)", now ? "off" : "as it set it", r);
         }
     }
     // The game's own limit taken out (g_rfxLimitBad): its setting again without the limit, every
@@ -14924,6 +14949,7 @@ static void ReflexServe11()
 #else
 static int ReflexGameLimitUs() { return 0; }
 static void ReflexTick(int, ReflexSecond &out) { out = ReflexSecond(); }
+namespace pace { static std::atomic<bool> on{false}; static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
 static void ReflexServe11() {}
 #endif
 
@@ -19124,6 +19150,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                     if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use)");
                     else ImGui::TextDisabled("(not in use: no Reflex in this game)");
                 }
+            }
+            {
+                bool rp = s.rfxOwnPace != 0;
+                if (ImGui::Checkbox("Pace Reflex games itself (test)", &rp)) s.rfxOwnPace = rp ? 1 : 0;
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("In games with NVIDIA Reflex, the driver decides when each game frame starts. It counts the\n"
+                                      "presenter's own presents too, and can hold the game back while the GPU has nothing to do.\n"
+                                      "On: the presenter starts each game frame itself, shortly before the GPU is free. Higher frame\n"
+                                      "rate, a little more input lag than the driver's Reflex. DirectX 12, without frame generation.\n"
+                                      "Off by default. ReflexOwnPacing.");
+                if (s.rfxOwnPace) { ImGui::SameLine(); ImGui::TextDisabled(pace::on.load() ? "(in use)" : "(not in use: see the log)"); }
             }
             if (!s.frameWarp || !s.warpEven)
                 ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
