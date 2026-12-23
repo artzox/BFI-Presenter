@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t13"
+#define BFI_ADDON_VERSION "1.0.79-t14"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10857,7 +10857,9 @@ static void *MakeUnhookedEntry(void *target, char *why, size_t whyLen)
 // limit is sent again every 2 s in case the game or the driver resets it.
 #ifdef _WIN64
 struct NvSleepParams   { uint32_t version; uint8_t lowLatency, boost, pad0[2]; uint32_t minIntervalUs; uint8_t useMarkers, rsvd[31]; };
-struct NvSleepStatus   { uint32_t version; uint8_t lowLatency, rsvd[127]; };
+struct NvSleepStatus   { uint32_t version; uint8_t lowLatency, rsvd[131]; };
+// the driver goes by the size in the version: 1.0.79-t12 and before had 132 for the status, which it turned down
+static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 136, "NV_SET_SLEEP_MODE_PARAMS_V1, NV_GET_SLEEP_STATUS_PARAMS_V1");
 struct NvFrameReport
 {
     uint64_t frameID, inputSample, simStart, simEnd, submitStart, submitEnd, presentStart, presentEnd,
@@ -14610,6 +14612,7 @@ static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
 {
     const int r = o_NvGetSleepStatus(dev, st);
     if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
+    if (r == 0 && st && !pace::on.load()) pace::Status(st->lowLatency != 0);
     if (r == 0 && st && pace::on.load()) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
     if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
     {

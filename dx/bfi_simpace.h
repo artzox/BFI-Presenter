@@ -138,6 +138,9 @@ static double NextLead(double leadMs, double idleMs, double heldMs, bool capped)
     return std::max(1.0, std::min(60.0, leadMs));
 }
 // Once a second, presenter thread: whether it can be used, then what it goes by.
+// What the driver answered the game when it asked (many games do, every frame), while its own mode is in force. Only a yes
+// counts: after the presenter's pacing the mode may not be back yet.
+static void Status(bool low) { if (low && !asked.load() && !cost::noReflex) asked.store(true); }
 static void Decide(bool want, const char *whyNot)
 {
     static int last = -1;
@@ -148,10 +151,15 @@ static void Decide(bool want, const char *whyNot)
         AcquireSRWLockShared(&g_rfxLock); dev = g_rfxDev; seen = g_rfxGameSeen; ReleaseSRWLockShared(&g_rfxLock);
         NvSleepStatus ss = {};
         ss.version = BFI_NVVER(NvSleepStatus);
-        if (!seen && dev && g_nvGetSleepStatus(dev, &ss) == 0 && ss.lowLatency)
+        const int r = !seen && dev ? g_nvGetSleepStatus(dev, &ss) : -999;
+        if (r == 0 && ss.lowLatency) asked.store(true);
+        static int lastR = 12345;
+        const int now = r * 2 + (ss.lowLatency ? 1 : 0);
+        if (!seen && now != lastR)
         {
-            asked.store(true);
-            LOGI("BFI Presenter: frame start paced by the presenter: the game switched Reflex on before the presenter watched it (the driver says it's on)");
+            lastR = now;
+            LOGI("BFI Presenter: frame start paced by the presenter: the game's sleep mode was set before the presenter watched it; asked of the driver (device %p): result %d, low latency %d",
+                 (void *)dev, r, (int)ss.lowLatency);
         }
     }
     const bool gameOn = [] { AcquireSRWLockShared(&g_rfxLock); const bool b = g_rfxGameSeen ? g_rfxGame.lowLatency != 0 : asked.load(); ReleaseSRWLockShared(&g_rfxLock); return b; }();
