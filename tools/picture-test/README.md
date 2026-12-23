@@ -16,7 +16,7 @@ got worse than `baseline.json`; the exit code is then 1.
 **Scenes** (`scenes.py`; colour, motion vectors and depth at any moment): a car from a chase camera, slower and fast (the road under
 the bumper: Keep contact edges with the object, on and off), also with its
 shadow on three kinds of road (Keep shadows with the object, off and on); someone walking past; a camera going round someone; thin bars; a fast
-turn, also with vectors at 0.667 of their size.
+turn, also with vectors at 0.667 of their size, with uneven frames, and coming to a stop (Ease off as the motion slows).
 
 **HUDs**: panels solid and see-through, thin text, a crosshair, a soft shadow, a glow with no transparency -- found as games hand them
 over or draw them: not at all; the frame copied before and after the HUD, also with a last pass changing the whole picture, and in HDR10; a

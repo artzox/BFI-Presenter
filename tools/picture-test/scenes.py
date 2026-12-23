@@ -139,3 +139,9 @@ def hud():                  # one HUD with everything games have shown: (premult
     over(shape(lambda d: d.rectangle((60, 40, 300, 52), fill=255)), (0.75, 0.12, 0.10))
     glow = gaussian_filter(shape(lambda d: d.rectangle((420, 60, 620, 64), fill=255)), 4) * 2.2                      # light added on, no transparency
     return np.clip(c, 0, 1), np.clip(a, 0, 1), np.clip(glow[..., None] * np.array([0.25, 0.6, 1.0]), 0, 1)
+# The fast turn, its frames uneven (12% longer and shorter by turns, as a game's frame times are), and coming to a stop: what
+# "Ease off as the motion slows" is for -- it should hold back the stop, and leave the uneven turn alone.
+def _again(name, g):
+    q = next(x for x in SCENES if x.name == 'turn'); c = q.cam; SCENES.append(Scene(name, lambda t: c(g(t)), q.cards, q.back, q.dil, q.shade, q.rough))
+_again('uneven turn', lambda t: t + 0.06 * np.cos(np.pi * t))
+_again('stopping turn', lambda t: t if t < 9 else 9 + (t - 9) - (t - 9) ** 2 / 3 if t < 10.5 else 9.75)
