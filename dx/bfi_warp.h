@@ -606,27 +606,64 @@ float WashAlpha(float2 uv, float2 off, int kind)
     }
     return saturate(a);
 }
-bool HudWash(float2 uv, float a, int kind)
+float WLin(float3 v)     // brightness of a coded colour (gFlags: 8 linear, 134217728 HDR10, else gamma)
 {
-    if (a > 0.9) return false;                            // solid: held (such a rim is all but black there)
+    v = max(v, 0.0);
+    if ((gFlags & 134217728u) != 0)
+    {
+        const float3 q = pow(saturate(v), 1.0 / 78.84375);
+        v = pow(max(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q), 1.0 / 0.1593017578125) * 125.0;
+    }
+    else if ((gFlags & 8) == 0) v = pow(v, 2.2);
+    return dot(v, float3(0.25, 0.65, 0.1));
+}
+// 1 where nothing is taken from the light, 0 all of it; below 0: no such rim here. The scene moves under it, and is made as dark
+// as this place is (t8: in linear light, as strong as the game made it -- its scene copy against its frame, kind 6; t7 divided
+// the coded values, which is right for SDR only: in HDR10 the moved flashes had another brightness toward the edges).
+float HudWash(float2 uv, float a, int kind)
+{
     float cmin = 1.0, cmax = 0.0;
     [unroll] for (int i = 0; i < 4; i++)
     {
         const float ca = WashAlpha(float2((i & 1) != 0 ? 0.985 : 0.015, (i & 2) != 0 ? 0.985 : 0.015), float2(0.0, 0.0), kind);
         cmin = min(cmin, ca); cmax = max(cmax, ca);
     }
-    if (cmin < 0.02 || a > cmax + 0.05) return false;     // no rim, or a panel on top of it
-    static const float2 o[8] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1) };
-    [unroll] for (int k = 0; k < 8; k++)
+    if (cmin < 0.004 || a > cmax + 0.05) return -1.0;     // no rim, or a panel on top of it
+    static const float2 o[9] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1), float2(0, 0) };
+    // a soft step of 1 % for each pixel is more than such a rim has, less than the softest shadow of text
+    bool smooth_ = a <= 0.98;
+    [unroll] for (int j = 0; j < 8; j++)
+        if (abs(WashAlpha(uv, o[j] * 3.0, kind) - a) > 0.03 || abs(WashAlpha(uv, o[j] * 10.0, kind) - a) > 0.08) smooth_ = false;
+    const float model = (gFlags & (8u | 134217728u)) != 0 ? 1.0 - a : pow(saturate(1.0 - a), 2.2);
+    if (kind != 6) return smooth_ ? max(model, 0.02) : -1.0;
+    // the frame (before ReShade's effects where given) against the scene right before the HUD went over it
+    const bool pre = (gFlags & 67108864u) != 0;
+    uint lw, lh, uw, uh;
+    hLess.GetDimensions(lw, lh);
+    if (pre) gMv.GetDimensions(uw, uh); else hUi.GetDimensions(uw, uh);
+    const float2 su = uv;
+    float3 ss = 0.0, hs = 0.0;
+    float x[9], y[9];
+    [unroll] for (int n = 0; n < 9; n++)
     {
-        // a soft step of 1 % for each pixel is more than such a rim has, less than the softest shadow of text
-        if (abs(WashAlpha(uv, o[k] * 3.0, kind) - a) > 0.03) return false;
-        if (abs(WashAlpha(uv, o[k] * 10.0, kind) - a) > 0.08) return false;
+        const float2 d = o[n] * (n < 4 ? 2.0 : 5.0);
+        const float3 h = hLess.Load(int3(clamp(int2(su * float2(lw, lh) + d), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+        const int3 uq = int3(clamp(int2(su * float2(uw, uh) + d), int2(0, 0), int2(uw, uh) - 1), 0);
+        float3 v;
+        if (pre) v = float3(gMv.Load(uq), gDepth.Load(uq)); else v = hUi.Load(uq).rgb;
+        x[n] = WLin(h); y[n] = WLin(v);
+        hs.x += x[n]; ss.x += y[n];
     }
-    return true;
+    if (hs.x < 9.0 * 0.0005) return smooth_ || ss.x < 9.0 * 0.0005 ? max(model, 0.02) : -1.0;   // (almost) black: can't be measured, hardly seen
+    const float r = ss.x / hs.x;
+    // text and icons aren't the scene made darker: each point has to fit (a fifth off, more where it is dark)
+    bool fits = r <= 1.05;
+    [unroll] for (int m = 0; m < 9; m++) if (abs(y[m] - r * x[m]) > 0.2 * r * x[m] + 0.02 * r * hs.x / 9.0 + 0.002) fits = false;
+    if (!smooth_ && !fits) return -1.0;
+    return clamp(r, 0.02, 1.0);
 }
-// Moved under it: only its transparency is kept, so the scene from beside is made as dark as this place is.
-float4 WashLayer(float a) { return float4(0.0, 0.0, 0.0, a); }
+// For the presenter (dx/bfi_presenter.cpp, UnderWash): red -1 = such a rim, alpha = the light it takes.
+float4 WashLayer(float k) { return float4(-1.0, 0.0, 0.0, 1.0 - k); }
 
 // The HUD layer (1.0.59 test), at the frame's size: the HUD's colour (premultiplied by its transparency) and its
 // transparency, in the frame's encoding, so the presenter can move the scene under it and lay the HUD back on top where
@@ -678,7 +715,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
-        [branch] if (ua > 0.004 && HudWash(ub, ua, kind)) return WashLayer(ua);
+        [branch] if (ua > 0.004) { const float wk = HudWash(ub, ua, kind); if (wk >= 0.0) return WashLayer(wk); }
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         // 1.0.66 t11, HudCaptureAfterHud: what the game drew onto the frame after its HUD textures (the copy is from just before
         // those last draws) -- held as shown where the frame differs from it, wherever the (bent) HUD textures are; t9 held
@@ -747,7 +784,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
-        else [branch] if (HudWash(ub, ua, kind)) return WashLayer(ua);
+        else { const float wk = HudWash(ub, ua, kind); [branch] if (wk >= 0.0) return WashLayer(wk); }
         return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)

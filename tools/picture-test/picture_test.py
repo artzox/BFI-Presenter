@@ -50,9 +50,9 @@ class DX:
         if lay: kind, tx, extra, thr = lay; lay = dx_pass('PSWarpHudLayer', W, H, g(fl | extra, thr, 0, float(kind)), 1, tx, 1, (5, 13))[0]
         return o, lay
     @staticmethod
-    def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
+    def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False, out=0):
         fl = 8192 | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
@@ -66,7 +66,7 @@ class VK:
         for b, t in ((0, f.mv), (1, f.depth), (3, f.mvp), (4, mask[0] if mask else ZERO), (5, mask[1] if mask else ZERO)): job.append('csamp 0 %d %s %d %d near' % (b, *t))
         o = new(W // 2, H // 2); job.append('out 2 %s rgba16f' % o[0]); job.append('run'); return o, None
     @staticmethod
-    def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False):
+    def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False, out=0):
         fl = 8192 | (65536 if interp else 2048 | 64 << 24); sm = ZERO
         if KEEP[0]:
             job.append('pass %s/shademap.spv main comp %d %d' % (T, MW, MH)); job.append('push ' + blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, 256 << 8]))
@@ -117,11 +117,17 @@ class TextureRim(Texture):
     name = 'texture, dark rim'; shown = staticmethod(lambda sc: q8(rimmed(sc)))
     def dx(s, f, sc): u = put(q8(rgba(hc + hglow, ra))); return (None, (4, {8: f.cur, 9: u, 12: f.cur}, 0, 0.04))
     vk = None
+class TextureSceneRimHdr(Texture):                                               # the same in HDR10: darkened in linear light, then coded
+    name = 'texture+scene, dark rim HDR10'; out = 2
+    lit = staticmethod(lambda sc: np.clip((1 - ra[..., None]) * srgb2lin(sc) + srgb2lin(hc + hglow), 0, 1) * 3.0); shown = staticmethod(lambda sc: q10(pq(TextureSceneRimHdr.lit(sc))))
+    def dx(s, f, sc):
+        u = q8(rgba(hc + hglow, ra)); return (None, (6, {8: put(u), 9: put(rgba(hdr(sc))), 10: put(u[..., 3:]), 11: put(u[..., [1, 0]]), 12: f.cur}, 16777216 | 134217728, 0.04))
+    vk = None
 class TextureSceneRim(TextureRim):
     name = 'texture+scene, dark rim'
     def dx(s, f, sc):
         u = q8(rgba(hc + hglow, ra)); return (None, (6, {8: put(u), 9: put(rgba(q8(sc))), 10: put(u[..., 3:]), 11: put(u[..., [1, 0]]), 12: f.cur}, 16777216, 0.04))
-HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim()]
+HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim(), TextureSceneRimHdr()]
 
 def near(m, r): return binary_dilation(m, iterations=r)
 def main():
@@ -190,7 +196,7 @@ def main():
                     if mk is None: continue
                     fl, lay = v.flow(f, mask=mk(f, pic[0.0]))
                     r = {'HUD': hudm, 'beside HUD': beside, 'rest': ~near(hudm, 12) & regions(0.5)['rest']}
-                    todo.append(('%s/hud on %s/%s' % (v.name, s.name, h.name), h.shown(pic[0.5]), r, v.show(f, fl, 0.5, layer=lay), h.shown(pic[0.0])))
+                    todo.append(('%s/hud on %s/%s' % (v.name, s.name, h.name), h.shown(pic[0.5]), r, v.show(f, fl, 0.5, layer=lay, **({'out': 2} if v is DX and getattr(h, 'out', 0) else {})), h.shown(pic[0.0])))
             flush()
     base = {}; bf = HERE + '/baseline.json'
     if os.path.exists(bf): base = json.load(open(bf))

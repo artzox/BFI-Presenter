@@ -267,7 +267,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t7"
+#define BFI_ADDON_VERSION "1.0.79-t8"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2580,6 +2580,23 @@ static float2 gSrcPos = float2(0.0, 0.0);
 // The HUD layer (flags & 2097152, 1.0.59 test): shown = HUD + (1 - a) x scene. A pixel all HUD is shown as rendered; elsewhere
 // the scene is taken from where the motion leads with that place's HUD taken out, and this place's HUD laid back on top.
 static const float kLayerSolid = 0.97;
+float3 PqToLin(float3 e);
+float3 LinToPq(float3 v);
+// 1.0.79: a dark rim over the whole screen drawn with the game's HUD (red below 0 in the layer, alpha the light it takes; HudWash
+// in dx/bfi_warp.h): the scene from there with the rim's darkness there taken off and this place's put on, in linear light.
+float3 UnderWash(float3 c, float4 lHere, float4 lThere)
+{
+    const float r = clamp((lHere.r < 0.0 ? 1.0 - lHere.a : 1.0) / max(lThere.r < 0.0 ? 1.0 - lThere.a : 1.0, 0.02), 0.1, 10.0);
+    if (outType == 2) return LinToPq(PqToLin(c) * r);
+    if (outType == 1) return c * r;
+    return c * pow(r, 1.0 / 2.2);
+}
+float3 HudBack(float3 c, float4 lHere, float4 lThere)
+{
+    if (lHere.r < 0.0 || lThere.r < 0.0) return UnderWash(c, lHere, lThere);
+    return lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+}
+bool LayerHud(float4 l) { return l.a > 0.0 && l.r >= 0.0; }
 bool FetchWarped(float2 pos, out float3 c)
 {
     c = float3(0, 0, 0);
@@ -2594,7 +2611,7 @@ bool FetchWarped(float2 pos, out float3 c)
     if (layer)
     {
         lHere = hudLayer.Load(int3(int2(cp), 0));
-        if (lHere.a > kLayerSolid) return false;          // solid HUD: as rendered
+        if (lHere.a > kLayerSolid && lHere.r >= 0.0) return false;          // solid HUD: as rendered
     }
     gEdgeSeen = false;
     float2 d = WarpShift(cp * inv) * size;
@@ -2635,7 +2652,8 @@ bool FetchWarped(float2 pos, out float3 c)
     if (layer)
     {
         lThere = hudLayer.SampleLevel(linClamp, p * inv, 0);
-        if (lThere.a > kLayerSolid) return false;         // the scene there is hidden under solid HUD: as rendered
+        if (lThere.r < 0.0 && lThere.r > -0.99) lThere = hudLayer.Load(int3(int2(p), 0));   // beside the rim's end or HUD on it: one or the other
+        if (lThere.a > kLayerSolid && lThere.r >= 0.0) return false;         // the scene there is hidden under solid HUD: as rendered
         if (lThere.a <= 0.0 && Still(int2(p), size)) return false;
         // t23: HUD added on with no alpha (glow) counts as HUD there and here as well
         if (lThere.a <= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
@@ -2657,7 +2675,7 @@ bool FetchWarped(float2 pos, out float3 c)
     }
     if (gFromPrev)                                        // interpolation: from the frame before
     {
-        if (layer && (lHere.a > 0.0 || lThere.a > 0.0)) return false;   // its HUD layer isn't kept
+        if (layer && (LayerHud(lHere) || LayerHud(lThere))) return false;   // its HUD layer isn't kept
         if ((flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001)
             c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
@@ -2730,7 +2748,7 @@ bool FetchWarped(float2 pos, out float3 c)
             // the HUD here goes on top. t1-t3 took the HUD of that place off too, divided by what it let through -- with
             // CRT-Standalone its grain makes the HUD layer faintly see-through in specks all over (it differs from the
             // HUD-less picture), and each speck turned the smear into a white dot
-            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+            if (layer && lHere.r >= 0.0) c = lHere.rgb + (1.0 - lHere.a) * c;
             return true;
         }
     }
@@ -2742,9 +2760,10 @@ bool FetchWarped(float2 pos, out float3 c)
             gFillSeen == 5 ? float3(0.8, 0.8, 0.8) : float3(0.0, 0.8, 0.8);
         return true;
     }
-    if (soft && !(layer && (lHere.a > 0.0 || lThere.a > 0.0)))
+    if (soft && !(layer && (LayerHud(lHere) || LayerHud(lThere))))
     {
         [unroll] for (int i = 0; i < 4; i++) c += 0.25 * src.SampleLevel(linClamp, clamp(cp - dd[i], float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+        if (layer && (lHere.r < 0.0 || lThere.r < 0.0)) c = UnderWash(c, lHere, lThere);
         return true;
     }
     if (srcPerOut.x > 1.0001 || srcPerOut.y > 1.0001)
@@ -2754,7 +2773,7 @@ bool FetchWarped(float2 pos, out float3 c)
                     src.SampleLevel(linClamp, (p + float2( o.x, -o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2(-o.x,  o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2( o.x,  o.y)) * inv, 0).rgb);
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        if (layer) c = HudBack(c, lHere, lThere);
         return true;
     }
     // 1.0.64 test (FrameWarpWholePixels): the nearest whole pixel, as sharp as the frame shown as rendered on every flash --
@@ -2762,15 +2781,15 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 33554432u) != 0)
     {
         c = src.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        if (layer) c = HudBack(c, lHere, lThere);
         return true;
     }
     // 1.0.60 t22: where HUD is taken out there, the frame is read the way the layer is (bilinear) -- Catmull-Rom's sharpening
     // across a HUD edge left a ring the bilinear layer didn't remove (see-through HUD and its edges shimmered)
-    if (layer && lThere.a > 0.0)
+    if (layer && LayerHud(lThere))
     {
         c = src.SampleLevel(linClamp, p * inv, 0).rgb;
-        c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        c = HudBack(c, lHere, lThere);
         return true;
     }
     float2 tc = floor(p - 0.5) + 0.5;
@@ -2790,7 +2809,7 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
-    if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+    if (layer) c = HudBack(c, lHere, lThere);
     return true;
 }
 
@@ -2861,7 +2880,7 @@ float3 FetchIn(float2 pos)
             else if (((uint)warpFixMode & 16u) != 0)
             {
                 // not on the HUD's layer: it is laid over the scene already
-                if ((flags & 2097152) == 0 || (all(hudLayer.Load(int3(int2(pos * srcPerOut), 0)) <= 0.0) && all(hudLayer.Load(int3(int2(gSrcPos), 0)) <= 0.0)))
+                if ((flags & 2097152) == 0 || (!LayerHud(hudLayer.Load(int3(int2(pos * srcPerOut), 0))) && !LayerHud(hudLayer.Load(int3(int2(gSrcPos), 0)))))
                     m = KeepShade(m, pos * srcPerOut, gSrcPos);
             }
             return m;
@@ -13044,7 +13063,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(DilateUsed())
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(DilateUsed())
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
@@ -13405,7 +13424,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         {
             const DXGI_FORMAT cv = ColorView(hlFmt);
             const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
-            lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
+            lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
         }
         memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
         // t18: the layer pass's own views (a block after the slots'): the mask's and the motion's passes recorded above read
@@ -13951,7 +13970,7 @@ static void AtPresent11(UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
     gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(g_shared.warpDilate)
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpDilate)
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
@@ -13999,7 +14018,7 @@ static void AtPresent11(UINT s)
                 lc.layerKind = 3.0f;
                 const DXGI_FORMAT cv = ColorView(cap11Desc.Format);
                 const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
-                lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
+                lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
                 // t43: lower than on DX12 -- the two copies are of one frame, equal to the bit outside the HUD, and DX11 has
                 // no HUD mask to hold the faint parts the layer leaves out (God of War 2018: less steady than Ragnarok)
                 lc.hudThr = lin ? 0.02f : 0.01f;
