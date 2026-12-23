@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t17"
+#define BFI_ADDON_VERSION "1.0.79-t18"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4676,7 +4676,7 @@ struct ReflexSecond
     int    limitUs = 0;          // Reflex frame limit in effect
 };
 #include "bfi_costtest.h"
-namespace pace { static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
+namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
 static std::mutex g_rfx11Lk;
@@ -6932,6 +6932,20 @@ static DWORD WINAPI PresenterThread(void *)
             crt::ParamsFor(cp, (float)fd.Width, (float)fd.Height);
             const UINT at = (crtCbAt++ % kCrtCbN) * kCrtCbStride;
             memcpy(crtCbMap + at, cp, sizeof(cp));
+            // The settings a picture is compared by, without the shader's frame counter and clock: they move on with every game frame, also
+            // while the same one is still shown, and a flash's picture (and its grain) was then drawn again for nothing (t18)
+            float cpKey[kCrtSlots * 4];
+            memcpy(cpKey, cp, sizeof(cp));
+            {
+                static int at2[4] = {}, nAt = -1;
+                if (nAt < 0)
+                {
+                    nAt = 0;
+                    for (int i = 0; i < kCrtParamN && nAt < 4; i++)
+                        if (!strcmp(kCrtParams[i].name, "FRAMECOUNT") || !_stricmp(kCrtParams[i].name, "crt_timer")) at2[nAt++] = i;
+                }
+                for (int i = 0; i < nAt; i++) cpKey[at2[i] * 4] = 0.0f;
+            }
             D3D12_GPU_DESCRIPTOR_HANDLE th = srvHeap->GetGPUDescriptorHandleForHeapStart();
             th.ptr += (UINT64)(kCrtSrv + 4 * (UINT)pick) * srvStride;
             list->SetGraphicsRootDescriptorTable(8, th);
@@ -7019,7 +7033,7 @@ static DWORD WINAPI PresenterThread(void *)
                 kc.slot = 0; kc.method = 0; kc.soften = 0.0f; kc.phase = 0.0f; kc.gain = 0.0f; kc.dfloor = 0.0f;
                 const int kPrev = c.warp != 0.0f ? warpPrev : -1;
                 if (rok && crtKeyLast >= 0 && crtKeyId == pickId && crtKeyPrev == kPrev &&
-                    memcmp(&crtKeyC, &kc, sizeof(kc)) == 0 && memcmp(crtKeyP, cp, sizeof(cp)) == 0)
+                    memcmp(&crtKeyC, &kc, sizeof(kc)) == 0 && memcmp(crtKeyP, cpKey, sizeof(cp)) == 0)
                 {
                     crtLast = crtKeyLast;                            // the same picture: drawn already
                     D3D12_GPU_DESCRIPTOR_HANDLE ph = srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -7028,7 +7042,7 @@ static DWORD WINAPI PresenterThread(void *)
                 }
                 else if (rok)
                 {
-                    crtKeyC = kc; memcpy(crtKeyP, cp, sizeof(cp)); crtKeyId = pickId; crtKeyPrev = kPrev;
+                    crtKeyC = kc; memcpy(crtKeyP, cpKey, sizeof(cp)); crtKeyId = pickId; crtKeyPrev = kPrev;
                     // A moved flash takes its frame's grain (made with the frame, dx/bfi_crt.h) instead of making it again
                     // (and so does any flash whose picture wasn't made with the frame: memory short, or not done yet)
                     const int ring = reserve ? crt::GrainFor((UINT)pick, reserve) : -1;
@@ -7088,11 +7102,11 @@ static DWORD WINAPI PresenterThread(void *)
                         {
                             // 1.0.79 t17: made once per game frame, not for each flash of it (it follows the frame's brightness
                             // only; the move of a flash changes that by a few pixels)
-                            const bool have = grainOwnId == pickId && pickId != 0 && grainOwnGen == ringRtGen && memcmp(grainOwnP, cp, sizeof(cp)) == 0;
+                            const bool have = grainOwnId == pickId && pickId != 0 && grainOwnGen == ringRtGen && memcmp(grainOwnP, cpKey, sizeof(cp)) == 0;
                             if (!(ring >= 0 && ringTex) && !have)
                             {
                                 into(2, psoCrtPass[1 + k], crtLast, 1 + k);   // else: the frame's own
-                                grainOwnId = pickId; grainOwnGen = ringRtGen; memcpy(grainOwnP, cp, sizeof(cp));
+                                grainOwnId = pickId; grainOwnGen = ringRtGen; memcpy(grainOwnP, cpKey, sizeof(cp));
                             }
                             continue;
                         }
@@ -8284,7 +8298,7 @@ static DWORD WINAPI PresenterThread(void *)
                                 // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
                                 // t19: to the top rate (one game frame per strobe cycle) with 15% to spare (a Vulkan test game: stepped up at 14.5-15.5 ms of
                                 // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
-                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : capInSubmit ? 0.90 : 0.95;
+                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : capInSubmit ? (pace::Active() ? 0.93 : 0.90) : 0.95;   // 0.93 with ReflexOwnPacing (t18: Hellraiser stayed at 40 where it read 52 uncapped)
                                 const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
                                 const bool ok = fps >= 0.97 * r && fits && secFrameSkips == 0 &&   /* t21: no frame skipped that second */
                                                     t >= blockUntil[cur + 1] && !vramShort;
@@ -14971,7 +14985,7 @@ static void ReflexServe11()
 #else
 static int ReflexGameLimitUs() { return 0; }
 static void ReflexTick(int, ReflexSecond &out) { out = ReflexSecond(); }
-namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
+namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static bool Active() { return false; } static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
 static void ReflexServe11() {}
 #endif
 

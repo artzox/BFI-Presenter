@@ -30,6 +30,7 @@ struct Item { UINT64 id, v; ID3D12Fence *f; };
 static std::deque<Item> queue;                           // frames handed over, not done yet
 static HANDLE wake = nullptr;
 
+static bool Active() { return on.load(); }
 static DWORD WINAPI DoneThread(void *)
 {
     HANDLE ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
