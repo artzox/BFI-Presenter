@@ -194,7 +194,9 @@ static void Learn(const ReflexSecond &r, double gameFps)
         return;
     }
     gpuS.store(0.5 * gpuS.load() + 0.5 * r.gpuActiveMs / 1000.0);
-    const int us = g_sleepLimitUs.load();
+    // at the cap, held here or by the presenter at the present (t15 didn't know the latter: the lead grew to 51 ms at 36 fps in
+    // Hellraiser: Revival, the GPU's idle time being the cap's)
+    const int us = std::max(g_sleepLimitUs.load(), g_fgPaceUs.load());
     const bool capped = us > 0 && gameFps > 0.97e6 / us;
     if (!capped) leadS.store(NextLead(leadS.load() * 1000.0, idle, held, capped) / 1000.0);
     if (Now() - logT > 10.0)
