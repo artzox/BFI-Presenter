@@ -267,7 +267,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t9"
+#define BFI_ADDON_VERSION "1.0.79-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4665,6 +4665,7 @@ struct ReflexSecond
     double renderedFps = -1.0;   // rendered frames a second (frame numbers)
     int    limitUs = 0;          // Reflex frame limit in effect
 };
+#include "bfi_costtest.h"
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
 static std::mutex g_rfx11Lk;
@@ -4798,6 +4799,7 @@ static DWORD WINAPI PresenterThread(void *)
     double tsToMs = 0.0;
     bool   tsPending[kMaxBuf] = {}, tsPasses[kMaxBuf] = {}, tsWarped[kMaxBuf] = {};
     double secWarpPassMs = 0.0, secDrawWarpMs = 0.0, secDrawPlainMs = 0.0;
+    double costWarpMs = 0.0, costPlainMs = 0.0; int costWarpN = 0, costPlainN = 0;   // the same for the cost test
     int    secWarpPassN = 0, secDrawWarpN = 0, secDrawPlainN = 0;
     ID3D12DescriptorHeap *measHeap = nullptr;
     // RenoFX APL Limiter on the GPU: the frame's 32x18 cells and their 1x1 average, drawn before its first refresh
@@ -5480,6 +5482,11 @@ static DWORD WINAPI PresenterThread(void *)
             const bool kg = KeyCombo('G');
             if (kg && !kgPrev) CaptureAsk();
             kgPrev = kg;
+            // Ctrl+Shift+T: cost test (test, dx/bfi_costtest.h)
+            static bool ktPrev = false;
+            const bool kt = KeyCombo('T');
+            if (kt && !ktPrev) cost::Ask();
+            ktPrev = kt;
         }
         kb = b; km = m; kr = r;
 
@@ -6434,8 +6441,8 @@ static DWORD WINAPI PresenterThread(void *)
                 if (tsPasses[bi] && passMs >= 0.0 && passMs < 50.0) { secWarpPassMs += passMs; secWarpPassN++; }
                 if (drawMs >= 0.0 && drawMs < 50.0)
                 {
-                    if (tsWarped[bi]) { secDrawWarpMs += drawMs; secDrawWarpN++; }
-                    else { secDrawPlainMs += drawMs; secDrawPlainN++; }
+                    if (tsWarped[bi]) { secDrawWarpMs += drawMs; secDrawWarpN++; costWarpMs += drawMs; costWarpN++; }
+                    else { secDrawPlainMs += drawMs; secDrawPlainN++; costPlainMs += drawMs; costPlainN++; }
                 }
                 D3D12_RANGE wr = { 0, 0 };
                 tsRb->Unmap(0, &wr);
@@ -9294,6 +9301,8 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxLimitUs = rs.limitUs;
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
+                cost::Tick(stNow, rs, costPlainN ? costPlainMs / costPlainN : -1.0, costWarpN ? costWarpMs / costWarpN : -1.0);
+                costPlainMs = costWarpMs = 0.0; costPlainN = costWarpN = 0;
                 if (rfxf)
                 {
                     fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d\n",
@@ -9368,6 +9377,7 @@ static DWORD WINAPI PresenterThread(void *)
         queue->Signal(g_presFence, v);
         WaitFence(g_presFence, v, ev);
     }
+    cost::Stop();
     if (logf) fclose(logf);
     if (rfxf) fclose(rfxf);
     SafeRelease(output);
