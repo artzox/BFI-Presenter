@@ -62,6 +62,7 @@
 #include "../common/bfi_osd.h"
 #include "../common/bfi_clockdrift.h"
 #include "../common/bfi_warpclock.h"
+#include "../common/bfi_pack.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace cin { static void Want(int on); static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // FrameWarpInputEase: the controller and mouse, defined before slp
@@ -219,7 +220,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.79-t1"
+#define BFI_ADDON_VERSION "1.0.79-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3758,6 +3759,11 @@ static int ResolveOutput(const Settings &s)
     return (g_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1 : 0;
 }
 
+#ifdef _WIN64
+static void CaptureAsk();        // frame capture (test, dx/bfi_capture.h), Ctrl+Shift+G
+#else
+static void CaptureAsk() {}      // (it needs the game's own motion: 64-bit games)
+#endif
 static bool KeyCombo(int vk)
 {
     return (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
@@ -5361,6 +5367,13 @@ static DWORD WINAPI PresenterThread(void *)
                      ms.aheadInUse, ms.hitchPaused ? ", hitch guard paused" : "", ms.vramUse, ms.vramBudget);
             }
             kk = k;
+        }
+        {
+            // Ctrl+Shift+G: frame capture (test, dx/bfi_capture.h)
+            static bool kgPrev = false;
+            const bool kg = KeyCombo('G');
+            if (kg && !kgPrev) CaptureAsk();
+            kgPrev = kg;
         }
         kb = b; km = m; kr = r;
 
@@ -12833,9 +12846,11 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
     return true;
 }
 
+#include "bfi_capture.h"
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
+    fcap::Watch();                                        // frame capture (test, Ctrl+Shift+G): asked for but can't be made here
     TuneHarvest(s);                                       // 1.0.76 test: the self-tune's scores from this slot's last use
     tuneSeq++;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
@@ -13039,6 +13054,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
 
     gt::Mark(list, gt::Q_M0);
+
+    fcap::Record(list, s, e, gc, (unsigned)tuneSeq);
 
     // 2. The motion texture
     D3D12_RESOURCE_BARRIER b[4] = {
@@ -13972,6 +13989,7 @@ static void Release()
     Release11Gpu();
 }
 } // namespace gmo
+static void CaptureAsk() { gmo::fcap::Ask(); }
 
 // ---------------------------------------------------------------------------------------------------------
 // The game's own motion from DLSS called directly (NGX, test): games that call DLSS without Streamline (most Unreal
