@@ -138,7 +138,7 @@ static double presetChecked = -1.0;
 static void ReadPreset(effect_runtime *rt)
 {
     const double t = Now();
-    if (presetChecked >= 0.0 && t - presetChecked < 0.5) return;
+    if (presetChecked >= 0.0 && t - presetChecked < 3.0) return;   // t17: was 0.5 s (Hellraiser: Revival has a late frame every 0.5 s, on its own clock)
     presetChecked = t;
     char path[1024] = ""; size_t n = sizeof(path);
     rt->get_current_preset_path(path, &n);
@@ -555,7 +555,9 @@ static const char kCrtApply[] =
     "float3 CrtColour(float2 pos)\n"
     "{\n"
     "    const float2 cp = pos * srcPerOut;\n"
+    "#ifndef CRT_LIGHT\n"       // 1.0.79 t17: see CrtEntry
     "    if (CrtOverlay(cp)) return Fetch(pos);\n"
+    "#endif\n"
     "    return crtPrev.SampleLevel(linClamp, cp * CrtPixelSize, 0).rgb;   // the last pass's picture\n"
     "}\n"
     "#else\n"
@@ -577,8 +579,12 @@ static DXGI_FORMAT PassFormat()
 
 // The compiled shaders kept on disk (1.0.50): BFIPresenter_crt.bin next to the ini, the last four builds, each keyed
 // to its exact source (CRT-Standalone's switches are compiled in; its sliders are not, so they never cost a build).
-// "BFICRT01", a count, then per build its key (8 bytes) and kBlobN blobs, each a 4-byte size (0 = not built) and its bytes.
+// "BFICRT02", a count, then per build its key (8 bytes) and kBlobN blobs, each a 4-byte size (0 = not built) and its bytes.
 static const int kCacheN = 4;
+// Entry point of build e. The last (1.0.79 t17) is the main shader again with CRT_LIGHT: it only takes the passes' finished
+// picture, without the frame warp code the full one carries for ReShade's open window and the split comparison (15,000
+// instructions for a copy: 1.6 ms of each flash at 4K, Hellraiser: Revival and Oblivion on an RTX 5080).
+static const char *CrtEntry(int e) { return e == 0 || e == kCrtLight ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry; }
 static void CachePath(char *out, size_t n)
 {
     snprintf(out, n, "%s", g_iniPath);
@@ -592,8 +598,9 @@ static uint64_t CacheKey(const std::string &full)
     mix(full.data(), full.size());
     const UINT fl[2] = { D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_OPTIMIZATION_LEVEL1 };
     mix(fl, sizeof(fl));
+    mix("light", 5);
     mix("tail-pipe", 9);   // 1.0.62: builds from before the tail was always made for PIPELINE 1/2 aren't used
-    for (int e = 0; e < kBlobN; e++) { const char *en = e == 0 ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry; mix(en, strlen(en)); }
+    for (int e = 0; e < kBlobN; e++) { const char *en = CrtEntry(e); mix(en, strlen(en)); }
     return h;
 }
 static bool CacheRead(std::vector<uint8_t> &d)
@@ -607,7 +614,7 @@ static bool CacheRead(std::vector<uint8_t> &d)
     DWORD got = 0;
     if (ok) { d.resize((size_t)sz.QuadPart); ok = ReadFile(f, d.data(), (DWORD)d.size(), &got, nullptr) && got == d.size(); }
     CloseHandle(f);
-    return ok && memcmp(d.data(), "BFICRT01", 8) == 0;
+    return ok && memcmp(d.data(), "BFICRT02", 8) == 0;
 }
 // Each build in the file: where it starts and ends (the key first)
 static std::vector<std::pair<size_t, size_t>> CacheBuilds(const std::vector<uint8_t> &d)
@@ -664,7 +671,7 @@ static void CacheSave(uint64_t key, ID3DBlob *const got[kBlobN])
     if (!g_iniPath[0]) return;
     std::vector<uint8_t> old, d(12);
     const bool had = CacheRead(old);
-    memcpy(d.data(), "BFICRT01", 8);
+    memcpy(d.data(), "BFICRT02", 8);
     uint32_t n = 1;
     d.resize(d.size() + 8); memcpy(d.data() + 12, &key, 8);
     for (int e = 0; e < kBlobN; e++)
@@ -728,9 +735,9 @@ static DWORD WINAPI CompileThread(void *)
             const bool post = defs.find("#define CRT_POST 1") != std::string::npos;
             for (int e = 0; e < kBlobN && !failed; e++)
             {
-                const char *entry = e == 0 ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry;
+                const char *entry = CrtEntry(e);
                 if (e >= 1 && !post) continue;
-                if (e >= 2)
+                if (e >= 2 && e != kCrtLight)
                 {
                     // its switch off (any of them, for one with several: a|b): not drawn
                     bool any = false;
@@ -749,8 +756,10 @@ static DWORD WINAPI CompileThread(void *)
                     if (!any) continue;
                 }
                 ID3DBlob *b = nullptr, *err = nullptr;
-                HRESULT hr = compile(full.data(), full.size(), "bfi_presenter_crt", nullptr, nullptr, entry, "ps_5_0",
-                                     e <= 1 ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &b, &err);
+                const std::string light = e == kCrtLight ? "#define CRT_LIGHT 1\n" + full : std::string();
+                const std::string &text = e == kCrtLight ? light : full;
+                HRESULT hr = compile(text.data(), text.size(), "bfi_presenter_crt", nullptr, nullptr, entry, "ps_5_0",
+                                     e <= 1 || e == kCrtLight ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &b, &err);
                 if (FAILED(hr))
                 {
                     LOGE("BFI Presenter: CRT hand-off: the shader (%s) failed to compile: %s", entry, err ? (const char *)err->GetBufferPointer() : "?");
@@ -809,7 +818,7 @@ static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs
         j->dev = g_device; j->dev->AddRef();
         j->root = root; root->AddRef();
         j->vs = vs; vs->AddRef();
-        for (int e = first; e < kBlobN; e++) { j->ps[e] = cbs[e]; cbs[e] = nullptr; j->fmt[e] = e == 0 ? mainFmt : passFmt; }
+        for (int e = first; e < kBlobN; e++) { j->ps[e] = cbs[e]; cbs[e] = nullptr; j->fmt[e] = e == 0 || e == kCrtLight ? mainFmt : passFmt; }
         std::shared_ptr<PsoJob> *h = new std::shared_ptr<PsoJob>(j);
         HANDLE t = CreateThread(nullptr, 0, PsoThread, h, 0, nullptr);
         if (t) CloseHandle(t); else PsoThread(h);

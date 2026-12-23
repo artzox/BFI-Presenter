@@ -157,7 +157,7 @@ static ID3D12Resource *SlotTex(UINT s, int k);
 static bool SlotReady(UINT s);
 static void ReleaseSlots();
 static void NoteStep();
-static const int kBlobN = 2 + kCrtPostN;
+static const int kBlobN = 3 + kCrtPostN, kCrtLight = 2 + kCrtPostN;   // kCrtLight: the main shader for the finished CRT picture only
 static bool TakeBlobs(UINT *gen, ID3DBlob *out[kBlobN]);
 static bool PostIsGrainRaw(int k);
 static bool PostOn(int k, const float *cp);
@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t16"
+#define BFI_ADDON_VERSION "1.0.79-t17"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3430,6 +3430,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
         if (wn > 0.0) o = lerp(o, Strobe(lin, (slot + frames - nb) % frames, litGain), wn);
     }
     else o = Strobe(lin, slot, litGain);
+#ifndef CRT_LIGHT
     if (splitMode != 0 && method < 2)
     {
         // Split comparison (idea: unrefined803, #111): one side shows every refresh at the light the strobe gives over
@@ -3447,6 +3448,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
             o = lerp(o, a / float(frames), w);
         }
     }
+#endif
     if (soften > 0.0 && method < 2)
     {
         // LCD phase swap: fade toward the steady average picture (the hitch guard's), which keeps the light
@@ -4900,6 +4902,9 @@ static DWORD WINAPI PresenterThread(void *)
     UINT   crtGenSeen = ~0u, crtBlobGen = 0;
     std::shared_ptr<crt::PsoJob> crtJob; bool crtDrop = false;   // its pipelines, being made on their own thread
     ID3D12PipelineState *psoCrt = nullptr;                       // the main shader's CRT build (dx/bfi_crt.h)
+    ID3D12PipelineState *psoCrtLight = nullptr;                  // the same for the finished picture only (CRT_LIGHT)
+    UINT64 grainOwnId = 0; UINT grainOwnGen = 0;                 // crtRt[2]: the game frame whose grain it holds
+    float grainOwnP[kCrtSlots * 4] = {};
     // CRT hand-off with passes after the pattern (sharpen, scanline soften, grain ...; 1.0.49): the pattern and each
     // pass drawn into textures the game frame's size (two in turn, and grain's own), the main shader reads the last
     ID3D12PipelineState *psoCrtPass[1 + kCrtPostN] = {};         // [0] the pattern, [1 + k] kCrtPost[k] (null: off)
@@ -6370,12 +6375,14 @@ static DWORD WINAPI PresenterThread(void *)
                     WaitFence(g_presFence, v, ev);
                 }
                 SafeRelease(psoCrt);
+                SafeRelease(psoCrtLight);
                 for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
                 if (crtJobDone)
                 {
                     if (crtJob->ok)
                     {
                         std::swap(psoCrt, crtJob->out[0]);
+                        std::swap(psoCrtLight, crtJob->out[crt::kCrtLight]);
                         for (int k = 0; k <= kCrtPostN; k++) std::swap(psoCrtPass[k], crtJob->out[k + 1]);
                         LOGI("BFI Presenter: CRT hand-off: the driver made its pipelines in %.0f ms, in the background", crtJob->ms);
                     }
@@ -7079,7 +7086,14 @@ static DWORD WINAPI PresenterThread(void *)
                         if (!psoCrtPass[1 + k] || !crt::PostOn(k, cp)) continue;   // compiled out, or at its off value
                         if (crt::PostIsGrainRaw(k))
                         {
-                            if (!(ring >= 0 && ringTex)) into(2, psoCrtPass[1 + k], crtLast, 1 + k);   // else: the frame's own
+                            // 1.0.79 t17: made once per game frame, not for each flash of it (it follows the frame's brightness
+                            // only; the move of a flash changes that by a few pixels)
+                            const bool have = grainOwnId == pickId && pickId != 0 && grainOwnGen == ringRtGen && memcmp(grainOwnP, cp, sizeof(cp)) == 0;
+                            if (!(ring >= 0 && ringTex) && !have)
+                            {
+                                into(2, psoCrtPass[1 + k], crtLast, 1 + k);   // else: the frame's own
+                                grainOwnId = pickId; grainOwnGen = ringRtGen; memcpy(grainOwnP, cp, sizeof(cp));
+                            }
                             continue;
                         }
                         into(1 - crtLast, psoCrtPass[1 + k], crtLast, 1 + k);
@@ -7108,7 +7122,10 @@ static DWORD WINAPI PresenterThread(void *)
                          crtGrainReused, crtGrainMade);
                 crtGrainLogT = Now(); crtGrainReused = crtGrainMade = 0;
             }
-            if (!psoCrtPass[0] || crtLast >= 0) list->SetPipelineState(psoCrt);   // else the textures could not be made: as without the hand-off
+            // the finished picture as it is: without ReShade's window open (shown without the pattern) and the split comparison
+            const bool light = psoCrtLight && crtLast >= 0 && c.splitMode == 0 && cp[kCrtParamN * 4 + 2] == 0.0f;
+            if (light) list->SetPipelineState(psoCrtLight);
+            else if (!psoCrtPass[0] || crtLast >= 0) list->SetPipelineState(psoCrt);   // else the textures could not be made: as without the hand-off
             list->DrawInstanced(3, 1, 0, 0);
             list->SetPipelineState(pso);
             for (UINT i = 0; i < ncb; i++) std::swap(cb3[i].Transition.StateBefore, cb3[i].Transition.StateAfter);
@@ -9418,6 +9435,7 @@ static DWORD WINAPI PresenterThread(void *)
     SafeRelease(output);
     SafeRelease(pso);
     SafeRelease(psoCrt);
+    SafeRelease(psoCrtLight);
     for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
     for (int k = 0; k < 3; k++) SafeRelease(crtRt[k]);
     g_bytesCrtPres = 0;
