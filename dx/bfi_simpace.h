@@ -14,6 +14,8 @@ namespace pace
 {
 struct MarkerParams { uint32_t version; uint32_t pad; uint64_t frameID; uint32_t type; };   // NV_LATENCY_MARKER_PARAMS, its start
 static const int kN = 64;
+static std::atomic<bool> asked{false};                   // the game switched Reflex on before its calls were watched: the driver said so
+static std::atomic<const char *> why{"off"};             // for the settings window: why it isn't in use
 struct Rec { std::atomic<UINT64> id{0}; std::atomic<double> doneT{0.0}; };
 static Rec rec[kN];
 static std::atomic<bool> on{false}, bad{false};
@@ -136,10 +138,23 @@ static double NextLead(double leadMs, double idleMs, double heldMs, bool capped)
     return std::max(1.0, std::min(60.0, leadMs));
 }
 // Once a second, presenter thread: whether it can be used, then what it goes by.
-static void Decide(bool want, const char *why)
+static void Decide(bool want, const char *whyNot)
 {
     static int last = -1;
-    const bool gameOn = [] { AcquireSRWLockShared(&g_rfxLock); const bool b = g_rfxGameSeen && g_rfxGame.lowLatency; ReleaseSRWLockShared(&g_rfxLock); return b; }();
+    if (want && !asked.load() && !on.load() && g_nvGetSleepStatus)
+    {
+        // Set once at the game's start, before the hook (Hellraiser: Revival): asked of the driver instead
+        IUnknown *dev = nullptr; bool seen;
+        AcquireSRWLockShared(&g_rfxLock); dev = g_rfxDev; seen = g_rfxGameSeen; ReleaseSRWLockShared(&g_rfxLock);
+        NvSleepStatus ss = {};
+        ss.version = BFI_NVVER(NvSleepStatus);
+        if (!seen && dev && g_nvGetSleepStatus(dev, &ss) == 0 && ss.lowLatency)
+        {
+            asked.store(true);
+            LOGI("BFI Presenter: frame start paced by the presenter: the game switched Reflex on before the presenter watched it (the driver says it's on)");
+        }
+    }
+    const bool gameOn = [] { AcquireSRWLockShared(&g_rfxLock); const bool b = g_rfxGameSeen ? g_rfxGame.lowLatency != 0 : asked.load(); ReleaseSRWLockShared(&g_rfxLock); return b; }();
     if (!want) { bad.store(false); stuck.store(0); }
     const bool use = want && !bad.load() && gameOn && lastSim.load() != 0 && presentId.load() != 0;
     if (want) Start();
@@ -150,9 +165,10 @@ static void Decide(bool want, const char *why)
         if (st == 1) LOGI("BFI Presenter: frame start paced by the presenter instead of the driver's Reflex (ReflexOwnPacing): on");
         else if (st == 3) LOGW("BFI Presenter: frame start paced by the presenter: given up -- frames were held for 0.1 s and more; the driver's Reflex again");
         else if (st == 2) LOGI("BFI Presenter: frame start paced by the presenter: waiting -- %s", gameOn ? "no latency markers from the game yet" : "the game's Reflex is off");
-        else if (last > 0) LOGI("BFI Presenter: frame start paced by the presenter: off (%s)", why);
+        else if (last > 0) LOGI("BFI Presenter: frame start paced by the presenter: off (%s)", whyNot);
         last = st;
     }
+    why.store(!want ? whyNot : bad.load() ? "given up in this game, see the log" : !gameOn ? "the game's Reflex is off" : "no latency markers from the game");
     on.store(use);
 }
 static void Learn(const ReflexSecond &r, double gameFps)

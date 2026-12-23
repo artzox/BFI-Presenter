@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t12"
+#define BFI_ADDON_VERSION "1.0.79-t13"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -14610,6 +14610,7 @@ static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
 {
     const int r = o_NvGetSleepStatus(dev, st);
     if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
+    if (r == 0 && st && pace::on.load()) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
     if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
     {
         g_gamePresent11.store(1);
@@ -14902,10 +14903,11 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     {
         static bool was = false;
         const bool now = cost::noReflex || pace::on;
-        if (now != was && seen)
+        if (now != was && (seen || pace::asked.load()))
         {
             was = now;
             NvSleepParams want = game;
+            if (!seen) { want = NvSleepParams(); want.lowLatency = 1; want.useMarkers = 1; }   // set before the hook: Boost isn't known
             want.version = BFI_NVVER(NvSleepParams);
             if (now) { want.lowLatency = want.boost = 0; want.minIntervalUs = 0; }
             PFN_NvSetSleepMode set = o_NvSetSleepMode ? o_NvSetSleepMode : g_nvSetSleepMode;
@@ -14949,7 +14951,7 @@ static void ReflexServe11()
 #else
 static int ReflexGameLimitUs() { return 0; }
 static void ReflexTick(int, ReflexSecond &out) { out = ReflexSecond(); }
-namespace pace { static std::atomic<bool> on{false}; static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
+namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
 static void ReflexServe11() {}
 #endif
 
@@ -19160,7 +19162,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                       "On: the presenter starts each game frame itself, shortly before the GPU is free. Higher frame\n"
                                       "rate, a little more input lag than the driver's Reflex. DirectX 12, without frame generation.\n"
                                       "Off by default. ReflexOwnPacing.");
-                if (s.rfxOwnPace) { ImGui::SameLine(); ImGui::TextDisabled(pace::on.load() ? "(in use)" : "(not in use: see the log)"); }
+                if (s.rfxOwnPace) { ImGui::SameLine(); if (pace::on.load()) ImGui::TextDisabled("(in use)"); else ImGui::TextDisabled("(not in use: %s)", pace::why.load()); }
             }
             if (!s.frameWarp || !s.warpEven)
                 ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
