@@ -148,7 +148,24 @@ void main()
         {
             vec2 px = 1.0 / g.outTexel;
             float a = length(cur * px), b = length(mp * g.mvScale * g.perRendered * px);
-            if (b > 0.5) k = clamp(a / b, 0.0, 1.0);
+            // Slower than that: beside something nearer the point looked up may be the near thing's, not this one's (background
+            // coming out from behind a post isn't slowing down) -- of the points around it, the motion most like this one's.
+            if (b > 0.5 && a < 0.8 * b)
+            {
+                float dm = length((mp - m) * g.mvScale * px);
+                for (int ey = -1; ey <= 1; ey++)
+                    for (int ex = -1; ex <= 1; ex++)
+                    {
+                        vec2 me = texelFetch(gMvPrev, clamp(pq + ivec2(ex, ey) * 2, ivec2(0), msz - 1), 0).xy;
+                        if ((ex == 0 && ey == 0) || me.x == g.mvInvalid || me.y == g.mvInvalid || any(isnan(me))) continue;
+                        float de = length((me - m) * g.mvScale * px);
+                        if (de < dm) { dm = de; b = length(me * g.mvScale * g.perRendered * px); }
+                    }
+            }
+            // 1.0.78: up to 20% slower isn't slowing down: a game's frames take a little longer and shorter by turns, so its steps
+            // do too, and every shorter one was cut (one-sided: a longer one isn't raised), which shook a steady pan. Below that it
+            // falls quicker, so a stop overshoots no more than before.
+            if (b > 0.5) { k = clamp(a / (0.8 * b), 0.0, 1.0); k *= k; }
         }
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.

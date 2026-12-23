@@ -381,8 +381,25 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         if (!(mp.x == gMvInvalid || mp.y == gMvInvalid || any(isnan(mp))))
         {
             const float2 px = 1.0 / gOutTexel;
-            const float a = length(cur * px), b = length(mp * gMvScale * gPerRendered * px);
-            if (b > 0.5) k = saturate(a / b);
+            const float a = length(cur * px); float b = length(mp * gMvScale * gPerRendered * px);
+            // Slower than that: beside something nearer the point looked up may be the near thing's, not this one's (background
+            // coming out from behind a post isn't slowing down) -- of the points around it, the motion most like this one's.
+            if (b > 0.5 && a < 0.8 * b)
+            {
+                float dm = length((mp - m) * gMvScale * px);
+                [unroll] for (int ey = -1; ey <= 1; ey++)
+                    [unroll] for (int ex = -1; ex <= 1; ex++)
+                    {
+                        const float2 me = gMvPrev.Load(int3(clamp(pq + int2(ex, ey) * 2, int2(0, 0), int2(mw, mh) - 1), 0));
+                        if ((ex == 0 && ey == 0) || me.x == gMvInvalid || me.y == gMvInvalid || any(isnan(me))) continue;
+                        const float de = length((me - m) * gMvScale * px);
+                        if (de < dm) { dm = de; b = length(me * gMvScale * gPerRendered * px); }
+                    }
+            }
+            // 1.0.78: up to 20% slower isn't slowing down: a game's frames take a little longer and shorter by turns, so its steps
+            // do too, and every shorter one was cut (one-sided: a longer one isn't raised), which shook a steady pan. Below that it
+            // falls quicker, so a stop overshoots no more than before.
+            if (b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; }
         }
     }
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
