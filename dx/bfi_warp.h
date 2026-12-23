@@ -372,6 +372,23 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     // How much the motion kept up (z = 1 + k): this point's motion against its motion one rendered frame before, where it
     // was then; slower now -> k < 1, and a move past the rendered frame is scaled by it (WarpShiftGame). Both under half
     // a pixel: still, k = 1.
+    // 1.0.79: vectors finer than the depth (Unreal Engine hands DLSS some at the output size) come widened by the game: a few pixels
+    // round something in front hold its vector, but the depth there is the background's. Taken for background they stayed
+    // behind as the front moved off -- a line tracing a face. A place with the vector of something nearer right beside it is as near.
+    if ((gFlags & 2) != 0 && gMvMap.x > 1.2 * gDepthMap.x && mOk)
+    {
+        static const int2 gd[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+        const float n0 = nearv;
+        [loop] for (int gr = 1; gr <= 3; gr++)
+            [unroll] for (int gk = 0; gk < 8; gk++)
+            {
+                const float2 nu = uv + float2(gd[gk]) * float(gr) / gDepthMap.xy;
+                const float nn = GNear(nu);
+                if (nn <= n0 * 1.03 || nn <= nearv) continue;
+                const float2 mn = gMv.Load(int3(clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1), 0));
+                if (length((mn - m) * gMvScale / gOutTexel) < 0.25 + 0.03 * length(m * gMvScale / gOutTexel)) nearv = nn;
+            }
+    }
     float k = 1.0;
     if (gPrevOk > 0.5)
     {
@@ -387,10 +404,11 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
             if (b > 0.5 && a < 0.8 * b)
             {
                 float dm = length((mp - m) * gMvScale * px);
+                [loop] for (int er = 1; er <= (mw > 1.2 * gDepthMap.x ? 2 : 1); er++)      // 1.0.79: past a rim the game widened (above)
                 [unroll] for (int ey = -1; ey <= 1; ey++)
                     [unroll] for (int ex = -1; ex <= 1; ex++)
                     {
-                        const float2 me = gMvPrev.Load(int3(clamp(pq + int2(ex, ey) * 2, int2(0, 0), int2(mw, mh) - 1), 0));
+                        const float2 me = gMvPrev.Load(int3(clamp(pq + int2(ex, ey) * er * max(2, int(mw / 640u)), int2(0, 0), int2(mw, mh) - 1), 0));
                         if ((ex == 0 && ey == 0) || me.x == gMvInvalid || me.y == gMvInvalid || any(isnan(me))) continue;
                         const float de = length((me - m) * gMvScale * px);
                         if (de < dm) { dm = de; b = length(me * gMvScale * gPerRendered * px); }

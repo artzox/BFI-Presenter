@@ -73,8 +73,10 @@ static void Rect(Part &p, const float *uv, const float *map)   // the texels of 
 static bool PackPart(std::vector<uint8_t> &o, Part &p, const char *what, std::string &head, bool pic)
 {
     uint8_t *m = nullptr;
-    const D3D12_RANGE rr = { 0, (SIZE_T)p.fp.Footprint.RowPitch * p.fp.Footprint.Height };
-    if (!p.w || !p.h || FAILED(p.rb->Map(0, &rr, (void **)&m)) || !m) return false;
+    // the whole buffer (nullptr): row pitch * height is more than it holds where a row isn't a multiple of 256 bytes, and Map refused
+    // that (t2, Hellraiser's 2564 wide depth)
+    const HRESULT hr = p.w && p.h ? p.rb->Map(0, nullptr, (void **)&m) : E_INVALIDARG;
+    if (FAILED(hr) || !m) { LOGW("BFI Presenter: frame capture: the %s can't be read (%u x %u of %u x %u, 0x%08lx)", what, p.w, p.h, p.fp.Footprint.Width, p.fp.Footprint.Height, (unsigned long)hr); return false; }
     const DXGI_FORMAT f = p.fp.Footprint.Format;
     const bool ten = p.bpp == 4 && pic && (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS), eight = pic && p.bpp == 4 && !ten;
     const bool two32 = !pic && (f == DXGI_FORMAT_R32G32_FLOAT || f == DXGI_FORMAT_R32G32_TYPELESS || p.bpp == 16);
@@ -129,7 +131,7 @@ static DWORD WINAPI Write(void *arg)
             char path[MAX_PATH];
             snprintf(path, sizeof(path), "%s_%d.bfc", j->base, i + 1);
             FILE *fp = fopen(path, "wb");
-            if (!fp) break;
+            if (!fp) { LOGW("BFI Presenter: frame capture: %s can't be made (error %lu)", path, GetLastError()); break; }
             char first[40]; snprintf(first, sizeof(first), "BFC1 %zu\n", h.size());
             const bool w = fwrite(first, 1, strlen(first), fp) == strlen(first) && fwrite(h.data(), 1, h.size(), fp) == h.size() && fwrite(o.data(), 1, o.size(), fp) == o.size();
             if (fclose(fp) != 0 || !w) break;

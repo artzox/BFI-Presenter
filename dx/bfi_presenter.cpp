@@ -220,7 +220,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.79-t2"
+#define BFI_ADDON_VERSION "1.0.79-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -264,6 +264,7 @@ struct Settings
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
     int   warpShade = 0;      // FrameWarpKeepShadows (1.0.77 test): light and dark that stayed in place on moving ground isn't moved (KeepShade)
+    int   warpSmooth = 1;     // FrameWarpSmoothEdges (1.0.79 test): the edges of what is moved averaged over a pixel each way
     int   warpContact = 1;    // FrameWarpContactEdges (1.0.76 test, as the Vulkan layer): where a foot or a car meets the ground, Edge
                               // dilation takes no motion from the ground, the fit allows 15% of the move, uncovered ground stays put
     int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test): with it, tinted -- orange where the measured motion is
@@ -575,6 +576,7 @@ static void LoadSettings(Settings &s)
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
     s.warpContact = IniInt("FrameWarpContactEdges", 1) ? 1 : 0;
+    s.warpSmooth = IniInt("FrameWarpSmoothEdges", 1) ? 1 : 0;
     s.warpShade = IniInt("FrameWarpKeepShadows", 0) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
@@ -927,6 +929,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
     I("FrameWarpVectorsDebug", s.warpVecDebug);
     I("FrameWarpContactEdges", s.warpContact);
+    I("FrameWarpSmoothEdges", s.warpSmooth);
     I("FrameWarpKeepShadows", s.warpShade);
     I("FrameWarpFillUncovered", s.warpFillUncovered);
     I("FrameWarpInterpolate", s.warpInterp);
@@ -2548,7 +2551,34 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
     if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
-    if (dot(d, d) < 0.0004) return false;                 // under 1/50 pixel
+    // 1.0.79 (warpFixMode & 64, FrameWarpSmoothEdges): the motion is half the frame's size, so the edge of something moved came out
+    // in steps of two pixels. At an edge the picture is taken with the motion a pixel off to each side as well, and averaged.
+    // Only where the motion here, or where the picture comes from, isn't the same all round (else the four are the same place).
+    float2 dd[4] = { d, d, d, d };
+    bool soft = false;
+    [branch] if (warpSrc != 0 && ((uint)warpFixMode & 64u) != 0 && (flags & 262144) == 0 && !gContact)
+    {
+        static const float2 so[4] = { float2(1, 1), float2(-1, 1), float2(1, -1), float2(-1, -1) };
+        const float L = warp - warpLag;
+        const float4 g0 = GameFlow(cp * inv), g1 = GameFlow((cp - g0.xy * L * size) * inv);
+        bool near = length((g1.xy - g0.xy) * L * size) > 1.0;
+        [unroll] for (int a = 0; a < 4; a++)
+            near = near || length((GameFlow((cp + so[a]) * inv).xy - g0.xy) * L * size) > 1.0 ||
+                           length((GameFlow((cp - g0.xy * L * size + so[a]) * inv).xy - g1.xy) * L * size) > 1.0;
+        [branch] if (near)
+        {
+            const int k0 = gFillSeen; const float k1 = gSoftBack; const float2 k2 = gSoftAxis;
+            [unroll] for (int i = 0; i < 4; i++)
+            {
+                float2 e = WarpShift((cp + so[i]) * inv) * size;
+                if ((flags & 8192) != 0) e = EdgeFade(cp, e, size);
+                dd[i] = e;
+                if (dot(e - d, e - d) > 1.0) soft = true;
+            }
+            gFillSeen = k0; gSoftBack = k1; gSoftAxis = k2; gContact = false;
+        }
+    }
+    if (!soft && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (Still(int2(cp), size)) return false;
     float2 p = cp - d;
@@ -2667,6 +2697,11 @@ bool FetchWarped(float2 pos, out float3 c)
     {
         c = gFillSeen == 1 ? float3(0.8, 0.0, 0.8) : gFillSeen == 3 ? float3(0.8, 0.8, 0.0) : gFillSeen == 4 ? float3(0.0, 0.2, 1.0) :
             gFillSeen == 5 ? float3(0.8, 0.8, 0.8) : float3(0.0, 0.8, 0.8);
+        return true;
+    }
+    if (soft && !(layer && (lHere.a > 0.0 || lThere.a > 0.0)))
+    {
+        [unroll] for (int i = 0; i < 4; i++) c += 0.25 * src.SampleLevel(linClamp, clamp(cp - dd[i], float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
         return true;
     }
     if (srcPerOut.x > 1.0001 || srcPerOut.y > 1.0001)
@@ -6175,6 +6210,7 @@ static DWORD WINAPI PresenterThread(void *)
             c.warpSoft = s.warpSoftFill;
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
             if (c.warpSrc == 1 && s.warpShade && warp.ShadeOk()) c.warpFixMode += 16.0f;   // 1.0.77 test: FrameWarpKeepShadows
+            if (c.warpSrc == 1 && s.warpSmooth) c.warpFixMode += 64.0f;    // 1.0.79 test: FrameWarpSmoothEdges
             if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
@@ -19239,6 +19275,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "Needs the game's motion with its depth. FrameWarpKeepShadows, 1.0.77 test.");
                 }
                 {
+                    bool se = s.warpSmooth != 0;
+                    if (ImGui::Checkbox("Smooth the edges of what is moved (test)", &se)) s.warpSmooth = se ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Softens the hard, stepped outline round characters and objects on moved flashes.\nOnly their edges change. FrameWarpSmoothEdges, 1.0.79 test.");
                     bool ce = s.warpContact != 0;
                     if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth and the ground in\n"
