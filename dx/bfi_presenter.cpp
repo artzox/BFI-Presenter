@@ -220,7 +220,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.79-t4"
+#define BFI_ADDON_VERSION "1.0.79-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2235,18 +2235,20 @@ SamplerState linClamp : register(s0);
 // thing in front of what is behind it whose two motions disagree, faded in and out over frames). Here the map is read
 // smoothly, and only pixels clearly nearer than what lies behind (their own depth) take it, so the switch follows the
 // outline in the game's depth, not the map's cells.
+static bool gEdgeSeen = false;   // a motion looked up lies at an edge (4 on top of z, made with the motion, 1.0.79)
+float4 FlowMark(float4 g) { if (g.z > 3.5) { g.z -= 4.0; gEdgeSeen = true; } return g; }
 float4 GameFlowRaw(float2 uv)   // the game's motion as made, without the measured motion (1.0.76)
 {
     uint w, h;
     flowTex.GetDimensions(w, h);
-    return flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+    return FlowMark(flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0)));
 }
 float4 GameFlow(float2 uv)
 {
     uint w, h;
     flowTex.GetDimensions(w, h);
     int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
-    const float4 g = flowTex.Load(int3(q, 0));
+    const float4 g = FlowMark(flowTex.Load(int3(q, 0)));
     if (((uint)warpFixMode & 1u) == 0 || g.w < -0.5) return g;
     const float4 m = fixTex.SampleLevel(linClamp, uv, 0);
     if (!(m.z > 0.02)) return g;
@@ -2547,25 +2549,19 @@ bool FetchWarped(float2 pos, out float3 c)
         lHere = hudLayer.Load(int3(int2(cp), 0));
         if (lHere.a > kLayerSolid) return false;          // solid HUD: as rendered
     }
+    gEdgeSeen = false;
     float2 d = WarpShift(cp * inv) * size;
     if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
     if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
     // 1.0.79 (warpFixMode & 64, FrameWarpSmoothEdges): the motion is half the frame's size, so the edge of something moved came out
     // in steps of two pixels. At an edge the picture is taken with the motion a pixel off to each side as well, and averaged.
-    // Only where the motion here, or where the picture comes from, isn't the same all round (else the four are the same place).
+    // Only where a motion the search above looked at lies at an edge.
     float2 dd[4] = { d, d, d, d };
     bool soft = false;
-    [branch] if (warpSrc != 0 && ((uint)warpFixMode & 64u) != 0 && (flags & 262144) == 0 && !gContact)
+    [branch] if (gEdgeSeen && warpSrc != 0 && ((uint)warpFixMode & 64u) != 0 && (flags & 262144) == 0 && !gContact)
     {
         static const float2 so[4] = { float2(1, 1), float2(-1, 1), float2(1, -1), float2(-1, -1) };
-        const float L = warp - warpLag;
-        const float4 g0 = GameFlow(cp * inv), g1 = GameFlow((cp - g0.xy * L * size) * inv);
-        bool near = length((g1.xy - g0.xy) * L * size) > 1.0;
-        [unroll] for (int a = 0; a < 4; a++)
-            near = near || length((GameFlow((cp + so[a]) * inv).xy - g0.xy) * L * size) > 1.0 ||
-                           length((GameFlow((cp - g0.xy * L * size + so[a]) * inv).xy - g1.xy) * L * size) > 1.0;
-        [branch] if (near)
         {
             const int k0 = gFillSeen; const float k1 = gSoftBack; const float2 k2 = gSoftAxis;
             [unroll] for (int i = 0; i < 4; i++)

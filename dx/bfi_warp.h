@@ -372,10 +372,24 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     // How much the motion kept up (z = 1 + k): this point's motion against its motion one rendered frame before, where it
     // was then; slower now -> k < 1, and a move past the rendered frame is scaled by it (WarpShiftGame). Both under half
     // a pixel: still, k = 1.
+    // 1.0.79 (t5): is the motion different a few pixels away (the edge of something)? Marked for the frame's pass (4 on top of z), and what
+    // only matters at edges is only done there: asked for each pixel of the frame it was true nearly everywhere in a fast turn.
+    bool atEdge = false;
+    if (mOk)
+    {
+        static const int2 eo[8] = { int2(2, 2), int2(-2, 2), int2(2, -2), int2(-2, -2), int2(6, 0), int2(-6, 0), int2(0, 6), int2(0, -6) };
+        const float2 mpx = m * gMvScale / gOutTexel;
+        const float el = 1.0 + 0.03 * length(mpx);
+        [unroll] for (int ei = 0; ei < 8; ei++)
+        {
+            const float2 mn = gMv.Load(int3(clamp(int2((uv + float2(eo[ei]) * gOutTexel) * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1), 0));
+            if (mn.x == gMvInvalid || mn.y == gMvInvalid || length(mn * gMvScale / gOutTexel - mpx) > el) atEdge = true;
+        }
+    }
     // 1.0.79: vectors finer than the depth (Unreal Engine hands DLSS some at the output size) come widened by the game: a few pixels
     // round something in front hold its vector, but the depth there is the background's. Taken for background they stayed
     // behind as the front moved off -- a line tracing a face. A place with the vector of something nearer right beside it is as near.
-    if ((gFlags & 2) != 0 && gMvMap.x > 1.2 * gDepthMap.x && mOk)
+    [branch] if (atEdge && (gFlags & 2) != 0 && gMvMap.x > 1.2 * gDepthMap.x)
     {
         static const int2 gd[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
         const float n0 = nearv;
@@ -409,7 +423,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
         float dm = 1e9;
         [loop] for (int er = -1; er <= (mw > 1.2 * gDepthMap.x ? 2 : 1); er++)      // 2: past a rim the game widened (above)
         {
-            if (er == 1 && dm <= 0.05 * length(m * px)) break;             // steady enough: no need to look around
+            if (er == 1 && (!atEdge || dm <= 0.05 * length(m * px))) break;   // steady enough, or nothing else near
             [unroll] for (int ey = -1; ey <= 1; ey++)
                 [unroll] for (int ex = -1; ex <= 1; ex++)
                 {
@@ -455,7 +469,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     }
     m += more;
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    return float4(-m * gMvScale, 1.0 + k, saturate(nearv));
+    return float4(-m * gMvScale, 1.0 + k + (atEdge ? 4.0 : 0.0), saturate(nearv));
 }
 
 // HUD mask (where the game hands its upscaler a HUD-less picture of the frame, e.g. 007 First Light): what differs
