@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t14"
+#define BFI_ADDON_VERSION "1.0.79-t15"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10858,8 +10858,7 @@ static void *MakeUnhookedEntry(void *target, char *why, size_t whyLen)
 #ifdef _WIN64
 struct NvSleepParams   { uint32_t version; uint8_t lowLatency, boost, pad0[2]; uint32_t minIntervalUs; uint8_t useMarkers, rsvd[31]; };
 struct NvSleepStatus   { uint32_t version; uint8_t lowLatency, rsvd[131]; };
-// the driver goes by the size in the version: 1.0.79-t12 and before had 132 for the status, which it turned down
-static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 136, "NV_SET_SLEEP_MODE_PARAMS_V1, NV_GET_SLEEP_STATUS_PARAMS_V1");
+// the driver goes by the size in the version: 1.0.79-t13 and before had 132 for the status, which it turned down
 struct NvFrameReport
 {
     uint64_t frameID, inputSample, simStart, simEnd, submitStart, submitEnd, presentStart, presentEnd,
@@ -10868,7 +10867,7 @@ struct NvFrameReport
     uint8_t  rsvd[120];
 };
 struct NvLatencyResult { uint32_t version; uint32_t pad0; NvFrameReport r[64]; uint8_t rsvd[32]; };
-static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 132 && sizeof(NvFrameReport) == 240 &&
+static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 136 && sizeof(NvFrameReport) == 240 &&
               sizeof(NvLatencyResult) == 15400, "NvAPI struct layout");
 #define BFI_NVVER(T) ((uint32_t)sizeof(T) | (1u << 16))
 typedef void *(__cdecl *PFN_NvQI)(unsigned int);
