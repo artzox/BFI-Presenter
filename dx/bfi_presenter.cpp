@@ -267,7 +267,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t10"
+#define BFI_ADDON_VERSION "1.0.79-t11"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1309,6 +1309,7 @@ static void ReleaseGameSlot() { if (g_waitSem) ReleaseSemaphore(g_waitSem, 1, nu
 // Lost Crown) at 60 fps -- with two slots and a frame still on the GPU at
 // each pick, only one slot came back per strobe cycle.
 static void ReleaseGameSlots(UINT64 n);
+static std::atomic<int> g_slotsOwed{0};
 static std::atomic<UINT64> g_releasedUpTo{0};      // game frames whose slot has been given back
 static std::atomic<bool>   g_releaseOnSubmit{false};
 static void ReleaseUpTo(UINT64 id)
@@ -1337,7 +1338,10 @@ static void ReleaseGameSlots(UINT64 n)
 {
     if (!g_waitSem) return;
     for (UINT64 i = 0; i < n && i < 16; i++)
+    {
+        if (g_slotsOwed.load() > 0) { g_slotsOwed--; continue; }   // cost test: the slots it lent, taken back
         if (!ReleaseSemaphore(g_waitSem, 1, nullptr)) break;
+    }
 }
 static void             **g_hookedVtbl = nullptr;
 
@@ -4798,8 +4802,10 @@ static DWORD WINAPI PresenterThread(void *)
     ID3D12Resource  *tsRb = nullptr;
     double tsToMs = 0.0;
     bool   tsPending[kMaxBuf] = {}, tsPasses[kMaxBuf] = {}, tsWarped[kMaxBuf] = {};
+    static const UINT kTsQ = 4 + 1 + kCrtPostN;                 // per buffer: passes from, to; drawing from, to; after each CRT pass
+    int    tsCrtN[kMaxBuf] = {}, tsCrtWhich[kMaxBuf][1 + kCrtPostN] = {};   // the CRT passes drawn: how many, which (0 the pattern)
+    bool   tsDark[kMaxBuf] = {};
     double secWarpPassMs = 0.0, secDrawWarpMs = 0.0, secDrawPlainMs = 0.0;
-    double costWarpMs = 0.0, costPlainMs = 0.0; int costWarpN = 0, costPlainN = 0;   // the same for the cost test
     int    secWarpPassN = 0, secDrawWarpN = 0, secDrawPlainN = 0;
     ID3D12DescriptorHeap *measHeap = nullptr;
     // RenoFX APL Limiter on the GPU: the frame's 32x18 cells and their 1x1 average, drawn before its first refresh
@@ -5216,12 +5222,12 @@ static DWORD WINAPI PresenterThread(void *)
         {
             D3D12_QUERY_HEAP_DESC qd = {};
             qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-            qd.Count = 4 * kMaxBuf;
+            qd.Count = kTsQ * kMaxBuf;
             D3D12_HEAP_PROPERTIES hp = {};
             hp.Type = D3D12_HEAP_TYPE_READBACK;
             D3D12_RESOURCE_DESC bd = {};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bd.Width = 8 * 4 * kMaxBuf; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+            bd.Width = 8 * kTsQ * kMaxBuf; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
             bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             if (SUCCEEDED(g_device->CreateQueryHeap(&qd, IID_PPV_ARGS(&tsHeap))) &&
                 SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -6402,7 +6408,8 @@ static DWORD WINAPI PresenterThread(void *)
         }
         const UINT64 pickId2 = pickNew2 >= 0 ? g_stageId[pickNew2] : 0;
         const bool reuse = s.reuseBuffers && bufValid[bi] && bufFrame[bi] == pickId && bufFrame2[bi] == pickId2 &&
-                           memcmp(&bufConst[bi], &c, sizeof(c)) == 0;
+                           memcmp(&bufConst[bi], &c, sizeof(c)) == 0 ||
+                           (cost::noDraw && bufValid[bi]);          // cost test: whatever the buffer holds
         if (!reuse)
         {
             reserve = ++g_presFenceVal;
@@ -6432,18 +6439,28 @@ static DWORD WINAPI PresenterThread(void *)
         if (tsPending[bi] && tsRb)                      // this buffer's last list is done (its fence waited above)
         {
             UINT64 *q = nullptr;
-            D3D12_RANGE rr = { (SIZE_T)(8 * 4 * bi), (SIZE_T)(8 * 4 * (bi + 1)) };
+            D3D12_RANGE rr = { (SIZE_T)(8 * kTsQ * bi), (SIZE_T)(8 * kTsQ * (bi + 1)) };
             if (SUCCEEDED(tsRb->Map(0, &rr, (void **)&q)) && q)
             {
-                const UINT64 *t = q + 4 * bi;
+                const UINT64 *t = q + kTsQ * bi;
                 const double passMs = t[1] >= t[0] ? (double)(t[1] - t[0]) * tsToMs : -1.0;
                 const double drawMs = t[3] >= t[2] ? (double)(t[3] - t[2]) * tsToMs : -1.0;
                 if (tsPasses[bi] && passMs >= 0.0 && passMs < 50.0) { secWarpPassMs += passMs; secWarpPassN++; }
                 if (drawMs >= 0.0 && drawMs < 50.0)
                 {
-                    if (tsWarped[bi]) { secDrawWarpMs += drawMs; secDrawWarpN++; costWarpMs += drawMs; costWarpN++; }
-                    else { secDrawPlainMs += drawMs; secDrawPlainN++; costPlainMs += drawMs; costPlainN++; }
+                    if (tsWarped[bi]) { secDrawWarpMs += drawMs; secDrawWarpN++; }
+                    else { secDrawPlainMs += drawMs; secDrawPlainN++; }
+                    if (cost::Running())
+                    {
+                        cost::Draw(tsDark[bi], drawMs);
+                        for (int k = 0; k < tsCrtN[bi]; k++)
+                        {
+                            const UINT64 a = k ? t[4 + k - 1] : t[2], b = t[4 + k];
+                            if (b >= a) cost::Pass(tsCrtWhich[bi][k], (double)(b - a) * tsToMs);
+                        }
+                    }
                 }
+                if (cost::Running() && tsPasses[bi] && passMs >= 0.0 && passMs < 50.0) cost::Moves(passMs);
                 D3D12_RANGE wr = { 0, 0 };
                 tsRb->Unmap(0, &wr);
             }
@@ -6505,8 +6522,9 @@ static DWORD WINAPI PresenterThread(void *)
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         // Frame warp: a frame's first refresh measures its brightness pyramid (one pass over the frame, four tiny
         // ones); the motion from the frame before is measured only when the frame is shown moved, once per pair.
-        const bool tsOn = tsHeap && logf;                // timed only while the timing log runs
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 0);
+        const bool tsOn = tsHeap && (logf || cost::Running());   // timed only while the timing log or the cost test runs
+        tsCrtN[bi] = 0;
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 0);
         // Frame warp check: the two motions read back (a cycle or more later), averaged and logged.
         if (chkPending && g_presFence->GetCompletedValue() >= chkFence)
         {
@@ -6782,7 +6800,7 @@ static DWORD WINAPI PresenterThread(void *)
                 list->SetGraphicsRootDescriptorTable(1, srv);
             }
         }
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 1);
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 1);
         if (c.warpSrc != 0)
         {
             D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -6865,10 +6883,16 @@ static DWORD WINAPI PresenterThread(void *)
         list->RSSetScissorRects(1, &sc);
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 2);
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 2);
         // CRT hand-off: the main shader's CRT build, with this slot's halation and glow and the shader's settings
         const bool crtDraw = (c.flags & 65536u) != 0 && psoCrt;
-        if (crtDraw)
+        const bool darkOne = s.enabled && c.frames >= 2 && c.slot != 0;
+        if (cost::darkClear && darkOne)                  // cost test: the dark refreshes left black, not drawn
+        {
+            const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            list->ClearRenderTargetView(rtv, black, 0, nullptr);
+        }
+        else if (crtDraw)
         {
             if (crtGenSeen != crt::SlotGen())
             {
@@ -7022,7 +7046,7 @@ static DWORD WINAPI PresenterThread(void *)
                     D3D12_RECT psc = { 0, 0, (LONG)fw, (LONG)fh };
                     list->RSSetViewports(1, &pvp);
                     list->RSSetScissorRects(1, &psc);
-                    auto into = [&](int t, ID3D12PipelineState *pp, int from)
+                    auto into = [&](int t, ID3D12PipelineState *pp, int from, int which)
                     {
                         D3D12_RESOURCE_BARRIER rb = Transition(crtRt[t], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         list->ResourceBarrier(1, &rb);
@@ -7037,18 +7061,23 @@ static DWORD WINAPI PresenterThread(void *)
                         list->DrawInstanced(3, 1, 0, 0);
                         rb = Transition(crtRt[t], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         list->ResourceBarrier(1, &rb);
+                        if (tsOn && tsCrtN[bi] < 1 + kCrtPostN)
+                        {
+                            list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 4 + (UINT)tsCrtN[bi]);
+                            tsCrtWhich[bi][tsCrtN[bi]++] = which;
+                        }
                     };
-                    into(0, psoCrtPass[0], -1);
+                    into(0, psoCrtPass[0], -1, 0);
                     crtLast = 0;
                     for (int k = 0; k < kCrtPostN; k++)
                     {
                         if (!psoCrtPass[1 + k] || !crt::PostOn(k, cp)) continue;   // compiled out, or at its off value
                         if (crt::PostIsGrainRaw(k))
                         {
-                            if (!(ring >= 0 && ringTex)) into(2, psoCrtPass[1 + k], crtLast);   // else: the frame's own
+                            if (!(ring >= 0 && ringTex)) into(2, psoCrtPass[1 + k], crtLast, 1 + k);   // else: the frame's own
                             continue;
                         }
-                        into(1 - crtLast, psoCrtPass[1 + k], crtLast);
+                        into(1 - crtLast, psoCrtPass[1 + k], crtLast, 1 + k);
                         crtLast = 1 - crtLast;
                     }
                     if (ring >= 0 && ringTex)
@@ -7083,9 +7112,9 @@ static DWORD WINAPI PresenterThread(void *)
         else list->DrawInstanced(3, 1, 0, 0);
         if (tsOn)
         {
-            list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 3);
-            list->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi, 4, tsRb, (UINT64)(8 * 4 * bi));
-            tsPending[bi] = true; tsPasses[bi] = warpTouched; tsWarped[bi] = c.warp != 0.0f;
+            list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 3);
+            list->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi, 4 + (UINT)tsCrtN[bi], tsRb, (UINT64)(8 * kTsQ * bi));
+            tsPending[bi] = true; tsPasses[bi] = warpTouched; tsWarped[bi] = c.warp != 0.0f; tsDark[bi] = darkOne;
         }
         if (((ablOn && c.method < 2) || aplOn) && !measFence && pickId != lastShownId)
         {
@@ -9301,8 +9330,7 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxLimitUs = rs.limitUs;
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
-                cost::Tick(stNow, rs, costPlainN ? costPlainMs / costPlainN : -1.0, costWarpN ? costWarpMs / costWarpN : -1.0);
-                costPlainMs = costWarpMs = 0.0; costPlainN = costWarpN = 0;
+                cost::Tick(stNow, rs);
                 if (rfxf)
                 {
                     fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d\n",
@@ -9674,7 +9702,7 @@ static const int kV = 10;
 static double sum[kV] = {}; static int cnt[kV] = {}; static int frames = 0;
 static double bSum[1 + kCrtPostN] = {}; static int bCnt[1 + kCrtPostN] = {};   // the hand-off's passes: [0] the pattern
 static double logT = 0.0;
-static bool On() { return g_shared.log != 0 && g_device && g_gameQueue && !g_dx11.load(); }
+static bool On() { return (g_shared.log != 0 || cost::Running()) && g_device && g_gameQueue && !g_dx11.load(); }
 static bool Ensure()
 {
     if (dev != g_device)
@@ -9731,7 +9759,7 @@ static void Collect()
     }
     const double tn = Now();
     if (logT == 0.0) logT = tn;
-    if (tn - logT >= 10.0 && frames > 0)
+    if (tn - logT >= (cost::Running() ? 4.0 : 10.0) && frames > 0)
     {
         auto a = [&](int i) { return cnt[i] ? sum[i] / cnt[i] : 0.0; };
         auto n = [&](int i) { return frames ? 100.0 * cnt[i] / frames : 0.0; };
@@ -10868,13 +10896,15 @@ static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
     const bool strip = us <= 0 && (g_rfxLimitBad.load() || g_sleepActive.load() || g_sleepLimitUs.load() > 0 || g_sleepFgStrip.load()) && p->minIntervalUs > 0;
     if (us > 0) q.minIntervalUs = (uint32_t)us;
     if (strip) q.minIntervalUs = 0;
+    const bool noRfx = cost::noReflex;                   // cost test: the game's Reflex switched off
+    if (noRfx) { q.lowLatency = q.boost = 0; q.minIntervalUs = 0; }
     if (us > 0) { g_rfxApplied = q; g_rfxAppliedValid = true; }
     ReleaseSRWLockExclusive(&g_rfxLock);
     if (changed)
         LOGI("BFI Presenter: game Reflex: low latency %s%s, frame limit %u us%s", p->lowLatency ? "on" : "off",
              p->boost ? " + Boost" : "", p->minIntervalUs, us > 0 ? " -- the presenter's frame limit applies on top" :
              strip ? (g_sleepActive.load() ? " -- applied at the game's Reflex sleep instead" : " -- taken out (the game collapsed under it)") : "");
-    return o_NvSetSleepMode(dev, (us > 0 || strip) ? &q : p);
+    return o_NvSetSleepMode(dev, (us > 0 || strip || noRfx) ? &q : p);
 }
 
 // ---------------------------------------------------------------- frame limit at the game's Reflex sleep
@@ -14841,6 +14871,21 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             if ((!same && onOff) || r != 0)
                 LOGI("BFI Presenter: Reflex frame limit %s (%d)", limitUs > 0 ? "on: one presented frame per strobe cycle" :
                      "off: the game's own setting", r);
+        }
+    }
+    // Cost test: the game's Reflex off for a step, and its own setting back after it.
+    {
+        static bool was = false;
+        const bool now = cost::noReflex;
+        if (now != was && seen)
+        {
+            was = now;
+            NvSleepParams want = game;
+            want.version = BFI_NVVER(NvSleepParams);
+            if (now) { want.lowLatency = want.boost = 0; want.minIntervalUs = 0; }
+            PFN_NvSetSleepMode set = o_NvSetSleepMode ? o_NvSetSleepMode : g_nvSetSleepMode;
+            const int r = set(dev, &want);
+            LOGI("BFI Presenter: cost test: the game's Reflex %s (%d)", now ? "off" : "as it set it", r);
         }
     }
     // The game's own limit taken out (g_rfxLimitBad): its setting again without the limit, every
