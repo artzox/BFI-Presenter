@@ -220,7 +220,7 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.79-t3"
+#define BFI_ADDON_VERSION "1.0.79-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2288,9 +2288,9 @@ float2 WarpShiftGame(float2 uv)
     float2 m[8];
     int n = 3;
     float3 mk;                                            // and how much each kept up: a filled gap goes by its own motion's (1.0.79)
-    float4 mg = GameFlow(uv);    m[0] = mg.xy; mk.x = saturate(mg.z - 1.0);
-    mg = GameFlow(uv - m[0] * L); m[1] = mg.xy; mk.y = saturate(mg.z - 1.0);
-    mg = GameFlow(uv - m[1] * L); m[2] = mg.xy; mk.z = saturate(mg.z - 1.0);
+    float4 mg = GameFlow(uv);    m[0] = mg.xy; mk.x = max(0.0, mg.z - 1.0);
+    mg = GameFlow(uv - m[0] * L); m[1] = mg.xy; mk.y = max(0.0, mg.z - 1.0);
+    mg = GameFlow(uv - m[1] * L); m[2] = mg.xy; mk.z = max(0.0, mg.z - 1.0);
     m[3] = m[4] = m[5] = m[6] = m[7] = float2(0.0, 0.0);
     float4 sp = float4(0.0, 0.0, 0.0, 0.0);
     if ((flags & 524288) != 0)
@@ -2324,7 +2324,7 @@ float2 WarpShiftGame(float2 uv)
         // the nearest of them could be up to 15% of the move off
         const float fit = length((g.xy - m[i]) * abs(L) * osz);
         if (fit < tol && (g.w > bestNear * 1.03 || (g.w > bestNear * 0.97 && fit < bestFit)))
-        { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; bestFit = fit; }
+        { bestNear = g.w; best = m[i]; bestK = max(0.0, g.z - 1.0); bestI = i; bestFit = fit; }
         if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = i == 0 ? mk.x : i == 1 ? mk.y : mk.z; }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
@@ -2364,7 +2364,7 @@ float2 WarpShiftGame(float2 uv)
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
     // eases off as the motion slows, so a camera coming to a stop isn't pushed past where it stops and snapped back (ep9).
     const float known = clamp(warpLag, 0.0, warp);
-    const float k = warpEase > 0.001 ? pow(max(bestK, 0.0), warpEase) : 1.0;   // warpEase: the strength (1 = before 1.0.49)
+    const float k = warpEase > 0.001 ? pow(max(bestK, 0.0), bestK > 1.0 ? min(warpEase, 1.0) : warpEase) : 1.0;   // warpEase: the strength (1 = before 1.0.49)
     const float s = known + (warp - known) * k;
     // Uncovered (1.0.51 test, flags & 2048): what comes out from behind something moving in front was hidden in this frame
     // (and, for steady motion, in every frame before it). Taking it with the background's motion takes the thing in front
@@ -12998,7 +12998,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
-    gc.pad[1] = prevOk ? 1.0f : 0.0f;
+    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(DilateUsed())
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
@@ -13905,7 +13905,7 @@ static void AtPresent11(UINT s)
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
-    gc.pad[1] = prevOk ? 1.0f : 0.0f;
+    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(g_shared.warpDilate)
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
@@ -19379,18 +19379,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "without the game's motion fill missing frames as usual. Off by default.\n"
                                                               "Every flash is drawn moved: more GPU time than filling missing frames (see the settings guide).");
                 bool en = s.warpEaseNoFg != 0;
-                if (ImGui::Checkbox("Ease off as the motion slows", &en)) s.warpEaseNoFg = en ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion, without frame generation too: a filled flash is moved less as the\n"
-                                                              "game's motion slows (each point's motion against the frame before), so a camera coming to a\n"
-                                                              "stop isn't carried past it and snapped back. With frame generation it is always on.");
+                if (ImGui::Checkbox("Follow the motion as it slows or speeds up", &en)) s.warpEaseNoFg = en ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion: a moved flash follows how the motion is changing. As a camera stops it is\n"
+                                                              "moved less, so it isn't carried past and snapped back; as it gets going, more, so the next frame doesn't\n"
+                                                              "jump ahead (1.0.79 test). With frame generation it only slows, and is always on.");
                 if (s.warpEaseNoFg || g_status.fgActive)
                 {
                     ImGui::Indent(16.0f);
-                    ImGui::SliderFloat("Ease off strength", &s.warpEaseStr, 0.0f, 3.0f, "%.2f");
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much less a filled flash is moved as the motion slows. 0 = not at all, 1 = as before\n"
-                                                                  "1.0.49, 2-3 = much less as soon as the camera slows: less overshoot when it stops (worth it in\n"
-                                                                  "first-person games, where the whole picture moves with the camera, and with a CRT shader, whose\n"
-                                                                  "scanlines make an overshoot easy to see), but a slowing pan is filled less too.");
+                    ImGui::SliderFloat("Strength##warpease", &s.warpEaseStr, 0.0f, 3.0f, "%.2f");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How closely a moved flash follows a change in the motion. 0 = not at all, 1 = recommended.\n"
+                                                                  "Over 1.33 makes no further difference without frame generation. If a steady turn shakes in a game\n"
+                                                                  "with uneven frame times, lower it.");
                     ImGui::Unindent(16.0f);
                 }
                 }

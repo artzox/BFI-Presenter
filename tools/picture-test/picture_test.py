@@ -41,7 +41,7 @@ class DX:
     @staticmethod
     def flow(f, contact=True, scale=1.0, mask=None, interp=False):   # interpolation: the vectors as they are (no 8388608)
         fl = 1 | 2 | int(round(f.dil * 2)) << 16 | (2097152 if contact else 0) | (0 if interp else 8388608); m = {5: f.mv, 6: f.depth, 11: f.mvp}
-        def g(flags, thr=0.04, mode=0, kind=0.0): return blob('4f4f4ffI2f4ffIff4f4f4f', [2 / W, 2 / H, scale, scale] + HALF + HALF + [1e9, flags, 1.0, 1.0] + FULL + [thr, mode, 1.0, kind] + FULL + [0.0] * 4 + [1, 1, 0, 0])
+        def g(flags, thr=0.04, mode=0, kind=0.0): return blob('4f4f4ffI2f4ffIff4f4f4f', [2 / W, 2 / H, scale, scale] + HALF + HALF + [1e9, flags, 1.0, 1.0 if not flags & 8388608 else 2.0] + FULL + [thr, mode, 1.0, kind] + FULL + [0.0] * 4 + [1, 1, 0, 0])
         lay = None
         if mask: 
             ma, lay = mask

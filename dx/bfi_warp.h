@@ -389,37 +389,51 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                 if (length((mn - m) * gMvScale / gOutTexel) < 0.25 + 0.03 * length(m * gMvScale / gOutTexel)) nearv = nn;
             }
     }
+    // Without frame generation (1.0.79 t4): how the motion is changing, carried on (gPrevOk - 1: FrameWarpGameMotionEaseStrength). The
+    // step a frame changes smoothly in a game (21, 26, 31, 37 pixels as a camera gets going): repeating the last one, every moved
+    // flash fell short and the next frame jumped, or overshot a stop. The change is added as a vector: compared by speed, as before,
+    // the places that hardly move (what a camera moves toward, or turns about) got any factor at all -- an ellipse in the middle of the
+    // picture that moved differently. With frame generation: by speed, slower only.
     float k = 1.0;
-    if (gPrevOk > 0.5)
+    float2 more = float2(0.0, 0.0);
+    if (gPrevOk > 0.5 && mOk)
     {
-        const float2 cur = m * gMvScale * gPerRendered;   // uv, a whole rendered frame
-        int2 pq = clamp(int2((uv + cur) * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
-        float2 mp = gMvPrev.Load(int3(pq, 0));
-        if (!(mp.x == gMvInvalid || mp.y == gMvInvalid || any(isnan(mp))))
+        const float2 px = gMvScale * gPerRendered / gOutTexel;     // a vector to pixels, a whole rendered frame
+        const float2 cur = m * gMvScale * gPerRendered;
+        const int2 pq = clamp(int2((uv + cur) * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
+        const int2 ps = clamp(int2(uv * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
+        // The motion the frame before: at this place on the screen (in a steady turn that stays the same, while a point followed is
+        // slower toward the middle), where this point was then, and around it (beside something nearer the place looked up may
+        // be the near thing's): the one most like this point's.
+        float2 mp = m;
+        float dm = 1e9;
+        [loop] for (int er = -1; er <= (mw > 1.2 * gDepthMap.x ? 2 : 1); er++)      // 2: past a rim the game widened (above)
         {
-            const float2 px = 1.0 / gOutTexel;
-            const float a = length(cur * px); float b = length(mp * gMvScale * gPerRendered * px);
-            // Slower than that: beside something nearer the point looked up may be the near thing's, not this one's (background
-            // coming out from behind a post isn't slowing down) -- of the points around it, the motion most like this one's.
-            if (b > 0.5 && a < 0.8 * b)
-            {
-                float dm = length((mp - m) * gMvScale * px);
-                [loop] for (int er = 1; er <= (mw > 1.2 * gDepthMap.x ? 2 : 1); er++)      // 1.0.79: past a rim the game widened (above)
-                [unroll] for (int ey = -1; ey <= 1; ey++)
-                    [unroll] for (int ex = -1; ex <= 1; ex++)
-                    {
-                        const float2 me = gMvPrev.Load(int3(clamp(pq + int2(ex, ey) * er * max(2, int(mw / 640u)), int2(0, 0), int2(mw, mh) - 1), 0));
-                        if ((ex == 0 && ey == 0) || me.x == gMvInvalid || me.y == gMvInvalid || any(isnan(me))) continue;
-                        const float de = length((me - m) * gMvScale * px);
-                        if (de < dm) { dm = de; b = length(me * gMvScale * gPerRendered * px); }
-                    }
-            }
-            // 1.0.78: up to 20% slower isn't slowing down: a game's frames take a little longer and shorter by turns, so its steps
-            // do too, and every shorter one was cut (one-sided: a longer one isn't raised), which shook a steady pan. Below that it
-            // falls quicker, so a stop overshoots no more than before.
-            // 1.0.79: and a point that stands still has nothing to ease: beside a character who moved off it read "stopped", and
-            // the gap behind him wasn't filled (a copy of his edge stayed there).
-            if (a > 0.5 && b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; }
+            if (er == 1 && dm <= 0.05 * length(m * px)) break;             // steady enough: no need to look around
+            [unroll] for (int ey = -1; ey <= 1; ey++)
+                [unroll] for (int ex = -1; ex <= 1; ex++)
+                {
+                    if (er <= 0 && (ex != 0 || ey != 0)) continue;
+                    const float2 me = gMvPrev.Load(int3(clamp((er < 0 ? ps : pq) + int2(ex, ey) * max(er, 0) * max(2, int(mw / 640u)), int2(0, 0), int2(mw, mh) - 1), 0));
+                    if (me.x == gMvInvalid || me.y == gMvInvalid || any(isnan(me))) continue;
+                    const float de = length((me - m) * px);
+                    if (de < dm) { dm = de; mp = me; }
+                }
+        }
+        const float a = length(m * px), b = length(mp * px);
+        if (dm < 1e8 && gPerRendered > 1.01) { if (a > 0.5 && b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; } }
+        else if (dm < 1e8 && gPrevOk > 1.001 && a > 0.05)
+        {
+            const float2 d = m - mp;
+            const float w = smoothstep(0.05, 0.15, dm / max(a, b));   // a steady camera's steps wobble by a few percent with the frame times
+            const float along = dot(m * px, d * px) / max(a * dm, 1e-6);   // 1 faster .. -1 slower
+            // On 11 captures from Oblivion Remastered and Hellraiser 0.75 of the change was best (picture error 10.4 -> 9.9 of 255), 2 and
+            // 3 times it worse than none: strength 1 is 0.75, and higher ones end at 1
+            const float st = min(0.75 * (gPrevOk - 1.0), 1.0);
+            // slowing down, no further than a stop in the direction that slows (a camera going from sideways to up: sideways stops, it
+            // doesn't turn back); else no more than a third on top
+            const float lim = max(-along, 0.33) * a / max(dm, 1e-6);
+            more = d * w * min(st, lim);
         }
     }
     // 1.0.79 (gFlags & 8388608): a moved frame carries on where this point is heading, and there the motion differs a little:
@@ -439,6 +453,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                 length((mt - m) * gMvScale / gOutTexel) < 0.3 * length(m * gMvScale / gOutTexel) && abs(nt - nearv) < 0.25 * max(nt, nearv)) m = mt;
         }
     }
+    m += more;
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
     return float4(-m * gMvScale, 1.0 + k, saturate(nearv));
 }
