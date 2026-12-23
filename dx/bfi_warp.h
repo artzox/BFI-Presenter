@@ -576,6 +576,58 @@ HudOut PSWarpHud(float4 pos : SV_Position)
     return o;
 }
 
+// 1.0.79 t7: a wash over the whole screen that the game draws with its HUD -- the dark rim while sneaking (Oblivion), a red one
+// when hurt. Held like the rest of the HUD, everything under it stood still and only the clear ellipse in the middle was moved.
+// Its transparency is there at the screen's corners and changes slowly from pixel to pixel; text, icons and panels do neither.
+float WashAlphaA(int2 q, bool colour)
+{
+    uint w, h;
+    if (colour) hLess.GetDimensions(w, h); else hFinal.GetDimensions(w, h);
+    q = clamp(q, int2(0, 0), int2(w, h) - 1);
+    if (!colour) return hFinal.Load(int3(q, 0)).a;
+    const float4 u = hLess.Load(int3(q, 0));
+    return max(u.a, max(max(u.r, u.g), u.b));
+}
+float WashAlpha(float2 uv, float2 off, int kind)
+{
+    uint w, h, w2, h2;
+    hFinal.GetDimensions(w, h);
+    if (kind == 6)
+    {
+        hPrev.GetDimensions(w2, h2);
+        return saturate(max(WashAlphaA(int2(uv * float2(w, h) + off), false), hPrev.Load(int3(clamp(int2(uv * float2(w2, h2) + off), int2(0, 0), int2(w2, h2) - 1), 0))));
+    }
+    hLess.GetDimensions(w2, h2);
+    float a = WashAlphaA(int2(uv * float2(w2, h2) + off), true);
+    if (kind == 5)
+    {
+        const float4 u = hFinal.Load(int3(clamp(int2(uv * float2(w, h) + off), int2(0, 0), int2(w, h) - 1), 0));
+        a = max(a, max(u.a, max(max(u.r, u.g), u.b)));
+    }
+    return saturate(a);
+}
+bool HudWash(float2 uv, float a, int kind)
+{
+    if (a > 0.9) return false;                            // solid: held (such a rim is all but black there)
+    float cmin = 1.0, cmax = 0.0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        const float ca = WashAlpha(float2((i & 1) != 0 ? 0.985 : 0.015, (i & 2) != 0 ? 0.985 : 0.015), float2(0.0, 0.0), kind);
+        cmin = min(cmin, ca); cmax = max(cmax, ca);
+    }
+    if (cmin < 0.02 || a > cmax + 0.05) return false;     // no rim, or a panel on top of it
+    static const float2 o[8] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1) };
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        // a soft step of 1 % for each pixel is more than such a rim has, less than the softest shadow of text
+        if (abs(WashAlpha(uv, o[k] * 3.0, kind) - a) > 0.03) return false;
+        if (abs(WashAlpha(uv, o[k] * 10.0, kind) - a) > 0.08) return false;
+    }
+    return true;
+}
+// Moved under it: only its transparency is kept, so the scene from beside is made as dark as this place is.
+float4 WashLayer(float a) { return float4(0.0, 0.0, 0.0, a); }
+
 // The HUD layer (1.0.59 test), at the frame's size: the HUD's colour (premultiplied by its transparency) and its
 // transparency, in the frame's encoding, so the presenter can move the scene under it and lay the HUD back on top where
 // it was: shown = HUD + (1 - a) x scene (Streamline's own definition of the two buffers). From the game's HUD colour and
@@ -626,6 +678,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
+        [branch] if (ua > 0.004 && HudWash(ub, ua, kind)) return WashLayer(ua);
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         // 1.0.66 t11, HudCaptureAfterHud: what the game drew onto the frame after its HUD textures (the copy is from just before
         // those last draws) -- held as shown where the frame differs from it, wherever the (bent) HUD textures are; t9 held
@@ -694,6 +747,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
+        else [branch] if (HudWash(ub, ua, kind)) return WashLayer(ua);
         return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)

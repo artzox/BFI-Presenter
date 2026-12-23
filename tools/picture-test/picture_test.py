@@ -110,7 +110,18 @@ class Buffers(Texture):                                                         
     name = 'buffers'
     def dx(s, f, sc): return (None, (1, {8: f.cur, 12: put(q8(rgba(hc, ha))), 10: ZERO, 11: ZERO}, 0, 0.04))
     vk = None
-HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers()]
+# A soft dark rim over the whole screen, in the same texture under the HUD (Oblivion while sneaking): the scene under it still has to move.
+rx, ry = np.meshgrid((np.arange(W) + .5) / W * 2 - 1, (np.arange(H) + .5) / H * 2 - 1); rim = np.clip((np.hypot(rx, ry) - 0.45) / 0.95, 0, 1) ** 1.5 * 0.85
+ra = 1 - (1 - ha) * (1 - rim); rimmed = lambda s: np.clip(hc + (1 - ra[..., None]) * s + hglow, 0, 1)
+class TextureRim(Texture):
+    name = 'texture, dark rim'; shown = staticmethod(lambda sc: q8(rimmed(sc)))
+    def dx(s, f, sc): u = put(q8(rgba(hc + hglow, ra))); return (None, (4, {8: f.cur, 9: u, 12: f.cur}, 0, 0.04))
+    vk = None
+class TextureSceneRim(TextureRim):
+    name = 'texture+scene, dark rim'
+    def dx(s, f, sc):
+        u = q8(rgba(hc + hglow, ra)); return (None, (6, {8: put(u), 9: put(rgba(q8(sc))), 10: put(u[..., 3:]), 11: put(u[..., [1, 0]]), 12: f.cur}, 16777216, 0.04))
+HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim()]
 
 def near(m, r): return binary_dilation(m, iterations=r)
 def main():
