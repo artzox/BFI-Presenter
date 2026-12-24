@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t21"
+#define BFI_ADDON_VERSION "1.0.79-t22"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4727,6 +4727,11 @@ static int ReflexGameLimitUs();
 // Refresh then: holding DLSS-G's presents back broke its pacing (Onimusha).
 static std::atomic<double> g_fgPresentT{0.0};   // last time a frame-generation DLL was seen presenting
 static std::atomic<bool>   g_fgCallerDlss{false};  // ... and it was DLSS-G's (also on the stack without frame generation)
+// 1.0.79 t22: DLSS-G presents, but whether it makes frames isn't settled yet (its frame counts take some seconds). The frame start's
+// pacing and the self-tune, both off with frame generation, had started in that time in Hellraiser: Revival, and the GPU hung
+// within a second. They wait until it is known: 3 seconds of counts without extra frames settle it, a second with extra ones reopens it.
+static std::atomic<bool>   g_fgSettled{false};
+static bool FgMaybe() { return g_fgCallerDlss.load() && !g_fgSettled.load() && Now() - g_fgPresentT.load() < 2.0; }
 static std::atomic<double> g_rfxRenderedFps{0.0}, g_rfxRenderedT{0.0};   // rendered frames/s from Reflex frame numbers
 // Every quarter second of game presents: is a frame-generation DLL on the call stack? DLSS-G presents its
 // real and generated frames from its own thread (sl.dlss_g / nvngx_dlssg); without frame
@@ -5337,6 +5342,8 @@ static DWORD WINAPI PresenterThread(void *)
     int    statPer = 1;           // refreshes per game frame of the cap in effect (for the uneven-cycle counts)
     double capSwitchT = -100.0, capUpT = -100.0, probeWait = 30.0, stayMin = 10.0;
     bool   fgWas = false;
+    int    fgPlain = 0;            // seconds in a row without extra frames (FgMaybe)
+    g_fgSettled.store(false);
     bool   capByReflex = false;
     bool   fgSkipLogged = false;  // the frame-generation try at Refresh rate skipped (logged once)
     int    fgFillSecs = 0;        // seconds in a row the frame-generation estimate said the game could fill the refresh rate
@@ -8414,11 +8421,14 @@ static DWORD WINAPI PresenterThread(void *)
                 // War Ragnarok: limit on, off, on... and heavy stutter). A change also needs 3 seconds
                 // in a row (on) or 5 (off).
                 bool fg = fgWas;
+                if (Now() - g_fgPresentT.load() > 3.0) { g_fgSettled.store(false); fgPlain = 0; }   // DLSS-G not presenting: open again when it does
                 if (Now() - g_rfxRenderedT.load() < 3.0 && g_rfxRenderedFps.load() > 1.0)
                 {
                     if (fpsPrevSec > 0.0 && !hitchPaused)
                     {
                         const double ratio = fpsPrevSec / g_rfxRenderedFps.load();
+                        fgPlain = ratio <= 1.25 ? fgPlain + 1 : 0;
+                        if (fgPlain >= 3) g_fgSettled.store(true); else if (ratio > 1.5) g_fgSettled.store(false);
                         const bool says = fgWas ? ratio > 1.25 : ratio > 1.5;
                         fgVotes = says != fgWas ? fgVotes + 1 : 0;
                         if (fgVotes >= (fgWas ? 5 : 3)) { fg = says; fgVotes = 0; }
@@ -13288,7 +13298,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // 1.0.76 test (FrameWarpSelfTuneMeasure): every third game frame its motion drawn with Edge dilation one texel less, as
     // set and one more, and the frame kept; at the next game frame, those three scored against it (PSWarpScore). Nothing
     // shown changes. Not with frame generation (a shown frame isn't a whole game frame on) or on a camera cut.
-    if (((g_shared.warpTune && !TuneResting()) || g_shared.warpScaleChk) && e.hasDepth && !g_status.fgActive && TuneEnsure())
+    if (((g_shared.warpTune && !TuneResting()) || g_shared.warpScaleChk) && e.hasDepth && !g_status.fgActive && !FgMaybe() && TuneEnsure())
     {
         // 1.0.76: scored on the frames from before ReShade's effects where the slot has one (a CRT mask, scanlines or grain
         // stay put on screen while the picture moves: after them every moved candidate is worse than none)
@@ -14800,7 +14810,7 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
             EnterCriticalSection(&g_cfgLock);
             const bool own = g_shared.rfxOwnPace != 0;
             LeaveCriticalSection(&g_cfgLock);
-            const bool fg = g_sleepFgFactor.load() > 1 || g_status.fgActive;
+            const bool fg = g_sleepFgFactor.load() > 1 || g_status.fgActive || FgMaybe();
             pace::Decide(own && !g_dx11.load() && want && oneCall && g_sleepHooked == 1 && sleeping && !fg && o_NvMarker,
                          !own ? "switched off" : fg ? "frame generation is active" : g_dx11.load() ? "not in DirectX 11" : "the game doesn't call Reflex's sleep once a frame");
         }
