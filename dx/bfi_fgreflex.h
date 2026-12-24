@@ -33,7 +33,7 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
         if (++secs > 4) sum += fps;                      // the first seconds: frame generation finding its new pace
         if (secs < 8) return;
         after = sum / 4.0;
-        if (after >= 1.15 * before)
+        if (after >= 1.15 * before || (after >= 0.97 * target && after >= 1.04 * before))
         {
             state = 2; helped = true;
             LOGI("BFI Presenter: frame generation: %.0f frames a second with the driver's low latency mode off, %.0f with it -- it stays off while "
@@ -55,7 +55,7 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
         LOGI("BFI Presenter: frame generation: the driver's low latency mode switched off (%s)", mode >= 2 ? "FrameGenReflexFix=2" : "it helped earlier in this session");
         return;
     }
-    const bool held = wait == 0 && fps > 5.0 && target > 0.0 && fps < 0.8 * target && gpuLoad > 0.0 && gpuLoad < 80.0;
+    const bool held = wait == 0 && fps > 5.0 && target > 0.0 && fps < 0.93 * target && gpuLoad > 0.0 && gpuLoad < 80.0;   // 0.8 until t22: Hellraiser went on at 48-58 of 60 for 2.5 minutes
     if (!held) { slow = 0; sum = 0.0; return; }
     sum += fps;
     if (++slow < 5) return;

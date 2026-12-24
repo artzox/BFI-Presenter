@@ -108,7 +108,7 @@ static double StartTime(UINT64 n, UINT64 done, double doneT, double gpu, double 
 }
 static void Wait(HANDLE timer)                           // in the game's Reflex sleep, at the start of a frame
 {
-    if (!on.load()) return;
+    if (!on.load() || FgMaybe()) return;
     const double t0 = Now(), gpu = gpuS.load(), lead = leadS.load();
     if (gpu <= 0.0) return;
     const UINT64 n = lastSim.load() + 1;

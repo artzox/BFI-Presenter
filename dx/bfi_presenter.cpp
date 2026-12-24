@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t22"
+#define BFI_ADDON_VERSION "1.0.79-t23"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4737,6 +4737,26 @@ static std::atomic<double> g_rfxRenderedFps{0.0}, g_rfxRenderedT{0.0};   // rend
 // real and generated frames from its own thread (sl.dlss_g / nvngx_dlssg); without frame
 // generation the game's own thread presents. The DLL being loaded alone said nothing: God of
 // War loads DLSS-G and sets a frame latency of 2 with frame generation off.
+// 1.0.79 t23: DLSS-G's Streamline plugin as NVIDIA updates it over the air has another file name (Hellraiser: Revival:
+// ...\\NGX\\models\\sl_dlss_g_0\\versions\\...\\1B0_E658703.dll), so it is told by its folder. Each module is looked at once.
+static bool IsUpdatedDlssG(HMODULE m)
+{
+    static std::atomic<HMODULE> yes{nullptr}, no[16];
+    if (m == yes.load()) return true;
+    for (auto &n : no) if (n.load() == m) return false;
+    char path[MAX_PATH] = "";
+    GetModuleFileNameA(m, path, sizeof(path));
+    for (char *c = path; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (strstr(path, "sl_dlss_g"))
+    {
+        yes.store(m);
+        LOGI("BFI Presenter: frame generation: DLSS-G's updated plugin presents (%s)", path);
+        return true;
+    }
+    static std::atomic<unsigned> next{0};
+    no[next.fetch_add(1) % 16].store(m);
+    return false;
+}
 static void FgCheckCaller()
 {
     // Every quarter second, not every 30th present: at the ~8 fps Returnal fell to with frame generation,
@@ -4751,7 +4771,7 @@ static void FgCheckCaller()
     HMODULE mods[6] = {};
     bool any = false;
     for (int i = 0; i < 6; i++) { mods[i] = GetModuleHandleA(k[i]); any = any || mods[i]; }
-    if (!any) return;
+    if (!any && !GetModuleHandleA("sl.interposer.dll")) return;
     void *frames[16];
     const USHORT got = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
     for (USHORT f = 0; f < got; f++)
@@ -4760,6 +4780,7 @@ static void FgCheckCaller()
         if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[f], &m)) continue;
         for (int i = 0; i < 6; i++)
             if (mods[i] && m == mods[i]) { g_fgCallerDlss.store(i < 3); g_fgPresentT.store(Now()); return; }
+        if (IsUpdatedDlssG(m)) { g_fgCallerDlss.store(true); g_fgPresentT.store(Now()); return; }
     }
 }
 static bool FgModuleLoaded()
@@ -10304,6 +10325,7 @@ static HRESULT SubmitGameFrame()
         if (t == 0)
         {
             t = tid;
+            g_fgSettled.store(false);                      // another thread presents: DLSS-G takes over that way
             LOGI("BFI Presenter: game frames presented from thread %lu", (unsigned long)tid);
             break;
         }
