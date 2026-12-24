@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.79-t34"
+#define BFI_VERSION "1.0.79-t35"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4508,15 +4508,14 @@ static void PresenterThread(Swapchain *sc)
                             fails[cur] = 0; failWork[cur] = 0.0; blockUntil[cur] = 0.0;
                             LOGI("BFI Presenter: automatic frame rate cap: %.0f fps held for 2 minutes -- its failed tries are forgotten", r);
                         }
-                        const double clk = g_gpuLoad.Clock();   // t34: as DX
-                        { static double sayT = -100.0; if (t - sayT >= 20.0) { sayT = t; LOGI("BFI Presenter: automatic frame rate cap at %.0f fps: game %.1f fps, GPU %.0f %% at %d of %d MHz (counted as %.0f %%), its frames %.1f ms", r, fps, g_status.gpuLoad, g_gpuLoad.Mhz(), g_gpuLoad.MaxMhz(), g_status.gpuLoad * clk, workEma); } }
+                        { static double sayT = -100.0; if (t - sayT >= 20.0) { sayT = t; LOGI("BFI Presenter: automatic frame rate cap at %.0f fps: game %.1f fps, GPU %.0f %%, its frames %.1f ms", r, fps, g_status.gpuLoad, workEma); } }
                         double work = -1.0;   // the game's time per frame: its GPU share of the period, at least the period less the presenter's hold
-                        if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r * clk;
-                        else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r * clk;
+                        if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
+                        else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r;
                         if (n > 0) work = std::max(work, 1000.0 / r - capWaitMs);
                         // 1.0.77 t10: the whole GPU load over the frame time. Reflex's GPU time leaves out what runs beside the game's own frame (the
                         // presenter's passes, the desktop): Hellraiser 16.6 ms by the reports where the GPU was busy 20 of 23
-                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps * clk : -1.0;
+                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps : -1.0;
                         if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
                         static double unsettledT = -100.0;
@@ -4566,7 +4565,7 @@ static void PresenterThread(Swapchain *sc)
                         if (fullShort >= 12) { fullShort = 0; shortSecs = 2; }
                         // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
-                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad * clk >= 97.0 ? 1u : 0u)) & 15u) : 0u;
+                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
                         // 1.0.79 t33: and only with a sign that the rate is really about to go (as the DX add-on): under 96% of it, or 2 frames skipped, in
                         // 2 of the last 5 s -- a GPU given less to do lowers its clocks and still reads full
                         static unsigned signBits = 0;
@@ -10387,7 +10386,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
                                                               "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
                                                               "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
-                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.");
+                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.\n"
+                                                              "With the frame rate cap a lower cap goes before it (e.g. 40 fps works at 75%%).");
                 if (s.warpGame)
                 {
                     bool ev = s.warpEven != 0;
