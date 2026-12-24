@@ -2,6 +2,7 @@
 // parts of the presenter are switched off one after another, 16 s each, and the game's frame rate and GPU times under each are
 // written to the log and to BFIPresenter_cost_<date>_<time>.txt beside it. The settings are put back at the end (or when the keys
 // are pressed again); nothing is saved to the ini. Everything runs on the presenter thread, once a second.
+#include "../common/bfi_tones.h"
 namespace cost
 {
 // What a step changes: c the cap and frame limits off, w frame warp off, h hand-off off, d dark refreshes left black, r the
@@ -114,7 +115,7 @@ static void End(bool whole)
     Use(-1);
     Report(whole);
     step = -1;
-    MessageBeep(whole ? MB_ICONASTERISK : MB_ICONHAND);
+    tones::Play(whole ? tones::Done : tones::Stopped);
 }
 // Once a second, after the second's numbers are in.
 static void Tick(const Status &now, const ReflexSecond &r)
@@ -135,7 +136,7 @@ static void Tick(const Status &now, const ReflexSecond &r)
         kStepN = fg ? (int)(sizeof(kFg) / sizeof(kFg[0])) : (int)(sizeof(kPlain) / sizeof(kPlain[0]));
         for (int k = 0; k < kStepN; k++) { sum[k] = Sum(); psum[k] = PSum(); }
         step = 0; sec = 0;
-        MessageBeep(MB_OK);
+        tones::Play(tones::Start);
         LOGI("BFI Presenter: cost test: started (Ctrl+Shift+T), %d steps of %d s -- stand still until the second sound", kStepN, kSecs);
         Use(0);
         return;
