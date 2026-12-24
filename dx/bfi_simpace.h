@@ -19,6 +19,7 @@ static std::atomic<const char *> why{"off"};             // for the settings win
 struct Rec { std::atomic<UINT64> id{0}; std::atomic<double> doneT{0.0}; };
 static Rec rec[kN];
 static std::atomic<bool> on{false}, bad{false};
+static std::atomic<int> simN{0};                         // simulation starts since last asked
 static std::atomic<UINT64> lastSim{0}, presentId{0}, newestDone{0};
 static std::atomic<double> gpuS{0.0}, leadS{0.0};        // a frame's GPU time and the lead, seconds
 static std::atomic<long long> waitUs{0}; static std::atomic<int> waits{0};
@@ -86,7 +87,7 @@ static void Marker(const void *p)                        // the game's latency m
 {
     const MarkerParams *m = (const MarkerParams *)p;
     if (!m) return;
-    if (m->type == 0) lastSim.store(m->frameID);         // simulation start
+    if (m->type == 0) { lastSim.store(m->frameID); simN.fetch_add(1); }   // simulation start
     else if (m->type == 4) presentId.store(m->frameID);  // present start
 }
 static void Submitted(ID3D12Fence *f, UINT64 v)          // the game's present thread: the frame's last work is on its queue
