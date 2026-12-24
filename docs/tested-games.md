@@ -146,7 +146,7 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Tony Hawk's Pro Skater 1 + 2 | Standard setup |
 | Trine 5 | Standard setup |
 | Unto The End | Standard setup |
-| Until Dawn (2024) | Works with DLSS 5 and FG: Refresh cap, or Half refresh at \~30 rendered fps (60 of 60 flashes, \~30 ms more latency) |
+| Until Dawn (2024) | Works with DLSS 5 and FG: Refresh cap, or Half refresh at \~30 rendered fps (60 of 60 flashes, \~30 ms more latency). v1.0.79, 4K, FG 2×: a steady 60 presented from 30 rendered, but motion still stutters |
 | Untitled Goose Game | Standard setup |
 | Wreckfest 2 | BFI starts only with Resize the game's swap chain to start BFI (`PresenterResize`, set by the Manager), or after changing the resolution once |
 
@@ -262,6 +262,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Onimusha
 
+- **v1.0.79: DLSS frame generation 2× reaches a full 60 and stays usable after the menu.** The driver's Reflex held it at 31 fps with the graphics card at 33%; with **Free frame generation when Reflex holds it back** (on by default) it runs at 60. The game switches frame generation off in its menu; coming back, it is found again within about 3 seconds and runs at 60.
 - About one flash per minute, each matching a game hitch of 33–244 ms. One burst of about a second when presents were briefly limited to about 63 Hz (likely a display-mode change at a transition).
 - Ran at 43–46 fps, so Half refresh never capped it; a steady 60 removes the remaining judder.
 - **v1.0.19 with DLSS 5 and 2× frame generation (ShortFuse's DLSS 5 injector, or OptiScaler NR): Refresh rate + automatic frame cap.** It steps down with Reflex's frame limit to 60 presented / 30 rendered, a new frame on 60 of 60 flashes. Both injectors call the game's Reflex sleep twice per rendered frame, so the presenter gives the limit to the driver for these (ReShade.log: "the game calls its Reflex sleep 2 times per rendered frame"); pacing at the sleep call held it at 15 rendered fps or dropped 3–7 frames a second. The default `ReflexLimitAtSleep=1` is fine. Half refresh + **Apply the cap with Reflex's frame limit** works as well; Half refresh with the presenter's own cap does not (see the next point).
