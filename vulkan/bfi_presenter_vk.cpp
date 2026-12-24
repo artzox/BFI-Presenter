@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.79-t27"
+#define BFI_VERSION "1.0.79-t28"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4777,6 +4777,11 @@ static void PresenterThread(Swapchain *sc)
                     else if (noFgRun >= 4) { cand = 1; fgCand = 1; fgRun = 3; noFgRun = 0; }
                     else if (stallSec) cand = fgCand;
                     else { fgRun = cand == fgCand ? fgRun + 1 : 1; fgCand = cand; }
+                    // 1.0.79 t28: found before in this session: the first clear second is enough. After each menu (Indiana Jones switches
+                    // frame generation off there) the game ran at 80 and more without its limit for 3 s.
+                    static bool fgSeen = false;
+                    if (fgSeen && !stallSec && fgClear && g_vkFgFactor.load() <= 1) { fgCand = cand; fgRun = 3; }
+                    if (fgRun >= 3 && cand > 1 && fgClear) fgSeen = true;
                     // Slowed presentation in the last 3 seconds (slow image returns).
                     static int slowWin = 0;
                     slowWin = ((slowWin << 1) | (lastSlow >= 8 ? 1 : 0)) & 7;
@@ -4785,7 +4790,9 @@ static void PresenterThread(Swapchain *sc)
                     // not looked for again this session
                     {
                         static double fgOnT[3] = { -1e9, -1e9, -1e9 }; static int fgOnN = 0;
-                        if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgIrregular)
+                        // Not when presents and rendered frames then match (t28): that is the game switching it off, in its menu for one.
+                        const bool fgSwitchedOff = rend > 0 && fgRatio > 0.9 && fgRatio < 1.1;
+                        if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgSwitchedOff && !fgIrregular)
                         {
                             fgOnT[fgOnN++ % 3] = Now();
                             if (fgOnN >= 3 && Now() - std::min(fgOnT[0], std::min(fgOnT[1], fgOnT[2])) < 180.0)
