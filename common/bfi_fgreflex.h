@@ -1,4 +1,4 @@
-// BFI Presenter -- frame generation freed from the driver's Reflex hold (FrameGenReflexFix, 1.0.79; part of bfi_presenter.cpp).
+// BFI Presenter -- frame generation freed from the driver's Reflex hold (FrameGenReflexFix, 1.0.79; shared by bfi_presenter.cpp and bfi_presenter_vk.cpp).
 // The driver's low latency mode times the game's frames by the presents it sees on the swap chain. With the presenter those are
 // its own, one per refresh, repeats included. With DLSS frame generation it held Control Resonant at 30 frames a second (15
 // rendered) with the GPU half idle; with the mode off: 69, GPU 99.7% (t20; repeats left out instead: 52; statistics, latency,

@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.79-t1"
+#define BFI_VERSION "1.0.79-t26"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -388,6 +388,8 @@ struct Settings
     int   learnReflex = 1;    // LearnReflexStart (as DX): the Reflex frame limit starts where it settled last time (with LearnPerGame)
     int   alignCoarse = 1;    // ReflexAlignCoarse: frames ready far ahead of the pick under the Reflex frame limit are moved closer once
     int   reflexOwn = 0;      // ReflexOwnLimit (test): the game's own Reflex frame limit is applied at its Reflex sleep (it was only taken out of the driver)
+    int   fgReflexFix = 1;    // FrameGenReflexFix (as DX): the driver's low latency mode off while it holds frame generation back
+    int   rfxOwnPace = 0;     // ReflexOwnPacing (test, as DX): the frame start paced by the presenter instead of the driver's Reflex (bfi_reflex_vk.h)
     int   sleepGrid = 1;      // SleepLimitGrid: the frame limit at the game's Reflex sleep keeps its place in the strobe cycle
     int   fgDllCheck = 1;     // FrameGenDllCheck: a loaded frame generation DLL counts as frame generation (games without Reflex)
     int   gameCap  = 1;       // 0 off, 1 refresh rate, 2 half refresh, 3 quarter refresh,
@@ -551,6 +553,8 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.fgDllCheck = KvInt(kv, "FrameGenDllCheck", 1) ? 1 : 0;
     s.sleepGrid = KvInt(kv, "SleepLimitGrid", 1) ? 1 : 0;
     s.reflexOwn = KvInt(kv, "ReflexOwnLimit", 0) ? 1 : 0;
+    s.fgReflexFix = Clamp(KvInt(kv, "FrameGenReflexFix", 1), 0, 2);
+    s.rfxOwnPace = KvInt(kv, "ReflexOwnPacing", 0) ? 1 : 0;
     s.alignCoarse = KvInt(kv, "ReflexAlignCoarse", 1) ? 1 : 0;
     s.reflexAtSleep = KvInt(kv, "ReflexLimitAtSleep", 1) ? 1 : 0;
     s.reflexAlign = KvInt(kv, "ReflexAlign", 1) ? 1 : 0;
@@ -610,7 +614,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
     I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
-    I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
+    I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("FrameGenReflexFix", s.fgReflexFix); I("ReflexOwnPacing", s.rfxOwnPace); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
     I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); F("CapFps", s.capFps); I("CapFpsAuto", s.capFpsAuto); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
@@ -807,7 +811,7 @@ struct InstanceData
     X(QueueSubmit2) X(QueueSubmit2KHR) X(QueueBindSparse) X(AcquireNextImage2KHR) X(WaitForPresentKHR) \
     X(GetSwapchainStatusKHR) X(ReleaseSwapchainImagesEXT) X(GetDeviceQueue2) \
     X(AcquireFullScreenExclusiveModeEXT) X(ReleaseFullScreenExclusiveModeEXT) \
-    X(SetLatencySleepModeNV) X(LatencySleepNV) X(CreateComputePipelines) X(CmdDispatch) \
+    X(SetLatencySleepModeNV) X(LatencySleepNV) X(SetLatencyMarkerNV) X(GetLatencyTimingsNV) X(CreateComputePipelines) X(CmdDispatch) \
  X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
     X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) X(CmdBeginRendering) X(CmdBeginRenderingKHR) X(CmdDrawIndexed) \
     X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdBlitImage2) \
@@ -1443,6 +1447,7 @@ static bool KeyCombo(int vk)
 static VkShaderModule MakeShader(DeviceData *d, const uint32_t *code, size_t bytes);
 static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShaderModule cs);
 #include "bfi_warp_vk.h"   // frame warp: the motion passes and the BFI shader's set 2
+#include "bfi_reflex_vk.h" // the driver's Reflex behind the presenter: FrameGenReflexFix, ReflexOwnPacing, the cost test
 #include "bfi_crt_vk.h"    // CRT hand-off: CRT-Standalone's pattern after frame warp
 
 struct PresenterRes
@@ -2696,6 +2701,13 @@ static void PresenterThread(Swapchain *sc)
                 LOGI("BFI Presenter: frame warp %s (Ctrl+Shift+W)", fw ? "on" : "off");
             }
             kwarp = kw;
+        }
+        {
+            // Ctrl+Shift+T: cost test (test, bfi_reflex_vk.h)
+            static bool ktPrev = false;
+            const bool kt = KeyCombo('T');
+            if (kt && !ktPrev) cost::asked = true;
+            ktPrev = kt;
         }
         if ((b && !kb) || (m && !km) || (rs && !krs) || (sp && !ksp) || (ko && !kosd))
         {
@@ -5081,6 +5093,26 @@ static void PresenterThread(Swapchain *sc)
                         }
                     }
                     g_status.rfxLimitUs = g_vkSleepLimitUs.load();
+                    // The driver's Reflex behind the presenter (bfi_reflex_vk.h). Its report is read only for the pacing and the test.
+                    {
+                        const bool askPace = s.rfxOwnPace && s.enabled && f == 1 && rfxFgKnown && sleeping;
+                        rfx::Second rs;
+                        if (askPace || cost::Running()) rs = rfx::Read(d, dev, sc->real);
+                        static double repT = -1e9;
+                        if (rs.frames > 0) repT = Now();
+                        pace::Decide(askPace, !s.rfxOwnPace ? "switched off" : !s.enabled ? "BFI is off" : f > 1 ? "frame generation" :
+                                              !sleeping ? "no Reflex sleep calls from the game" : "looking for frame generation", Now() - repT < 3.0);
+                        const double strobe = hzA > 0.0 ? hzA / std::max(1, s.frames) : 0.0;
+                        const double capNow = s.gameCap == 6 ? (double)s.capFps : hzA > 0.0 && CapPeriod(s.gameCap, s.frames, s.capDivisor) > 0
+                                              ? hzA / CapPeriod(s.gameCap, s.frames, s.capDivisor) : 0.0;
+                        pace::Learn(rs, capNow > 0.0 && fpsA > 0.97 * capNow);
+                        if (!cost::Running())
+                        {
+                            const double lim = want > 0 ? 1e6 / want * f : 0.0;
+                            fgr::Tick(s.fgReflexFix, f > 1, rfx::GameLowLatency(), fpsA, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, g_status.gpuLoad);
+                        }
+                        cost::Tick(fpsA, g_status.gpuLoad, rs, rend, f > 1);
+                    }
                     // Video memory over the game's budget: Windows moves part of it to system memory, and the GPU then
                     // stalls now and then (Indiana Jones at 4K with frame generation: presentation slowed, generated
                     // frames dropped, BFI paused and resumed). Over budget 3 of the last 5 seconds; clears after 10 s under.
@@ -5624,7 +5656,7 @@ static void LrWatchThread(Swapchain *sc)
                     else done = sc->copyDone[slot] || (sc->copySubmitted[slot] && d->GetFenceStatus(dev, sc->copyFence[slot]) == VK_SUCCESS);
                 }
                 if (gone) break;
-                if (done) { fin = Now(); sc->gDoneT[id % kLr] = fin; sc->gDoneId[id % kLr] = id; break; }
+                if (done) { fin = Now(); sc->gDoneT[id % kLr] = fin; sc->gDoneId[id % kLr] = id; pace::Done(id, fin); break; }
                 SleepShort(0.00025);
             }
             if (fin > 0.0 && sc->lrRelId[k] == id)
@@ -5981,7 +6013,7 @@ static void StopPresenter(Swapchain *sc)
     sc->lrLead.store(0.0);
     sc->lrAllowed.store(false);
     sc->stopReq.store(true);
-    if (sc->thread.joinable()) sc->thread.join();
+    if (sc->thread.joinable()) { sc->thread.join(); cost::Stop(); }   // its settings back, frames counted anew
     sc->running.store(false);
 }
 
@@ -7347,6 +7379,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
         }
         sc->lastStageT = nowT;
     }
+    pace::Staged(id);
     sc->lrStaged.store(id);
     sc->lrCv.notify_one();
     sc->staged.fetch_add(1);
@@ -8832,14 +8865,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_SetLatencySleepModeNV(VkDevice device,
         LOGI("BFI Presenter: game Reflex (Vulkan): low latency %s%s, frame limit %d us%s", mode ? "on" : "off", boost ? " + Boost" : "", us,
              us > 0 && g_active ? (g_vkOwnLimit.load() ? " -- applied at the game's Reflex sleep instead of in the driver" : " -- taken out of the driver") : "");
     }
-    // The driver's limit counts the presenter's presents (it collapsed DX games to ~7 fps): taken out.
-    if (info && info->minimumIntervalUs > 0 && g_active)
-    {
-        VkLatencySleepModeInfoNV m = *info;
-        m.minimumIntervalUs = 0;
-        return d->SetLatencySleepModeNV(device, sc, &m);
-    }
-    return d->SetLatencySleepModeNV(device, sc, info);
+    return rfx::GameSet(d, device, sc, info);   // the limit taken out, the mode off where it holds the game back
+}
+static VKAPI_ATTR void VKAPI_CALL Bfi_SetLatencyMarkerNV(VkDevice device, VkSwapchainKHR sc, const VkSetLatencyMarkerInfoNV *info)
+{
+    DeviceData *d = GetDev(Key(device));
+    if (!d || !d->SetLatencyMarkerNV) return;
+    pace::Marker(info);
+    d->SetLatencyMarkerNV(device, sc, info);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_LatencySleepNV(VkDevice device, VkSwapchainKHR sc, const VkLatencySleepInfoNV *info)
 {
@@ -8848,6 +8881,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_LatencySleepNV(VkDevice device, VkSwap
     if (!g_vkSleepSeen.exchange(true)) LOGI("BFI Presenter: game Reflex (Vulkan): the game calls its Reflex sleep");
     g_vkSleepSec.fetch_add(1);
     g_vkSleepLastT.store(Now());
+    rfx::AtSleep(d, device, sc);
+    pace::Wait();
     // Frame limit at the game's sleep, as in the DX add-on: one rendered frame per (limit), i.e. with frame
     // generation one presented frame per strobe cycle. The driver's own limit would count the presenter's presents.
     int us = g_vkSleepLimitUs.load();
@@ -8935,6 +8970,7 @@ static PFN_vkVoidFunction DeviceHook(const char *name, DeviceData *d)
     H(GetDeviceQueue2, Bfi_GetDeviceQueue2)
     H(SetLatencySleepModeNV, Bfi_SetLatencySleepModeNV)
     H(LatencySleepNV, Bfi_LatencySleepNV)
+    H(SetLatencyMarkerNV, Bfi_SetLatencyMarkerNV)
     // 1.0.60: the HUD probe (vulkan/bfi_hudprobe_vk.h) -- straight through while none runs
     H(CreateImage, vhp::CreateImage) H(DestroyImage, vhp::DestroyImage) H(CreateImageView, vhp::CreateImageView)
     H(DestroyImageView, vhp::DestroyImageView) H(CreateFramebuffer, vhp::CreateFramebuffer) H(DestroyFramebuffer, vhp::DestroyFramebuffer)
@@ -10591,6 +10627,25 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "moved so the frame is ready just before the lit refresh picks it, instead of waiting there for\n"
                                                       "up to a whole strobe cycle (as the DX add-on, ReflexAlign). With it off, frames ready more than\n"
                                                       "8 ms before the pick are still moved to 5 ms before it once (ReflexAlignCoarse=1 in the ini).");
+        {
+            bool fr = s.fgReflexFix != 0, rp = s.rfxOwnPace != 0;
+            if (ImGui::Checkbox("Free frame generation when Reflex holds it back", &fr)) s.fgReflexFix = fr ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("With NVIDIA frame generation, the driver's Reflex counts the presenter's own presents too and can hold\n"
+                                                          "the game well below its frame rate with the GPU half idle. On: when that happens, the driver's low\n"
+                                                          "latency mode is switched off while frame generation runs, and on again if the frame rate doesn't\n"
+                                                          "rise. On by default. FrameGenReflexFix (2 = always, without trying).");
+            if (st.fgActive && s.fgReflexFix)
+            {
+                static const char *kFr[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
+                ImGui::SameLine(); ImGui::TextDisabled("%s", kFr[std::max(0, std::min(3, fgr::state.load()))]);
+            }
+            if (ImGui::Checkbox("Pace Reflex games itself (test)", &rp)) s.rfxOwnPace = rp ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("In games with NVIDIA Reflex, the driver decides when each game frame starts. It counts the\n"
+                                                          "presenter's own presents too, and can hold the game back while the GPU has nothing to do.\n"
+                                                          "On: the presenter starts each game frame itself, shortly before the GPU is free. Without\n"
+                                                          "frame generation. A little more input lag than the driver's Reflex. Off by default. ReflexOwnPacing.");
+            if (s.rfxOwnPace) { ImGui::SameLine(); if (pace::on.load()) ImGui::TextDisabled("(in use)"); else ImGui::TextDisabled("(not in use: %s)", pace::why.load()); }
+        }
         ImGui::SeparatorText("Presenter");
         bool vb = s.pacing != 0;
         if (ImGui::Checkbox("Wait for vblank", &vb)) s.pacing = vb ? 1 : 0;

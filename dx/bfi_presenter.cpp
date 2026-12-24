@@ -420,7 +420,7 @@ struct Settings
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
     int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
-    int   fgReflexFix = 1;    // FrameGenReflexFix (1.0.79): the driver's low latency mode off while it holds frame generation back (dx/bfi_fgreflex.h)
+    int   fgReflexFix = 1;    // FrameGenReflexFix (1.0.79): the driver's low latency mode off while it holds frame generation back (common/bfi_fgreflex.h)
     int   rfxOwnPace = 0;     // ReflexOwnPacing (1.0.79 test): the frame start paced by the presenter instead of the driver's Reflex (dx/bfi_simpace.h)
     int   capFpsAuto = 0;     // 1.0.74 (test): the frame rate cap picks its rate itself, from a ladder at simple fractions of the strobe rate
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
@@ -4684,7 +4684,7 @@ static bool RfxGameLowLatency();                         // the game has its Ref
 #else
 static bool RfxGameLowLatency() { return false; }
 #endif
-#include "bfi_fgreflex.h"                   // frame generation freed from the driver's Reflex hold
+#include "../common/bfi_fgreflex.h"                   // frame generation freed from the driver's Reflex hold
 namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
