@@ -4,24 +4,19 @@
 // are pressed again); nothing is saved to the ini. Everything runs on the presenter thread, once a second.
 namespace cost
 {
-// What a step changes: c the cap and frame limits off, a frames ahead, warp, hand-off, HUD capture and BFI off, w frame warp off,
-// h hand-off off, d dark refreshes left black, r the driver's Reflex off, o paced by the presenter, p by the driver's Reflex,
-// l four more frames of latency, e only new frames presented (no repeats, no dark refreshes), s the driver's Reflex sleep not
-// called, m flip metering (NvAPI_D3D12_SetFlipConfig) off, n off and reported as not available, 1 frame statistics as if each frame were shown when handed over, 2 frame statistics not available
+// What a step changes: c the cap and frame limits off, w frame warp off, h hand-off off, d dark refreshes left black, r the
+// driver's Reflex off, o paced by the presenter, p by the driver's Reflex, e only new frames presented (no repeats), k FrameGenReflexFix not at work
 struct Step { const char *name, *fl; };
-// 1.0.79 t20: i, q, b the presenter's queue reported to the driver as out of band (NvAPI_D3D12_NotifyOutOfBandCommandQueue:
-// ignore, present, render and present; it can't be taken back, so these come after the steps without), x a present marker too.
-// t19 in Control Resonant: with only new frames presented, frame generation made 52 frames a second instead of 30.
 static const Step kPlain[] = {
-    { "the driver's Reflex", "p" }, { "paced by the presenter", "o" },
-    { "cap off, paced by the presenter", "co" }, { "cap off, the driver's Reflex", "cp" },
-    { "cap off, driver's Reflex, out of band: ignore", "cpi" }, { "cap off, driver's Reflex, out of band: present", "cpq" },
-    { "cap off, driver's Reflex, out of band: both", "cpb" }, { "cap off, no Reflex at all", "cpr" },
+    { "the driver's Reflex", "p" }, { "paced by the presenter", "o" }, { "cap off, the driver's Reflex", "cp" },
+    { "cap off, paced by the presenter", "co" }, { "cap off, paced, CRT hand-off off", "coh" },
+    { "cap off, paced, dark refreshes left black", "cod" }, { "cap off, no Reflex at all", "cpr" },
+    { "paced by the presenter, again", "o" },
 };
+// With frame generation (Control Resonant, t19 and t20)
 static const Step kFg[] = {
-    { "FG: as set", "" }, { "FG: out of band: ignore", "i" }, { "FG: out of band: present", "q" },
-    { "FG: out of band: render and present", "b" }, { "FG: out of band: present, with markers", "qx" },
-    { "FG: the driver's low latency mode off", "r" }, { "FG: only new frames presented", "e" },
+    { "FG: as set", "" }, { "FG: the driver's low latency mode on", "k" }, { "FG: the driver's low latency mode off", "r" },
+    { "FG: mode off, cap and limits off", "rc" }, { "FG: mode off, cap and warp off", "rcw" }, { "FG: as set, again", "" },
 };
 static const Step *kSteps = kPlain;
 static int kStepN = 8;
@@ -35,13 +30,7 @@ struct Sum
 };
 static std::atomic<int> step{-1};                        // changed by the presenter thread only
 static int sec = 0;
-static std::atomic<bool> darkClear{false}, noDraw{false}, noReflex{false}, onlyNew{false}, skipSleep{false};
-static std::atomic<bool> marks{false};                  // x
-static std::atomic<int> meter{0};                        // 1, 2: m, n
-static std::atomic<long> meterCalls{0};
-static std::atomic<int> statMode{0};                     // 1, 2: see Step
-static std::atomic<long> statCalls{0}, countCalls{0};    // GetFrameStatistics, GetLastPresentCount by the game (or its frame generation)
-static bool extra = false;                               // four more frame-latency slots given to the game
+static std::atomic<bool> darkClear{false}, noDraw{false}, noReflex{false}, onlyNew{false}, keepDrv{false};
 static Sum lit, dark, moves, pass[1 + kCrtPostN];        // this second's GPU times on the presenter's queue: [0] ms, [1] a count
 static bool Running() { return step.load(std::memory_order_relaxed) >= 0; }
 static void Draw(bool d, double ms) { (d ? dark : lit).Add(0, ms); }
@@ -66,25 +55,11 @@ static void Use(int k)
     const char *fl = k >= 0 ? kSteps[k].fl : "";
     auto has = [&](char c) { return strchr(fl, c) != nullptr; };
     if (has('c')) { n.gameCap = 0; n.autoCap = 0; }
-    if (has('a'))
-    {
-        n.maxAhead = 0; n.autoAhead = 0;
-        n.frameWarp = 0; n.crtHandoff = 0; n.warpGameHud = n.hudLayer = n.hudCapture = 0; n.enabled = 0;
-    }
     if (has('o')) n.rfxOwnPace = 1;
     if (has('p')) n.rfxOwnPace = 0;
     if (has('w')) n.frameWarp = 0;
     if (has('h')) n.crtHandoff = 0;
-    darkClear = has('d'); noReflex = has('r'); onlyNew = has('e'); skipSleep = has('s'); marks = has('x');
-    if (has('i') || has('q') || has('b')) OobQueue(has('i') ? 2 : has('q') ? 1 : 3);
-    meter = has('m') ? 1 : has('n') ? 2 : 0;
-    statMode = has('1') ? 1 : has('2') ? 2 : 0;
-    if (has('l') != extra && g_waitSem)
-    {
-        if (has('l')) ReleaseSemaphore(g_waitSem, 4, nullptr);
-        else g_slotsOwed += 4;                           // the next four given back are kept
-        extra = has('l');
-    }
+    darkClear = has('d'); noReflex = has('r'); onlyNew = has('e'); keepDrv = has('k');
     EnterCriticalSection(&g_cfgLock);
     Parts(g_shared, n);
     g_cfgGen++;                                          // an open settings window takes them over
@@ -99,15 +74,15 @@ static void Report(bool whole)
     auto out = [&](const char *t) { LOGI("BFI Presenter: cost test: %s", t); if (f) fprintf(f, "%s\n", t); };
     snprintf(line, sizeof(line), "BFI Presenter %s cost test%s -- -1 = not known (the times come from the game's Reflex reports)", BFI_ADDON_VERSION, whole ? "" : " (stopped early)");
     out(line);
-    snprintf(line, sizeof(line), "%-44s %6s %6s %9s %9s %9s %9s %9s %9s %9s %9s %9s %9s", "", "fps", "real", "GPU frame", "GPU busy", "GPU idle", "game CPU", "sim>GPU", "GPU load", "sim ms", "stats/s", "count/s", "meter/s");
+    snprintf(line, sizeof(line), "%-44s %6s %6s %9s %9s %9s %9s %9s %9s %9s", "", "fps", "real", "GPU frame", "GPU busy", "GPU idle", "game CPU", "sim>GPU", "GPU load", "sim ms");
     out(line);
     for (int k = 0; k < kStepN; k++)
     {
         const Sum &s = sum[k];
         if (!s.n[0]) continue;
         const double fr = s.Get(1), ac = s.Get(2);
-        snprintf(line, sizeof(line), "%-44s %6.1f %6.1f %9.2f %9.2f %9.2f %9.2f %9.2f %9.1f %9.2f %9.0f %9.0f %9.0f", kSteps[k].name, s.Get(0), s.Get(6), fr, ac, fr >= 0.0 && ac >= 0.0 ? fr - ac : -1.0,
-                 s.Get(3), s.Get(4), s.Get(5), s.Get(2 + 5), s.Get(8), s.Get(9), s.Get(10));
+        snprintf(line, sizeof(line), "%-44s %6.1f %6.1f %9.2f %9.2f %9.2f %9.2f %9.2f %9.1f %9.2f", kSteps[k].name, s.Get(0), s.Get(6), fr, ac, fr >= 0.0 && ac >= 0.0 ? fr - ac : -1.0,
+                 s.Get(3), s.Get(4), s.Get(5), s.Get(7));
         out(line);
     }
     out("The presenter's own drawing on the GPU: ms each (how many a second)");
@@ -148,7 +123,6 @@ static void Tick(const Status &now, const ReflexSecond &r)
     Sum d[4 + kCrtPostN] = { lit, dark, moves };
     for (int k = 0; k <= kCrtPostN; k++) { d[3 + k] = pass[k]; pass[k] = Sum(); }
     lit = dark = moves = Sum();
-    const long statN = statCalls.exchange(0), countN = countCalls.exchange(0), meterN = meterCalls.exchange(0);
     if (asked)
     {
         asked = false;
@@ -174,7 +148,7 @@ static void Tick(const Status &now, const ReflexSecond &r)
         if (r.frames > 0) { s.Add(1, r.gpuFrameMs); s.Add(2, r.gpuActiveMs); s.Add(3, r.simPresentMs); s.Add(4, r.simGpuMs); }
         s.Add(5, now.gpuLoad); s.Add(6, r.renderedFps);
         if (r.frames > 0) s.Add(7, r.simMs);
-        s.Add(8, (double)statN); s.Add(9, (double)countN); s.Add(10, (double)meterN);
+
         PSum &q = psum[step];
         for (int i = 0; i < 4 + kCrtPostN; i++) { q.ms[i] += d[i].v[0]; q.n[i] += d[i].n[0]; }
         q.secs++;

@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t20"
+#define BFI_ADDON_VERSION "1.0.79-t21"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -420,6 +420,7 @@ struct Settings
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
     int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
+    int   fgReflexFix = 1;    // FrameGenReflexFix (1.0.79): the driver's low latency mode off while it holds frame generation back (dx/bfi_fgreflex.h)
     int   rfxOwnPace = 0;     // ReflexOwnPacing (1.0.79 test): the frame start paced by the presenter instead of the driver's Reflex (dx/bfi_simpace.h)
     int   capFpsAuto = 0;     // 1.0.74 (test): the frame rate cap picks its rate itself, from a ladder at simple fractions of the strobe rate
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
@@ -680,6 +681,7 @@ static void LoadSettings(Settings &s)
     s.autoCap = IniInt("AutoFrameCap", 1) ? 1 : 0;
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
     s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
+    s.fgReflexFix = std::max(0, std::min(2, IniInt("FrameGenReflexFix", 1)));
     s.rfxOwnPace = IniInt("ReflexOwnPacing", 0) ? 1 : 0;
     s.capFpsAuto = IniInt("CapFpsAuto", 0) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
@@ -1030,6 +1032,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("AutoFrameCap", s.autoCap);
     I("CapWithReflex", s.capReflex);
     I("CapFpsWithReflex", s.capFpsReflex);
+    I("FrameGenReflexFix", s.fgReflexFix);
     I("ReflexOwnPacing", s.rfxOwnPace);
     I("CapFpsAuto", s.capFpsAuto);
     I("ReflexAlign", s.reflexAlign);
@@ -4675,14 +4678,13 @@ struct ReflexSecond
     double renderedFps = -1.0;   // rendered frames a second (frame numbers)
     int    limitUs = 0;          // Reflex frame limit in effect
 };
-#ifdef _WIN64
-static void OobQueue(int type);                          // the presenter's queue out of band for the driver's Reflex
-static void OobMark(bool start);
-#else
-static void OobQueue(int) {}
-static void OobMark(bool) {}
-#endif
 #include "bfi_costtest.h"
+#ifdef _WIN64
+static bool RfxGameLowLatency();                         // the game has its Reflex low latency on
+#else
+static bool RfxGameLowLatency() { return false; }
+#endif
+#include "bfi_fgreflex.h"                   // frame generation freed from the driver's Reflex hold
 namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
@@ -7261,9 +7263,7 @@ static DWORD WINAPI PresenterThread(void *)
         PresStage(ST_PRESENT);
         HRESULT hr;
         // cost test: a game frame already presented isn't again -- the swap chain then gets the game's presents only
-        OobMark(true);
         hr = cost::onlyNew && pickId == lastShownId ? S_OK : OwnPresent();
-        OobMark(false);
         const double tPres = Now();
         if (tPres - tSub > 0.75 / (modeHz > 0.0 ? modeHz : 120.0)) secSlowPres++;
         PresStage(ST_IDLE);
@@ -9377,6 +9377,13 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
                 pace::Learn(rs, stNow.gameFps);
+                if (!cost::Running() && !g_dx11.load())
+                {
+                    const bool ll = RfxGameLowLatency();
+                    const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
+                    const double lim = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
+                    fgr::Tick(s.fgReflexFix, stNow.fgActive != 0, ll, stNow.gameFps, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, stNow.gpuLoad);
+                }
                 cost::Tick(stNow, rs);
                 if (rfxf)
                 {
@@ -9454,6 +9461,7 @@ static DWORD WINAPI PresenterThread(void *)
     }
     cost::Stop();
     pace::Stop();
+    fgr::Stop();
     if (logf) fclose(logf);
     if (rfxf) fclose(rfxf);
     SafeRelease(output);
@@ -10333,7 +10341,7 @@ static void GameStats(DXGI_FRAME_STATISTICS *st)
 {
     static std::atomic<UINT64> lastId{~0ull};
     static std::atomic<UINT> atRefresh{0};
-    const UINT64 id = cost::statMode == 1 ? g_frameId : g_shownGameFrames.load();   // cost test: shown when handed over
+    const UINT64 id = g_shownGameFrames.load();
     if (g_virtualStats.load() >= 2)
     {
         if (lastId.exchange(id) != id) atRefresh.store(st->SyncRefreshCount);
@@ -10358,8 +10366,6 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
     }
     const HRESULT hr = o_GetFS(sc, st);
     if (t_presenterThread || t_ownCall || !IsManaged(sc)) return hr;
-    cost::statCalls++;
-    if (cost::statMode == 2) return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
     if (!g_statsReadLogged.exchange(true))
         LOGI("BFI Presenter: the game reads frame statistics (%s)",
              g_virtualStats.load() ? "reported in terms of its own frames" : "real values, GameFrameStatistics=0");
@@ -10372,7 +10378,6 @@ static HRESULT STDMETHODCALLTYPE hk_GetLPC(IDXGISwapChain *sc, UINT *n)
     if (!t_ownCall && !t_presenterThread && IsGame11(sc) && n) { *n = (UINT)g_frameId; return S_OK; }
     const HRESULT hr = o_GetLPC(sc, n);
     if (t_presenterThread || t_ownCall || !IsManaged(sc)) return hr;
-    cost::countCalls++;
     if (!g_statsReadLogged.exchange(true))
         LOGI("BFI Presenter: the game reads its present count (%s)",
              g_virtualStats.load() ? "reported in terms of its own frames" : "real value, GameFrameStatistics=0");
@@ -10951,7 +10956,7 @@ static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
     const bool strip = us <= 0 && (g_rfxLimitBad.load() || g_sleepActive.load() || g_sleepLimitUs.load() > 0 || g_sleepFgStrip.load()) && p->minIntervalUs > 0;
     if (us > 0) q.minIntervalUs = (uint32_t)us;
     if (strip) q.minIntervalUs = 0;
-    const bool noRfx = cost::noReflex || pace::on;       // the frame start paced by the presenter (or the cost test)
+    const bool noRfx = cost::noReflex || pace::on || fgr::Active();       // the frame start paced by the presenter (or the cost test)
     if (noRfx) { q.lowLatency = q.boost = 0; q.minIntervalUs = 0; }
     if (us > 0) { g_rfxApplied = q; g_rfxAppliedValid = true; }
     ReleaseSRWLockExclusive(&g_rfxLock);
@@ -11041,7 +11046,6 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
         g_sleepWaits.fetch_add(1);
         nextT += iv;
     }
-    if (cost::skipSleep) return 0;                       // cost test
     return o_NvSleep(dev);
 }
 
@@ -14658,7 +14662,7 @@ static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
     const int r = o_NvGetSleepStatus(dev, st);
     if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
     if (r == 0 && st && !pace::on.load()) pace::Status(st->lowLatency != 0);
-    if (r == 0 && st && (pace::on.load() || cost::noReflex.load())) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
+    if (r == 0 && st && (pace::on.load() || fgr::Active() || cost::noReflex.load())) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
     if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
     {
         g_gamePresent11.store(1);
@@ -14678,11 +14682,9 @@ static void RfxTakeDev(IUnknown *dev)
     if (!g_rfxGameSeen && g_rfxDev != dev) g_rfxDev = dev;
     ReleaseSRWLockExclusive(&g_rfxLock);
 }
-static std::atomic<UINT64> g_oobFrame{0};
 static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
 {
     pace::Marker(p);
-    if (p && ((const int *)p)[4] == 4) g_oobFrame.store(((const UINT64 *)p)[1]);   // PRESENT_START: its frame
     const int r = o_NvMarker(dev, p);
     if (g_rfxMarkerCalls.load() == 0) RfxTakeDev(dev);
     if (g_rfxMarkerCalls.fetch_add(1) == 0)
@@ -14706,105 +14708,6 @@ static void ReflexProbe()
     LOGI("BFI Presenter: Reflex probe: the game's NvAPI Reflex calls are counted from now (sleep mode, sleep, sleep status, markers)");
 }
 
-// 1.0.79 t19: DLSS frame generation's flip metering on RTX 50 cards -- called right before the first Present of each batch of
-// frames, for the display hardware to space that batch evenly. Its frames never reach the swap chain here: the presenter's own
-// presents do. Watched and counted; the cost test (Ctrl+Shift+T) can switch it off. Layout: NVIDIA's public nvapi.h.
-struct NvFlipConfig { UINT version, perBatch, feedback, presented; float batchMs, minMs; };
-static_assert(sizeof(NvFlipConfig) == 24, "NV_FLIP_CONFIG_V2 layout");
-typedef int (__cdecl *PFN_NvFlip)(IUnknown *, UINT, NvFlipConfig *);
-static PFN_NvFlip o_NvFlip = nullptr;
-static int __cdecl hk_NvFlip(IUnknown *q, UINT src, NvFlipConfig *c)
-{
-    const long n = cost::meterCalls.fetch_add(1);
-    if (!o_NvFlip) return -1;                                      // called while the hook goes in
-    if (!c) return o_NvFlip(q, src, c);
-    const int m = cost::meter.load();
-    const UINT per = c->perBatch;
-    if (m) c->perBatch = 0;
-    const int r = o_NvFlip(q, src, c);
-    c->perBatch = per;
-    if (m == 2) c->feedback |= 1;                                  // no independent flip: it paces its frames itself
-    static std::atomic<long> logged{0};
-    static std::atomic<int> lastM{-1};
-    if (n == 0 && logged.fetch_add(1) < 40 && lastM.exchange(m) != m)
-        LOGI("BFI Presenter: flip metering: queue %p, display %u, version 0x%08X, %u frames a batch (sent as %u), %u presented, %.2f ms a batch: "
-             "result %d, feedback %u", (void *)q, src, c->version, per, m ? 0 : per, c->presented, (c->version >> 16) >= 2 ? c->batchMs : 0.0f, r, c->feedback);
-    return r;
-}
-// 1.0.79 t20: queues that run out of band from the game's frames (NVIDIA's nvapi.h). DLSS frame generation reports its own
-// present queue this way; the presenter's queue, with its presents on every refresh, never was reported. What the game reports
-// is logged; the cost test reports the presenter's.
-struct NvAsyncMarker { UINT version; UINT pad0; UINT64 frame; int type; UINT pad1; UINT64 presentFrame; BYTE internal; BYTE rsvd[55]; };
-static_assert(sizeof(NvAsyncMarker) == 88, "NV_ASYNC_FRAME_MARKER_PARAMS_V1 layout");
-typedef int (__cdecl *PFN_NvOob)(ID3D12CommandQueue *, int);
-typedef int (__cdecl *PFN_NvAsync)(ID3D12CommandQueue *, NvAsyncMarker *);
-static PFN_NvOob g_nvOob = nullptr, o_NvOob = nullptr;
-static PFN_NvAsync g_nvAsync = nullptr, o_NvAsync = nullptr;
-static int __cdecl hk_NvOob(ID3D12CommandQueue *q, int type)
-{
-    if (!o_NvOob) return -1;
-    const int r = o_NvOob(q, type);
-    static std::atomic<int> n{0};
-    if (n.fetch_add(1) < 12) LOGI("BFI Presenter: out of band: the game reports queue %p as type %d: result %d", (void *)q, type, r);
-    return r;
-}
-static int __cdecl hk_NvAsync(ID3D12CommandQueue *q, NvAsyncMarker *m)
-{
-    if (!o_NvAsync) return -1;
-    const int r = o_NvAsync(q, m);
-    static std::atomic<int> n{0};
-    if (m && n.load() < 16 && n.fetch_add(1) < 16)
-        LOGI("BFI Presenter: out of band: the game's marker %d on queue %p: frame %llu, presented frame %llu, internal %d, version 0x%08X: result %d",
-             m->type, (void *)q, (unsigned long long)m->frame, (unsigned long long)m->presentFrame, m->internal, m->version, r);
-    return r;
-}
-static void OobQueue(int type)
-{
-    if (!g_ownPresentQueue || !g_presQueue || g_dx11.load()) { LOGW("BFI Presenter: out of band: the presenter has no queue of its own here"); return; }
-    PFN_NvOob f = o_NvOob ? o_NvOob : g_nvOob;
-    if (!f) { LOGW("BFI Presenter: out of band: not in this driver"); return; }
-    const int r = f(g_presQueue, type);
-    LOGI("BFI Presenter: out of band: the presenter's queue %p reported as type %d: result %d", (void *)g_presQueue, type, r);
-}
-// Around each of the presenter's presents, only in the cost test's step for it.
-static void OobMark(bool start)
-{
-    if (!cost::marks.load(std::memory_order_relaxed)) return;
-    PFN_NvAsync f = o_NvAsync ? o_NvAsync : g_nvAsync;
-    if (!f || !g_ownPresentQueue || !g_presQueue || g_dx11.load()) return;
-    static UINT64 presentId = 0;
-    static int said = 0;
-    if (start) presentId++;
-    NvAsyncMarker m = {};
-    m.version = (UINT)sizeof(m) | (1u << 16);
-    m.frame = g_oobFrame.load();
-    m.type = start ? 11 : 12;
-    m.presentFrame = presentId;
-    const int r = f(g_presQueue, &m);
-    if (said < 2) { said++; LOGI("BFI Presenter: out of band: the presenter's present marker %d: frame %llu: result %d", m.type, (unsigned long long)m.frame, r); }
-}
-static void FlipMeterWatch()
-{
-    static bool done = false;
-    if (done || g_rfxApi != 1 || sizeof(void *) != 8) return;
-    done = true;
-    HMODULE nv = GetModuleHandleA("nvapi64.dll");
-    PFN_NvQI qi = nv ? (PFN_NvQI)(void *)GetProcAddress(nv, "nvapi_QueryInterface") : nullptr;
-    void *f = qi ? (void *)qi(0xF3148C42) : nullptr;
-    char why[96] = "not in this driver";
-    if (f) { why[0] = 0; o_NvFlip = (PFN_NvFlip)InlineHook64(f, (void *)&hk_NvFlip, why, sizeof(why)); }
-    if (qi)
-    {
-        char w2[96] = "not in this driver", w3[96] = "not in this driver";
-        g_nvOob   = (PFN_NvOob)qi(0x03D6E8CB);
-        g_nvAsync = (PFN_NvAsync)qi(0x13C98F73);
-        if (g_nvOob)   { w2[0] = 0; o_NvOob = (PFN_NvOob)InlineHook64((void *)g_nvOob, (void *)&hk_NvOob, w2, sizeof(w2)); }
-        if (g_nvAsync) { w3[0] = 0; o_NvAsync = (PFN_NvAsync)InlineHook64((void *)g_nvAsync, (void *)&hk_NvAsync, w3, sizeof(w3)); }
-        LOGI("BFI Presenter: out of band queues: %s (%s), markers: %s (%s)", o_NvOob ? "watched" : "can't be watched", w2, o_NvAsync ? "watched" : "can't be watched", w3);
-    }
-    LOGI("BFI Presenter: flip metering: %s%s%s%s", o_NvFlip ? "watched" : "can't be watched", why[0] ? " (" : "", why, why[0] ? ")" : "");
-}
-
 static void ReflexWatch()
 {
     if (g_rfxHooked != 0 || !g_nvSetSleepMode) return;
@@ -14820,6 +14723,13 @@ static void ReflexWatch()
 }
 
 // Once a second, from the presenter thread. limitUs: the frame limit wanted (0 = none).
+static bool RfxGameLowLatency()
+{
+    AcquireSRWLockShared(&g_rfxLock);
+    const bool on = g_rfxGameSeen && g_rfxGame.lowLatency != 0;
+    ReleaseSRWLockShared(&g_rfxLock);
+    return on;
+}
 static int ReflexGameLimitUs()
 {
     AcquireSRWLockShared(&g_rfxLock);
@@ -14916,7 +14826,6 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
     g_rfxWantLimitUs.store(limitUs);
     ReflexWatch();    // 1.0.58-t9: always, to see the game's sleep mode (before: only while a limit was sent)
     ReflexProbe();
-    FlipMeterWatch();
     {
         static double t = 0.0;
         if (Now() - t >= 10.0)
@@ -15029,6 +14938,9 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
         base.version = BFI_NVVER(NvSleepParams);
         NvSleepParams want = base;
         if (limitUs > 0) want.minIntervalUs = (uint32_t)limitUs;
+        // 1.0.79 t21: the driver's mode is off (see below): a limit sent here (after a stall, until the one at the game's sleep
+        // is back) had the game's own low latency in it and switched it on again for good
+        if (cost::noReflex || pace::on || fgr::Active()) { want.lowLatency = want.boost = 0; want.minIntervalUs = 0; }
         static double lastSent = 0.0;
         const bool same = appliedValid && applied.minIntervalUs == want.minIntervalUs && applied.lowLatency == want.lowLatency &&
                           applied.boost == want.boost;
@@ -15052,7 +14964,7 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     // setting back after it.
     {
         static bool was = false;
-        const bool now = cost::noReflex || pace::on;
+        const bool now = cost::noReflex || pace::on || fgr::Active();
         if (now != was && (seen || pace::asked.load()))
         {
             was = now;
@@ -19401,6 +19313,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             ImGui::EndDisabled();
             ImGui::Unindent(16.0f);
+            {
+                bool fr = s.fgReflexFix != 0;
+                if (ImGui::Checkbox("Free frame generation when Reflex holds it back", &fr)) s.fgReflexFix = fr ? 1 : 0;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("With NVIDIA frame generation, the driver's Reflex counts the presenter's own presents too and can hold\n"
+                                      "the game at about half its frame rate with the GPU half idle (Control Resonant: 30 instead of 69 fps).\n"
+                                      "On: when that happens, the driver's low latency mode is switched off while frame generation runs, and\n"
+                                      "switched back on if the frame rate doesn't rise. The frame limit still keeps the game's frames from queuing.\n"
+                                      "On by default. FrameGenReflexFix (2 = always, without trying).");
+                if (st.fgActive && s.fgReflexFix)
+                {
+                    static const char *kFr[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
+                    ImGui::SameLine(); ImGui::TextDisabled("%s", kFr[std::max(0, std::min(3, fgr::state.load()))]);
+                }
+            }
             bool fl = s.fgLimitNoReflex != 0;
             // Acts only on frame generation it detects in a game without Reflex: greyed out otherwise. The setting is kept,
             // and the box comes back by itself once frame generation starts.

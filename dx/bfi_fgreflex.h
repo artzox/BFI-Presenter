@@ -1,0 +1,67 @@
+// BFI Presenter -- frame generation freed from the driver's Reflex hold (FrameGenReflexFix, 1.0.79; part of bfi_presenter.cpp).
+// The driver's low latency mode times the game's frames by the presents it sees on the swap chain. With the presenter those are
+// its own, one per refresh, repeats included. With DLSS frame generation it held Control Resonant at 30 frames a second (15
+// rendered) with the GPU half idle; with the mode off: 69, GPU 99.7% (t20; repeats left out instead: 52; statistics, latency,
+// flip metering, out-of-band queues: no change). So while frame generation runs, the driver's mode is switched off and the game
+// is told it is on: frame generation needs that. The presenter's frame limit at the game's Reflex sleep still holds the game.
+// Automatic (1): only when the game is well under its target with the GPU not busy, and kept only if the frame rate rises.
+namespace fgr
+{
+static std::atomic<bool> on{false};                      // the driver's mode is off for this
+static std::atomic<int> state{0};                        // for the window: 0 not needed, 1 trying, 2 in use, 3 didn't help
+static int slow = 0, secs = 0, wait = 0, tries = 0;
+static double before = 0.0, after = 0.0, sum = 0.0;
+static bool helped = false;                              // in this session: straight on the next time
+static bool Active() { return on.load() && !cost::keepDrv.load(); }
+static void Off() { on = false; slow = secs = 0; sum = 0.0; }
+static void Stop() { Off(); state = 0; wait = 0; }
+// Once a second. target: the frame rate the game could be shown at (the strobe rate, or the frame limit in use).
+static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, double gpuLoad)
+{
+    if (wait > 0) wait--;
+    if (mode == 0 || !fg || !lowLatency)
+    {
+        if (on) LOGI("BFI Presenter: frame generation: the driver's low latency mode is the game's again (%s)",
+                     mode == 0 ? "FrameGenReflexFix=0" : !fg ? "frame generation stopped" : "the game switched it off");
+        Off();
+        if (state != 3 || !fg) state = 0;
+        return;
+    }
+    if (on)
+    {
+        if (state != 1) return;
+        if (++secs > 4) sum += fps;                      // the first seconds: frame generation finding its new pace
+        if (secs < 8) return;
+        after = sum / 4.0;
+        if (after >= 1.15 * before)
+        {
+            state = 2; helped = true;
+            LOGI("BFI Presenter: frame generation: %.0f frames a second with the driver's low latency mode off, %.0f with it -- it stays off while "
+                 "frame generation runs", after, before);
+        }
+        else
+        {
+            const int w = std::min(1800, 120 << std::min(4, tries)); tries++;
+            LOGI("BFI Presenter: frame generation: the driver's low latency mode off made no difference (%.0f frames a second, %.0f before) -- "
+                 "on again, next try in %d s at the earliest", after, before, w);
+            Off(); state = 3; wait = w;
+        }
+        return;
+    }
+    if (mode >= 2 || helped)
+    {
+        if (++slow < 2) return;
+        on = true; state = 2;
+        LOGI("BFI Presenter: frame generation: the driver's low latency mode switched off (%s)", mode >= 2 ? "FrameGenReflexFix=2" : "it helped earlier in this session");
+        return;
+    }
+    const bool held = wait == 0 && fps > 5.0 && target > 0.0 && fps < 0.8 * target && gpuLoad > 0.0 && gpuLoad < 80.0;
+    if (!held) { slow = 0; sum = 0.0; return; }
+    sum += fps;
+    if (++slow < 5) return;
+    before = sum / slow;
+    LOGI("BFI Presenter: frame generation is held back: %.0f frames a second of %.0f with the GPU at %.0f%% -- trying the driver's low latency "
+         "mode off (FrameGenReflexFix)", before, target, gpuLoad);
+    on = true; state = 1; secs = 0; sum = 0.0;
+}
+}
