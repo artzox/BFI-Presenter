@@ -270,7 +270,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t33"
+#define BFI_ADDON_VERSION "1.0.79-t34"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -8103,11 +8103,13 @@ static DWORD WINAPI PresenterThread(void *)
                     for (int i = 0; i < 6; i++)
                     {
                         const double v = strobe * kFrac[i];
-                        if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
+                        if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0 || (i == 5 && userCapFps >= 0.96 * v))) ladder[nL++] = v;
                     }
                     static float ceilWas = 0.0f;
                     if (cur >= 0 && userCapFps != ceilWas) cur = -1;   // the slider moved: start again from it
                     ceilWas = userCapFps;
+                    // t34: a fixed rate set on the slider (held by Reflex's limit, a change left no line in the log)
+                    { static float was = 0.0f; static int wasA = -1; if (userCap == 6 && (userCapFps != was || s.capFpsAuto != wasA)) { was = userCapFps; wasA = s.capFpsAuto; LOGI("BFI Presenter: frame rate cap set to %.0f fps (%s)", (double)was, wasA ? "the highest rate for Automatic" : "fixed, Automatic off"); } }
                     const bool on = userCap == 6 && s.capFpsAuto && !fgWas && nL > 0;
                     if (!on)
                     {
@@ -8178,7 +8180,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // guard resumed, and a second at 20.0 fps 5 s after one -- read as 40 failing, it went to 30 for 42 s)
                         else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0 && autop::state.load() != 1)   // 1.0.79: the rate stays while ReflexOwnPacing=2 tries
                         {
-                            const double r = ladder[cur], fps = g_status.gameFps;
+                            const double r = ladder[cur], fps = g_status.gameFps, clk = g_gpuLoad.Clock();
                             // t11: video memory over the game's budget (Witcher 3: 14.3 of 14.2 GB, 24-28 fps at 30 while the GPU waited
                             // on system memory): no step up during it or for 20 s after, and a try it spoils isn't held against the rate
                             if (g_status.vramOver) vramT = t;
@@ -8201,6 +8203,8 @@ static DWORD WINAPI PresenterThread(void *)
                             // else the GPU load and the presenter's hold. t1 took the frame time less the wait in Reflex's sleep: Reflex
                             // sleeps the CPU until the GPU is ready, so that waited ~20 ms at 40 fps while the GPU was busy 19-22 ms of the
                             // 25 (Oblivion Remastered): 45 was tried every 15-30 s and fell short every time
+                            // t34: what it judges by, every 20 s
+                            { static double sayT = -100.0; if (t - sayT >= 20.0) { sayT = t; LOGI("BFI Presenter: automatic frame rate cap at %.0f fps: game %.1f fps, GPU %.0f %% at %d of %d MHz (counted as %.0f %%), its frames %.1f ms", r, fps, g_status.gpuLoad, g_gpuLoad.Mhz(), g_gpuLoad.MaxMhz(), g_status.gpuLoad * clk, workEma); } }
                             bool capInSubmit = false;
                             double work = -1.0;
                             if (t - rsLastT < 3.0 && rsLast.frames > 0 && rsLast.gpuActiveMs > 0.0)
@@ -8209,11 +8213,11 @@ static DWORD WINAPI PresenterThread(void *)
                                 // the wait for this cap (Hellraiser: submit 27.7 of 27.8 ms at 36 fps, the GPU busy 15-22): counted, no rate above
                                 // ever fitted and it stayed at 36 for good. Left out then: the GPU's time and load decide, with more to spare
                                 const double period = 1000.0 / r;
-                                capInSubmit = fps >= 0.97 * r && rsLast.gpuActiveMs < 0.85 * period && std::max(rsLast.submitMs, rsLast.simMs) > 0.93 * period;
-                                work = rsLast.gpuActiveMs;
+                                capInSubmit = fps >= 0.97 * r && rsLast.gpuActiveMs * clk < 0.85 * period && std::max(rsLast.submitMs, rsLast.simMs) > 0.93 * period;
+                                work = rsLast.gpuActiveMs * clk;
                                 if (!capInSubmit || rsLast.submitMs <= 0.93 * period) work = std::max(work, rsLast.submitMs);
                                 if (!capInSubmit || rsLast.simMs <= 0.93 * period) work = std::max(work, rsLast.simMs);
-                                if (capInSubmit && g_status.gpuGame > 0.0) work = std::max(work, g_status.gpuGame / 100.0 * period);
+                                if (capInSubmit && g_status.gpuGame > 0.0) work = std::max(work, g_status.gpuGame / 100.0 * period * clk);
                                 static bool said = false;
                                 if (capInSubmit && !said)
                                 {
@@ -8223,12 +8227,12 @@ static DWORD WINAPI PresenterThread(void *)
                             }
                             else
                             {
-                                if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
+                                if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r * clk;
                                 if (n > 0) work = std::max(work, 1000.0 / r - capAvgMs);
                             }
                             // 1.0.77 t10: the whole GPU load over the frame time. Reflex's GPU time leaves out what runs beside the game's own frame (the
                         // presenter's passes, the desktop): Hellraiser 16.6 ms by the reports where the GPU was busy 20 of 23
-                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps : -1.0;
+                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps * clk : -1.0;
                         if (t - rsLastT < 3.0 && rsLast.frames > 0 && fps >= 0.9 * r) work = std::max(work, loadMs);
                         if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;   // not loads or hitches
@@ -8293,12 +8297,12 @@ static DWORD WINAPI PresenterThread(void *)
                             if (fullShort >= 12) { fullShort = 0; shortSecs = 2; }
                             // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
-                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
-                        // 1.0.79 t33: and only with a sign that the rate is really about to go: under 98% of it, or a frame skipped, in 2 of the last 5 s.
+                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad * clk >= 97.0 ? 1u : 0u)) & 15u) : 0u;
+                        // 1.0.79 t33: and only with a sign that the rate is really about to go: under 96% of it, or 2 frames skipped, in 2 of the last 5 s.
                         // A GPU given less to do lowers its clocks and still reads full (God of War, 2018: 45 held and 40 held, both "full" and left,
                         // down to 36 -- and 55 fps two seconds after the cap was taken off)
                         static unsigned signBits = 0;
-                        signBits = settled ? (((signBits << 1) | ((fps < 0.98 * r || secFrameSkips > 0) ? 1u : 0u)) & 31u) : 0u;
+                        signBits = settled ? (((signBits << 1) | ((fps < 0.96 * r || secFrameSkips >= 2) ? 1u : 0u)) & 31u) : 0u;
                         const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
                         if (!autop::HoldsCap(cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull), g_status.gpuLoad) && cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                             {

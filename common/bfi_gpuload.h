@@ -38,6 +38,7 @@ public:
         const DWORD now = GetTickCount();
         if (state_ == 2 || (lastTick_ && now - lastTick_ < 950)) return;
         lastTick_ = now;
+        ReadClock(log);
         if (state_ == 0)
         {
             state_ = Open() ? 1 : 2;
@@ -83,8 +84,50 @@ public:
     // Percent, or -1 when unknown.
     double Total() const { return total_.load(); }
     double Game()  const { return game_.load(); }
+    // 1.0.79 t34: how fast the GPU runs against the fastest seen while busy in the last minutes (NVIDIA, through nvml.dll of the driver), 1 when unknown.
+    // Under a frame rate cap the GPU lowers its clock until it is busy nearly all the time: "99 %" at 2/3 of the clock is no full GPU. Clocks lowered
+    // by the power limit or the temperature aren't room: 1 then. A fifth is left out (work that waits on memory doesn't speed up with the clock).
+    double Clock() const { return clock_.load(); }
+    int Mhz() const { return mhz_.load(); }
+    int MaxMhz() const { return maxMhz_.load(); }
 
 private:
+    template <class LogFn> void ReadClock(LogFn log)
+    {
+        typedef int (*PFN_V)(); typedef int (*PFN_Count)(unsigned *); typedef int (*PFN_Handle)(unsigned, void **);
+        if (nv_ == 0)
+        {
+            nv_ = 2;
+            HMODULE m = LoadLibraryA("nvml.dll");
+            if (!m) return;
+            PFN_V init = (PFN_V)(void *)GetProcAddress(m, "nvmlInit_v2");
+            PFN_Count cnt = (PFN_Count)(void *)GetProcAddress(m, "nvmlDeviceGetCount_v2");
+            PFN_Handle hnd = (PFN_Handle)(void *)GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2");
+            nvClock_ = (PFN_Clock)(void *)GetProcAddress(m, "nvmlDeviceGetClockInfo");
+            nvWhy_ = (PFN_Why)(void *)GetProcAddress(m, "nvmlDeviceGetCurrentClocksThrottleReasons");
+            unsigned c = 0;
+            if (!init || !cnt || !hnd || !nvClock_ || !nvWhy_ || init() != 0 || cnt(&c) != 0 || c != 1 || hnd(0, &nvDev_) != 0 || !nvDev_) return;
+            nv_ = 1;
+            log(0, "GPU clock read from the driver (nvml.dll)");
+        }
+        if (nv_ != 1) return;
+        unsigned mhz = 0; unsigned long long why = 0;
+        if (nvClock_(nvDev_, 0, &mhz) != 0 || mhz == 0 || nvWhy_(nvDev_, &why) != 0) { clock_.store(1.0); mhz_.store(0); return; }
+        const bool limited = (why & 0xECull) != 0;           // power cap, slowdown, thermal, power brake
+        if (total_.load() >= 60.0 && (double)mhz > max_) max_ = mhz;
+        else max_ *= 0.9998;                                 // forgotten slowly (about 11 % in 10 minutes)
+        const double r = max_ > 0.0 ? (double)mhz / max_ : 1.0;
+        clock_.store(limited || r > 0.97 || r <= 0.0 ? 1.0 : 1.0 - 0.8 * (1.0 - r));
+        mhz_.store((int)mhz); maxMhz_.store((int)(max_ + 0.5));
+    }
+    typedef int (*PFN_Clock)(void *, int, unsigned *);
+    typedef int (*PFN_Why)(void *, unsigned long long *);
+    PFN_Clock nvClock_ = nullptr; PFN_Why nvWhy_ = nullptr;
+    void *nvDev_ = nullptr;
+    int nv_ = 0;                    // 0 not tried, 1 reading, 2 not available
+    double max_ = 0.0;
+    std::atomic<double> clock_{1.0};
+    std::atomic<int> mhz_{0}, maxMhz_{0};
     typedef PDH_STATUS (WINAPI *PFN_Open)(LPCWSTR, DWORD_PTR, PDH_HQUERY *);
     typedef PDH_STATUS (WINAPI *PFN_Add)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER *);
     typedef PDH_STATUS (WINAPI *PFN_Collect)(PDH_HQUERY);

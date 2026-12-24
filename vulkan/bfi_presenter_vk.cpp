@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.79-t33"
+#define BFI_VERSION "1.0.79-t34"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4423,11 +4423,12 @@ static void PresenterThread(Swapchain *sc)
                 for (int i = 0; i < 6; i++)
                 {
                     const double v = strobe * kFrac[i];
-                    if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
+                    if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0 || (i == 5 && userCapFps >= 0.96 * v))) ladder[nL++] = v;
                 }
                 static float ceilWas = 0.0f;
                 if (cur >= 0 && userCapFps != ceilWas) cur = -1;   // the slider moved: start again from it
                 ceilWas = userCapFps;
+                { static float was = 0.0f; static int wasA = -1; if (userCap == 6 && (userCapFps != was || s.capFpsAuto != wasA)) { was = userCapFps; wasA = s.capFpsAuto; LOGI("BFI Presenter: frame rate cap set to %.0f fps (%s)", (double)was, wasA ? "the highest rate for Automatic" : "fixed, Automatic off"); } }
                 const bool on = userCap == 6 && s.capFpsAuto && !g_status.fgActive && nL > 0;
                 if (!on)
                 {
@@ -4507,13 +4508,15 @@ static void PresenterThread(Swapchain *sc)
                             fails[cur] = 0; failWork[cur] = 0.0; blockUntil[cur] = 0.0;
                             LOGI("BFI Presenter: automatic frame rate cap: %.0f fps held for 2 minutes -- its failed tries are forgotten", r);
                         }
+                        const double clk = g_gpuLoad.Clock();   // t34: as DX
+                        { static double sayT = -100.0; if (t - sayT >= 20.0) { sayT = t; LOGI("BFI Presenter: automatic frame rate cap at %.0f fps: game %.1f fps, GPU %.0f %% at %d of %d MHz (counted as %.0f %%), its frames %.1f ms", r, fps, g_status.gpuLoad, g_gpuLoad.Mhz(), g_gpuLoad.MaxMhz(), g_status.gpuLoad * clk, workEma); } }
                         double work = -1.0;   // the game's time per frame: its GPU share of the period, at least the period less the presenter's hold
-                        if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
-                        else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r;
+                        if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r * clk;
+                        else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r * clk;
                         if (n > 0) work = std::max(work, 1000.0 / r - capWaitMs);
                         // 1.0.77 t10: the whole GPU load over the frame time. Reflex's GPU time leaves out what runs beside the game's own frame (the
                         // presenter's passes, the desktop): Hellraiser 16.6 ms by the reports where the GPU was busy 20 of 23
-                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps : -1.0;
+                        const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps * clk : -1.0;
                         if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
                         static double unsettledT = -100.0;
@@ -4563,11 +4566,11 @@ static void PresenterThread(Swapchain *sc)
                         if (fullShort >= 12) { fullShort = 0; shortSecs = 2; }
                         // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
-                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
-                        // 1.0.79 t33: and only with a sign that the rate is really about to go (as the DX add-on): under 98% of it, or a frame skipped, in
+                        fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad * clk >= 97.0 ? 1u : 0u)) & 15u) : 0u;
+                        // 1.0.79 t33: and only with a sign that the rate is really about to go (as the DX add-on): under 96% of it, or 2 frames skipped, in
                         // 2 of the last 5 s -- a GPU given less to do lowers its clocks and still reads full
                         static unsigned signBits = 0;
-                        signBits = settled ? (((signBits << 1) | ((fps < 0.98 * r || secFrameSkips > 0) ? 1u : 0u)) & 31u) : 0u;
+                        signBits = settled ? (((signBits << 1) | ((fps < 0.96 * r || secFrameSkips >= 2) ? 1u : 0u)) & 31u) : 0u;
                         const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
                         if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                         {
