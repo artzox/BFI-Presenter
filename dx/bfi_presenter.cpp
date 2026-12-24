@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t19"
+#define BFI_ADDON_VERSION "1.0.79-t20"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4675,6 +4675,13 @@ struct ReflexSecond
     double renderedFps = -1.0;   // rendered frames a second (frame numbers)
     int    limitUs = 0;          // Reflex frame limit in effect
 };
+#ifdef _WIN64
+static void OobQueue(int type);                          // the presenter's queue out of band for the driver's Reflex
+static void OobMark(bool start);
+#else
+static void OobQueue(int) {}
+static void OobMark(bool) {}
+#endif
 #include "bfi_costtest.h"
 namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
@@ -7254,7 +7261,9 @@ static DWORD WINAPI PresenterThread(void *)
         PresStage(ST_PRESENT);
         HRESULT hr;
         // cost test: a game frame already presented isn't again -- the swap chain then gets the game's presents only
+        OobMark(true);
         hr = cost::onlyNew && pickId == lastShownId ? S_OK : OwnPresent();
+        OobMark(false);
         const double tPres = Now();
         if (tPres - tSub > 0.75 / (modeHz > 0.0 ? modeHz : 120.0)) secSlowPres++;
         PresStage(ST_IDLE);
@@ -14649,7 +14658,7 @@ static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
     const int r = o_NvGetSleepStatus(dev, st);
     if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
     if (r == 0 && st && !pace::on.load()) pace::Status(st->lowLatency != 0);
-    if (r == 0 && st && pace::on.load()) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
+    if (r == 0 && st && (pace::on.load() || cost::noReflex.load())) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
     if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
     {
         g_gamePresent11.store(1);
@@ -14669,9 +14678,11 @@ static void RfxTakeDev(IUnknown *dev)
     if (!g_rfxGameSeen && g_rfxDev != dev) g_rfxDev = dev;
     ReleaseSRWLockExclusive(&g_rfxLock);
 }
+static std::atomic<UINT64> g_oobFrame{0};
 static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
 {
     pace::Marker(p);
+    if (p && ((const int *)p)[4] == 4) g_oobFrame.store(((const UINT64 *)p)[1]);   // PRESENT_START: its frame
     const int r = o_NvMarker(dev, p);
     if (g_rfxMarkerCalls.load() == 0) RfxTakeDev(dev);
     if (g_rfxMarkerCalls.fetch_add(1) == 0)
@@ -14720,6 +14731,58 @@ static int __cdecl hk_NvFlip(IUnknown *q, UINT src, NvFlipConfig *c)
              "result %d, feedback %u", (void *)q, src, c->version, per, m ? 0 : per, c->presented, (c->version >> 16) >= 2 ? c->batchMs : 0.0f, r, c->feedback);
     return r;
 }
+// 1.0.79 t20: queues that run out of band from the game's frames (NVIDIA's nvapi.h). DLSS frame generation reports its own
+// present queue this way; the presenter's queue, with its presents on every refresh, never was reported. What the game reports
+// is logged; the cost test reports the presenter's.
+struct NvAsyncMarker { UINT version; UINT pad0; UINT64 frame; int type; UINT pad1; UINT64 presentFrame; BYTE internal; BYTE rsvd[55]; };
+static_assert(sizeof(NvAsyncMarker) == 88, "NV_ASYNC_FRAME_MARKER_PARAMS_V1 layout");
+typedef int (__cdecl *PFN_NvOob)(ID3D12CommandQueue *, int);
+typedef int (__cdecl *PFN_NvAsync)(ID3D12CommandQueue *, NvAsyncMarker *);
+static PFN_NvOob g_nvOob = nullptr, o_NvOob = nullptr;
+static PFN_NvAsync g_nvAsync = nullptr, o_NvAsync = nullptr;
+static int __cdecl hk_NvOob(ID3D12CommandQueue *q, int type)
+{
+    if (!o_NvOob) return -1;
+    const int r = o_NvOob(q, type);
+    static std::atomic<int> n{0};
+    if (n.fetch_add(1) < 12) LOGI("BFI Presenter: out of band: the game reports queue %p as type %d: result %d", (void *)q, type, r);
+    return r;
+}
+static int __cdecl hk_NvAsync(ID3D12CommandQueue *q, NvAsyncMarker *m)
+{
+    if (!o_NvAsync) return -1;
+    const int r = o_NvAsync(q, m);
+    static std::atomic<int> n{0};
+    if (m && n.load() < 16 && n.fetch_add(1) < 16)
+        LOGI("BFI Presenter: out of band: the game's marker %d on queue %p: frame %llu, presented frame %llu, internal %d, version 0x%08X: result %d",
+             m->type, (void *)q, (unsigned long long)m->frame, (unsigned long long)m->presentFrame, m->internal, m->version, r);
+    return r;
+}
+static void OobQueue(int type)
+{
+    if (!g_ownPresentQueue || !g_presQueue || g_dx11.load()) { LOGW("BFI Presenter: out of band: the presenter has no queue of its own here"); return; }
+    PFN_NvOob f = o_NvOob ? o_NvOob : g_nvOob;
+    if (!f) { LOGW("BFI Presenter: out of band: not in this driver"); return; }
+    const int r = f(g_presQueue, type);
+    LOGI("BFI Presenter: out of band: the presenter's queue %p reported as type %d: result %d", (void *)g_presQueue, type, r);
+}
+// Around each of the presenter's presents, only in the cost test's step for it.
+static void OobMark(bool start)
+{
+    if (!cost::marks.load(std::memory_order_relaxed)) return;
+    PFN_NvAsync f = o_NvAsync ? o_NvAsync : g_nvAsync;
+    if (!f || !g_ownPresentQueue || !g_presQueue || g_dx11.load()) return;
+    static UINT64 presentId = 0;
+    static int said = 0;
+    if (start) presentId++;
+    NvAsyncMarker m = {};
+    m.version = (UINT)sizeof(m) | (1u << 16);
+    m.frame = g_oobFrame.load();
+    m.type = start ? 11 : 12;
+    m.presentFrame = presentId;
+    const int r = f(g_presQueue, &m);
+    if (said < 2) { said++; LOGI("BFI Presenter: out of band: the presenter's present marker %d: frame %llu: result %d", m.type, (unsigned long long)m.frame, r); }
+}
 static void FlipMeterWatch()
 {
     static bool done = false;
@@ -14730,6 +14793,15 @@ static void FlipMeterWatch()
     void *f = qi ? (void *)qi(0xF3148C42) : nullptr;
     char why[96] = "not in this driver";
     if (f) { why[0] = 0; o_NvFlip = (PFN_NvFlip)InlineHook64(f, (void *)&hk_NvFlip, why, sizeof(why)); }
+    if (qi)
+    {
+        char w2[96] = "not in this driver", w3[96] = "not in this driver";
+        g_nvOob   = (PFN_NvOob)qi(0x03D6E8CB);
+        g_nvAsync = (PFN_NvAsync)qi(0x13C98F73);
+        if (g_nvOob)   { w2[0] = 0; o_NvOob = (PFN_NvOob)InlineHook64((void *)g_nvOob, (void *)&hk_NvOob, w2, sizeof(w2)); }
+        if (g_nvAsync) { w3[0] = 0; o_NvAsync = (PFN_NvAsync)InlineHook64((void *)g_nvAsync, (void *)&hk_NvAsync, w3, sizeof(w3)); }
+        LOGI("BFI Presenter: out of band queues: %s (%s), markers: %s (%s)", o_NvOob ? "watched" : "can't be watched", w2, o_NvAsync ? "watched" : "can't be watched", w3);
+    }
     LOGI("BFI Presenter: flip metering: %s%s%s%s", o_NvFlip ? "watched" : "can't be watched", why[0] ? " (" : "", why, why[0] ? ")" : "");
 }
 

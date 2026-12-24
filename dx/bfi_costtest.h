@@ -1,5 +1,5 @@
-// BFI Presenter -- cost test (test, 1.0.79 t10-t19; part of bfi_presenter.cpp). Ctrl+Shift+T while standing still in the game: the
-// parts of the presenter are switched off one after another, 12 s each, and the game's frame rate and GPU times under each are
+// BFI Presenter -- cost test (test, 1.0.79 t10-t20; part of bfi_presenter.cpp). Ctrl+Shift+T while standing still in the game: the
+// parts of the presenter are switched off one after another, 16 s each, and the game's frame rate and GPU times under each are
 // written to the log and to BFIPresenter_cost_<date>_<time>.txt beside it. The settings are put back at the end (or when the keys
 // are pressed again); nothing is saved to the ini. Everything runs on the presenter thread, once a second.
 namespace cost
@@ -9,24 +9,24 @@ namespace cost
 // l four more frames of latency, e only new frames presented (no repeats, no dark refreshes), s the driver's Reflex sleep not
 // called, m flip metering (NvAPI_D3D12_SetFlipConfig) off, n off and reported as not available, 1 frame statistics as if each frame were shown when handed over, 2 frame statistics not available
 struct Step { const char *name, *fl; };
+// 1.0.79 t20: i, q, b the presenter's queue reported to the driver as out of band (NvAPI_D3D12_NotifyOutOfBandCommandQueue:
+// ignore, present, render and present; it can't be taken back, so these come after the steps without), x a present marker too.
+// t19 in Control Resonant: with only new frames presented, frame generation made 52 frames a second instead of 30.
 static const Step kPlain[] = {
-    { "the driver's Reflex", "p" }, { "paced by the presenter", "o" }, { "cap off, the driver's Reflex", "cp" },
-    { "cap off, paced by the presenter", "co" }, { "cap off, paced, CRT hand-off off", "coh" },
-    { "cap off, paced, dark refreshes left black", "cod" }, { "cap off, no Reflex at all", "cpr" },
-    { "paced by the presenter, again", "o" },
+    { "the driver's Reflex", "p" }, { "paced by the presenter", "o" },
+    { "cap off, paced by the presenter", "co" }, { "cap off, the driver's Reflex", "cp" },
+    { "cap off, driver's Reflex, out of band: ignore", "cpi" }, { "cap off, driver's Reflex, out of band: present", "cpq" },
+    { "cap off, driver's Reflex, out of band: both", "cpb" }, { "cap off, no Reflex at all", "cpr" },
 };
-// 1.0.79 t19: with frame generation (Control Resonant: 30 frames a second in all, 70 without the presenter). Reflex stays on.
 static const Step kFg[] = {
-    { "FG: as set", "" }, { "FG: flip metering off", "m" }, { "FG: flip metering reported unavailable", "n" },
-    { "FG: only new frames presented", "e" }, { "FG: only new frames, metering off", "em" },
-    { "FG: cap and frame limits off", "c" }, { "FG: statistics at the hand-over", "1" }, { "FG: statistics not available", "2" },
-    { "FG: 4 more frames of latency", "l" }, { "FG: the driver's Reflex sleep skipped", "s" }, { "FG: everything of ours off", "ca" },
-    { "FG: all of these together", "caeln2s" }, { "FG: as set, again", "" },
+    { "FG: as set", "" }, { "FG: out of band: ignore", "i" }, { "FG: out of band: present", "q" },
+    { "FG: out of band: render and present", "b" }, { "FG: out of band: present, with markers", "qx" },
+    { "FG: the driver's low latency mode off", "r" }, { "FG: only new frames presented", "e" },
 };
 static const Step *kSteps = kPlain;
 static int kStepN = 8;
 constexpr int kStepMax = 16;
-constexpr int kSecs = 12, kSettle = 6;                  // each step: seconds, and how many of them aren't counted
+constexpr int kSecs = 16, kSettle = 10;                  // each step: seconds, and how many of them aren't counted
 struct Sum
 {
     double v[11] = {}; int n[11] = {};
@@ -36,6 +36,7 @@ struct Sum
 static std::atomic<int> step{-1};                        // changed by the presenter thread only
 static int sec = 0;
 static std::atomic<bool> darkClear{false}, noDraw{false}, noReflex{false}, onlyNew{false}, skipSleep{false};
+static std::atomic<bool> marks{false};                  // x
 static std::atomic<int> meter{0};                        // 1, 2: m, n
 static std::atomic<long> meterCalls{0};
 static std::atomic<int> statMode{0};                     // 1, 2: see Step
@@ -74,7 +75,8 @@ static void Use(int k)
     if (has('p')) n.rfxOwnPace = 0;
     if (has('w')) n.frameWarp = 0;
     if (has('h')) n.crtHandoff = 0;
-    darkClear = has('d'); noReflex = has('r'); onlyNew = has('e'); skipSleep = has('s');
+    darkClear = has('d'); noReflex = has('r'); onlyNew = has('e'); skipSleep = has('s'); marks = has('x');
+    if (has('i') || has('q') || has('b')) OobQueue(has('i') ? 2 : has('q') ? 1 : 3);
     meter = has('m') ? 1 : has('n') ? 2 : 0;
     statMode = has('1') ? 1 : has('2') ? 2 : 0;
     if (has('l') != extra && g_waitSem)
