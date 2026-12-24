@@ -270,7 +270,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t29"
+#define BFI_ADDON_VERSION "1.0.79-t30"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -10981,7 +10981,7 @@ static bool                 g_rfxGameSeen = false, g_rfxAppliedValid = false;
 static int                  g_rfxApi = 0;                    // 0 not tried, 1 available, -1 unavailable
 static int                  g_rfxHooked = 0;                 // 0 not tried, 1 hooked, -1 couldn't
 static std::atomic<int>     g_rfxWantLimitUs{0};             // 0 = no limit from the presenter
-static UINT64               g_rfxLastReport = 0;
+static UINT64               g_rfxLastReport = 0, g_rfxLastSim = 0;   // the newest frame reported: its number, and its start (us)
 
 #include "bfi_simpace.h"
 static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
@@ -14962,10 +14962,12 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     {
         double a = 0, b = 0, c = 0, g = 0, q = 0, ga = 0, sim = 0, sub = 0;
         int n = 0, ni = 0;
-        UINT64 newest = g_rfxLastReport;
+        // 1.0.79 t30: new frames told by their start time, not their number -- the numbers can start again lower (God of War
+        // Ragnarok after frame generation was switched off: no report counted any more, "no Reflex in this game")
+        UINT64 newest = g_rfxLastReport, newestSim = g_rfxLastSim;
         for (const NvFrameReport &r : res.r)
         {
-            if (!r.frameID || r.frameID <= g_rfxLastReport || !r.simStart || r.gpuEnd < r.simStart) continue;
+            if (!r.frameID || !r.simStart || r.simStart <= g_rfxLastSim || r.gpuEnd < r.simStart) continue;
             if (r.gpuEnd - r.simStart > 1000000) continue;                 // not a plausible frame
             a += (r.gpuEnd - r.simStart) / 1000.0;
             b += r.presentEnd >= r.simStart ? (r.presentEnd - r.simStart) / 1000.0 : 0.0;
@@ -14976,7 +14978,33 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             sim += r.simEnd >= r.simStart ? (r.simEnd - r.simStart) / 1000.0 : 0.0;
             sub += r.submitEnd >= r.submitStart ? (r.submitEnd - r.submitStart) / 1000.0 : 0.0;
             n++;
-            if (r.frameID > newest) newest = r.frameID;
+            if (r.simStart > newestSim) { newestSim = r.simStart; newest = r.frameID; }
+        }
+        if (n && newest < g_rfxLastReport)
+            LOGI("BFI Presenter: Reflex: the game's frame numbers started again (%llu after %llu)", (unsigned long long)newest, (unsigned long long)g_rfxLastReport);
+        g_rfxLastSim = newestSim;
+        {
+            // Reports that stop: what is still coming, for the log
+            static double lastT = 0.0; static bool told = false; static int logs = 0;
+            static long c0[3] = {}; static double cT = 0.0;
+            const long c1[3] = { g_sleepCalls.load(), g_rfxStatusCalls.load(), g_rfxMarkerCalls.load() };
+            const double tn = Now(), dt = std::max(0.001, tn - cT);
+            if (n) { if (told) { told = false; LOGI("BFI Presenter: Reflex: the game's frame reports are back"); } lastT = tn; }
+            else if (lastT > 0.0 && !told && tn - lastT > 4.0 && logs < 8)
+            {
+                told = true; logs++;
+                int ids = 0; UINT64 hi = 0, sim = 0;
+                for (const NvFrameReport &r : res.r) if (r.frameID) { ids++; hi = std::max<UINT64>(hi, r.frameID); sim = std::max<UINT64>(sim, r.simStart); }
+                NvSleepStatus st = {};
+                st.version = BFI_NVVER(NvSleepStatus);
+                const int sr = g_nvGetSleepStatus ? (o_NvGetSleepStatus ? o_NvGetSleepStatus : g_nvGetSleepStatus)(dev, &st) : -1;
+                LOGI("BFI Presenter: Reflex: no new frame reports from the game for 4 s: %.0f sleep, %.0f status, %.0f marker calls a second; %d frames in the "
+                     "report, highest number %llu (last counted %llu), newest start %llu (%llu); low latency %d (%d)", (c1[0] - c0[0]) / dt, (c1[1] - c0[1]) / dt,
+                     (c1[2] - c0[2]) / dt, ids, (unsigned long long)hi, (unsigned long long)g_rfxLastReport, (unsigned long long)sim,
+                     (unsigned long long)g_rfxLastSim, (int)st.lowLatency, sr);
+            }
+            for (int i = 0; i < 3; i++) c0[i] = c1[i];
+            cT = tn;
         }
         if (n)
         {
@@ -19290,7 +19318,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 {
                     ImGui::SameLine();
                     if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use)");
-                    else ImGui::TextDisabled("(not in use: no Reflex in this game)");
+                    else ImGui::TextDisabled(st.rfxGameUses ? "(not in use)" : "(not in use: no Reflex reports from the game -- its Reflex may be off)");
                 }
             }
             {
@@ -19465,7 +19493,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             {
                 ImGui::SameLine();
                 if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use: %.1f ms)", st.rfxLimitUs / 1000.0);
-                else ImGui::TextDisabled("(not in use: no Reflex in this game)");
+                else ImGui::TextDisabled(st.rfxGameUses ? "(not in use)" : "(not in use: no Reflex reports from the game -- its Reflex may be off)");
             }
         }
         ImGui::EndDisabled();
