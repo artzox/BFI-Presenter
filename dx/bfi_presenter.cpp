@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t23"
+#define BFI_ADDON_VERSION "1.0.79-t24"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -14758,9 +14758,22 @@ static void ReflexWatch()
 static bool RfxGameLowLatency()
 {
     AcquireSRWLockShared(&g_rfxLock);
-    const bool on = g_rfxGameSeen && g_rfxGame.lowLatency != 0;
+    const bool seen = g_rfxGameSeen, on = g_rfxGame.lowLatency != 0;
+    IUnknown *dev = g_rfxDev;
     ReleaseSRWLockShared(&g_rfxLock);
-    return on;
+    if (seen) return on;
+    // Set at the game's start, before the presenter watched it: the driver is asked (a yes is remembered, as the mode may be off later)
+    if (!pace::asked.load() && dev && g_nvGetSleepStatus && !fgr::Active() && !cost::noReflex.load())
+    {
+        NvSleepStatus st = {};
+        st.version = BFI_NVVER(NvSleepStatus);
+        if ((o_NvGetSleepStatus ? o_NvGetSleepStatus : g_nvGetSleepStatus)(dev, &st) == 0 && st.lowLatency)
+        {
+            pace::asked.store(true);
+            LOGI("BFI Presenter: game Reflex: low latency was on before the presenter watched it (asked of the driver)");
+        }
+    }
+    return pace::asked.load();
 }
 static int ReflexGameLimitUs()
 {
