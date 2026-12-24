@@ -86,6 +86,7 @@ static ID3D12Resource *FlowRes(int s);
 static UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
 static ID3D12Resource *FlowFor(int s, UINT gen);
 static bool PauseNow(UINT64 id, bool letterbox, const char **why);
+static void MenuCheck(double hudPct, double movePx); static bool MenuStill();
 static int  CutsTake();
 static UINT FlowGenNow();
 static UINT LayerViewsNow();                          // the HUD layers (1.0.59 test)
@@ -125,6 +126,7 @@ static inline ID3D12Resource *FlowRes(int) { return nullptr; }
 static inline UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) { return 0; }
 static inline ID3D12Resource *FlowFor(int, UINT) { return nullptr; }
 static inline bool PauseNow(UINT64, bool, const char **) { return false; }
+static inline void MenuCheck(double, double) {} static inline bool MenuStill() { return false; }
 static inline int  CutsTake() { return 0; }
 static inline UINT FlowGenNow() { return 0; }
 static inline UINT LayerViewsNow() { return 0; }
@@ -268,7 +270,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t25"
+#define BFI_ADDON_VERSION "1.0.79-t29"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3816,9 +3818,16 @@ static bool ShaderGet(ID3DBlob **out, bool *stopped)
     {
         const double t0 = Now();
         bool told = false;
-        while (WaitForSingleObject(g_shThread, 50) == WAIT_TIMEOUT)
+        while (WaitForSingleObject(g_shThread, 16) == WAIT_TIMEOUT)
         {
             if (!g_running.load()) { *stopped = true; return false; }
+            // 1.0.79 t29: a game that waits for its frame-latency slot isn't held meanwhile (God of War Ragnarok: a frame every
+            // 2.5 s for half a minute on the first start with a new version, until the watchdog let it go each time)
+            if (g_waitSem)
+            {
+                WaitForSingleObject(g_waitSem, 0);           // free: taken and put back; not free: one given
+                ReleaseGameSlot();
+            }
             if (!told && Now() - t0 > 2.0)
             {
                 told = true;
@@ -6301,6 +6310,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
             }
         }
+        bool menuStill = false;
         if (ipDrawn) {}
         else if (warpAhead > 0.0 && !ipOn && s.frameWarp && warp.ok && (warpOld = warp.PairFor(pickId, pickTime)) != 0 &&
             warpPrev >= 0 && warpPrev != pick && warpPrevId == warpOld && g_stageId[warpPrev] == warpOld && g_stageFence[warpPrev] <= done)
@@ -6366,12 +6376,14 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr;
                 if (cycleStart) secWarpHeld++;
             }
+            // A menu over a still scene (t29): drawn the same way as moved ones, by next to nothing -- its check goes on
+            if (c.warp != 0.0f && c.warpSrc != 0 && gFlow && gmo::MenuStill()) { c.warp = 1e-4f; menuStill = true; }
         }
         if (cycleStart) secCycles++;
         // The HUD layer (1.0.59 test): where one was drawn for this frame, the scene under the HUD is moved and the HUD
         // laid back on top where it was (flags & 2097152, t14).
         ID3D12Resource *hudLay = nullptr; int hudLayR = 0;
-        if (c.warp != 0.0f && s.hudLayer && s.warpGameHud)
+        if (c.warp != 0.0f && s.hudLayer && s.warpGameHud && !menuStill)
         {
             if (gmo::LayerViewsNow() != layerViewsSeen)
             {
@@ -6619,6 +6631,7 @@ static DWORD WINAPI PresenterThread(void *)
             // the HUD mask: how much of the picture it covers (much more than any HUD: it doesn't match -- switched off)
             const double hudPct = nAll[0] ? 100.0 * nHud / nAll[0] : 0.0;
             const double midPct = nMid ? 100.0 * nMidHud / nMid : 0.0;
+            gmo::MenuCheck(hudPct, wsum[0] > 0.0 ? mag[0] / wsum[0] : 1e9);
             if (gmo::HudNow() > 0)
             {
                 static int hudLogs = 0;
@@ -11808,6 +11821,23 @@ static std::atomic<UINT64> slotId[kStage];
 static bool slotCut[kStage] = {};
 static std::atomic<UINT64> cutId{0};
 static std::atomic<int> cutsSec{0};
+// 1.0.79 t29: a menu over a scene that stands still, whose HUD copies come and go from frame to frame (God of War Ragnarok: the copy
+// after the HUD missing in up to 3 of 4 frames): the HUD was found in two ways in turn, several times a second, and the picture
+// flickered. There is nothing to move then: the frames are drawn unmoved, in one way.
+static std::atomic<double> capSeenT{-1e9}, capMissT{-1e9};
+static std::atomic<bool> menuOver{false};                 // the last check: the HUD over a third of the picture, the scene still
+static void MenuCheck(double hudPct, double movePx) { menuOver = hudPct >= 35.0 && movePx < 1.0; }
+static bool MenuStill()                                   // presenter thread
+{
+    const bool on = menuOver.load() && Now() - capMissT.load() < 1.0;
+    static bool was = false; static int logs = 0;
+    if (on != was)
+    {
+        was = on;
+        if (logs++ < 20) LOGI("BFI Presenter: frame warp: %s", on ? "a menu over a still scene, its HUD copies come and go -- the frames aren't moved" : "no menu any more -- frames are moved again");
+    }
+    return on;
+}
 static std::atomic<bool> lbOn{false};
 static std::atomic<double> lbT{0.0};
 // Only a letterbox that follows full-screen output in this session counts as a cutscene, and one that lasts over 10
@@ -13165,6 +13195,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         capPair = hudFromCap && capFresh && finFresh && hudFinal && hl && !hudFromOut &&
                   ColorView(hudFinal->GetDesc().Format) == ColorView(hlFmt) && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN;
         if (capPair) { hFrame = hudFinal; hFrameFmt = ColorView(hudFinal->GetDesc().Format); }
+        const double tc = Now();
+        if (capPair) capSeenT = tc;
+        else if (g_shared.hudCapture && tc - capSeenT.load() < 5.0) capMissT = tc;
     }
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
     D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();

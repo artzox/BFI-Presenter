@@ -146,7 +146,7 @@ static void Tick(const Status &now, const ReflexSecond &r)
     {
         Sum &s = sum[step];
         s.Add(0, now.gameFps);
-        if (r.frames > 0) { s.Add(1, r.gpuFrameMs); s.Add(2, r.gpuActiveMs); s.Add(3, r.simPresentMs); s.Add(4, r.simGpuMs); }
+        if (r.frames > 0) { s.Add(1, std::max(r.gpuFrameMs, now.fgActive || now.gameFps < 5.0 ? 0.0 : 1000.0 / now.gameFps)); s.Add(2, r.gpuActiveMs); s.Add(3, r.simPresentMs); s.Add(4, r.simGpuMs); }
         s.Add(5, now.gpuLoad); s.Add(6, r.renderedFps);
         if (r.frames > 0) s.Add(7, r.simMs);
 

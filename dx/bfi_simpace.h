@@ -187,7 +187,10 @@ static void Learn(const ReflexSecond &r, double gameFps)
     const double held = n ? waitUs.exchange(0) / 1000.0 / n : 0.0;
     if (!n) waitUs.store(0);
     if (!on.load() || r.frames <= 0 || r.gpuActiveMs <= 0.0) return;
-    const double idle = std::max(0.0, r.gpuFrameMs - r.gpuActiveMs);
+    // t29: the reports' GPU frame time can be too short (God of War Ragnarok: 11.7 ms at 47.7 fps, shorter than its GPU's 19.7 ms of
+    // work): the idle time read 0, the lead went down to 1 ms and the GPU ran dry (34 fps instead of 48)
+    const double frameMs = std::max(r.gpuFrameMs, gameFps > 5.0 ? 1000.0 / gameFps : 0.0);
+    const double idle = std::max(0.0, frameMs - r.gpuActiveMs);
     if (gpuS.load() <= 0.0)
     {
         leadS.store(std::max(4.0, std::min(30.0, r.simGpuMs - r.gpuActiveMs + idle)) / 1000.0);
