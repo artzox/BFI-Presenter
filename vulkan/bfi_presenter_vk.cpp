@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.79-t28"
+#define BFI_VERSION "1.0.79-t33"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4564,7 +4564,11 @@ static void PresenterThread(Swapchain *sc)
                         // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
                         fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
-                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3;
+                        // 1.0.79 t33: and only with a sign that the rate is really about to go (as the DX add-on): under 98% of it, or a frame skipped, in
+                        // 2 of the last 5 s -- a GPU given less to do lowers its clocks and still reads full
+                        static unsigned signBits = 0;
+                        signBits = settled ? (((signBits << 1) | ((fps < 0.98 * r || secFrameSkips > 0) ? 1u : 0u)) & 31u) : 0u;
+                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
                         if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                         {
                             int k = cur - 1;

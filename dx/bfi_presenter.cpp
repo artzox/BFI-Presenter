@@ -270,7 +270,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t32"
+#define BFI_ADDON_VERSION "1.0.79-t33"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -8294,7 +8294,12 @@ static DWORD WINAPI PresenterThread(void *)
                             // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
                         fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
-                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3;
+                        // 1.0.79 t33: and only with a sign that the rate is really about to go: under 98% of it, or a frame skipped, in 2 of the last 5 s.
+                        // A GPU given less to do lowers its clocks and still reads full (God of War, 2018: 45 held and 40 held, both "full" and left,
+                        // down to 36 -- and 55 fps two seconds after the cap was taken off)
+                        static unsigned signBits = 0;
+                        signBits = settled ? (((signBits << 1) | ((fps < 0.98 * r || secFrameSkips > 0) ? 1u : 0u)) & 31u) : 0u;
+                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
                         if (!autop::HoldsCap(cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull), g_status.gpuLoad) && cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                             {
                                 int k = cur - 1;
@@ -9440,6 +9445,7 @@ static DWORD WINAPI PresenterThread(void *)
                     const bool reps = rs.frames > 0 && Now() - g_rfxRealT.load() < 3.0, ll = RfxGameLowLatency(), fgM = stNow.fgActive || FgMaybe();
                     autop::Tick(s.rfxOwnPace, s.enabled && reps && ll && !fgM && !hitchPaused, stNow.gameFps, tgt, stNow.gpuLoad);
                     static double apT = 0.0; static int apN = 0;
+                    autop::why.store(!s.enabled ? "BFI is off" : fgM ? "frame generation is active" : !ll ? "the game's Reflex is off" : !reps ? "no frame times from the driver" : nullptr);
                     if (s.rfxOwnPace == 2 && t - apT >= 10.0 && apN < 60)
                     {
                         apT = t; apN++;
@@ -19400,7 +19406,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 {
                     static const char *kAp[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
                     ImGui::SameLine();
-                    if (s.rfxOwnPace == 2 && !st.fgActive) ImGui::TextDisabled("%s", kAp[std::max(0, std::min(3, autop::state.load()))]);
+                    const char *apWhy = g_dx11.load() ? "not in DirectX 11" : autop::why.load();
+                    if (s.rfxOwnPace == 2 && apWhy) ImGui::TextDisabled("(not used: %s)", apWhy);
+                    else if (s.rfxOwnPace == 2) ImGui::TextDisabled("%s", kAp[std::max(0, std::min(3, autop::state.load()))]);
                     else if (pace::on.load()) ImGui::TextDisabled("(in use)"); else ImGui::TextDisabled("(not in use: %s)", pace::why.load());
                 }
             }

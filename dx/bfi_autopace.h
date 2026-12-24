@@ -8,6 +8,7 @@ namespace autop
 static std::atomic<bool> on{false};
 static std::atomic<int> state{0};                        // for the window: 0 not needed, 1 trying, 2 in use, 3 didn't help
 static std::atomic<int> slow{0};
+static std::atomic<const char *> why{nullptr};           // for the window: why it can't be used now (null: it can)
 static int secs = 0, wait = 0, fails = 0, dry = 0, idle = 0;
 static double before = 0.0, sum = 0.0, aim = 0.0;
 constexpr int kHeld = 5, kTry = 11, kSettle = 6, kMaxFails = 3;
