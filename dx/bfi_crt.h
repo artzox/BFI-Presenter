@@ -138,7 +138,7 @@ static double presetChecked = -1.0;
 static void ReadPreset(effect_runtime *rt)
 {
     const double t = Now();
-    if (presetChecked >= 0.0 && t - presetChecked < 0.5) return;
+    if (presetChecked >= 0.0 && t - presetChecked < 3.0) return;   // t17: was 0.5 s (Hellraiser: Revival has a late frame every 0.5 s, on its own clock)
     presetChecked = t;
     char path[1024] = ""; size_t n = sizeof(path);
     rt->get_current_preset_path(path, &n);
@@ -555,7 +555,9 @@ static const char kCrtApply[] =
     "float3 CrtColour(float2 pos)\n"
     "{\n"
     "    const float2 cp = pos * srcPerOut;\n"
+    "#ifndef CRT_LIGHT\n"       // 1.0.79 t17: see CrtEntry
     "    if (CrtOverlay(cp)) return Fetch(pos);\n"
+    "#endif\n"
     "    return crtPrev.SampleLevel(linClamp, cp * CrtPixelSize, 0).rgb;   // the last pass's picture\n"
     "}\n"
     "#else\n"
@@ -577,8 +579,12 @@ static DXGI_FORMAT PassFormat()
 
 // The compiled shaders kept on disk (1.0.50): BFIPresenter_crt.bin next to the ini, the last four builds, each keyed
 // to its exact source (CRT-Standalone's switches are compiled in; its sliders are not, so they never cost a build).
-// "BFICRT01", a count, then per build its key (8 bytes) and kBlobN blobs, each a 4-byte size (0 = not built) and its bytes.
+// "BFICRT02", a count, then per build its key (8 bytes) and kBlobN blobs, each a 4-byte size (0 = not built) and its bytes.
 static const int kCacheN = 4;
+// Entry point of build e. The last (1.0.79 t17) is the main shader again with CRT_LIGHT: it only takes the passes' finished
+// picture, without the frame warp code the full one carries for ReShade's open window and the split comparison (15,000
+// instructions for a copy: 1.6 ms of each flash at 4K, Hellraiser: Revival and Oblivion on an RTX 5080).
+static const char *CrtEntry(int e) { return e == 0 || e == kCrtLight ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry; }
 static void CachePath(char *out, size_t n)
 {
     snprintf(out, n, "%s", g_iniPath);
@@ -592,8 +598,9 @@ static uint64_t CacheKey(const std::string &full)
     mix(full.data(), full.size());
     const UINT fl[2] = { D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_OPTIMIZATION_LEVEL1 };
     mix(fl, sizeof(fl));
+    mix("light", 5);
     mix("tail-pipe", 9);   // 1.0.62: builds from before the tail was always made for PIPELINE 1/2 aren't used
-    for (int e = 0; e < kBlobN; e++) { const char *en = e == 0 ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry; mix(en, strlen(en)); }
+    for (int e = 0; e < kBlobN; e++) { const char *en = CrtEntry(e); mix(en, strlen(en)); }
     return h;
 }
 static bool CacheRead(std::vector<uint8_t> &d)
@@ -607,7 +614,7 @@ static bool CacheRead(std::vector<uint8_t> &d)
     DWORD got = 0;
     if (ok) { d.resize((size_t)sz.QuadPart); ok = ReadFile(f, d.data(), (DWORD)d.size(), &got, nullptr) && got == d.size(); }
     CloseHandle(f);
-    return ok && memcmp(d.data(), "BFICRT01", 8) == 0;
+    return ok && memcmp(d.data(), "BFICRT02", 8) == 0;
 }
 // Each build in the file: where it starts and ends (the key first)
 static std::vector<std::pair<size_t, size_t>> CacheBuilds(const std::vector<uint8_t> &d)
@@ -664,7 +671,7 @@ static void CacheSave(uint64_t key, ID3DBlob *const got[kBlobN])
     if (!g_iniPath[0]) return;
     std::vector<uint8_t> old, d(12);
     const bool had = CacheRead(old);
-    memcpy(d.data(), "BFICRT01", 8);
+    memcpy(d.data(), "BFICRT02", 8);
     uint32_t n = 1;
     d.resize(d.size() + 8); memcpy(d.data() + 12, &key, 8);
     for (int e = 0; e < kBlobN; e++)
@@ -728,9 +735,9 @@ static DWORD WINAPI CompileThread(void *)
             const bool post = defs.find("#define CRT_POST 1") != std::string::npos;
             for (int e = 0; e < kBlobN && !failed; e++)
             {
-                const char *entry = e == 0 ? "PSMain" : e == 1 ? "PSCrtPattern" : kCrtPost[e - 2].entry;
+                const char *entry = CrtEntry(e);
                 if (e >= 1 && !post) continue;
-                if (e >= 2)
+                if (e >= 2 && e != kCrtLight)
                 {
                     // its switch off (any of them, for one with several: a|b): not drawn
                     bool any = false;
@@ -749,8 +756,10 @@ static DWORD WINAPI CompileThread(void *)
                     if (!any) continue;
                 }
                 ID3DBlob *b = nullptr, *err = nullptr;
-                HRESULT hr = compile(full.data(), full.size(), "bfi_presenter_crt", nullptr, nullptr, entry, "ps_5_0",
-                                     e <= 1 ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &b, &err);
+                const std::string light = e == kCrtLight ? "#define CRT_LIGHT 1\n" + full : std::string();
+                const std::string &text = e == kCrtLight ? light : full;
+                HRESULT hr = compile(text.data(), text.size(), "bfi_presenter_crt", nullptr, nullptr, entry, "ps_5_0",
+                                     e <= 1 || e == kCrtLight ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &b, &err);
                 if (FAILED(hr))
                 {
                     LOGE("BFI Presenter: CRT hand-off: the shader (%s) failed to compile: %s", entry, err ? (const char *)err->GetBufferPointer() : "?");
@@ -791,6 +800,31 @@ static bool TakeBlobs(UINT *gen, ID3DBlob *out[kBlobN])
     *gen = blobGen.load();
     for (int e = 0; e < kBlobN; e++) { out[e] = blobs[e]; if (out[e]) out[e]->AddRef(); }
     return true;
+}
+static DWORD WINAPI PsoThread(void *p)
+{
+    std::shared_ptr<PsoJob> *h = (std::shared_ptr<PsoJob> *)p;
+    (*h)->Run();
+    delete h;
+    return 0;
+}
+// Takes over the references in cbs; the blob at `first` and later ones are made.
+static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt)
+{
+    std::shared_ptr<PsoJob> j;
+    if (vs && root && cbs[first])
+    {
+        j = std::make_shared<PsoJob>();
+        j->dev = g_device; j->dev->AddRef();
+        j->root = root; root->AddRef();
+        j->vs = vs; vs->AddRef();
+        for (int e = first; e < kBlobN; e++) { j->ps[e] = cbs[e]; cbs[e] = nullptr; j->fmt[e] = e == 0 || e == kCrtLight ? mainFmt : passFmt; }
+        std::shared_ptr<PsoJob> *h = new std::shared_ptr<PsoJob>(j);
+        HANDLE t = CreateThread(nullptr, 0, PsoThread, h, 0, nullptr);
+        if (t) CloseHandle(t); else PsoThread(h);
+    }
+    for (int e = 0; e < kBlobN; e++) SafeRelease(cbs[e]);
+    return j;
 }
 static bool PostIsGrainRaw(int k) { return !strcmp(kCrtPost[k].entry, "PSCrtGrainRaw"); }
 // Pass k of kCrtPost would change the picture with these settings (cp, as ParamsFor gives them): one at its off value
@@ -853,6 +887,8 @@ static const UINT kBakeCbStride = (UINT)((kCrtSlots * 16 + 255) & ~255);
 static ID3D12RootSignature *bRoot = nullptr;
 static ID3D12PipelineState *bPso[1 + kCrtPostN] = {};
 static UINT bBlobGen = 0;
+static std::shared_ptr<PsoJob> bJob;              // being made by the driver, on its own thread
+static DXGI_FORMAT bPsoFmt = DXGI_FORMAT_UNKNOWN;   // what bPso draw into
 static ID3D12DescriptorHeap *bHeap = nullptr, *bRtvHeap = nullptr;
 static ID3D12Resource *bRt[4] = {};                 // [0] [1] in turn (the game's queue only), [2] [3] grain's in turn
 // Grain's first half, kept for the presenter (1.0.50): a flash moved by frame warp takes its frame's grain from here
@@ -953,33 +989,26 @@ static bool BakeSetup()
         bRtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
     ID3DBlob *cbs[kBlobN] = {};
-    if (bPso[0] && bFmt != PassFormat()) bBlobGen = 0;   // the frame's format changed: made again
+    if ((bPso[0] || bJob) && bFmt != PassFormat()) bBlobGen = 0;   // the frame's format changed: made again
     if (TakeBlobs(&bBlobGen, cbs))
     {
-        for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
-        ID3DBlob *vsb = g_shBlob[0];
-        bool ok = vsb != nullptr && cbs[1] != nullptr;
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-        pd.pRootSignature = bRoot;
-        if (vsb) pd.VS = { vsb->GetBufferPointer(), vsb->GetBufferSize() };
-        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        pd.SampleMask = UINT_MAX;
-        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        pd.RasterizerState.DepthClipEnable = TRUE;
-        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pd.NumRenderTargets = 1; pd.RTVFormats[0] = PassFormat();
-        pd.SampleDesc.Count = 1;
         bFmt = PassFormat();
-        for (int e = 1; e < kBlobN && ok; e++)
+        bJob = StartPsos(bRoot, g_shBlob[0], cbs, 1, PassFormat(), PassFormat());
+        if (!bJob && bPso[0])                                        // nothing to draw with these switches
         {
-            if (!cbs[e]) continue;
-            pd.PS = { cbs[e]->GetBufferPointer(), cbs[e]->GetBufferSize() };
-            if (FAILED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&bPso[e - 1])))) { bPso[e - 1] = nullptr; ok = false; }
+            WaitGame();
+            for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
         }
-        if (!ok) for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
-        for (int e = 0; e < kBlobN; e++) SafeRelease(cbs[e]);
     }
+    if (bJob && bJob->done.load(std::memory_order_acquire))
+    {
+        if (bPso[0]) WaitGame();                                     // the old ones may still be drawing
+        for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
+        if (bJob->ok) for (int k = 0; k <= kCrtPostN; k++) std::swap(bPso[k], bJob->out[k + 1]);
+        bPsoFmt = bFmt;
+        bJob.reset();
+    }
+    if (bPso[0] && bPsoFmt != PassFormat()) return false;            // the old ones, for another format: not used
     return bPso[0] != nullptr;
 }
 
@@ -1293,6 +1322,7 @@ static UINT RingGen() { return bRingGen.load(); }
 static UINT BakeGen() { return bOutGen.load(); }
 static void BakeRelease()
 {
+    bJob.reset();
     for (int k = 0; k <= kCrtPostN; k++) SafeRelease(bPso[k]);
     for (int g = 0; g < 2; g++) bGrainTag[g] = 0;
     for (UINT j = 0; j < kStage; j++) bSlotTag[j] = 0;

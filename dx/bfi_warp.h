@@ -372,38 +372,104 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     // How much the motion kept up (z = 1 + k): this point's motion against its motion one rendered frame before, where it
     // was then; slower now -> k < 1, and a move past the rendered frame is scaled by it (WarpShiftGame). Both under half
     // a pixel: still, k = 1.
-    float k = 1.0;
-    if (gPrevOk > 0.5)
+    // 1.0.79 (t5): is the motion different a few pixels away (the edge of something)? Marked for the frame's pass (4 on top of z), and what
+    // only matters at edges is only done there: asked for each pixel of the frame it was true nearly everywhere in a fast turn.
+    bool atEdge = false;
+    if (mOk)
     {
-        const float2 cur = m * gMvScale * gPerRendered;   // uv, a whole rendered frame
-        int2 pq = clamp(int2((uv + cur) * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
-        float2 mp = gMvPrev.Load(int3(pq, 0));
-        if (!(mp.x == gMvInvalid || mp.y == gMvInvalid || any(isnan(mp))))
+        static const int2 eo[8] = { int2(2, 2), int2(-2, 2), int2(2, -2), int2(-2, -2), int2(6, 0), int2(-6, 0), int2(0, 6), int2(0, -6) };
+        const float2 mpx = m * gMvScale / gOutTexel;
+        const float el = 1.0 + 0.03 * length(mpx);
+        [unroll] for (int ei = 0; ei < 8; ei++)
         {
-            const float2 px = 1.0 / gOutTexel;
-            const float a = length(cur * px); float b = length(mp * gMvScale * gPerRendered * px);
-            // Slower than that: beside something nearer the point looked up may be the near thing's, not this one's (background
-            // coming out from behind a post isn't slowing down) -- of the points around it, the motion most like this one's.
-            if (b > 0.5 && a < 0.8 * b)
-            {
-                float dm = length((mp - m) * gMvScale * px);
-                [unroll] for (int ey = -1; ey <= 1; ey++)
-                    [unroll] for (int ex = -1; ex <= 1; ex++)
-                    {
-                        const float2 me = gMvPrev.Load(int3(clamp(pq + int2(ex, ey) * 2, int2(0, 0), int2(mw, mh) - 1), 0));
-                        if ((ex == 0 && ey == 0) || me.x == gMvInvalid || me.y == gMvInvalid || any(isnan(me))) continue;
-                        const float de = length((me - m) * gMvScale * px);
-                        if (de < dm) { dm = de; b = length(me * gMvScale * gPerRendered * px); }
-                    }
-            }
-            // 1.0.78: up to 20% slower isn't slowing down: a game's frames take a little longer and shorter by turns, so its steps
-            // do too, and every shorter one was cut (one-sided: a longer one isn't raised), which shook a steady pan. Below that it
-            // falls quicker, so a stop overshoots no more than before.
-            if (b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; }
+            const float2 mn = gMv.Load(int3(clamp(int2((uv + float2(eo[ei]) * gOutTexel) * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1), 0));
+            if (mn.x == gMvInvalid || mn.y == gMvInvalid || length(mn * gMvScale / gOutTexel - mpx) > el) atEdge = true;
         }
     }
+    // 1.0.79: vectors finer than the depth (Unreal Engine hands DLSS some at the output size) come widened by the game: a few pixels
+    // round something in front hold its vector, but the depth there is the background's. Taken for background they stayed
+    // behind as the front moved off -- a line tracing a face. A place with the vector of something nearer right beside it is as near.
+    [branch] if (atEdge && (gFlags & 2) != 0 && gMvMap.x > 1.2 * gDepthMap.x)
+    {
+        static const int2 gd[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+        const float n0 = nearv;
+        [loop] for (int gr = 1; gr <= 3; gr++)
+            [unroll] for (int gk = 0; gk < 8; gk++)
+            {
+                const float2 nu = uv + float2(gd[gk]) * float(gr) / gDepthMap.xy;
+                const float nn = GNear(nu);
+                if (nn <= n0 * 1.03 || nn <= nearv) continue;
+                const float2 mn = gMv.Load(int3(clamp(int2(nu * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1), 0));
+                if (length((mn - m) * gMvScale / gOutTexel) < 0.25 + 0.03 * length(m * gMvScale / gOutTexel)) nearv = nn;
+            }
+    }
+    // Without frame generation (1.0.79 t4): how the motion is changing, carried on (gPrevOk - 1: FrameWarpGameMotionEaseStrength). The
+    // step a frame changes smoothly in a game (21, 26, 31, 37 pixels as a camera gets going): repeating the last one, every moved
+    // flash fell short and the next frame jumped, or overshot a stop. The change is added as a vector: compared by speed, as before,
+    // the places that hardly move (what a camera moves toward, or turns about) got any factor at all -- an ellipse in the middle of the
+    // picture that moved differently. With frame generation: by speed, slower only.
+    float k = 1.0;
+    float2 more = float2(0.0, 0.0);
+    if (gPrevOk > 0.5 && mOk)
+    {
+        const float2 px = gMvScale * gPerRendered / gOutTexel;     // a vector to pixels, a whole rendered frame
+        const float2 cur = m * gMvScale * gPerRendered;
+        const int2 pq = clamp(int2((uv + cur) * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
+        const int2 ps = clamp(int2(uv * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1);
+        // The motion the frame before: at this place on the screen (in a steady turn that stays the same, while a point followed is
+        // slower toward the middle), where this point was then, and around it (beside something nearer the place looked up may
+        // be the near thing's): the one most like this point's.
+        float2 mp = m;
+        float dm = 1e9;
+        [loop] for (int er = -1; er <= (mw > 1.2 * gDepthMap.x ? 2 : 1); er++)      // 2: past a rim the game widened (above)
+        {
+            if (er == 1 && (!atEdge || dm <= 0.05 * length(m * px))) break;   // steady enough, or nothing else near
+            [unroll] for (int ey = -1; ey <= 1; ey++)
+                [unroll] for (int ex = -1; ex <= 1; ex++)
+                {
+                    if (er <= 0 && (ex != 0 || ey != 0)) continue;
+                    const float2 me = gMvPrev.Load(int3(clamp((er < 0 ? ps : pq) + int2(ex, ey) * max(er, 0) * max(2, int(mw / 640u)), int2(0, 0), int2(mw, mh) - 1), 0));
+                    if (me.x == gMvInvalid || me.y == gMvInvalid || any(isnan(me))) continue;
+                    const float de = length((me - m) * px);
+                    if (de < dm) { dm = de; mp = me; }
+                }
+        }
+        const float a = length(m * px), b = length(mp * px);
+        if (dm < 1e8 && gPerRendered > 1.01) { if (a > 0.5 && b > 0.5) { k = saturate(a / (0.8 * b)); k *= k; } }
+        else if (dm < 1e8 && gPrevOk > 1.001 && a > 0.05)
+        {
+            const float2 d = m - mp;
+            const float w = smoothstep(0.05, 0.15, dm / max(a, b));   // a steady camera's steps wobble by a few percent with the frame times
+            const float along = dot(m * px, d * px) / max(a * dm, 1e-6);   // 1 faster .. -1 slower
+            // On 11 captures from Oblivion Remastered and Hellraiser 0.75 of the change was best (picture error 10.4 -> 9.9 of 255), 2 and
+            // 3 times it worse than none: strength 1 is 0.75, and higher ones end at 1
+            const float st = min(0.75 * (gPrevOk - 1.0), 1.0);
+            // slowing down, no further than a stop in the direction that slows (a camera going from sideways to up: sideways stops, it
+            // doesn't turn back); else no more than a third on top
+            const float lim = max(-along, 0.33) * a / max(dm, 1e-6);
+            more = d * w * min(st, lim);
+        }
+    }
+    // 1.0.79 (gFlags & 8388608): a moved frame carries on where this point is heading, and there the motion differs a little:
+    // in a turn by the perspective, on a road as it gets nearer. Going straight on at the last step missed by up to 10% of the
+    // move. The vectors there say how things move there, so they are taken (0.8 of a frame on: moves are 0.4-0.8 of one), where
+    // it is the same surface: a similar vector and distance. Not with interpolation: there the motion is known.
+    if ((gFlags & 8388608u) != 0 && (gFlags & 2) != 0)
+    {
+        const float2 to = uv - m * gMvScale * gPerRendered * 0.8;
+        if (all(to > 0.0) && all(to < 1.0))
+        {
+            uint tw, th; gDepth.GetDimensions(tw, th);
+            const float2 mt = gMv.Load(int3(clamp(int2(to * gMvMap.xy + gMvMap.zw), int2(0, 0), int2(mw, mh) - 1), 0));
+            const float dt = gDepth.Load(int3(clamp(int2(to * gDepthMap.xy + gDepthMap.zw), int2(0, 0), int2(tw, th) - 1), 0));
+            const float nt = (gFlags & 1) != 0 ? dt : 1.0 - dt;
+            if (mt.x != gMvInvalid && mt.y != gMvInvalid && !any(isnan(mt)) &&
+                length((mt - m) * gMvScale / gOutTexel) < 0.3 * length(m * gMvScale / gOutTexel) && abs(nt - nearv) < 0.25 * max(nt, nearv)) m = mt;
+        }
+    }
+    m += more;
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    return float4(-m * gMvScale, 1.0 + k, saturate(nearv));
+    return float4(-m * gMvScale, 1.0 + k + (atEdge ? 4.0 : 0.0), saturate(nearv));
 }
 
 // HUD mask (where the game hands its upscaler a HUD-less picture of the frame, e.g. 007 First Light): what differs
@@ -441,6 +507,55 @@ float HudByStructure(float2 uv, uint fw, uint fh, uint lw, uint lh)
     return cv / (df * ds) < 0.4 ? 1.0 : 0.0;             // structure that doesn't follow the scene's
 }
 
+float WLin(float3 v)     // brightness of a coded colour (gFlags: 8 linear, 134217728 HDR10, else gamma)
+{
+    v = max(v, 0.0);
+    if ((gFlags & 134217728u) != 0)
+    {
+        const float3 q = pow(saturate(v), 1.0 / 78.84375);
+        v = pow(max(q - 0.8359375, 0.0) / (18.8515625 - 18.6875 * q), 1.0 / 0.1593017578125) * 125.0;
+    }
+    else if ((gFlags & 8) == 0) v = pow(v, 2.2);
+    return dot(v, float3(0.25, 0.65, 0.1));
+}
+// 1.0.79 t9: the frame against its HUD-less picture (hFinal, hLess): is there a dark rim over the whole screen (darker in at least
+// two corners, not in more than one of the others), and is this place only the scene made darker by it? < 0 no, else the light it
+// lets through. tol: how far the points around may be from one another. (Oblivion, sneaking, HDR10: the mask took the rim for HUD
+// where the scene is bright -- the sky stood still outside an ellipse, dark ground didn't.)
+float RimLight(float2 uv, float tol)
+{
+    uint fw, fh, lw, lh;
+    hFinal.GetDimensions(fw, fh);
+    hLess.GetDimensions(lw, lh);
+    static const float2 o[9] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1), float2(0, 0) };
+    int dark = 0, not_ = 0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        const float2 cu = float2((i & 1) != 0 ? 0.985 : 0.015, (i & 2) != 0 ? 0.985 : 0.015);
+        float a = 0.0, b = 0.0;
+        [unroll] for (int j = 4; j < 9; j++)
+        {
+            a += WLin(hFinal.Load(int3(int2(cu * float2(fw, fh) + o[j] * 3.0), 0)).rgb);
+            b += WLin(hLess.Load(int3(int2((cu + o[j] * 3.0 / float2(fw, fh)) * gHMap.xy + gHMap.zw), 0)).rgb);
+        }
+        if (b < 5.0 * 0.0005) continue;                   // black: tells nothing
+        if (a < 0.985 * b) dark++; else not_++;
+    }
+    if (dark < 2 || not_ > 1) return -1.0;
+    float x[9], y[9], xs = 0.0, ys = 0.0;
+    [unroll] for (int n = 0; n < 9; n++)
+    {
+        const float2 u = uv + o[n] * (n < 4 ? 2.0 : 5.0) / float2(fw, fh);
+        x[n] = WLin(hLess.Load(int3(clamp(int2(u * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb);
+        y[n] = WLin(hFinal.Load(int3(clamp(int2(u * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).rgb);
+        xs += x[n]; ys += y[n];
+    }
+    if (xs < 9.0 * 0.0005) return ys < 9.0 * 0.0005 ? 1.0 : -1.0;
+    const float r = ys / xs;
+    if (r > 1.05) return -1.0;
+    [unroll] for (int m = 0; m < 9; m++) if (abs(y[m] - r * x[m]) > tol * r * x[m] + 0.02 * r * xs / 9.0 + 0.002) return -1.0;
+    return max(r, 0.02);
+}
 HudOut PSWarpHud(float4 pos : SV_Position)
 {
     float2 uv = pos.xy * gOutTexel;
@@ -471,6 +586,7 @@ HudOut PSWarpHud(float4 pos : SV_Position)
             }
         HudOut o4;
         o4.raw = d4 > gHudThr * 0.5 ? 1.0 : 0.0;
+        [branch] if (o4.raw > 0.5 && RimLight(uv, 0.4) >= 0.0) o4.raw = 0.0;
         o4.hud = (o4.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
         return o4;
     }
@@ -506,9 +622,88 @@ HudOut PSWarpHud(float4 pos : SV_Position)
     }
     HudOut o;
     o.raw = d > gHudThr ? 1.0 : 0.0;
+    [branch] if (o.raw > 0.5 && gHudMode == 0 && RimLight(uv, 0.4) >= 0.0) o.raw = 0.0;
     o.hud = (o.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
     return o;
 }
+
+// 1.0.79 t7: a wash over the whole screen that the game draws with its HUD -- the dark rim while sneaking (Oblivion), a red one
+// when hurt. Held like the rest of the HUD, everything under it stood still and only the clear ellipse in the middle was moved.
+// Its transparency is there at the screen's corners and changes slowly from pixel to pixel; text, icons and panels do neither.
+float WashAlphaA(int2 q, bool colour)
+{
+    uint w, h;
+    if (colour) hLess.GetDimensions(w, h); else hFinal.GetDimensions(w, h);
+    q = clamp(q, int2(0, 0), int2(w, h) - 1);
+    if (!colour) return hFinal.Load(int3(q, 0)).a;
+    const float4 u = hLess.Load(int3(q, 0));
+    return max(u.a, max(max(u.r, u.g), u.b));
+}
+float WashAlpha(float2 uv, float2 off, int kind)
+{
+    uint w, h, w2, h2;
+    hFinal.GetDimensions(w, h);
+    if (kind == 6)
+    {
+        hPrev.GetDimensions(w2, h2);
+        return saturate(max(WashAlphaA(int2(uv * float2(w, h) + off), false), hPrev.Load(int3(clamp(int2(uv * float2(w2, h2) + off), int2(0, 0), int2(w2, h2) - 1), 0))));
+    }
+    hLess.GetDimensions(w2, h2);
+    float a = WashAlphaA(int2(uv * float2(w2, h2) + off), true);
+    if (kind == 5)
+    {
+        const float4 u = hFinal.Load(int3(clamp(int2(uv * float2(w, h) + off), int2(0, 0), int2(w, h) - 1), 0));
+        a = max(a, max(u.a, max(max(u.r, u.g), u.b)));
+    }
+    return saturate(a);
+}
+// 1 where nothing is taken from the light, 0 all of it; below 0: no such rim here. The scene moves under it, and is made as dark
+// as this place is (t8: in linear light, as strong as the game made it -- its scene copy against its frame, kind 6; t7 divided
+// the coded values, which is right for SDR only: in HDR10 the moved flashes had another brightness toward the edges).
+float HudWash(float2 uv, float a, int kind)
+{
+    float cmin = 1.0, cmax = 0.0;
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        const float ca = WashAlpha(float2((i & 1) != 0 ? 0.985 : 0.015, (i & 2) != 0 ? 0.985 : 0.015), float2(0.0, 0.0), kind);
+        cmin = min(cmin, ca); cmax = max(cmax, ca);
+    }
+    if (cmin < 0.004 || a > cmax + 0.05) return -1.0;     // no rim, or a panel on top of it
+    static const float2 o[9] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1), float2(0, 0) };
+    // a soft step of 1 % for each pixel is more than such a rim has, less than the softest shadow of text
+    bool smooth_ = a <= 0.98;
+    [unroll] for (int j = 0; j < 8; j++)
+        if (abs(WashAlpha(uv, o[j] * 3.0, kind) - a) > 0.06 || abs(WashAlpha(uv, o[j] * 10.0, kind) - a) > 0.15) smooth_ = false;
+    const float model = (gFlags & (8u | 134217728u)) != 0 ? 1.0 - a : pow(saturate(1.0 - a), 2.2);
+    if (kind != 6) return smooth_ ? max(model, 0.02) : -1.0;
+    // the frame (before ReShade's effects where given) against the scene right before the HUD went over it
+    const bool pre = (gFlags & 67108864u) != 0;
+    uint lw, lh, uw, uh;
+    hLess.GetDimensions(lw, lh);
+    if (pre) gMv.GetDimensions(uw, uh); else hUi.GetDimensions(uw, uh);
+    const float2 su = uv;
+    float3 ss = 0.0, hs = 0.0;
+    float x[9], y[9];
+    [unroll] for (int n = 0; n < 9; n++)
+    {
+        const float2 d = o[n] * (n < 4 ? 2.0 : 5.0);
+        const float3 h = hLess.Load(int3(clamp(int2(su * float2(lw, lh) + d), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+        const int3 uq = int3(clamp(int2(su * float2(uw, uh) + d), int2(0, 0), int2(uw, uh) - 1), 0);
+        float3 v;
+        if (pre) v = float3(gMv.Load(uq), gDepth.Load(uq)); else v = hUi.Load(uq).rgb;
+        x[n] = WLin(h); y[n] = WLin(v);
+        hs.x += x[n]; ss.x += y[n];
+    }
+    if (hs.x < 9.0 * 0.0005) return smooth_ || ss.x < 9.0 * 0.0005 ? max(model, 0.02) : -1.0;   // (almost) black: can't be measured, hardly seen
+    const float r = ss.x / hs.x;
+    // text and icons aren't the scene made darker: each point has to fit (a fifth off, more where it is dark)
+    bool fits = r <= 1.05;
+    [unroll] for (int m = 0; m < 9; m++) if (abs(y[m] - r * x[m]) > 0.2 * r * x[m] + 0.02 * r * hs.x / 9.0 + 0.002) fits = false;
+    if (!smooth_ && !fits) return -1.0;
+    return clamp(r, 0.02, 2.0);
+}
+// For the presenter (dx/bfi_presenter.cpp, UnderWash): red -1 = such a rim, alpha = the light it takes.
+float4 WashLayer(float k) { return float4(-1.0, 0.0, 0.0, 1.0 - k); }
 
 // The HUD layer (1.0.59 test), at the frame's size: the HUD's colour (premultiplied by its transparency) and its
 // transparency, in the frame's encoding, so the presenter can move the scene under it and lay the HUD back on top where
@@ -560,6 +755,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
+        [branch] if (ua > 0.004) { const float wk = HudWash(ub, ua, kind); if (wk >= 0.0) return WashLayer(wk); }
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         // 1.0.66 t11, HudCaptureAfterHud: what the game drew onto the frame after its HUD textures (the copy is from just before
         // those last draws) -- held as shown where the frame differs from it, wherever the (bent) HUD textures are; t9 held
@@ -628,6 +824,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
+        else { const float wk = HudWash(ub, ua, kind); [branch] if (wk >= 0.0) return WashLayer(wk); }
         return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)
@@ -753,6 +950,7 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
                 dn = max(dn, m);
             }
         if (dn <= t0) return float4(0.0, 0.0, 0.0, 0.0);
+        { const float rl = RimLight(uv, 0.2); [branch] if (rl >= 0.0) return float4(-1.0, 0.0, 0.0, 1.0 - rl); }
         return float4(max(f, 0.0), 1.0);
     }
     if (d <= t0) return float4(0.0, 0.0, 0.0, 0.0);

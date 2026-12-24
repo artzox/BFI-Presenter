@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.78"
+#define BFI_VERSION "1.0.79"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -388,6 +388,7 @@ struct Settings
     int   learnReflex = 1;    // LearnReflexStart (as DX): the Reflex frame limit starts where it settled last time (with LearnPerGame)
     int   alignCoarse = 1;    // ReflexAlignCoarse: frames ready far ahead of the pick under the Reflex frame limit are moved closer once
     int   reflexOwn = 0;      // ReflexOwnLimit (test): the game's own Reflex frame limit is applied at its Reflex sleep (it was only taken out of the driver)
+    int   fgReflexFix = 1;    // FrameGenReflexFix (as DX): the driver's low latency mode off while it holds frame generation back
     int   sleepGrid = 1;      // SleepLimitGrid: the frame limit at the game's Reflex sleep keeps its place in the strobe cycle
     int   fgDllCheck = 1;     // FrameGenDllCheck: a loaded frame generation DLL counts as frame generation (games without Reflex)
     int   gameCap  = 1;       // 0 off, 1 refresh rate, 2 half refresh, 3 quarter refresh,
@@ -551,6 +552,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.fgDllCheck = KvInt(kv, "FrameGenDllCheck", 1) ? 1 : 0;
     s.sleepGrid = KvInt(kv, "SleepLimitGrid", 1) ? 1 : 0;
     s.reflexOwn = KvInt(kv, "ReflexOwnLimit", 0) ? 1 : 0;
+    s.fgReflexFix = Clamp(KvInt(kv, "FrameGenReflexFix", 1), 0, 2);
     s.alignCoarse = KvInt(kv, "ReflexAlignCoarse", 1) ? 1 : 0;
     s.reflexAtSleep = KvInt(kv, "ReflexLimitAtSleep", 1) ? 1 : 0;
     s.reflexAlign = KvInt(kv, "ReflexAlign", 1) ? 1 : 0;
@@ -610,7 +612,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
     I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
-    I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
+    I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("FrameGenReflexFix", s.fgReflexFix); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
     I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); F("CapFps", s.capFps); I("CapFpsAuto", s.capFpsAuto); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
@@ -1443,6 +1445,7 @@ static bool KeyCombo(int vk)
 static VkShaderModule MakeShader(DeviceData *d, const uint32_t *code, size_t bytes);
 static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShaderModule cs);
 #include "bfi_warp_vk.h"   // frame warp: the motion passes and the BFI shader's set 2
+#include "bfi_reflex_vk.h" // the driver's Reflex behind the presenter: FrameGenReflexFix, the cost test
 #include "bfi_crt_vk.h"    // CRT hand-off: CRT-Standalone's pattern after frame warp
 
 struct PresenterRes
@@ -2696,6 +2699,13 @@ static void PresenterThread(Swapchain *sc)
                 LOGI("BFI Presenter: frame warp %s (Ctrl+Shift+W)", fw ? "on" : "off");
             }
             kwarp = kw;
+        }
+        {
+            // Ctrl+Shift+T: cost test (test, bfi_reflex_vk.h)
+            static bool ktPrev = false;
+            const bool kt = KeyCombo('T');
+            if (kt && !ktPrev) cost::asked = true;
+            ktPrev = kt;
         }
         if ((b && !kb) || (m && !km) || (rs && !krs) || (sp && !ksp) || (ko && !kosd))
         {
@@ -4413,11 +4423,12 @@ static void PresenterThread(Swapchain *sc)
                 for (int i = 0; i < 6; i++)
                 {
                     const double v = strobe * kFrac[i];
-                    if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
+                    if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0 || (i == 5 && userCapFps >= 0.96 * v))) ladder[nL++] = v;
                 }
                 static float ceilWas = 0.0f;
                 if (cur >= 0 && userCapFps != ceilWas) cur = -1;   // the slider moved: start again from it
                 ceilWas = userCapFps;
+                { static float was = 0.0f; static int wasA = -1; if (userCap == 6 && (userCapFps != was || s.capFpsAuto != wasA)) { was = userCapFps; wasA = s.capFpsAuto; LOGI("BFI Presenter: frame rate cap set to %.0f fps (%s)", (double)was, wasA ? "the highest rate for Automatic" : "fixed, Automatic off"); } }
                 const bool on = userCap == 6 && s.capFpsAuto && !g_status.fgActive && nL > 0;
                 if (!on)
                 {
@@ -4497,6 +4508,7 @@ static void PresenterThread(Swapchain *sc)
                             fails[cur] = 0; failWork[cur] = 0.0; blockUntil[cur] = 0.0;
                             LOGI("BFI Presenter: automatic frame rate cap: %.0f fps held for 2 minutes -- its failed tries are forgotten", r);
                         }
+                        { static double sayT = -100.0; if (t - sayT >= 20.0) { sayT = t; LOGI("BFI Presenter: automatic frame rate cap at %.0f fps: game %.1f fps, GPU %.0f %%, its frames %.1f ms", r, fps, g_status.gpuLoad, workEma); } }
                         double work = -1.0;   // the game's time per frame: its GPU share of the period, at least the period less the presenter's hold
                         if (g_status.gpuGame > 0.0) work = g_status.gpuGame / 100.0 * 1000.0 / r;
                         else if (g_status.gpuLoad > 0.0) work = g_status.gpuLoad / 100.0 * 1000.0 / r;
@@ -4554,7 +4566,11 @@ static void PresenterThread(Swapchain *sc)
                         // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
                         fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
-                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3;
+                        // 1.0.79 t33: and only with a sign that the rate is really about to go (as the DX add-on): under 96% of it, or 2 frames skipped, in
+                        // 2 of the last 5 s -- a GPU given less to do lowers its clocks and still reads full
+                        static unsigned signBits = 0;
+                        signBits = settled ? (((signBits << 1) | ((fps < 0.96 * r || secFrameSkips >= 2) ? 1u : 0u)) & 31u) : 0u;
+                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
                         if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                         {
                             int k = cur - 1;
@@ -4726,7 +4742,10 @@ static void PresenterThread(Swapchain *sc)
                     const double fgRatio = rend > 0 ? fpsA / rend : 0.0;
                     const bool fgWhole = fabs(fgRatio - std::floor(fgRatio + 0.5)) <= 0.2;
                     static bool fgIrregular = false;
-                    if (sleeping && fpsA > 1.5 * rend && fgDll && fgWhole && !g_vkAtSleepBad.load() && !fgIrregular)
+                    // 1.0.79 t27: a clear whole ratio counts after that, too: set at 45 fps by hand before frame generation was found, the
+                    // limit let 81 presents through (41 sleeps), was given up, and frame generation stayed unknown for the session (Indiana Jones).
+                    const bool fgClear = sleeping && rend >= 15 && fgDll && fgWhole && fgRatio >= 1.8 && !fgIrregular;
+                    if (sleeping && fpsA > 1.5 * rend && fgDll && fgWhole && (!g_vkAtSleepBad.load() || fgClear) && !fgIrregular)
                         cand = std::max(2, std::min(4, (int)(fpsA / rend + 0.5)));
                     {
                         const bool d = sleeping && rend > 0 && fpsA > 1.7 * rend && fpsA < 2.3 * rend && !fgDll;
@@ -4755,9 +4774,20 @@ static void PresenterThread(Swapchain *sc)
                     static int noFgRun = 0;
                     const bool oneToOne = sleeping && rend >= 20 && fpsA >= 0.8 * rend && fpsA <= 1.25 * rend;
                     noFgRun = (stallSec && oneToOne && g_vkFgFactor.load() > 1) ? noFgRun + 1 : 0;
-                    if (noFgRun >= 4) { cand = 1; fgCand = 1; fgRun = 3; noFgRun = 0; }
+                    // And the other way round (1.0.79 t27): slow image returns every second from the start kept frame generation from being
+                    // found (Indiana Jones: 81 presented, 41 rendered for minutes). It drops frames then, not makes them up: 4 such seconds
+                    // at a clear whole ratio are enough.
+                    static int fgSlowRun = 0;
+                    fgSlowRun = (stallSec && !hitchPaused && fgClear && g_vkFgFactor.load() <= 1) ? fgSlowRun + 1 : 0;
+                    if (fgSlowRun >= 4) { fgCand = cand; fgRun = 3; fgSlowRun = 0; }
+                    else if (noFgRun >= 4) { cand = 1; fgCand = 1; fgRun = 3; noFgRun = 0; }
                     else if (stallSec) cand = fgCand;
                     else { fgRun = cand == fgCand ? fgRun + 1 : 1; fgCand = cand; }
+                    // 1.0.79 t28: found before in this session: the first clear second is enough. After each menu (Indiana Jones switches
+                    // frame generation off there) the game ran at 80 and more without its limit for 3 s.
+                    static bool fgSeen = false;
+                    if (fgSeen && !stallSec && fgClear && g_vkFgFactor.load() <= 1) { fgCand = cand; fgRun = 3; }
+                    if (fgRun >= 3 && cand > 1 && fgClear) fgSeen = true;
                     // Slowed presentation in the last 3 seconds (slow image returns).
                     static int slowWin = 0;
                     slowWin = ((slowWin << 1) | (lastSlow >= 8 ? 1 : 0)) & 7;
@@ -4766,7 +4796,9 @@ static void PresenterThread(Swapchain *sc)
                     // not looked for again this session
                     {
                         static double fgOnT[3] = { -1e9, -1e9, -1e9 }; static int fgOnN = 0;
-                        if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgIrregular)
+                        // Not when presents and rendered frames then match (t28): that is the game switching it off, in its menu for one.
+                        const bool fgSwitchedOff = rend > 0 && fgRatio > 0.9 && fgRatio < 1.1;
+                        if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgSwitchedOff && !fgIrregular)
                         {
                             fgOnT[fgOnN++ % 3] = Now();
                             if (fgOnN >= 3 && Now() - std::min(fgOnT[0], std::min(fgOnT[1], fgOnT[2])) < 180.0)
@@ -4779,18 +4811,19 @@ static void PresenterThread(Swapchain *sc)
                     if (fgRun >= 3 && g_vkFgFactor.load() != cand)
                     {
                         g_vkFgFactor.store(cand);
-                        LOGI("BFI Presenter: frame generation %s (Reflex: %.0f presented, %ld rendered a second)",
-                             cand > 1 ? "active" : "not active", fpsA, rend);
+                        LOGI("BFI Presenter: frame generation %s (Reflex: %.0f presented, %ld rendered a second%s)",
+                             cand > 1 ? "active" : "not active", fpsA, rend, stallSec ? ", presentation slowed" : "");
                     }
                     const int f = g_vkFgFactor.load();
                     if (f > 1) fg = true;
-                    // Refresh cap + automatic frame cap with frame generation: one presented frame per strobe cycle.
+                    // Refresh cap + automatic frame cap with frame generation: one presented frame per strobe cycle. The frame rate cap,
+                    // which stands aside then, too (1.0.79 t27: nothing held the game with it).
                     // Only while that leaves at least ~30 rendered fps: Indiana Jones at 3x (20 rendered for 60 presented at
                     // 120 Hz) lagged and presented unevenly; at 2x (30 for 60) it was smooth. Otherwise the Refresh cap stays.
                     int want = 0;
                     const double baseFps = hzA > 0.0 ? hzA / s.frames / f : 0.0;
                     static int lowLogged = 0;
-                    if (f > 1 && sleeping && s.autoCap && userCap == 1 && s.frames >= 2 && s.enabled && hzA > 0.0 && !g_vkRfxBad.load())
+                    if (f > 1 && sleeping && ((s.autoCap && userCap == 1) || userCap == 6) && s.frames >= 2 && s.enabled && hzA > 0.0 && !g_vkRfxBad.load())
                     {
                         if (baseFps >= 28.0) want = (int)(1e6 * s.frames / hzA * f + 0.5);
                         else if (lowLogged != f)
@@ -4805,14 +4838,14 @@ static void PresenterThread(Swapchain *sc)
                     // before it reads input for the next frame, instead of being held in its present with the finished frame
                     // waiting. Not while the cap tries Refresh rate, and not for a game that presents each frame twice (RPCS3:
                     // one sleep per emulated frame).
-                    else if (f == 1 && sleeping && s.reflexAtSleep && !g_vkAtSleepBad.load() && s.autoCap && userCap == 1 && s.frames >= 2 && s.enabled && hzA > 0.0 &&
+                    else if (f == 1 && !fgClear && sleeping && s.reflexAtSleep && !g_vkAtSleepBad.load() && s.autoCap && userCap == 1 && s.frames >= 2 && s.enabled && hzA > 0.0 &&
                              !g_vkRfxBad.load() && sc->autoCapDown.load() && !capProbe && !dupPresents)
                         want = (int)(1e6 * s.frames / hzA + 0.5);
                     // 1.0.76 t18: the frame rate cap (cap 6, its own rate or the automatic one) at the game's Reflex sleep too, as the
                     // DX add-on holds it at the frame start since 1.0.73 -- held only after the game's present, the game's Reflex
                     // sleep still started each frame when the GPU was ready, so its frames began (and read the time) unevenly:
                     // 36 fps held, yet it didn't look even (a Vulkan test game, 23:40). The hold after the present stays.
-                    else if (f == 1 && sleeping && s.reflexAtSleep && !g_vkAtSleepBad.load() && userCap == 6 && s.capFps >= 20.0f && s.enabled &&
+                    else if (f == 1 && !fgClear && sleeping && s.reflexAtSleep && !g_vkAtSleepBad.load() && userCap == 6 && s.capFps >= 20.0f && s.enabled &&
                              !g_vkRfxBad.load() && !dupPresents)
                         want = (int)(1e6 / s.capFps + 0.5);
                     static double onT = 0.0, fpsOn = 0.0; static int badSecs = 0;
@@ -4861,7 +4894,7 @@ static void PresenterThread(Swapchain *sc)
                         static unsigned fastBits = 0;
                         const double lim = want > 0 ? 1e6 / want * f : 0.0;
                         // Not with frame generation (the presenter's cap doesn't hold it: no cap would be left).
-                        const bool fast = f == 1 && want > 0 && was == want && !hitchPaused && t - onT >= 2.0 && lim > 0.0 && fpsA > 1.08 * lim;
+                        const bool fast = f == 1 && !fgClear && want > 0 && was == want && !hitchPaused && t - onT >= 2.0 && lim > 0.0 && fpsA > 1.08 * lim;
                         fastBits = (want > 0 && f == 1) ? (((fastBits << 1) | (fast ? 1u : 0u)) & 63u) : 0u;
                         if (__builtin_popcount(fastBits) >= 4)
                         {
@@ -5081,6 +5114,16 @@ static void PresenterThread(Swapchain *sc)
                         }
                     }
                     g_status.rfxLimitUs = g_vkSleepLimitUs.load();
+                    // The driver's Reflex behind the presenter (bfi_reflex_vk.h)
+                    {
+                        const double strobe = hzA > 0.0 ? hzA / std::max(1, s.frames) : 0.0;
+                        if (!cost::Running())
+                        {
+                            const double lim = want > 0 ? 1e6 / want * f : 0.0;
+                            fgr::Tick(s.fgReflexFix, f > 1, rfx::GameLowLatency(), fpsA, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, g_status.gpuLoad);
+                        }
+                        cost::Tick(fpsA, g_status.gpuLoad, rend, f > 1);
+                    }
                     // Video memory over the game's budget: Windows moves part of it to system memory, and the GPU then
                     // stalls now and then (Indiana Jones at 4K with frame generation: presentation slowed, generated
                     // frames dropped, BFI paused and resumed). Over budget 3 of the last 5 seconds; clears after 10 s under.
@@ -5981,7 +6024,7 @@ static void StopPresenter(Swapchain *sc)
     sc->lrLead.store(0.0);
     sc->lrAllowed.store(false);
     sc->stopReq.store(true);
-    if (sc->thread.joinable()) sc->thread.join();
+    if (sc->thread.joinable()) { sc->thread.join(); cost::Stop(); }   // its settings back, frames counted anew
     sc->running.store(false);
 }
 
@@ -6904,7 +6947,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(DilateUsed())
-             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u);
+             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp ? 0u : 8192u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
@@ -8832,14 +8875,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_SetLatencySleepModeNV(VkDevice device,
         LOGI("BFI Presenter: game Reflex (Vulkan): low latency %s%s, frame limit %d us%s", mode ? "on" : "off", boost ? " + Boost" : "", us,
              us > 0 && g_active ? (g_vkOwnLimit.load() ? " -- applied at the game's Reflex sleep instead of in the driver" : " -- taken out of the driver") : "");
     }
-    // The driver's limit counts the presenter's presents (it collapsed DX games to ~7 fps): taken out.
-    if (info && info->minimumIntervalUs > 0 && g_active)
-    {
-        VkLatencySleepModeInfoNV m = *info;
-        m.minimumIntervalUs = 0;
-        return d->SetLatencySleepModeNV(device, sc, &m);
-    }
-    return d->SetLatencySleepModeNV(device, sc, info);
+    return rfx::GameSet(d, device, sc, info);   // the limit taken out, the mode off where it holds the game back
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_LatencySleepNV(VkDevice device, VkSwapchainKHR sc, const VkLatencySleepInfoNV *info)
 {
@@ -8848,6 +8884,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_LatencySleepNV(VkDevice device, VkSwap
     if (!g_vkSleepSeen.exchange(true)) LOGI("BFI Presenter: game Reflex (Vulkan): the game calls its Reflex sleep");
     g_vkSleepSec.fetch_add(1);
     g_vkSleepLastT.store(Now());
+    rfx::AtSleep(d, device, sc);
     // Frame limit at the game's sleep, as in the DX add-on: one rendered frame per (limit), i.e. with frame
     // generation one presented frame per strobe cycle. The driver's own limit would count the presenter's presents.
     int us = g_vkSleepLimitUs.load();
@@ -10349,7 +10386,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
                                                               "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
                                                               "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
-                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.");
+                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.\n"
+                                                              "With the frame rate cap a lower cap goes before it (e.g. 40 fps works at 75%%).");
                 if (s.warpGame)
                 {
                     bool ev = s.warpEven != 0;
@@ -10591,6 +10629,19 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                       "moved so the frame is ready just before the lit refresh picks it, instead of waiting there for\n"
                                                       "up to a whole strobe cycle (as the DX add-on, ReflexAlign). With it off, frames ready more than\n"
                                                       "8 ms before the pick are still moved to 5 ms before it once (ReflexAlignCoarse=1 in the ini).");
+        {
+            bool fr = s.fgReflexFix != 0;
+            if (ImGui::Checkbox("Free frame generation when Reflex holds it back", &fr)) s.fgReflexFix = fr ? 1 : 0;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("With NVIDIA frame generation, the driver's Reflex counts the presenter's own presents too and can hold\n"
+                                                          "the game well below its frame rate with the GPU half idle. On: when that happens, the driver's low\n"
+                                                          "latency mode is switched off while frame generation runs, and on again if the frame rate doesn't\n"
+                                                          "rise. On by default. FrameGenReflexFix (2 = always, without trying).");
+            if (st.fgActive && s.fgReflexFix)
+            {
+                static const char *kFr[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
+                ImGui::SameLine(); ImGui::TextDisabled("%s", kFr[std::max(0, std::min(3, fgr::state.load()))]);
+            }
+        }
         ImGui::SeparatorText("Presenter");
         bool vb = s.pacing != 0;
         if (ImGui::Checkbox("Wait for vblank", &vb)) s.pacing = vb ? 1 : 0;

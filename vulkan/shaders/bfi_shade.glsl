@@ -76,9 +76,10 @@ vec2 WarpShiftGame(vec2 uv)
     // camera turns) blocks of the background moved with the character.
     vec2 m[8];
     int n = 3;
-    m[0] = GameFlow(uv).xy;
-    m[1] = GameFlow(uv - m[0] * L).xy;
-    m[2] = GameFlow(uv - m[1] * L).xy;
+    float mk[3];                                          // and how much each kept up: a filled gap goes by its own motion's (1.0.79)
+    vec4 mg = GameFlow(uv);      m[0] = mg.xy; mk[0] = clamp(mg.z - 1.0, 0.0, 1.0);
+    mg = GameFlow(uv - m[0] * L); m[1] = mg.xy; mk[1] = clamp(mg.z - 1.0, 0.0, 1.0);
+    mg = GameFlow(uv - m[1] * L); m[2] = mg.xy; mk[2] = clamp(mg.z - 1.0, 0.0, 1.0);
     vec4 sp = vec4(0.0);
     if ((pc.flags & 131072u) != 0u)
     {
@@ -95,6 +96,7 @@ vec2 WarpShiftGame(vec2 uv)
     vec2 best = vec2(0.0), back = vec2(0.0), backOwn = vec2(0.0);
     float bestNear = -1.0, backNear = 2.0, bestK = 1.0, backK = 1.0;
     int bestI = -1;
+    float bestFit = 1e9;
     for (int i = 0; i < n; i++)
     {
         vec4 g = GameFlow(uv - m[i] * L);
@@ -105,8 +107,12 @@ vec2 WarpShiftGame(vec2 uv)
         // t33: back to t29 -- an equal fit (t30-t32 kept it apart as a fallback, on a wrong lead: the speckles in DX were the
         // HUD mask's; in DriveClub the HUD grew less steady)
         float tol = (pc.warpSrc & 2048u) != 0u ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
-        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; }
-        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = clamp(g.z - 1.0, 0.0, 1.0); }
+        // 1.0.79: the nearest wins only where it is clearly nearer (3%); on one surface (a wall, a road) the guess that fits best --
+        // the nearest of them could be up to 15% of the move off
+        float fit = length((g.xy - m[i]) * abs(L) * osz);
+        if (fit < tol && (g.w > bestNear * 1.03 || (g.w > bestNear * 0.97 && fit < bestFit)))
+        { bestNear = g.w; best = m[i]; bestK = clamp(g.z - 1.0, 0.0, 1.0); bestI = i; bestFit = fit; }
+        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = mk[i]; }
     }
     gUncov = bestNear < 0.0;
     // 1.0.76 t26 (warpSrc & 2048, FrameWarpContactEdges): uncovered, and the farthest point the search lands on is not clearly

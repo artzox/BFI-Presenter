@@ -43,8 +43,10 @@
 #include <d3d9.h>
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <vector>
 #include <string>
+#include <deque>
 #include <mutex>
 #include <map>
 #include <cstdarg>
@@ -62,6 +64,7 @@
 #include "../common/bfi_osd.h"
 #include "../common/bfi_clockdrift.h"
 #include "../common/bfi_warpclock.h"
+#include "../common/bfi_pack.h"
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace cin { static void Want(int on); static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // FrameWarpInputEase: the controller and mouse, defined before slp
@@ -83,6 +86,7 @@ static ID3D12Resource *FlowRes(int s);
 static UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
 static ID3D12Resource *FlowFor(int s, UINT gen);
 static bool PauseNow(UINT64 id, bool letterbox, const char **why);
+static void MenuCheck(double hudPct, double movePx); static bool MenuStill();
 static int  CutsTake();
 static UINT FlowGenNow();
 static UINT LayerViewsNow();                          // the HUD layers (1.0.59 test)
@@ -122,6 +126,7 @@ static inline ID3D12Resource *FlowRes(int) { return nullptr; }
 static inline UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) { return 0; }
 static inline ID3D12Resource *FlowFor(int, UINT) { return nullptr; }
 static inline bool PauseNow(UINT64, bool, const char **) { return false; }
+static inline void MenuCheck(double, double) {} static inline bool MenuStill() { return false; }
 static inline int  CutsTake() { return 0; }
 static inline UINT FlowGenNow() { return 0; }
 static inline UINT LayerViewsNow() { return 0; }
@@ -154,7 +159,7 @@ static ID3D12Resource *SlotTex(UINT s, int k);
 static bool SlotReady(UINT s);
 static void ReleaseSlots();
 static void NoteStep();
-static const int kBlobN = 2 + kCrtPostN;
+static const int kBlobN = 3 + kCrtPostN, kCrtLight = 2 + kCrtPostN;   // kCrtLight: the main shader for the finished CRT picture only
 static bool TakeBlobs(UINT *gen, ID3DBlob *out[kBlobN]);
 static bool PostIsGrainRaw(int k);
 static bool PostOn(int k, const float *cp);
@@ -219,7 +224,53 @@ static double Now()
 
 template <class T> static void SafeRelease(T *&p) { if (p) { p->Release(); p = nullptr; } }
 
-#define BFI_ADDON_VERSION "1.0.78"
+namespace crt
+{
+// The driver's own compile of the CRT shaders (CreateGraphicsPipelineState) takes seconds the first time (Hellraiser: 2.5 s,
+// a black screen, as the presenter made them between two flashes): on its own thread, the old ones in use until then.
+// The add-on is pinned in memory, so a job nobody waits for any more just finishes and frees what it holds.
+struct PsoJob
+{
+    ID3D12Device *dev = nullptr; ID3D12RootSignature *root = nullptr; ID3DBlob *vs = nullptr;
+    ID3DBlob *ps[kBlobN] = {}; DXGI_FORMAT fmt[kBlobN] = {};
+    ID3D12PipelineState *out[kBlobN] = {};
+    bool ok = false; double ms = 0.0;
+    std::atomic<bool> done{false};
+    ~PsoJob()
+    {
+        for (int e = 0; e < kBlobN; e++) { SafeRelease(out[e]); SafeRelease(ps[e]); }
+        SafeRelease(vs); SafeRelease(root); SafeRelease(dev);
+    }
+    void Run()
+    {
+        const double t0 = Now();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = root;
+        pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1;
+        pd.SampleDesc.Count = 1;
+        ok = true;
+        for (int e = 0; e < kBlobN && ok; e++)
+        {
+            if (!ps[e]) continue;
+            pd.PS = { ps[e]->GetBufferPointer(), ps[e]->GetBufferSize() };
+            pd.RTVFormats[0] = fmt[e];
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&out[e])))) { out[e] = nullptr; ok = false; }
+        }
+        ms = (Now() - t0) * 1000.0;
+        done.store(true, std::memory_order_release);
+    }
+};
+static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
+}
+
+#define BFI_ADDON_VERSION "1.0.79"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -263,6 +314,7 @@ struct Settings
                               // motion measured from the picture disagree on something in front of what lies behind it, the
                               // measured motion is used (a character whose vectors move him like the scenery)
     int   warpShade = 0;      // FrameWarpKeepShadows (1.0.77 test): light and dark that stayed in place on moving ground isn't moved (KeepShade)
+    int   warpSmooth = 1;     // FrameWarpSmoothEdges (1.0.79 test): the edges of what is moved averaged over a pixel each way
     int   warpContact = 1;    // FrameWarpContactEdges (1.0.76 test, as the Vulkan layer): where a foot or a car meets the ground, Edge
                               // dilation takes no motion from the ground, the fit allows 15% of the move, uncovered ground stays put
     int   warpVecDebug = 0;   // FrameWarpVectorsDebug (1.0.75 test): with it, tinted -- orange where the measured motion is
@@ -370,6 +422,8 @@ struct Settings
     int   reflexAlignCoarse = 1; // ReflexAlignCoarse: frames ready far ahead of the pick are moved closer once (ReflexAlign off)
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
     int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
+    int   fgReflexFix = 1;    // FrameGenReflexFix (1.0.79): the driver's low latency mode off while it holds frame generation back (common/bfi_fgreflex.h)
+    int   rfxOwnPace = 2;     // ReflexOwnPacing (1.0.79 test): the frame start paced by the presenter instead of the driver's Reflex (dx/bfi_simpace.h)
     int   capFpsAuto = 0;     // 1.0.74 (test): the frame rate cap picks its rate itself, from a ladder at simple fractions of the strobe rate
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
     int   learnPerGame = 1;      // LearnPerGame: the automatic frame cap starts from what it found for the game last time
@@ -574,6 +628,7 @@ static void LoadSettings(Settings &s)
     s.warpMeasFix = IniInt("FrameWarpMeasuredWhereWrong", 0) ? 1 : 0;
     s.warpVecDebug = IniInt("FrameWarpVectorsDebug", 0) ? 1 : 0;
     s.warpContact = IniInt("FrameWarpContactEdges", 1) ? 1 : 0;
+    s.warpSmooth = IniInt("FrameWarpSmoothEdges", 1) ? 1 : 0;
     s.warpShade = IniInt("FrameWarpKeepShadows", 0) ? 1 : 0;
     s.warpMatch = IniInt("FrameWarpPictureMatch", 1) ? 1 : 0;
     s.warpFillUncovered = IniInt("FrameWarpFillUncovered", 0) ? 1 : 0;   // t1-t5: worse than without (a smear around a character as the camera turns)
@@ -628,6 +683,8 @@ static void LoadSettings(Settings &s)
     s.autoCap = IniInt("AutoFrameCap", 1) ? 1 : 0;
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
     s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
+    s.fgReflexFix = std::max(0, std::min(2, IniInt("FrameGenReflexFix", 1)));
+    s.rfxOwnPace = std::max(0, std::min(2, IniInt("ReflexOwnPacing", 2)));
     s.capFpsAuto = IniInt("CapFpsAuto", 0) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
     s.reflexAlignCoarse = IniInt("ReflexAlignCoarse", 1) ? 1 : 0;
@@ -926,6 +983,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpMeasuredWhereWrong", s.warpMeasFix);
     I("FrameWarpVectorsDebug", s.warpVecDebug);
     I("FrameWarpContactEdges", s.warpContact);
+    I("FrameWarpSmoothEdges", s.warpSmooth);
     I("FrameWarpKeepShadows", s.warpShade);
     I("FrameWarpFillUncovered", s.warpFillUncovered);
     I("FrameWarpInterpolate", s.warpInterp);
@@ -976,6 +1034,8 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("AutoFrameCap", s.autoCap);
     I("CapWithReflex", s.capReflex);
     I("CapFpsWithReflex", s.capFpsReflex);
+    I("FrameGenReflexFix", s.fgReflexFix);
+    I("ReflexOwnPacing", s.rfxOwnPace);
     I("CapFpsAuto", s.capFpsAuto);
     I("ReflexAlign", s.reflexAlign);
     I("ReflexAlignCoarse", s.reflexAlignCoarse);
@@ -1258,6 +1318,7 @@ static void ReleaseGameSlot() { if (g_waitSem) ReleaseSemaphore(g_waitSem, 1, nu
 // Lost Crown) at 60 fps -- with two slots and a frame still on the GPU at
 // each pick, only one slot came back per strobe cycle.
 static void ReleaseGameSlots(UINT64 n);
+static std::atomic<int> g_slotsOwed{0};
 static std::atomic<UINT64> g_releasedUpTo{0};      // game frames whose slot has been given back
 static std::atomic<bool>   g_releaseOnSubmit{false};
 static void ReleaseUpTo(UINT64 id)
@@ -1286,7 +1347,10 @@ static void ReleaseGameSlots(UINT64 n)
 {
     if (!g_waitSem) return;
     for (UINT64 i = 0; i < n && i < 16; i++)
+    {
+        if (g_slotsOwed.load() > 0) { g_slotsOwed--; continue; }   // cost test: the slots it lent, taken back
         if (!ReleaseSemaphore(g_waitSem, 1, nullptr)) break;
+    }
 }
 static void             **g_hookedVtbl = nullptr;
 
@@ -2231,18 +2295,20 @@ SamplerState linClamp : register(s0);
 // thing in front of what is behind it whose two motions disagree, faded in and out over frames). Here the map is read
 // smoothly, and only pixels clearly nearer than what lies behind (their own depth) take it, so the switch follows the
 // outline in the game's depth, not the map's cells.
+static bool gEdgeSeen = false;   // a motion looked up lies at an edge (4 on top of z, made with the motion, 1.0.79)
+float4 FlowMark(float4 g) { if (g.z > 3.5) { g.z -= 4.0; gEdgeSeen = true; } return g; }
 float4 GameFlowRaw(float2 uv)   // the game's motion as made, without the measured motion (1.0.76)
 {
     uint w, h;
     flowTex.GetDimensions(w, h);
-    return flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+    return FlowMark(flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0)));
 }
 float4 GameFlow(float2 uv)
 {
     uint w, h;
     flowTex.GetDimensions(w, h);
     int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
-    const float4 g = flowTex.Load(int3(q, 0));
+    const float4 g = FlowMark(flowTex.Load(int3(q, 0)));
     if (((uint)warpFixMode & 1u) == 0 || g.w < -0.5) return g;
     const float4 m = fixTex.SampleLevel(linClamp, uv, 0);
     if (!(m.z > 0.02)) return g;
@@ -2283,9 +2349,10 @@ float2 WarpShiftGame(float2 uv)
     // the whole texel, so in fine detail with gaps (hair against the sky as the camera turns) blocks moved with the character.
     float2 m[8];
     int n = 3;
-    m[0] = GameFlow(uv).xy;
-    m[1] = GameFlow(uv - m[0] * L).xy;
-    m[2] = GameFlow(uv - m[1] * L).xy;
+    float3 mk;                                            // and how much each kept up: a filled gap goes by its own motion's (1.0.79)
+    float4 mg = GameFlow(uv);    m[0] = mg.xy; mk.x = max(0.0, mg.z - 1.0);
+    mg = GameFlow(uv - m[0] * L); m[1] = mg.xy; mk.y = max(0.0, mg.z - 1.0);
+    mg = GameFlow(uv - m[1] * L); m[2] = mg.xy; mk.z = max(0.0, mg.z - 1.0);
     m[3] = m[4] = m[5] = m[6] = m[7] = float2(0.0, 0.0);
     float4 sp = float4(0.0, 0.0, 0.0, 0.0);
     if ((flags & 524288) != 0)
@@ -2305,6 +2372,7 @@ float2 WarpShiftGame(float2 uv)
     float2 best = float2(0.0, 0.0), back = float2(0.0, 0.0), front = float2(0.0, 0.0), backOwn = float2(0.0, 0.0);
     float bestNear = -1.0, backNear = 2.0, frontNear = -1.0, bestK = 1.0, backK = 1.0;
     int bestI = -1;
+    float bestFit = 1e9;
     [unroll] for (int i = 0; i < 8; i++)
     {
         if (i >= n) break;
@@ -2314,8 +2382,12 @@ float2 WarpShiftGame(float2 uv)
         // perspective changes its motion along the move itself, so a fixed 2 pixels found none of it at speed (t24-t26 kept it
         // apart as a fallback on a wrong lead -- the Oblivion speckles were the HUD mask's -- and DriveClub's HUD grew less steady)
         const float tol = (((uint)warpFixMode & 4u) != 0) ? max(2.0, 0.15 * length(m[i] * abs(L) * osz)) : 2.0;
-        if (length((g.xy - m[i]) * abs(L) * osz) < tol && g.w > bestNear) { bestNear = g.w; best = m[i]; bestK = saturate(g.z - 1.0); bestI = i; }
-        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = saturate(g.z - 1.0); }
+        // 1.0.79: the nearest wins only where it is clearly nearer (3%); on one surface (a wall, a road) the guess that fits best --
+        // the nearest of them could be up to 15% of the move off
+        const float fit = length((g.xy - m[i]) * abs(L) * osz);
+        if (fit < tol && (g.w > bestNear * 1.03 || (g.w > bestNear * 0.97 && fit < bestFit)))
+        { bestNear = g.w; best = m[i]; bestK = max(0.0, g.z - 1.0); bestI = i; bestFit = fit; }
+        if (i < 3 && g.w < backNear) { backNear = g.w; back = m[i]; backOwn = g.xy; backK = i == 0 ? mk.x : i == 1 ? mk.y : mk.z; }
         if (i < 3 && g.w > frontNear) { frontNear = g.w; front = g.xy; }
     }
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
@@ -2354,7 +2426,7 @@ float2 WarpShiftGame(float2 uv)
     // Up to the rendered frame the motion is known (a generated frame); past it, it's a guess that it carries on: that part
     // eases off as the motion slows, so a camera coming to a stop isn't pushed past where it stops and snapped back (ep9).
     const float known = clamp(warpLag, 0.0, warp);
-    const float k = warpEase > 0.001 ? pow(max(bestK, 0.0), warpEase) : 1.0;   // warpEase: the strength (1 = before 1.0.49)
+    const float k = warpEase > 0.001 ? pow(max(bestK, 0.0), bestK > 1.0 ? min(warpEase, 1.0) : warpEase) : 1.0;   // warpEase: the strength (1 = before 1.0.49)
     const float s = known + (warp - known) * k;
     // Uncovered (1.0.51 test, flags & 2048): what comes out from behind something moving in front was hidden in this frame
     // (and, for steady motion, in every frame before it). Taking it with the background's motion takes the thing in front
@@ -2521,6 +2593,23 @@ static float2 gSrcPos = float2(0.0, 0.0);
 // The HUD layer (flags & 2097152, 1.0.59 test): shown = HUD + (1 - a) x scene. A pixel all HUD is shown as rendered; elsewhere
 // the scene is taken from where the motion leads with that place's HUD taken out, and this place's HUD laid back on top.
 static const float kLayerSolid = 0.97;
+float3 PqToLin(float3 e);
+float3 LinToPq(float3 v);
+// 1.0.79: a dark rim over the whole screen drawn with the game's HUD (red below 0 in the layer, alpha the light it takes; HudWash
+// in dx/bfi_warp.h): the scene from there with the rim's darkness there taken off and this place's put on, in linear light.
+float3 UnderWash(float3 c, float4 lHere, float4 lThere)
+{
+    const float r = clamp((lHere.r < 0.0 ? 1.0 - lHere.a : 1.0) / max(lThere.r < 0.0 ? 1.0 - lThere.a : 1.0, 0.02), 0.1, 10.0);
+    if (outType == 2) return LinToPq(PqToLin(c) * r);
+    if (outType == 1) return c * r;
+    return c * pow(r, 1.0 / 2.2);
+}
+float3 HudBack(float3 c, float4 lHere, float4 lThere)
+{
+    if (lHere.r < 0.0 || lThere.r < 0.0) return UnderWash(c, lHere, lThere);
+    return lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+}
+bool LayerHud(float4 l) { return l.a > 0.0 && l.r >= 0.0; }
 bool FetchWarped(float2 pos, out float3 c)
 {
     c = float3(0, 0, 0);
@@ -2535,15 +2624,36 @@ bool FetchWarped(float2 pos, out float3 c)
     if (layer)
     {
         lHere = hudLayer.Load(int3(int2(cp), 0));
-        if (lHere.a > kLayerSolid) return false;          // solid HUD: as rendered
+        if (lHere.a > kLayerSolid && lHere.r >= 0.0) return false;          // solid HUD: as rendered
     }
+    gEdgeSeen = false;
     float2 d = WarpShift(cp * inv) * size;
     if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
     if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
-    if (dot(d, d) < 0.0004) return false;                 // under 1/50 pixel
+    // 1.0.79 (warpFixMode & 64, FrameWarpSmoothEdges): the motion is half the frame's size, so the edge of something moved came out
+    // in steps of two pixels. At an edge the picture is taken with the motion a pixel off to each side as well, and averaged.
+    // Only where a motion the search above looked at lies at an edge.
+    float2 dd[4] = { d, d, d, d };
+    bool soft = false;
+    [branch] if (gEdgeSeen && warpSrc != 0 && ((uint)warpFixMode & 64u) != 0 && (flags & 262144) == 0 && !gContact)
+    {
+        static const float2 so[4] = { float2(1, 1), float2(-1, 1), float2(1, -1), float2(-1, -1) };
+        {
+            const int k0 = gFillSeen; const float k1 = gSoftBack; const float2 k2 = gSoftAxis;
+            [unroll] for (int i = 0; i < 4; i++)
+            {
+                float2 e = WarpShift((cp + so[i]) * inv) * size;
+                if ((flags & 8192) != 0) e = EdgeFade(cp, e, size);
+                dd[i] = e;
+                if (dot(e - d, e - d) > 1.0) soft = true;
+            }
+            gFillSeen = k0; gSoftBack = k1; gSoftAxis = k2; gContact = false;
+        }
+    }
+    if (!soft && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
-    if (Still(int2(cp), size)) return false;
+    if (lHere.r >= 0.0 && Still(int2(cp), size)) return false;   // under a dark rim (red below 0) an even sky is the same in every frame
     float2 p = cp - d;
     const float2 pRaw = p;                                // before it is kept inside the frame (Soften uncertain fill, the screen's edge)
     if ((flags & 4096) != 0) p = EdgeMirror(p, size);
@@ -2555,14 +2665,15 @@ bool FetchWarped(float2 pos, out float3 c)
     if (layer)
     {
         lThere = hudLayer.SampleLevel(linClamp, p * inv, 0);
-        if (lThere.a > kLayerSolid) return false;         // the scene there is hidden under solid HUD: as rendered
-        if (lThere.a <= 0.0 && Still(int2(p), size)) return false;
+        if (lThere.r < 0.0 && lThere.r > -0.99) lThere = hudLayer.Load(int3(int2(p), 0));   // beside the rim's end or HUD on it: one or the other
+        if (lThere.a > kLayerSolid && lThere.r >= 0.0) return false;         // the scene there is hidden under solid HUD: as rendered
+        if (lThere.a <= 0.0 && lThere.r >= 0.0 && Still(int2(p), size)) return false;
         // t23: HUD added on with no alpha (glow) counts as HUD there and here as well
-        if (lThere.a <= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
-        if (lHere.a <= 0.0 && any(lHere.rgb > 0.0)) lHere.a = 1e-4;
+        if (lThere.a <= 0.0 && lThere.r >= 0.0 && any(lThere.rgb > 0.0)) lThere.a = 1e-4;
+        if (lHere.a <= 0.0 && lHere.r >= 0.0 && any(lHere.rgb > 0.0)) lHere.a = 1e-4;
         // t37: where the layer has nothing, the HUD mask still holds -- HUD the layer's source leaves out (Returnal: the
         // captured texture held little of its HUD, and its item boxes and text were moved with the scene, doubled)
-        if (warpSrc != 0 && ((lHere.a <= 0.0 && GameFlow(cp * inv).w < -0.5) || (lThere.a <= 0.0 && GameFlow(p * inv).w < -0.5))) return false;
+        if (warpSrc != 0 && ((lHere.a <= 0.0 && lHere.r >= 0.0 && GameFlow(cp * inv).w < -0.5) || (lThere.a <= 0.0 && lThere.r >= 0.0 && GameFlow(p * inv).w < -0.5))) return false;
     }
     else
     {
@@ -2577,7 +2688,7 @@ bool FetchWarped(float2 pos, out float3 c)
     }
     if (gFromPrev)                                        // interpolation: from the frame before
     {
-        if (layer && (lHere.a > 0.0 || lThere.a > 0.0)) return false;   // its HUD layer isn't kept
+        if (layer && (LayerHud(lHere) || LayerHud(lThere))) return false;   // its HUD layer isn't kept
         if ((flags & 33554432u) != 0 && srcPerOut.x <= 1.0001 && srcPerOut.y <= 1.0001)
             c = srcPrev.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;   // whole pixels (1.0.64 test)
         else c = srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
@@ -2650,7 +2761,7 @@ bool FetchWarped(float2 pos, out float3 c)
             // the HUD here goes on top. t1-t3 took the HUD of that place off too, divided by what it let through -- with
             // CRT-Standalone its grain makes the HUD layer faintly see-through in specks all over (it differs from the
             // HUD-less picture), and each speck turned the smear into a white dot
-            if (layer) c = lHere.rgb + (1.0 - lHere.a) * c;
+            if (layer && lHere.r >= 0.0) c = lHere.rgb + (1.0 - lHere.a) * c;
             return true;
         }
     }
@@ -2662,6 +2773,12 @@ bool FetchWarped(float2 pos, out float3 c)
             gFillSeen == 5 ? float3(0.8, 0.8, 0.8) : float3(0.0, 0.8, 0.8);
         return true;
     }
+    if (soft && !(layer && (LayerHud(lHere) || LayerHud(lThere))))
+    {
+        [unroll] for (int i = 0; i < 4; i++) c += 0.25 * src.SampleLevel(linClamp, clamp(cp - dd[i], float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+        if (layer && (lHere.r < 0.0 || lThere.r < 0.0)) c = UnderWash(c, lHere, lThere);
+        return true;
+    }
     if (srcPerOut.x > 1.0001 || srcPerOut.y > 1.0001)
     {
         float2 o = 0.25 * srcPerOut;
@@ -2669,7 +2786,7 @@ bool FetchWarped(float2 pos, out float3 c)
                     src.SampleLevel(linClamp, (p + float2( o.x, -o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2(-o.x,  o.y)) * inv, 0).rgb +
                     src.SampleLevel(linClamp, (p + float2( o.x,  o.y)) * inv, 0).rgb);
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        if (layer) c = HudBack(c, lHere, lThere);
         return true;
     }
     // 1.0.64 test (FrameWarpWholePixels): the nearest whole pixel, as sharp as the frame shown as rendered on every flash --
@@ -2677,15 +2794,15 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 33554432u) != 0)
     {
         c = src.Load(int3(clamp(int2(floor(p)), int2(0, 0), int2(size) - 1), 0)).rgb;
-        if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        if (layer) c = HudBack(c, lHere, lThere);
         return true;
     }
     // 1.0.60 t22: where HUD is taken out there, the frame is read the way the layer is (bilinear) -- Catmull-Rom's sharpening
     // across a HUD edge left a ring the bilinear layer didn't remove (see-through HUD and its edges shimmered)
-    if (layer && lThere.a > 0.0)
+    if (layer && LayerHud(lThere))
     {
         c = src.SampleLevel(linClamp, p * inv, 0).rgb;
-        c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+        c = HudBack(c, lHere, lThere);
         return true;
     }
     float2 tc = floor(p - 0.5) + 0.5;
@@ -2705,7 +2822,7 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t0.x,  t3.y),  0).rgb * (w0.x  * w3.y);
     c += src.SampleLevel(linClamp, float2(t12.x, t3.y),  0).rgb * (w12.x * w3.y);
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
-    if (layer) c = lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
+    if (layer) c = HudBack(c, lHere, lThere);
     return true;
 }
 
@@ -2776,7 +2893,7 @@ float3 FetchIn(float2 pos)
             else if (((uint)warpFixMode & 16u) != 0)
             {
                 // not on the HUD's layer: it is laid over the scene already
-                if ((flags & 2097152) == 0 || (all(hudLayer.Load(int3(int2(pos * srcPerOut), 0)) <= 0.0) && all(hudLayer.Load(int3(int2(gSrcPos), 0)) <= 0.0)))
+                if ((flags & 2097152) == 0 || (!LayerHud(hudLayer.Load(int3(int2(pos * srcPerOut), 0))) && !LayerHud(hudLayer.Load(int3(int2(gSrcPos), 0)))))
                     m = KeepShade(m, pos * srcPerOut, gSrcPos);
             }
             return m;
@@ -2823,7 +2940,15 @@ float3 Fetch(float2 pos)
         else if (m.w < -0.5) r = lerp(r, float3(1.0, 1.0, 0.0), 0.5);
     }
     if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
-        r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(hudLayer.Load(int3(int2(pos * srcPerOut), 0)).a));
+    {
+        // green: held as HUD; blue: a dark rim, the scene moves under it; magenta: the HUD mask holds it although the layer doesn't
+        const float4 l = hudLayer.Load(int3(int2(pos * srcPerOut), 0));
+        uint w, h;
+        src.GetDimensions(w, h);
+        if (l.r < 0.0) r = lerp(r, float3(0.0, 0.2, 1.0), 0.35);
+        else r = lerp(r, float3(0.0, 1.0, 0.0), 0.5 * saturate(l.a));
+        if (warpSrc != 0 && (l.r < 0.0 || l.a <= 0.0) && GameFlow(pos * srcPerOut / float2(w, h)).w < -0.5) r = lerp(r, float3(1.0, 0.0, 1.0), 0.5);
+    }
     // 1.0.63: without a HUD layer, the HUD mask (the game's motion: w = -1) tinted magenta
     else if ((flags & 4194304) != 0 && warpSrc != 0)
     {
@@ -3310,6 +3435,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
         if (wn > 0.0) o = lerp(o, Strobe(lin, (slot + frames - nb) % frames, litGain), wn);
     }
     else o = Strobe(lin, slot, litGain);
+#ifndef CRT_LIGHT
     if (splitMode != 0 && method < 2)
     {
         // Split comparison (idea: unrefined803, #111): one side shows every refresh at the light the strobe gives over
@@ -3327,6 +3453,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
             o = lerp(o, a / float(frames), w);
         }
     }
+#endif
     if (soften > 0.0 && method < 2)
     {
         // LCD phase swap: fade toward the steady average picture (the hitch guard's), which keeps the light
@@ -3691,9 +3818,16 @@ static bool ShaderGet(ID3DBlob **out, bool *stopped)
     {
         const double t0 = Now();
         bool told = false;
-        while (WaitForSingleObject(g_shThread, 50) == WAIT_TIMEOUT)
+        while (WaitForSingleObject(g_shThread, 16) == WAIT_TIMEOUT)
         {
             if (!g_running.load()) { *stopped = true; return false; }
+            // 1.0.79 t29: a game that waits for its frame-latency slot isn't held meanwhile (God of War Ragnarok: a frame every
+            // 2.5 s for half a minute on the first start with a new version, until the watchdog let it go each time)
+            if (g_waitSem)
+            {
+                WaitForSingleObject(g_waitSem, 0);           // free: taken and put back; not free: one given
+                ReleaseGameSlot();
+            }
             if (!told && Now() - t0 > 2.0)
             {
                 told = true;
@@ -3752,6 +3886,11 @@ static int ResolveOutput(const Settings &s)
     return (g_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1 : 0;
 }
 
+#ifdef _WIN64
+static void CaptureAsk();        // frame capture (test, dx/bfi_capture.h), Ctrl+Shift+G
+#else
+static void CaptureAsk() {}      // (it needs the game's own motion: 64-bit games)
+#endif
 static bool KeyCombo(int vk)
 {
     return (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
@@ -4548,6 +4687,15 @@ struct ReflexSecond
     double renderedFps = -1.0;   // rendered frames a second (frame numbers)
     int    limitUs = 0;          // Reflex frame limit in effect
 };
+#include "bfi_costtest.h"
+#ifdef _WIN64
+static bool RfxGameLowLatency();                         // the game has its Reflex low latency on
+#else
+static bool RfxGameLowLatency() { return false; }
+#endif
+#include "../common/bfi_fgreflex.h"                   // frame generation freed from the driver's Reflex hold
+#include "bfi_autopace.h"                             // ReflexOwnPacing=2: the presenter's pacing only where it helps
+namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
 static std::mutex g_rfx11Lk;
@@ -4559,6 +4707,7 @@ static void ReflexTick(int limitUs, ReflexSecond &out);
 // How long the last ReflexTick took (its calls into NVIDIA's driver), for the reflex log. (1.0.43 tests also ran it on a
 // thread of its own: the calls took at most 0.6 ms either way, in Control, Jusant and Returnal, so nothing to move.)
 static std::atomic<double> g_rtMs{-1.0};
+static std::atomic<double> g_rfxRealT{-1e9};    // the last second with frame times from the driver's reports
 static int g_showOverlaysBoot = -1;            // ShowOverlays as read at start (-1 not yet); fixed for the session
 static std::atomic<int> g_presHeldMask{0};      // last 8 seconds, newest in bit 0: the presenter's presents held below the refresh rate
 static std::atomic<double> g_presHeldRate{0.0}; // presents a second in the last such second
@@ -4589,11 +4738,36 @@ static int ReflexGameLimitUs();
 // Refresh then: holding DLSS-G's presents back broke its pacing (Onimusha).
 static std::atomic<double> g_fgPresentT{0.0};   // last time a frame-generation DLL was seen presenting
 static std::atomic<bool>   g_fgCallerDlss{false};  // ... and it was DLSS-G's (also on the stack without frame generation)
+// 1.0.79 t22: DLSS-G presents, but whether it makes frames isn't settled yet (its frame counts take some seconds). The frame start's
+// pacing and the self-tune, both off with frame generation, had started in that time in Hellraiser: Revival, and the GPU hung
+// within a second. They wait until it is known: 3 seconds of counts without extra frames settle it, a second with extra ones reopens it.
+static std::atomic<bool>   g_fgSettled{false};
+static bool FgMaybe() { return g_fgCallerDlss.load() && !g_fgSettled.load() && Now() - g_fgPresentT.load() < 2.0; }
 static std::atomic<double> g_rfxRenderedFps{0.0}, g_rfxRenderedT{0.0};   // rendered frames/s from Reflex frame numbers
 // Every quarter second of game presents: is a frame-generation DLL on the call stack? DLSS-G presents its
 // real and generated frames from its own thread (sl.dlss_g / nvngx_dlssg); without frame
 // generation the game's own thread presents. The DLL being loaded alone said nothing: God of
 // War loads DLSS-G and sets a frame latency of 2 with frame generation off.
+// 1.0.79 t23: DLSS-G's Streamline plugin as NVIDIA updates it over the air has another file name (Hellraiser: Revival:
+// ...\\NGX\\models\\sl_dlss_g_0\\versions\\...\\1B0_E658703.dll), so it is told by its folder. Each module is looked at once.
+static bool IsUpdatedDlssG(HMODULE m)
+{
+    static std::atomic<HMODULE> yes{nullptr}, no[16];
+    if (m == yes.load()) return true;
+    for (auto &n : no) if (n.load() == m) return false;
+    char path[MAX_PATH] = "";
+    GetModuleFileNameA(m, path, sizeof(path));
+    for (char *c = path; *c; c++) *c = (char)tolower((unsigned char)*c);
+    if (strstr(path, "sl_dlss_g"))
+    {
+        yes.store(m);
+        LOGI("BFI Presenter: frame generation: DLSS-G's updated plugin presents (%s)", path);
+        return true;
+    }
+    static std::atomic<unsigned> next{0};
+    no[next.fetch_add(1) % 16].store(m);
+    return false;
+}
 static void FgCheckCaller()
 {
     // Every quarter second, not every 30th present: at the ~8 fps Returnal fell to with frame generation,
@@ -4608,7 +4782,7 @@ static void FgCheckCaller()
     HMODULE mods[6] = {};
     bool any = false;
     for (int i = 0; i < 6; i++) { mods[i] = GetModuleHandleA(k[i]); any = any || mods[i]; }
-    if (!any) return;
+    if (!any && !GetModuleHandleA("sl.interposer.dll")) return;
     void *frames[16];
     const USHORT got = RtlCaptureStackBackTrace(1, 16, frames, nullptr);
     for (USHORT f = 0; f < got; f++)
@@ -4617,6 +4791,7 @@ static void FgCheckCaller()
         if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)frames[f], &m)) continue;
         for (int i = 0; i < 6; i++)
             if (mods[i] && m == mods[i]) { g_fgCallerDlss.store(i < 3); g_fgPresentT.store(Now()); return; }
+        if (IsUpdatedDlssG(m)) { g_fgCallerDlss.store(true); g_fgPresentT.store(Now()); return; }
     }
 }
 static bool FgModuleLoaded()
@@ -4680,6 +4855,9 @@ static DWORD WINAPI PresenterThread(void *)
     ID3D12Resource  *tsRb = nullptr;
     double tsToMs = 0.0;
     bool   tsPending[kMaxBuf] = {}, tsPasses[kMaxBuf] = {}, tsWarped[kMaxBuf] = {};
+    static const UINT kTsQ = 4 + 1 + kCrtPostN;                 // per buffer: passes from, to; drawing from, to; after each CRT pass
+    int    tsCrtN[kMaxBuf] = {}, tsCrtWhich[kMaxBuf][1 + kCrtPostN] = {};   // the CRT passes drawn: how many, which (0 the pattern)
+    bool   tsDark[kMaxBuf] = {};
     double secWarpPassMs = 0.0, secDrawWarpMs = 0.0, secDrawPlainMs = 0.0;
     int    secWarpPassN = 0, secDrawWarpN = 0, secDrawPlainN = 0;
     ID3D12DescriptorHeap *measHeap = nullptr;
@@ -4768,7 +4946,11 @@ static DWORD WINAPI PresenterThread(void *)
     const UINT kPreSrv = kGameFlowSrv + kStage;                  // the frames from before ReShade's effects (g_pre)
     const UINT kCrtSrv = kPreSrv + kStage;                       // CRT hand-off: each slot's halation, glow, wide glow and frame before ReShade's window (4 each)
     UINT   crtGenSeen = ~0u, crtBlobGen = 0;
+    std::shared_ptr<crt::PsoJob> crtJob; bool crtDrop = false;   // its pipelines, being made on their own thread
     ID3D12PipelineState *psoCrt = nullptr;                       // the main shader's CRT build (dx/bfi_crt.h)
+    ID3D12PipelineState *psoCrtLight = nullptr;                  // the same for the finished picture only (CRT_LIGHT)
+    UINT64 grainOwnId = 0; UINT grainOwnGen = 0;                 // crtRt[2]: the game frame whose grain it holds
+    float grainOwnP[kCrtSlots * 4] = {};
     // CRT hand-off with passes after the pattern (sharpen, scanline soften, grain ...; 1.0.49): the pattern and each
     // pass drawn into textures the game frame's size (two in turn, and grain's own), the main shader reads the last
     ID3D12PipelineState *psoCrtPass[1 + kCrtPostN] = {};         // [0] the pattern, [1 + k] kCrtPost[k] (null: off)
@@ -5096,12 +5278,12 @@ static DWORD WINAPI PresenterThread(void *)
         {
             D3D12_QUERY_HEAP_DESC qd = {};
             qd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-            qd.Count = 4 * kMaxBuf;
+            qd.Count = kTsQ * kMaxBuf;
             D3D12_HEAP_PROPERTIES hp = {};
             hp.Type = D3D12_HEAP_TYPE_READBACK;
             D3D12_RESOURCE_DESC bd = {};
             bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bd.Width = 8 * 4 * kMaxBuf; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+            bd.Width = 8 * kTsQ * kMaxBuf; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
             bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             if (SUCCEEDED(g_device->CreateQueryHeap(&qd, IID_PPV_ARGS(&tsHeap))) &&
                 SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -5192,6 +5374,8 @@ static DWORD WINAPI PresenterThread(void *)
     int    statPer = 1;           // refreshes per game frame of the cap in effect (for the uneven-cycle counts)
     double capSwitchT = -100.0, capUpT = -100.0, probeWait = 30.0, stayMin = 10.0;
     bool   fgWas = false;
+    int    fgPlain = 0;            // seconds in a row without extra frames (FgMaybe)
+    g_fgSettled.store(false);
     bool   capByReflex = false;
     bool   fgSkipLogged = false;  // the frame-generation try at Refresh rate skipped (logged once)
     int    fgFillSecs = 0;        // seconds in a row the frame-generation estimate said the game could fill the refresh rate
@@ -5355,6 +5539,18 @@ static DWORD WINAPI PresenterThread(void *)
                      ms.aheadInUse, ms.hitchPaused ? ", hitch guard paused" : "", ms.vramUse, ms.vramBudget);
             }
             kk = k;
+        }
+        {
+            // Ctrl+Shift+G: frame capture (test, dx/bfi_capture.h)
+            static bool kgPrev = false;
+            const bool kg = KeyCombo('G');
+            if (kg && !kgPrev) CaptureAsk();
+            kgPrev = kg;
+            // Ctrl+Shift+T: cost test (test, dx/bfi_costtest.h)
+            static bool ktPrev = false;
+            const bool kt = KeyCombo('T');
+            if (kt && !ktPrev) cost::Ask();
+            ktPrev = kt;
         }
         kb = b; km = m; kr = r;
 
@@ -6116,6 +6312,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
             }
         }
+        bool menuStill = false;
         if (ipDrawn) {}
         else if (warpAhead > 0.0 && !ipOn && s.frameWarp && warp.ok && (warpOld = warp.PairFor(pickId, pickTime)) != 0 &&
             warpPrev >= 0 && warpPrev != pick && warpPrevId == warpOld && g_stageId[warpPrev] == warpOld && g_stageFence[warpPrev] <= done)
@@ -6156,6 +6353,7 @@ static DWORD WINAPI PresenterThread(void *)
             c.warpSoft = s.warpSoftFill;
             c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
             if (c.warpSrc == 1 && s.warpShade && warp.ShadeOk()) c.warpFixMode += 16.0f;   // 1.0.77 test: FrameWarpKeepShadows
+            if (c.warpSrc == 1 && s.warpSmooth) c.warpFixMode += 64.0f;    // 1.0.79 test: FrameWarpSmoothEdges
             if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
             if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;   // the screen edges (FrameWarpEdge)
             if (s.warpFillUncovered) c.flags |= 2048u;          // uncovered areas from the background beside them (FrameWarpFillUncovered)
@@ -6180,12 +6378,14 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr;
                 if (cycleStart) secWarpHeld++;
             }
+            // A menu over a still scene (t29): drawn the same way as moved ones, by next to nothing -- its check goes on
+            if (c.warp != 0.0f && c.warpSrc != 0 && gFlow && gmo::MenuStill()) { c.warp = 1e-4f; menuStill = true; }
         }
         if (cycleStart) secCycles++;
         // The HUD layer (1.0.59 test): where one was drawn for this frame, the scene under the HUD is moved and the HUD
         // laid back on top where it was (flags & 2097152, t14).
         ID3D12Resource *hudLay = nullptr; int hudLayR = 0;
-        if (c.warp != 0.0f && s.hudLayer && s.warpGameHud)
+        if (c.warp != 0.0f && s.hudLayer && s.warpGameHud && !menuStill)
         {
             if (gmo::LayerViewsNow() != layerViewsSeen)
             {
@@ -6209,36 +6409,38 @@ static DWORD WINAPI PresenterThread(void *)
             ID3DBlob *cbs[crt::kBlobN] = {};
             if (crt::TakeBlobs(&crtBlobGen, cbs))
             {
+                const bool any = cbs[0] != nullptr;
+                crtJob = crt::StartPsos(rootSig, vs, cbs, 0, g_desc.Format, crt::PassFormat());
+                if (!any) crtDrop = true;                        // these switches didn't compile: as without the hand-off
+            }
+            const bool crtJobDone = crtJob && crtJob->done.load(std::memory_order_acquire);
+            if (crtJobDone || crtDrop)
+            {
+                if (psoCrt)
+                {
+                    // the ones in use may still be drawing: once the presenter's work so far is done
+                    EnterCriticalSection(&g_lock);
+                    const UINT64 v = ++g_presFenceVal;
+                    LeaveCriticalSection(&g_lock);
+                    queue->Signal(g_presFence, v);
+                    WaitFence(g_presFence, v, ev);
+                }
                 SafeRelease(psoCrt);
+                SafeRelease(psoCrtLight);
                 for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
-                D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-                pd.pRootSignature = rootSig;
-                pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() };
-                pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-                pd.SampleMask = UINT_MAX;
-                pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-                pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-                pd.RasterizerState.DepthClipEnable = TRUE;
-                pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-                pd.NumRenderTargets = 1;
-                pd.SampleDesc.Count = 1;
-                bool pok = cbs[0] != nullptr;
-                for (int e = 0; e < crt::kBlobN && pok; e++)
+                if (crtJobDone)
                 {
-                    if (!cbs[e]) continue;
-                    pd.PS = { cbs[e]->GetBufferPointer(), cbs[e]->GetBufferSize() };
-                    pd.RTVFormats[0] = e == 0 ? g_desc.Format : crt::PassFormat();
-                    ID3D12PipelineState **dst = e == 0 ? &psoCrt : &psoCrtPass[e - 1];
-                    if (FAILED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(dst)))) { *dst = nullptr; pok = false; }
+                    if (crtJob->ok)
+                    {
+                        std::swap(psoCrt, crtJob->out[0]);
+                        std::swap(psoCrtLight, crtJob->out[crt::kCrtLight]);
+                        for (int k = 0; k <= kCrtPostN; k++) std::swap(psoCrtPass[k], crtJob->out[k + 1]);
+                        LOGI("BFI Presenter: CRT hand-off: the driver made its pipelines in %.0f ms, in the background", crtJob->ms);
+                    }
+                    else LOGE("BFI Presenter: CRT hand-off: its pipeline could not be made");
+                    crtJob.reset();
                 }
-                if (cbs[1] && !psoCrtPass[0]) pok = false;
-                if (!pok)
-                {
-                    SafeRelease(psoCrt);
-                    for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
-                    if (cbs[0]) LOGE("BFI Presenter: CRT hand-off: its pipeline could not be made");
-                }
-                for (int e = 0; e < crt::kBlobN; e++) SafeRelease(cbs[e]);
+                crtDrop = false;
             }
             if (!crtCb)
             {
@@ -6269,7 +6471,8 @@ static DWORD WINAPI PresenterThread(void *)
         }
         const UINT64 pickId2 = pickNew2 >= 0 ? g_stageId[pickNew2] : 0;
         const bool reuse = s.reuseBuffers && bufValid[bi] && bufFrame[bi] == pickId && bufFrame2[bi] == pickId2 &&
-                           memcmp(&bufConst[bi], &c, sizeof(c)) == 0;
+                           memcmp(&bufConst[bi], &c, sizeof(c)) == 0 ||
+                           (cost::noDraw && bufValid[bi]);          // cost test: whatever the buffer holds
         if (!reuse)
         {
             reserve = ++g_presFenceVal;
@@ -6299,10 +6502,10 @@ static DWORD WINAPI PresenterThread(void *)
         if (tsPending[bi] && tsRb)                      // this buffer's last list is done (its fence waited above)
         {
             UINT64 *q = nullptr;
-            D3D12_RANGE rr = { (SIZE_T)(8 * 4 * bi), (SIZE_T)(8 * 4 * (bi + 1)) };
+            D3D12_RANGE rr = { (SIZE_T)(8 * kTsQ * bi), (SIZE_T)(8 * kTsQ * (bi + 1)) };
             if (SUCCEEDED(tsRb->Map(0, &rr, (void **)&q)) && q)
             {
-                const UINT64 *t = q + 4 * bi;
+                const UINT64 *t = q + kTsQ * bi;
                 const double passMs = t[1] >= t[0] ? (double)(t[1] - t[0]) * tsToMs : -1.0;
                 const double drawMs = t[3] >= t[2] ? (double)(t[3] - t[2]) * tsToMs : -1.0;
                 if (tsPasses[bi] && passMs >= 0.0 && passMs < 50.0) { secWarpPassMs += passMs; secWarpPassN++; }
@@ -6310,7 +6513,17 @@ static DWORD WINAPI PresenterThread(void *)
                 {
                     if (tsWarped[bi]) { secDrawWarpMs += drawMs; secDrawWarpN++; }
                     else { secDrawPlainMs += drawMs; secDrawPlainN++; }
+                    if (cost::Running())
+                    {
+                        cost::Draw(tsDark[bi], drawMs);
+                        for (int k = 0; k < tsCrtN[bi]; k++)
+                        {
+                            const UINT64 a = k ? t[4 + k - 1] : t[2], b = t[4 + k];
+                            if (b >= a) cost::Pass(tsCrtWhich[bi][k], (double)(b - a) * tsToMs);
+                        }
+                    }
                 }
+                if (cost::Running() && tsPasses[bi] && passMs >= 0.0 && passMs < 50.0) cost::Moves(passMs);
                 D3D12_RANGE wr = { 0, 0 };
                 tsRb->Unmap(0, &wr);
             }
@@ -6372,8 +6585,9 @@ static DWORD WINAPI PresenterThread(void *)
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         // Frame warp: a frame's first refresh measures its brightness pyramid (one pass over the frame, four tiny
         // ones); the motion from the frame before is measured only when the frame is shown moved, once per pair.
-        const bool tsOn = tsHeap && logf;                // timed only while the timing log runs
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 0);
+        const bool tsOn = tsHeap && (logf || cost::Running());   // timed only while the timing log or the cost test runs
+        tsCrtN[bi] = 0;
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 0);
         // Frame warp check: the two motions read back (a cycle or more later), averaged and logged.
         if (chkPending && g_presFence->GetCompletedValue() >= chkFence)
         {
@@ -6419,6 +6633,7 @@ static DWORD WINAPI PresenterThread(void *)
             // the HUD mask: how much of the picture it covers (much more than any HUD: it doesn't match -- switched off)
             const double hudPct = nAll[0] ? 100.0 * nHud / nAll[0] : 0.0;
             const double midPct = nMid ? 100.0 * nMidHud / nMid : 0.0;
+            gmo::MenuCheck(hudPct, wsum[0] > 0.0 ? mag[0] / wsum[0] : 1e9);
             if (gmo::HudNow() > 0)
             {
                 static int hudLogs = 0;
@@ -6649,7 +6864,7 @@ static DWORD WINAPI PresenterThread(void *)
                 list->SetGraphicsRootDescriptorTable(1, srv);
             }
         }
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 1);
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 1);
         if (c.warpSrc != 0)
         {
             D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -6732,10 +6947,16 @@ static DWORD WINAPI PresenterThread(void *)
         list->RSSetScissorRects(1, &sc);
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 2);
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 2);
         // CRT hand-off: the main shader's CRT build, with this slot's halation and glow and the shader's settings
         const bool crtDraw = (c.flags & 65536u) != 0 && psoCrt;
-        if (crtDraw)
+        const bool darkOne = s.enabled && c.frames >= 2 && c.slot != 0;
+        if (cost::darkClear && darkOne)                  // cost test: the dark refreshes left black, not drawn
+        {
+            const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+            list->ClearRenderTargetView(rtv, black, 0, nullptr);
+        }
+        else if (crtDraw)
         {
             if (crtGenSeen != crt::SlotGen())
             {
@@ -6763,6 +6984,20 @@ static DWORD WINAPI PresenterThread(void *)
             crt::ParamsFor(cp, (float)fd.Width, (float)fd.Height);
             const UINT at = (crtCbAt++ % kCrtCbN) * kCrtCbStride;
             memcpy(crtCbMap + at, cp, sizeof(cp));
+            // The settings a picture is compared by, without the shader's frame counter and clock: they move on with every game frame, also
+            // while the same one is still shown, and a flash's picture (and its grain) was then drawn again for nothing (t18)
+            float cpKey[kCrtSlots * 4];
+            memcpy(cpKey, cp, sizeof(cp));
+            {
+                static int at2[4] = {}, nAt = -1;
+                if (nAt < 0)
+                {
+                    nAt = 0;
+                    for (int i = 0; i < kCrtParamN && nAt < 4; i++)
+                        if (!strcmp(kCrtParams[i].name, "FRAMECOUNT") || !_stricmp(kCrtParams[i].name, "crt_timer")) at2[nAt++] = i;
+                }
+                for (int i = 0; i < nAt; i++) cpKey[at2[i] * 4] = 0.0f;
+            }
             D3D12_GPU_DESCRIPTOR_HANDLE th = srvHeap->GetGPUDescriptorHandleForHeapStart();
             th.ptr += (UINT64)(kCrtSrv + 4 * (UINT)pick) * srvStride;
             list->SetGraphicsRootDescriptorTable(8, th);
@@ -6850,7 +7085,7 @@ static DWORD WINAPI PresenterThread(void *)
                 kc.slot = 0; kc.method = 0; kc.soften = 0.0f; kc.phase = 0.0f; kc.gain = 0.0f; kc.dfloor = 0.0f;
                 const int kPrev = c.warp != 0.0f ? warpPrev : -1;
                 if (rok && crtKeyLast >= 0 && crtKeyId == pickId && crtKeyPrev == kPrev &&
-                    memcmp(&crtKeyC, &kc, sizeof(kc)) == 0 && memcmp(crtKeyP, cp, sizeof(cp)) == 0)
+                    memcmp(&crtKeyC, &kc, sizeof(kc)) == 0 && memcmp(crtKeyP, cpKey, sizeof(cp)) == 0)
                 {
                     crtLast = crtKeyLast;                            // the same picture: drawn already
                     D3D12_GPU_DESCRIPTOR_HANDLE ph = srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -6859,7 +7094,7 @@ static DWORD WINAPI PresenterThread(void *)
                 }
                 else if (rok)
                 {
-                    crtKeyC = kc; memcpy(crtKeyP, cp, sizeof(cp)); crtKeyId = pickId; crtKeyPrev = kPrev;
+                    crtKeyC = kc; memcpy(crtKeyP, cpKey, sizeof(cp)); crtKeyId = pickId; crtKeyPrev = kPrev;
                     // A moved flash takes its frame's grain (made with the frame, dx/bfi_crt.h) instead of making it again
                     // (and so does any flash whose picture wasn't made with the frame: memory short, or not done yet)
                     const int ring = reserve ? crt::GrainFor((UINT)pick, reserve) : -1;
@@ -6889,7 +7124,7 @@ static DWORD WINAPI PresenterThread(void *)
                     D3D12_RECT psc = { 0, 0, (LONG)fw, (LONG)fh };
                     list->RSSetViewports(1, &pvp);
                     list->RSSetScissorRects(1, &psc);
-                    auto into = [&](int t, ID3D12PipelineState *pp, int from)
+                    auto into = [&](int t, ID3D12PipelineState *pp, int from, int which)
                     {
                         D3D12_RESOURCE_BARRIER rb = Transition(crtRt[t], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
                         list->ResourceBarrier(1, &rb);
@@ -6904,18 +7139,30 @@ static DWORD WINAPI PresenterThread(void *)
                         list->DrawInstanced(3, 1, 0, 0);
                         rb = Transition(crtRt[t], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                         list->ResourceBarrier(1, &rb);
+                        if (tsOn && tsCrtN[bi] < 1 + kCrtPostN)
+                        {
+                            list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 4 + (UINT)tsCrtN[bi]);
+                            tsCrtWhich[bi][tsCrtN[bi]++] = which;
+                        }
                     };
-                    into(0, psoCrtPass[0], -1);
+                    into(0, psoCrtPass[0], -1, 0);
                     crtLast = 0;
                     for (int k = 0; k < kCrtPostN; k++)
                     {
                         if (!psoCrtPass[1 + k] || !crt::PostOn(k, cp)) continue;   // compiled out, or at its off value
                         if (crt::PostIsGrainRaw(k))
                         {
-                            if (!(ring >= 0 && ringTex)) into(2, psoCrtPass[1 + k], crtLast);   // else: the frame's own
+                            // 1.0.79 t17: made once per game frame, not for each flash of it (it follows the frame's brightness
+                            // only; the move of a flash changes that by a few pixels)
+                            const bool have = grainOwnId == pickId && pickId != 0 && grainOwnGen == ringRtGen && memcmp(grainOwnP, cpKey, sizeof(cp)) == 0;
+                            if (!(ring >= 0 && ringTex) && !have)
+                            {
+                                into(2, psoCrtPass[1 + k], crtLast, 1 + k);   // else: the frame's own
+                                grainOwnId = pickId; grainOwnGen = ringRtGen; memcpy(grainOwnP, cpKey, sizeof(cp));
+                            }
                             continue;
                         }
-                        into(1 - crtLast, psoCrtPass[1 + k], crtLast);
+                        into(1 - crtLast, psoCrtPass[1 + k], crtLast, 1 + k);
                         crtLast = 1 - crtLast;
                     }
                     if (ring >= 0 && ringTex)
@@ -6941,7 +7188,10 @@ static DWORD WINAPI PresenterThread(void *)
                          crtGrainReused, crtGrainMade);
                 crtGrainLogT = Now(); crtGrainReused = crtGrainMade = 0;
             }
-            if (!psoCrtPass[0] || crtLast >= 0) list->SetPipelineState(psoCrt);   // else the textures could not be made: as without the hand-off
+            // the finished picture as it is: without ReShade's window open (shown without the pattern) and the split comparison
+            const bool light = psoCrtLight && crtLast >= 0 && c.splitMode == 0 && cp[kCrtParamN * 4 + 2] == 0.0f;
+            if (light) list->SetPipelineState(psoCrtLight);
+            else if (!psoCrtPass[0] || crtLast >= 0) list->SetPipelineState(psoCrt);   // else the textures could not be made: as without the hand-off
             list->DrawInstanced(3, 1, 0, 0);
             list->SetPipelineState(pso);
             for (UINT i = 0; i < ncb; i++) std::swap(cb3[i].Transition.StateBefore, cb3[i].Transition.StateAfter);
@@ -6950,9 +7200,9 @@ static DWORD WINAPI PresenterThread(void *)
         else list->DrawInstanced(3, 1, 0, 0);
         if (tsOn)
         {
-            list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi + 3);
-            list->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, 4 * bi, 4, tsRb, (UINT64)(8 * 4 * bi));
-            tsPending[bi] = true; tsPasses[bi] = warpTouched; tsWarped[bi] = c.warp != 0.0f;
+            list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 3);
+            list->ResolveQueryData(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi, 4 + (UINT)tsCrtN[bi], tsRb, (UINT64)(8 * kTsQ * bi));
+            tsPending[bi] = true; tsPasses[bi] = warpTouched; tsWarped[bi] = c.warp != 0.0f; tsDark[bi] = darkOne;
         }
         if (((ablOn && c.method < 2) || aplOn) && !measFence && pickId != lastShownId)
         {
@@ -7055,7 +7305,8 @@ static DWORD WINAPI PresenterThread(void *)
         }
         PresStage(ST_PRESENT);
         HRESULT hr;
-        hr = OwnPresent();
+        // cost test: a game frame already presented isn't again -- the swap chain then gets the game's presents only
+        hr = cost::onlyNew && pickId == lastShownId ? S_OK : OwnPresent();
         const double tPres = Now();
         if (tPres - tSub > 0.75 / (modeHz > 0.0 ? modeHz : 120.0)) secSlowPres++;
         PresStage(ST_IDLE);
@@ -7852,11 +8103,13 @@ static DWORD WINAPI PresenterThread(void *)
                     for (int i = 0; i < 6; i++)
                     {
                         const double v = strobe * kFrac[i];
-                        if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0)) ladder[nL++] = v;
+                        if (v >= 20.0 - 1e-6 && (v <= userCapFps + 0.5 || nL == 0 || (i == 5 && userCapFps >= 0.96 * v))) ladder[nL++] = v;
                     }
                     static float ceilWas = 0.0f;
                     if (cur >= 0 && userCapFps != ceilWas) cur = -1;   // the slider moved: start again from it
                     ceilWas = userCapFps;
+                    // t34: a fixed rate set on the slider (held by Reflex's limit, a change left no line in the log)
+                    { static float was = 0.0f; static int wasA = -1; if (userCap == 6 && (userCapFps != was || s.capFpsAuto != wasA)) { was = userCapFps; wasA = s.capFpsAuto; LOGI("BFI Presenter: frame rate cap set to %.0f fps (%s)", (double)was, wasA ? "the highest rate for Automatic" : "fixed, Automatic off"); } }
                     const bool on = userCap == 6 && s.capFpsAuto && !fgWas && nL > 0;
                     if (!on)
                     {
@@ -7925,7 +8178,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // 3 s to settle after a switch, 8 after a hitch (t4-t5: 5, then 3). 1.0.76 t17: a game streams in the area as
                         // play starts after a load and stalls in the seconds after (Oblivion: 107-168 ms gaps 1.5 s after the hitch
                         // guard resumed, and a second at 20.0 fps 5 s after one -- read as 40 failing, it went to 30 for 42 s)
-                        else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0)
+                        else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0 && autop::state.load() != 1)   // 1.0.79: the rate stays while ReflexOwnPacing=2 tries
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
                             // t11: video memory over the game's budget (Witcher 3: 14.3 of 14.2 GB, 24-28 fps at 30 while the GPU waited
@@ -7950,6 +8203,8 @@ static DWORD WINAPI PresenterThread(void *)
                             // else the GPU load and the presenter's hold. t1 took the frame time less the wait in Reflex's sleep: Reflex
                             // sleeps the CPU until the GPU is ready, so that waited ~20 ms at 40 fps while the GPU was busy 19-22 ms of the
                             // 25 (Oblivion Remastered): 45 was tried every 15-30 s and fell short every time
+                            // t34: what it judges by, every 20 s
+                            { static double sayT = -100.0; if (t - sayT >= 20.0) { sayT = t; LOGI("BFI Presenter: automatic frame rate cap at %.0f fps: game %.1f fps, GPU %.0f %%, its frames %.1f ms", r, fps, g_status.gpuLoad, workEma); } }
                             bool capInSubmit = false;
                             double work = -1.0;
                             if (t - rsLastT < 3.0 && rsLast.frames > 0 && rsLast.gpuActiveMs > 0.0)
@@ -8043,8 +8298,13 @@ static DWORD WINAPI PresenterThread(void *)
                             // t10: the GPU full (97%) in 3 of the last 4 s: the rate is about to be missed, its frames already come unevenly (Hellraiser: 40 fps
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
                         fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
-                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3;
-                        if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
+                        // 1.0.79 t33: and only with a sign that the rate is really about to go: under 96% of it, or 2 frames skipped, in 2 of the last 5 s.
+                        // A GPU given less to do lowers its clocks and still reads full (God of War, 2018: 45 held and 40 held, both "full" and left,
+                        // down to 36 -- and 55 fps two seconds after the cap was taken off)
+                        static unsigned signBits = 0;
+                        signBits = settled ? (((signBits << 1) | ((fps < 0.96 * r || secFrameSkips >= 2) ? 1u : 0u)) & 31u) : 0u;
+                        const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
+                        if (!autop::HoldsCap(cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull), g_status.gpuLoad) && cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                             {
                                 int k = cur - 1;
                                 // straight to a rung the game holds -- t6: one it reads at least (t1-t5: 98% of it; 40.3 fps went past 40 to 30)
@@ -8100,7 +8360,7 @@ static DWORD WINAPI PresenterThread(void *)
                                 // t7: one second off in the 15 is forgiven (a stutter); two in a row start again
                                 // t19: to the top rate (one game frame per strobe cycle) with 15% to spare (a Vulkan test game: stepped up at 14.5-15.5 ms of
                                 // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
-                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : capInSubmit ? 0.90 : 0.95;
+                                const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : capInSubmit ? (pace::Active() ? 0.93 : 0.90) : 0.95;   // 0.93 with ReflexOwnPacing (t18: Hellraiser stayed at 40 where it read 52 uncapped)
                                 const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
                                 const bool ok = fps >= 0.97 * r && fits && secFrameSkips == 0 &&   /* t21: no frame skipped that second */
                                                     t >= blockUntil[cur + 1] && !vramShort;
@@ -8206,11 +8466,14 @@ static DWORD WINAPI PresenterThread(void *)
                 // War Ragnarok: limit on, off, on... and heavy stutter). A change also needs 3 seconds
                 // in a row (on) or 5 (off).
                 bool fg = fgWas;
+                if (Now() - g_fgPresentT.load() > 3.0) { g_fgSettled.store(false); fgPlain = 0; }   // DLSS-G not presenting: open again when it does
                 if (Now() - g_rfxRenderedT.load() < 3.0 && g_rfxRenderedFps.load() > 1.0)
                 {
                     if (fpsPrevSec > 0.0 && !hitchPaused)
                     {
                         const double ratio = fpsPrevSec / g_rfxRenderedFps.load();
+                        fgPlain = ratio <= 1.25 ? fgPlain + 1 : 0;
+                        if (fgPlain >= 3) g_fgSettled.store(true); else if (ratio > 1.5) g_fgSettled.store(false);
                         const bool says = fgWas ? ratio > 1.25 : ratio > 1.5;
                         fgVotes = says != fgWas ? fgVotes + 1 : 0;
                         if (fgVotes >= (fgWas ? 5 : 3)) { fg = says; fgVotes = 0; }
@@ -9168,6 +9431,35 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxLimitUs = rs.limitUs;
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
+                pace::Learn(rs, stNow.gameFps);
+                if (!cost::Running() && !g_dx11.load())
+                {
+                    const bool ll = RfxGameLowLatency();
+                    const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
+                    const double lim = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
+                    fgr::Tick(s.fgReflexFix, stNow.fgActive != 0, ll, stNow.gameFps, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, stNow.gpuLoad);
+                }
+                if (!cost::Running() && !g_dx11.load())
+                {
+                    // the rate the game is held to now, by whichever cap
+                    const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
+                    double tgt = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
+                    if (tgt <= 0.0 && userCap == 6) tgt = s.capFps;
+                    if (tgt <= 0.0 || (strobe > 0.0 && tgt > strobe)) tgt = strobe;
+                    const bool reps = rs.frames > 0 && Now() - g_rfxRealT.load() < 3.0, ll = RfxGameLowLatency(), fgM = stNow.fgActive || FgMaybe();
+                    autop::Tick(s.rfxOwnPace, s.enabled && reps && ll && !fgM && !hitchPaused, stNow.gameFps, tgt, stNow.gpuLoad);
+                    static double apT = 0.0; static int apN = 0;
+                    autop::why.store(!s.enabled ? "BFI is off" : fgM ? "frame generation is active" : !ll ? "the game's Reflex is off" : !reps ? "no frame times from the driver" : nullptr);
+                    if (s.rfxOwnPace == 2 && t - apT >= 10.0 && apN < 60)
+                    {
+                        apT = t; apN++;
+                        LOGI("BFI Presenter: ReflexOwnPacing automatic: %s; %.0f fps of %.0f, GPU %.0f%%, GPU work %.1f ms a frame; short %d s%s%s%s%s%s",
+                             autop::state == 0 ? "not needed" : autop::state == 1 ? "trying" : autop::state == 2 ? "in use" : "no difference",
+                             stNow.gameFps, tgt, stNow.gpuLoad, rs.gpuActiveMs, autop::slow.load(), reps ? "" : ", no reports", ll ? "" : ", Reflex off",
+                             fgM ? ", frame generation" : "", hitchPaused ? ", BFI paused" : "", s.enabled ? "" : ", BFI off");
+                    }
+                }
+                cost::Tick(stNow, rs);
                 if (rfxf)
                 {
                     fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d\n",
@@ -9242,11 +9534,16 @@ static DWORD WINAPI PresenterThread(void *)
         queue->Signal(g_presFence, v);
         WaitFence(g_presFence, v, ev);
     }
+    cost::Stop();
+    pace::Stop();
+    fgr::Stop();
+    autop::Stop();
     if (logf) fclose(logf);
     if (rfxf) fclose(rfxf);
     SafeRelease(output);
     SafeRelease(pso);
     SafeRelease(psoCrt);
+    SafeRelease(psoCrtLight);
     for (int k = 0; k <= kCrtPostN; k++) SafeRelease(psoCrtPass[k]);
     for (int k = 0; k < 3; k++) SafeRelease(crtRt[k]);
     g_bytesCrtPres = 0;
@@ -9538,7 +9835,7 @@ static const int kV = 10;
 static double sum[kV] = {}; static int cnt[kV] = {}; static int frames = 0;
 static double bSum[1 + kCrtPostN] = {}; static int bCnt[1 + kCrtPostN] = {};   // the hand-off's passes: [0] the pattern
 static double logT = 0.0;
-static bool On() { return g_shared.log != 0 && g_device && g_gameQueue && !g_dx11.load(); }
+static bool On() { return (g_shared.log != 0 || cost::Running()) && g_device && g_gameQueue && !g_dx11.load(); }
 static bool Ensure()
 {
     if (dev != g_device)
@@ -9595,7 +9892,7 @@ static void Collect()
     }
     const double tn = Now();
     if (logT == 0.0) logT = tn;
-    if (tn - logT >= 10.0 && frames > 0)
+    if (tn - logT >= (cost::Running() ? 4.0 : 10.0) && frames > 0)
     {
         auto a = [&](int i) { return cnt[i] ? sum[i] / cnt[i] : 0.0; };
         auto n = [&](int i) { return frames ? 100.0 * cnt[i] / frames : 0.0; };
@@ -9878,6 +10175,7 @@ static HRESULT SubmitGameFrameLocked()
             crt::BakeSubmitted(s, g_gameFenceVal);
         }
     }
+    pace::Submitted(g_gameFence, g_gameFenceVal);
     g_gtCopy = Now();
 
     g_stageNext = (s + 1) % kStage;
@@ -10072,6 +10370,7 @@ static HRESULT SubmitGameFrame()
         if (t == 0)
         {
             t = tid;
+            g_fgSettled.store(false);                      // another thread presents: DLSS-G takes over that way
             LOGI("BFI Presenter: game frames presented from thread %lu", (unsigned long)tid);
             break;
         }
@@ -10685,7 +10984,8 @@ static void *MakeUnhookedEntry(void *target, char *why, size_t whyLen)
 // limit is sent again every 2 s in case the game or the driver resets it.
 #ifdef _WIN64
 struct NvSleepParams   { uint32_t version; uint8_t lowLatency, boost, pad0[2]; uint32_t minIntervalUs; uint8_t useMarkers, rsvd[31]; };
-struct NvSleepStatus   { uint32_t version; uint8_t lowLatency, rsvd[127]; };
+struct NvSleepStatus   { uint32_t version; uint8_t lowLatency, rsvd[131]; };
+// the driver goes by the size in the version: 1.0.79-t13 and before had 132 for the status, which it turned down
 struct NvFrameReport
 {
     uint64_t frameID, inputSample, simStart, simEnd, submitStart, submitEnd, presentStart, presentEnd,
@@ -10694,7 +10994,7 @@ struct NvFrameReport
     uint8_t  rsvd[120];
 };
 struct NvLatencyResult { uint32_t version; uint32_t pad0; NvFrameReport r[64]; uint8_t rsvd[32]; };
-static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 132 && sizeof(NvFrameReport) == 240 &&
+static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 136 && sizeof(NvFrameReport) == 240 &&
               sizeof(NvLatencyResult) == 15400, "NvAPI struct layout");
 #define BFI_NVVER(T) ((uint32_t)sizeof(T) | (1u << 16))
 typedef void *(__cdecl *PFN_NvQI)(unsigned int);
@@ -10713,8 +11013,9 @@ static bool                 g_rfxGameSeen = false, g_rfxAppliedValid = false;
 static int                  g_rfxApi = 0;                    // 0 not tried, 1 available, -1 unavailable
 static int                  g_rfxHooked = 0;                 // 0 not tried, 1 hooked, -1 couldn't
 static std::atomic<int>     g_rfxWantLimitUs{0};             // 0 = no limit from the presenter
-static UINT64               g_rfxLastReport = 0;
+static UINT64               g_rfxLastReport = 0, g_rfxLastSim = 0;   // the newest frame reported: its number, and its start (us)
 
+#include "bfi_simpace.h"
 static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
 {
     if (!p) return o_NvSetSleepMode(dev, p);
@@ -10732,13 +11033,15 @@ static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
     const bool strip = us <= 0 && (g_rfxLimitBad.load() || g_sleepActive.load() || g_sleepLimitUs.load() > 0 || g_sleepFgStrip.load()) && p->minIntervalUs > 0;
     if (us > 0) q.minIntervalUs = (uint32_t)us;
     if (strip) q.minIntervalUs = 0;
+    const bool noRfx = cost::noReflex || pace::on || fgr::Active();       // the frame start paced by the presenter (or the cost test)
+    if (noRfx) { q.lowLatency = q.boost = 0; q.minIntervalUs = 0; }
     if (us > 0) { g_rfxApplied = q; g_rfxAppliedValid = true; }
     ReleaseSRWLockExclusive(&g_rfxLock);
     if (changed)
         LOGI("BFI Presenter: game Reflex: low latency %s%s, frame limit %u us%s", p->lowLatency ? "on" : "off",
              p->boost ? " + Boost" : "", p->minIntervalUs, us > 0 ? " -- the presenter's frame limit applies on top" :
              strip ? (g_sleepActive.load() ? " -- applied at the game's Reflex sleep instead" : " -- taken out (the game collapsed under it)") : "");
-    return o_NvSetSleepMode(dev, (us > 0 || strip) ? &q : p);
+    return o_NvSetSleepMode(dev, (us > 0 || strip || noRfx) ? &q : p);
 }
 
 // ---------------------------------------------------------------- frame limit at the game's Reflex sleep
@@ -10765,6 +11068,12 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
         ReleaseSRWLockExclusive(&g_rfxLock);
         LOGI("BFI Presenter: game Reflex: the game calls its Reflex sleep (device %p)%s", (void *)dev,
              took ? " -- its sleep mode was set before the hook: the reports are read with this device" : "");
+    }
+    if (pace::on.load())
+    {
+        static thread_local HANDLE ptimer = nullptr;
+        if (!ptimer) ptimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+        pace::Wait(ptimer);
     }
     const int us = g_sleepLimitUs.load();
     if (us > 0)
@@ -11544,6 +11853,23 @@ static std::atomic<UINT64> slotId[kStage];
 static bool slotCut[kStage] = {};
 static std::atomic<UINT64> cutId{0};
 static std::atomic<int> cutsSec{0};
+// 1.0.79 t29: a menu over a scene that stands still, whose HUD copies come and go from frame to frame (God of War Ragnarok: the copy
+// after the HUD missing in up to 3 of 4 frames): the HUD was found in two ways in turn, several times a second, and the picture
+// flickered. There is nothing to move then: the frames are drawn unmoved, in one way.
+static std::atomic<double> capSeenT{-1e9}, capMissT{-1e9};
+static std::atomic<bool> menuOver{false};                 // the last check: the HUD over a third of the picture, the scene still
+static void MenuCheck(double hudPct, double movePx) { menuOver = hudPct >= 35.0 && movePx < 1.0; }
+static bool MenuStill()                                   // presenter thread
+{
+    const bool on = menuOver.load() && Now() - capMissT.load() < 1.0;
+    static bool was = false; static int logs = 0;
+    if (on != was)
+    {
+        was = on;
+        if (logs++ < 20) LOGI("BFI Presenter: frame warp: %s", on ? "a menu over a still scene, its HUD copies come and go -- the frames aren't moved" : "no menu any more -- frames are moved again");
+    }
+    return on;
+}
 static std::atomic<bool> lbOn{false};
 static std::atomic<double> lbT{0.0};
 // Only a letterbox that follows full-screen output in this session counts as a cutscene, and one that lasts over 10
@@ -12827,9 +13153,11 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
     return true;
 }
 
+#include "bfi_capture.h"
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
+    fcap::Watch(list, s);                                        // frame capture (test, Ctrl+Shift+G): asked for but can't be made here
     TuneHarvest(s);                                       // 1.0.76 test: the self-tune's scores from this slot's last use
     tuneSeq++;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
@@ -12899,6 +13227,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         capPair = hudFromCap && capFresh && finFresh && hudFinal && hl && !hudFromOut &&
                   ColorView(hudFinal->GetDesc().Format) == ColorView(hlFmt) && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN;
         if (capPair) { hFrame = hudFinal; hFrameFmt = ColorView(hudFinal->GetDesc().Format); }
+        const double tc = Now();
+        if (capPair) capSeenT = tc;
+        else if (g_shared.hudCapture && tc - capSeenT.load() < 5.0) capMissT = tc;
     }
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
     D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -12941,10 +13272,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
-    gc.pad[1] = prevOk ? 1.0f : 0.0f;
+    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(DilateUsed())
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(DilateUsed())
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
@@ -13034,6 +13365,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 
     gt::Mark(list, gt::Q_M0);
 
+    fcap::Record(list, s, e, gc, (unsigned)tuneSeq);
+
     // 2. The motion texture
     D3D12_RESOURCE_BARRIER b[4] = {
         Transition(flow[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -13052,7 +13385,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // 1.0.76 test (FrameWarpSelfTuneMeasure): every third game frame its motion drawn with Edge dilation one texel less, as
     // set and one more, and the frame kept; at the next game frame, those three scored against it (PSWarpScore). Nothing
     // shown changes. Not with frame generation (a shown frame isn't a whole game frame on) or on a camera cut.
-    if (((g_shared.warpTune && !TuneResting()) || g_shared.warpScaleChk) && e.hasDepth && !g_status.fgActive && TuneEnsure())
+    if (((g_shared.warpTune && !TuneResting()) || g_shared.warpScaleChk) && e.hasDepth && !g_status.fgActive && !FgMaybe() && TuneEnsure())
     {
         // 1.0.76: scored on the frames from before ReShade's effects where the slot has one (a CRT mask, scanlines or grain
         // stay put on screen while the picture moves: after them every moved candidate is worse than none)
@@ -13302,7 +13635,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         {
             const DXGI_FORMAT cv = ColorView(hlFmt);
             const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
-            lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
+            lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
         }
         memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
         // t18: the layer pass's own views (a block after the slots'): the mask's and the motion's passes recorded above read
@@ -13846,10 +14179,10 @@ static void AtPresent11(UINT s)
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
-    gc.pad[1] = prevOk ? 1.0f : 0.0f;
+    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : 0u) | DilBits(g_shared.warpDilate)
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u);
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpDilate)
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;
@@ -13896,7 +14229,7 @@ static void AtPresent11(UINT s)
                 lc.layerKind = 3.0f;
                 const DXGI_FORMAT cv = ColorView(cap11Desc.Format);
                 const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
-                lc.flags = lin ? (lc.flags | 8u) : (lc.flags & ~8u);
+                lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
                 // t43: lower than on DX12 -- the two copies are of one frame, equal to the bit outside the HUD, and DX11 has
                 // no HUD mask to hold the faint parts the layer leaves out (God of War 2018: less steady than Ragnarok)
                 lc.hudThr = lin ? 0.02f : 0.01f;
@@ -13966,6 +14299,7 @@ static void Release()
     Release11Gpu();
 }
 } // namespace gmo
+static void CaptureAsk() { gmo::fcap::Ask(); }
 
 // ---------------------------------------------------------------------------------------------------------
 // The game's own motion from DLSS called directly (NGX, test): games that call DLSS without Streamline (most Unreal
@@ -14424,6 +14758,8 @@ static int __cdecl hk_NvGetSleepStatus(IUnknown *dev, NvSleepStatus *st)
 {
     const int r = o_NvGetSleepStatus(dev, st);
     if (g_rfxStatusCalls.load() == 0) RfxTakeDev(dev);
+    if (r == 0 && st && !pace::on.load()) pace::Status(st->lowLatency != 0);
+    if (r == 0 && st && (pace::on.load() || fgr::Active() || cost::noReflex.load())) st->lowLatency = 1;   // the game's Reflex is on: only paced by the presenter
     if (g_dx11.load() && g_gamePresent11Mode.load() == 2 && !g_gamePresent11.load() && g_rfxMarkerCalls.load() > 0)
     {
         g_gamePresent11.store(1);
@@ -14443,8 +14779,11 @@ static void RfxTakeDev(IUnknown *dev)
     if (!g_rfxGameSeen && g_rfxDev != dev) g_rfxDev = dev;
     ReleaseSRWLockExclusive(&g_rfxLock);
 }
+static std::atomic<IUnknown *> g_rfxMarkDev{nullptr};      // the device of the game's latest marker
 static int __cdecl hk_NvMarker(IUnknown *dev, void *p)
 {
+    pace::Marker(p);
+    if (dev) g_rfxMarkDev.store(dev, std::memory_order_relaxed);
     const int r = o_NvMarker(dev, p);
     if (g_rfxMarkerCalls.load() == 0) RfxTakeDev(dev);
     if (g_rfxMarkerCalls.fetch_add(1) == 0)
@@ -14483,6 +14822,26 @@ static void ReflexWatch()
 }
 
 // Once a second, from the presenter thread. limitUs: the frame limit wanted (0 = none).
+static bool RfxGameLowLatency()
+{
+    AcquireSRWLockShared(&g_rfxLock);
+    const bool seen = g_rfxGameSeen, on = g_rfxGame.lowLatency != 0;
+    IUnknown *dev = g_rfxDev;
+    ReleaseSRWLockShared(&g_rfxLock);
+    if (seen) return on;
+    // Set at the game's start, before the presenter watched it: the driver is asked (a yes is remembered, as the mode may be off later)
+    if (!pace::asked.load() && dev && g_nvGetSleepStatus && !fgr::Active() && !cost::noReflex.load())
+    {
+        NvSleepStatus st = {};
+        st.version = BFI_NVVER(NvSleepStatus);
+        if ((o_NvGetSleepStatus ? o_NvGetSleepStatus : g_nvGetSleepStatus)(dev, &st) == 0 && st.lowLatency)
+        {
+            pace::asked.store(true);
+            LOGI("BFI Presenter: game Reflex: low latency was on before the presenter watched it (asked of the driver)");
+        }
+    }
+    return pace::asked.load();
+}
 static int ReflexGameLimitUs()
 {
     AcquireSRWLockShared(&g_rfxLock);
@@ -14549,6 +14908,15 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
             }
         }
         g_sleepActive.store(want && oneCall && g_sleepHooked == 1 && sleeping && !g_rfxLimitBad.load() && g_sleepFgFactor.load() == 1);
+        {
+            EnterCriticalSection(&g_cfgLock);
+            const int ownMode = g_shared.rfxOwnPace;
+            const bool own = (ownMode == 1 || (ownMode == 2 && autop::on.load())) && Now() - g_rfxRealT.load() < 4.0;
+            LeaveCriticalSection(&g_cfgLock);
+            const bool fg = g_sleepFgFactor.load() > 1 || g_status.fgActive || FgMaybe();
+            pace::Decide(own && !g_dx11.load() && want && oneCall && g_sleepHooked == 1 && sleeping && !fg && o_NvMarker,
+                         ownMode == 2 && !autop::on.load() ? "not needed" : ownMode && !own ? "no frame times from the driver" : !own ? "switched off" : fg ? "frame generation is active" : g_dx11.load() ? "not in DirectX 11" : "the game doesn't call Reflex's sleep once a frame");
+        }
         // With frame generation a game's (or injector's) own Reflex limit would collapse behind the presenter in the
         // driver, so it is taken out, as 1.0.18 ended up doing after its collapse check: frame generation then runs
         // freely and the automatic frame cap's own limit (at the sleep point) paces it.
@@ -14629,10 +14997,12 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     {
         double a = 0, b = 0, c = 0, g = 0, q = 0, ga = 0, sim = 0, sub = 0;
         int n = 0, ni = 0;
-        UINT64 newest = g_rfxLastReport;
+        // 1.0.79 t30: new frames told by their start time, not their number -- the numbers can start again lower (God of War
+        // Ragnarok after frame generation was switched off: no report counted any more, "no Reflex in this game")
+        UINT64 newest = g_rfxLastReport, newestSim = g_rfxLastSim;
         for (const NvFrameReport &r : res.r)
         {
-            if (!r.frameID || r.frameID <= g_rfxLastReport || !r.simStart || r.gpuEnd < r.simStart) continue;
+            if (!r.frameID || !r.simStart || r.simStart <= g_rfxLastSim || r.gpuEnd < r.simStart) continue;
             if (r.gpuEnd - r.simStart > 1000000) continue;                 // not a plausible frame
             a += (r.gpuEnd - r.simStart) / 1000.0;
             b += r.presentEnd >= r.simStart ? (r.presentEnd - r.simStart) / 1000.0 : 0.0;
@@ -14643,7 +15013,71 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             sim += r.simEnd >= r.simStart ? (r.simEnd - r.simStart) / 1000.0 : 0.0;
             sub += r.submitEnd >= r.submitStart ? (r.submitEnd - r.submitStart) / 1000.0 : 0.0;
             n++;
-            if (r.frameID > newest) newest = r.frameID;
+            if (r.simStart > newestSim) { newestSim = r.simStart; newest = r.frameID; }
+        }
+        if (n && newest < g_rfxLastReport)
+            LOGI("BFI Presenter: Reflex: the game's frame numbers started again (%llu after %llu)", (unsigned long long)newest, (unsigned long long)g_rfxLastReport);
+        g_rfxLastSim = newestSim;
+        {
+            // Reports that stop: what is still coming, for the log
+            static double lastT = 0.0; static bool told = false; static int logs = 0;
+            // 1.0.79 t31: God of War Ragnarok after frame generation was switched off: the game's calls went on (49 sleeps, 293 markers a
+            // second), the driver's list stayed empty. The device its markers come with now, then the mode set once more.
+            static int empty = 0;
+            empty = n ? 0 : empty + 1;
+            IUnknown *const md = g_rfxMarkDev.load();
+            if (lastT > 0.0 && empty >= 2 && md && md != dev)
+            {
+                LOGI("BFI Presenter: Reflex: the game's markers come with another device now (%p, was %p) -- its reports are read with that one", (void *)md, (void *)dev);
+                AcquireSRWLockExclusive(&g_rfxLock);
+                g_rfxDev = md;
+                ReleaseSRWLockExclusive(&g_rfxLock);
+                empty = 0;
+            }
+            else if (lastT > 0.0 && (empty == 4 || empty == 30) && !cost::noReflex && !pace::on && !fgr::Active() && (seen ? game.lowLatency != 0 : pace::asked.load()))
+            {
+                NvSleepParams a = game;
+                if (!seen) { a = NvSleepParams(); a.lowLatency = 1; a.useMarkers = 1; }
+                a.version = BFI_NVVER(NvSleepParams);
+                a.minIntervalUs = 0;
+                NvSleepParams b = a; b.lowLatency = b.boost = 0;
+                PFN_NvSetSleepMode set = o_NvSetSleepMode ? o_NvSetSleepMode : g_nvSetSleepMode;
+                const int r1 = set(dev, &b), r2 = set(dev, &a);
+                LOGI("BFI Presenter: Reflex: no frame reports from the driver: its mode set again (%d, %d)", r1, r2);
+            }
+            static long c0[3] = {}; static double cT = 0.0;
+            const long c1[3] = { g_sleepCalls.load(), g_rfxStatusCalls.load(), g_rfxMarkerCalls.load() };
+            const double tn = Now(), dt = std::max(0.001, tn - cT);
+            if (n) { if (told) { told = false; LOGI("BFI Presenter: Reflex: the game's frame reports are back"); } lastT = tn; }
+            else if (lastT > 0.0 && !told && tn - lastT > 4.0 && logs < 8)
+            {
+                told = true; logs++;
+                int ids = 0; UINT64 hi = 0, sim = 0;
+                for (const NvFrameReport &r : res.r) if (r.frameID) { ids++; hi = std::max<UINT64>(hi, r.frameID); sim = std::max<UINT64>(sim, r.simStart); }
+                NvSleepStatus st = {};
+                st.version = BFI_NVVER(NvSleepStatus);
+                const int sr = g_nvGetSleepStatus ? (o_NvGetSleepStatus ? o_NvGetSleepStatus : g_nvGetSleepStatus)(dev, &st) : -1;
+                LOGI("BFI Presenter: Reflex: no new frame reports from the game for 4 s: %.0f sleep, %.0f status, %.0f marker calls a second; %d frames in the "
+                     "report, highest number %llu (last counted %llu), newest start %llu (%llu); low latency %d (%d)", (c1[0] - c0[0]) / dt, (c1[1] - c0[1]) / dt,
+                     (c1[2] - c0[2]) / dt, ids, (unsigned long long)hi, (unsigned long long)g_rfxLastReport, (unsigned long long)sim,
+                     (unsigned long long)g_rfxLastSim, (int)st.lowLatency, sr);
+            }
+            for (int i = 0; i < 3; i++) c0[i] = c1[i];
+            cT = tn;
+            // Without reports the game's own simulation-start markers count its frames: the frame limit at its Reflex sleep and the
+            // recognition of frame generation need no more than that. (No frame times then: they stay unknown.)
+            const int sims = pace::simN.exchange(0);
+            if (n) g_rfxRealT = tn;
+            else if (lastT > 0.0 && empty >= 3 && sims > 5 && dt < 3.0)
+            {
+                markers = true;
+                out.frames = sims;
+                out.renderedFps = sims / dt;
+                g_rfxRenderedFps.store(out.renderedFps);
+                g_rfxRenderedT.store(tn);
+                static int said = 0;
+                if (said++ == 0) LOGI("BFI Presenter: Reflex: the game's frames counted by its own markers (%.0f a second)", sims / dt);
+            }
         }
         if (n)
         {
@@ -14683,6 +15117,9 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
         base.version = BFI_NVVER(NvSleepParams);
         NvSleepParams want = base;
         if (limitUs > 0) want.minIntervalUs = (uint32_t)limitUs;
+        // 1.0.79 t21: the driver's mode is off (see below): a limit sent here (after a stall, until the one at the game's sleep
+        // is back) had the game's own low latency in it and switched it on again for good
+        if (cost::noReflex || pace::on || fgr::Active()) { want.lowLatency = want.boost = 0; want.minIntervalUs = 0; }
         static double lastSent = 0.0;
         const bool same = appliedValid && applied.minIntervalUs == want.minIntervalUs && applied.lowLatency == want.lowLatency &&
                           applied.boost == want.boost;
@@ -14700,6 +15137,23 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             if ((!same && onOff) || r != 0)
                 LOGI("BFI Presenter: Reflex frame limit %s (%d)", limitUs > 0 ? "on: one presented frame per strobe cycle" :
                      "off: the game's own setting", r);
+        }
+    }
+    // The driver's Reflex off while the presenter paces the frame start (or for a step of the cost test), and the game's own
+    // setting back after it.
+    {
+        static bool was = false;
+        const bool now = cost::noReflex || pace::on || fgr::Active();
+        if (now != was && (seen || pace::asked.load()))
+        {
+            was = now;
+            NvSleepParams want = game;
+            if (!seen) { want = NvSleepParams(); want.lowLatency = 1; want.useMarkers = 1; }   // set before the hook: Boost isn't known
+            want.version = BFI_NVVER(NvSleepParams);
+            if (now) { want.lowLatency = want.boost = 0; want.minIntervalUs = 0; }
+            PFN_NvSetSleepMode set = o_NvSetSleepMode ? o_NvSetSleepMode : g_nvSetSleepMode;
+            const int r = set(dev, &want);
+            LOGI("BFI Presenter: the driver's Reflex mode %s (%d)", now ? "off" : "as it set it", r);
         }
     }
     // The game's own limit taken out (g_rfxLimitBad): its setting again without the limit, every
@@ -14738,6 +15192,7 @@ static void ReflexServe11()
 #else
 static int ReflexGameLimitUs() { return 0; }
 static void ReflexTick(int, ReflexSecond &out) { out = ReflexSecond(); }
+namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static bool Active() { return false; } static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
 static void ReflexServe11() {}
 #endif
 
@@ -18936,7 +19391,29 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 {
                     ImGui::SameLine();
                     if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use)");
-                    else ImGui::TextDisabled("(not in use: no Reflex in this game)");
+                    else ImGui::TextDisabled(st.rfxGameUses ? "(not in use)" : "(not in use: no Reflex reports from the game -- its Reflex may be off)");
+                }
+            }
+            {
+                ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
+                ImGui::Combo("Pace Reflex games itself", &s.rfxOwnPace, "Off\0On\0Automatic\0");
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                    ImGui::SetTooltip("Try this when a game with NVIDIA Reflex runs clearly slower with the presenter than without it and\n"
+                                      "the GPU isn't fully busy. The driver's Reflex counts the presenter's own presents too and can hold\n"
+                                      "the game back (Oblivion Remastered: 34 instead of 49 fps). The presenter then starts each game\n"
+                                      "frame itself, shortly before the GPU is free.\n"
+                                      "Automatic (default): tried only when the game is short of its frame rate with the GPU under 88 %% busy,\n"
+                                      "and kept only if the frame rate rises (the try takes about 10 s).\n"
+                                      "On: always. Can make frames uneven where Reflex works well (God of War Ragnarok).\n"
+                                      "DirectX 12, without frame generation. ReflexOwnPacing (0 off, 1 on, 2 automatic).");
+                if (s.rfxOwnPace)
+                {
+                    static const char *kAp[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
+                    ImGui::SameLine();
+                    const char *apWhy = g_dx11.load() ? "not in DirectX 11" : autop::why.load();
+                    if (s.rfxOwnPace == 2 && apWhy) ImGui::TextDisabled("(not used: %s)", apWhy);
+                    else if (s.rfxOwnPace == 2) ImGui::TextDisabled("%s", kAp[std::max(0, std::min(3, autop::state.load()))]);
+                    else if (pace::on.load()) ImGui::TextDisabled("(in use)"); else ImGui::TextDisabled("(not in use: %s)", pace::why.load());
                 }
             }
             if (!s.frameWarp || !s.warpEven)
@@ -19026,6 +19503,21 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             ImGui::EndDisabled();
             ImGui::Unindent(16.0f);
+            {
+                bool fr = s.fgReflexFix != 0;
+                if (ImGui::Checkbox("Free frame generation when Reflex holds it back", &fr)) s.fgReflexFix = fr ? 1 : 0;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("With NVIDIA frame generation, the driver's Reflex counts the presenter's own presents too and can hold\n"
+                                      "the game at about half its frame rate with the GPU half idle (Control Resonant: 30 instead of 69 fps).\n"
+                                      "On: when that happens, the driver's low latency mode is switched off while frame generation runs, and\n"
+                                      "switched back on if the frame rate doesn't rise. The frame limit still keeps the game's frames from queuing.\n"
+                                      "On by default. FrameGenReflexFix (2 = always, without trying).");
+                if (st.fgActive && s.fgReflexFix)
+                {
+                    static const char *kFr[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
+                    ImGui::SameLine(); ImGui::TextDisabled("%s", kFr[std::max(0, std::min(3, fgr::state.load()))]);
+                }
+            }
             bool fl = s.fgLimitNoReflex != 0;
             // Acts only on frame generation it detects in a game without Reflex: greyed out otherwise. The setting is kept,
             // and the box comes back by itself once frame generation starts.
@@ -19085,7 +19577,7 @@ static void draw_overlay(reshade::api::effect_runtime *)
             {
                 ImGui::SameLine();
                 if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use: %.1f ms)", st.rfxLimitUs / 1000.0);
-                else ImGui::TextDisabled("(not in use: no Reflex in this game)");
+                else ImGui::TextDisabled(st.rfxGameUses ? "(not in use)" : "(not in use: no Reflex reports from the game -- its Reflex may be off)");
             }
         }
         ImGui::EndDisabled();
@@ -19215,6 +19707,9 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                                   "Needs the game's motion with its depth. FrameWarpKeepShadows, 1.0.77 test.");
                 }
                 {
+                    bool se = s.warpSmooth != 0;
+                    if (ImGui::Checkbox("Smooth the edges of what is moved (test)", &se)) s.warpSmooth = se ? 1 : 0;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Softens the hard, stepped outline round characters and objects on moved flashes.\nOnly their edges change. FrameWarpSmoothEdges, 1.0.79 test.");
                     bool ce = s.warpContact != 0;
                     if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth and the ground in\n"
@@ -19303,7 +19798,8 @@ static void draw_overlay(reshade::api::effect_runtime *)
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
                                                               "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
                                                               "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
-                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.");
+                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.\n"
+                                                              "With the frame rate cap a lower cap goes before it (e.g. 40 fps works at 75%%).");
                 if (s.warpGame)
                 {
                 bool ev = s.warpEven != 0;
@@ -19316,18 +19812,17 @@ static void draw_overlay(reshade::api::effect_runtime *)
                                                               "without the game's motion fill missing frames as usual. Off by default.\n"
                                                               "Every flash is drawn moved: more GPU time than filling missing frames (see the settings guide).");
                 bool en = s.warpEaseNoFg != 0;
-                if (ImGui::Checkbox("Ease off as the motion slows", &en)) s.warpEaseNoFg = en ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion, without frame generation too: a filled flash is moved less as the\n"
-                                                              "game's motion slows (each point's motion against the frame before), so a camera coming to a\n"
-                                                              "stop isn't carried past it and snapped back. With frame generation it is always on.");
+                if (ImGui::Checkbox("Follow the motion as it slows or speeds up", &en)) s.warpEaseNoFg = en ? 1 : 0;
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion: a moved flash follows how the motion is changing. As a camera stops it is\n"
+                                                              "moved less, so it isn't carried past and snapped back; as it gets going, more, so the next frame doesn't\n"
+                                                              "jump ahead (1.0.79 test). With frame generation it only slows, and is always on.");
                 if (s.warpEaseNoFg || g_status.fgActive)
                 {
                     ImGui::Indent(16.0f);
-                    ImGui::SliderFloat("Ease off strength", &s.warpEaseStr, 0.0f, 3.0f, "%.2f");
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much less a filled flash is moved as the motion slows. 0 = not at all, 1 = as before\n"
-                                                                  "1.0.49, 2-3 = much less as soon as the camera slows: less overshoot when it stops (worth it in\n"
-                                                                  "first-person games, where the whole picture moves with the camera, and with a CRT shader, whose\n"
-                                                                  "scanlines make an overshoot easy to see), but a slowing pan is filled less too.");
+                    ImGui::SliderFloat("Strength##warpease", &s.warpEaseStr, 0.0f, 3.0f, "%.2f");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How closely a moved flash follows a change in the motion. 0 = not at all, 1 = recommended.\n"
+                                                                  "Over 1.33 makes no further difference without frame generation. If a steady turn shakes in a game\n"
+                                                                  "with uneven frame times, lower it.");
                     ImGui::Unindent(16.0f);
                 }
                 }

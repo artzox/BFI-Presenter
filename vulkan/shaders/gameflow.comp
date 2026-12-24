@@ -165,7 +165,25 @@ void main()
             // 1.0.78: up to 20% slower isn't slowing down: a game's frames take a little longer and shorter by turns, so its steps
             // do too, and every shorter one was cut (one-sided: a longer one isn't raised), which shook a steady pan. Below that it
             // falls quicker, so a stop overshoots no more than before.
-            if (b > 0.5) { k = clamp(a / (0.8 * b), 0.0, 1.0); k *= k; }
+            // 1.0.79: and a point that stands still has nothing to ease: beside a character who moved off it read "stopped", and
+            // the gap behind him wasn't filled (a copy of his edge stayed there).
+            if (a > 0.5 && b > 0.5) { k = clamp(a / (0.8 * b), 0.0, 1.0); k *= k; }
+        }
+    }
+    // 1.0.79 (flags & 8192): a moved frame carries on where this point is heading, and there the motion differs a little:
+    // in a turn by the perspective, on a road as it gets nearer. Going straight on at the last step missed by up to 10% of the
+    // move. The vectors there say how things move there, so they are taken (0.8 of a frame on: moves are 0.4-0.8 of one), where
+    // it is the same surface: a similar vector and distance. Not with interpolation: there the motion is known.
+    if ((g.flags & 8192u) != 0u && (g.flags & 2u) != 0u)
+    {
+        vec2 to = uv - m * g.mvScale * g.perRendered * 0.8;
+        if (all(greaterThan(to, vec2(0.0))) && all(lessThan(to, vec2(1.0))))
+        {
+            vec2 mt = texelFetch(gMv, clamp(ivec2(to * g.mvMap.xy + g.mvMap.zw), ivec2(0), msz - 1), 0).xy;
+            float dt = texelFetch(gDepth, clamp(ivec2(to * g.dMap.xy + g.dMap.zw), ivec2(0), textureSize(gDepth, 0) - 1), 0).x;
+            float nt = (g.flags & 1u) != 0u ? dt : 1.0 - dt;
+            if (mt.x != g.mvInvalid && mt.y != g.mvInvalid && !any(isnan(mt)) &&
+                length((mt - m) * g.mvScale / g.outTexel) < 0.3 * length(m * g.mvScale / g.outTexel) && abs(nt - nearv) < 0.25 * max(nt, nearv)) m = mt;
         }
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.
