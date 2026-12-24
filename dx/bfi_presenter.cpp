@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t18"
+#define BFI_ADDON_VERSION "1.0.79-t19"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7253,7 +7253,8 @@ static DWORD WINAPI PresenterThread(void *)
         }
         PresStage(ST_PRESENT);
         HRESULT hr;
-        hr = OwnPresent();
+        // cost test: a game frame already presented isn't again -- the swap chain then gets the game's presents only
+        hr = cost::onlyNew && pickId == lastShownId ? S_OK : OwnPresent();
         const double tPres = Now();
         if (tPres - tSub > 0.75 / (modeHz > 0.0 ? modeHz : 120.0)) secSlowPres++;
         PresStage(ST_IDLE);
@@ -10323,7 +10324,7 @@ static void GameStats(DXGI_FRAME_STATISTICS *st)
 {
     static std::atomic<UINT64> lastId{~0ull};
     static std::atomic<UINT> atRefresh{0};
-    const UINT64 id = g_shownGameFrames.load();
+    const UINT64 id = cost::statMode == 1 ? g_frameId : g_shownGameFrames.load();   // cost test: shown when handed over
     if (g_virtualStats.load() >= 2)
     {
         if (lastId.exchange(id) != id) atRefresh.store(st->SyncRefreshCount);
@@ -10348,6 +10349,8 @@ static HRESULT STDMETHODCALLTYPE hk_GetFS(IDXGISwapChain *sc, DXGI_FRAME_STATIST
     }
     const HRESULT hr = o_GetFS(sc, st);
     if (t_presenterThread || t_ownCall || !IsManaged(sc)) return hr;
+    cost::statCalls++;
+    if (cost::statMode == 2) return DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
     if (!g_statsReadLogged.exchange(true))
         LOGI("BFI Presenter: the game reads frame statistics (%s)",
              g_virtualStats.load() ? "reported in terms of its own frames" : "real values, GameFrameStatistics=0");
@@ -10360,6 +10363,7 @@ static HRESULT STDMETHODCALLTYPE hk_GetLPC(IDXGISwapChain *sc, UINT *n)
     if (!t_ownCall && !t_presenterThread && IsGame11(sc) && n) { *n = (UINT)g_frameId; return S_OK; }
     const HRESULT hr = o_GetLPC(sc, n);
     if (t_presenterThread || t_ownCall || !IsManaged(sc)) return hr;
+    cost::countCalls++;
     if (!g_statsReadLogged.exchange(true))
         LOGI("BFI Presenter: the game reads its present count (%s)",
              g_virtualStats.load() ? "reported in terms of its own frames" : "real value, GameFrameStatistics=0");
@@ -11028,6 +11032,7 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
         g_sleepWaits.fetch_add(1);
         nextT += iv;
     }
+    if (cost::skipSleep) return 0;                       // cost test
     return o_NvSleep(dev);
 }
 
@@ -14690,6 +14695,44 @@ static void ReflexProbe()
     LOGI("BFI Presenter: Reflex probe: the game's NvAPI Reflex calls are counted from now (sleep mode, sleep, sleep status, markers)");
 }
 
+// 1.0.79 t19: DLSS frame generation's flip metering on RTX 50 cards -- called right before the first Present of each batch of
+// frames, for the display hardware to space that batch evenly. Its frames never reach the swap chain here: the presenter's own
+// presents do. Watched and counted; the cost test (Ctrl+Shift+T) can switch it off. Layout: NVIDIA's public nvapi.h.
+struct NvFlipConfig { UINT version, perBatch, feedback, presented; float batchMs, minMs; };
+static_assert(sizeof(NvFlipConfig) == 24, "NV_FLIP_CONFIG_V2 layout");
+typedef int (__cdecl *PFN_NvFlip)(IUnknown *, UINT, NvFlipConfig *);
+static PFN_NvFlip o_NvFlip = nullptr;
+static int __cdecl hk_NvFlip(IUnknown *q, UINT src, NvFlipConfig *c)
+{
+    const long n = cost::meterCalls.fetch_add(1);
+    if (!o_NvFlip) return -1;                                      // called while the hook goes in
+    if (!c) return o_NvFlip(q, src, c);
+    const int m = cost::meter.load();
+    const UINT per = c->perBatch;
+    if (m) c->perBatch = 0;
+    const int r = o_NvFlip(q, src, c);
+    c->perBatch = per;
+    if (m == 2) c->feedback |= 1;                                  // no independent flip: it paces its frames itself
+    static std::atomic<long> logged{0};
+    static std::atomic<int> lastM{-1};
+    if (n == 0 && logged.fetch_add(1) < 40 && lastM.exchange(m) != m)
+        LOGI("BFI Presenter: flip metering: queue %p, display %u, version 0x%08X, %u frames a batch (sent as %u), %u presented, %.2f ms a batch: "
+             "result %d, feedback %u", (void *)q, src, c->version, per, m ? 0 : per, c->presented, (c->version >> 16) >= 2 ? c->batchMs : 0.0f, r, c->feedback);
+    return r;
+}
+static void FlipMeterWatch()
+{
+    static bool done = false;
+    if (done || g_rfxApi != 1 || sizeof(void *) != 8) return;
+    done = true;
+    HMODULE nv = GetModuleHandleA("nvapi64.dll");
+    PFN_NvQI qi = nv ? (PFN_NvQI)(void *)GetProcAddress(nv, "nvapi_QueryInterface") : nullptr;
+    void *f = qi ? (void *)qi(0xF3148C42) : nullptr;
+    char why[96] = "not in this driver";
+    if (f) { why[0] = 0; o_NvFlip = (PFN_NvFlip)InlineHook64(f, (void *)&hk_NvFlip, why, sizeof(why)); }
+    LOGI("BFI Presenter: flip metering: %s%s%s%s", o_NvFlip ? "watched" : "can't be watched", why[0] ? " (" : "", why, why[0] ? ")" : "");
+}
+
 static void ReflexWatch()
 {
     if (g_rfxHooked != 0 || !g_nvSetSleepMode) return;
@@ -14801,6 +14844,7 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
     g_rfxWantLimitUs.store(limitUs);
     ReflexWatch();    // 1.0.58-t9: always, to see the game's sleep mode (before: only while a limit was sent)
     ReflexProbe();
+    FlipMeterWatch();
     {
         static double t = 0.0;
         if (Now() - t >= 10.0)
