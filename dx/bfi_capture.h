@@ -2,7 +2,8 @@
 // Ctrl+Shift+G: 3 s later six game frames in a row are kept, each with the motion vectors and depth the game gave for it, and
 // written to BFICapture_<date>_<time>_<n>.bfc beside the log, for tools/capture-test: any version of the frame warp shaders can
 // then be run on the same frames, against the frame the game really drew next. Only the middle of the screen is kept
-// (half the width, 60% of the height). Direct3D 12, with frame warp using the game's motion, without frame generation.
+// (half the width, 60% of the height). Direct3D 12, with frame warp using the game's motion. 1.0.79 t25: with frame generation the
+// pictures alone, as the game (or its frame generation) presents them after ReShade's effects: real and generated ones in turn.
 namespace fcap
 {
 constexpr int kN = 6;
@@ -127,7 +128,7 @@ static DWORD WINAPI Write(void *arg)
                      f.gc.mvInvalid, f.gc.flags, f.gc.dilAhead, f.e.reset ? 1 : 0);
             h += t;
             std::vector<uint8_t> o;
-            if (!PackPart(o, f.pic, "picture", h, true) || !PackPart(o, f.mv, "vectors", h, false) || (f.dp.rb && !PackPart(o, f.dp, "depth", h, false))) break;
+            if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.rb && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.rb && !PackPart(o, f.dp, "depth", h, false))) break;
             char path[MAX_PATH];
             snprintf(path, sizeof(path), "%s_%d.bfc", j->base, i + 1);
             FILE *fp = fopen(path, "wb");
@@ -152,18 +153,8 @@ static void GiveUp(const char *why)
     else { Free(job); busy = false; }
     job = nullptr; dueT = 0.0;
 }
-// Every game Present, before anything else in AtPresent: asked for, but the frames don't get as far as Record.
-static void Watch()
+static bool Begin()                                      // the first frame: a new job
 {
-    const double due = dueT.load();
-    if (due <= 0.0 || Now() < due + 3.0) return;
-    GiveUp(g_status.fgActive ? "frame generation is active" : "it needs frame warp on, using the game's own motion (DLSS or another upscaler running)");
-}
-// In AtPresent, with e's copies in COPY_DEST and the frame's in COMMON; the list's fence value comes after it.
-static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, const GConsts &gc, unsigned present)
-{
-    const double due = dueT.load();
-    if (due <= 0.0 || Now() < due || g_status.fgActive || !g_gameFence) return;
     if (!job)
     {
         job = new Job; busy = true;
@@ -172,16 +163,64 @@ static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, cons
         snprintf(job->base, sizeof(job->base), "%.*sBFICapture_%04u%02u%02u_%02u%02u%02u", (int)(strlen(g_logPath) - strlen("BFIPresenter_log.csv")), g_logPath,
                  lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond);
         char t[400];
-        snprintf(t, sizeof(t), "version=%s\nformat=%d\nset=dilation %.2f,auto %d,contact %d,ease %.2f %d,ahead %.2f,edge %d,interpolation %d\n", BFI_ADDON_VERSION, (int)StageFormat(),
-                 DilateUsed(), g_shared.warpDilAuto, g_shared.warpContact, g_shared.warpEaseStr, (int)g_shared.warpEaseNoFg, g_shared.warpMax, g_shared.warpEdge, g_shared.warpInterp);
+        snprintf(t, sizeof(t), "version=%s\nformat=%d\nfg=%d\nset=dilation %.2f,auto %d,contact %d,ease %.2f %d,ahead %.2f,edge %d,interpolation %d\n", BFI_ADDON_VERSION, (int)StageFormat(),
+                 (int)g_status.fgActive, DilateUsed(), g_shared.warpDilAuto, g_shared.warpContact, g_shared.warpEaseStr, (int)g_shared.warpEaseNoFg, g_shared.warpMax, g_shared.warpEdge, g_shared.warpInterp);
         job->head = t;
     }
-    if (job->fence != g_gameFence) { GiveUp("the game's device changed"); return; }
-    Frame &f = job->f[job->n];
+    if (job->fence != g_gameFence) { GiveUp("the game's device changed"); return false; }
+    return true;
+}
+static void Middle(Frame &f, UINT s)                     // the kept part of the picture
+{
     const D3D12_RESOURCE_DESC d = g_stage[s]->GetDesc();
-    f.e = e; f.gc = gc; f.present = present; f.t = Now(); f.W = (UINT)d.Width; f.H = d.Height;
-    UINT cw = std::max(64u, f.W / 2) & ~1u, chh = std::max(64u, f.H * 3 / 5) & ~1u;
-    cw = std::min(cw, f.W); chh = std::min(chh, f.H);
+    f.t = Now(); f.W = (UINT)d.Width; f.H = d.Height;
+    const UINT cw = std::min(std::max(64u, f.W / 2) & ~1u, f.W), chh = std::min(std::max(64u, f.H * 3 / 5) & ~1u, f.H);
+    f.pic.x = (f.W - cw) / 2 & ~1u; f.pic.y = (f.H - chh) / 2 & ~1u; f.pic.w = cw; f.pic.h = chh;
+    f.uv[0] = (float)f.pic.x / f.W; f.uv[1] = (float)f.pic.y / f.H; f.uv[2] = (float)(f.pic.x + cw) / f.W; f.uv[3] = (float)(f.pic.y + chh) / f.H;
+}
+static void Finish()                                     // all frames kept: written by a thread of its own
+{
+    if (job->n < kN) return;
+    Job *j = job; job = nullptr; dueT = 0.0;
+    HANDLE h = CreateThread(nullptr, 0, Write, j, 0, nullptr);
+    if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); }
+    else { LOGW("BFI Presenter: frame capture: its writer could not be started"); busy = false; }   // (its buffers stay: still being filled)
+}
+// Every game Present, before anything else in AtPresent (the frame's copy s in COMMON): with frame generation the picture is kept
+// here; without it, a capture asked for whose frames don't get as far as Record is given up.
+static void Watch(ID3D12GraphicsCommandList *list, UINT s)
+{
+    const double due = dueT.load();
+    if (due <= 0.0 || Now() < due) return;
+    if (g_status.fgActive && list && s < kStage && g_stage[s] && g_gameFence && (!job || !job->f[0].mv.rb))
+    {
+        if (!Begin()) return;
+        Frame &f = job->f[job->n];
+        Middle(f, s);
+        f.present = (unsigned)job->n;
+        D3D12_RESOURCE_BARRIER b = Transition(g_stage[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &b);
+        const bool ok = Copy(list, g_stage[s], f.pic);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+        f.fence = g_gameFenceVal + 1;                   // signalled right after this list
+        job->n++;
+        if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }
+        Finish();
+        return;
+    }
+    if (Now() < due + 3.0) return;
+    GiveUp("it needs frame warp on, using the game's own motion (DLSS or another upscaler running)");
+}
+// In AtPresent, with e's copies in COPY_DEST and the frame's in COMMON; the list's fence value comes after it.
+static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, const GConsts &gc, unsigned present)
+{
+    const double due = dueT.load();
+    if (due <= 0.0 || Now() < due || g_status.fgActive || !g_gameFence) return;
+    if (!Begin()) return;
+    Frame &f = job->f[job->n];
+    Middle(f, s);
+    f.e = e; f.gc = gc; f.present = present;
     D3D12_RESOURCE_BARRIER b[3]; UINT n = 0;
     b[n++] = Transition(g_stage[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
     b[n++] = Transition(e.mv, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -193,14 +232,8 @@ static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, cons
     f.fence = g_gameFenceVal + 1;                       // signalled right after this list
     job->n++;
     if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }
-    f.pic.x = (f.W - cw) / 2 & ~1u; f.pic.y = (f.H - chh) / 2 & ~1u; f.pic.w = cw; f.pic.h = chh;
-    f.uv[0] = (float)f.pic.x / f.W; f.uv[1] = (float)f.pic.y / f.H; f.uv[2] = (float)(f.pic.x + cw) / f.W; f.uv[3] = (float)(f.pic.y + chh) / f.H;
     Rect(f.mv, f.uv, gc.mvMap);
     if (f.dp.rb) Rect(f.dp, f.uv, gc.dMap);
-    if (job->n < kN) return;
-    Job *j = job; job = nullptr; dueT = 0.0;
-    HANDLE h = CreateThread(nullptr, 0, Write, j, 0, nullptr);
-    if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); }
-    else { LOGW("BFI Presenter: frame capture: its writer could not be started"); busy = false; }   // (its buffers stay: still being filled)
+    Finish();
 }
 } // namespace fcap

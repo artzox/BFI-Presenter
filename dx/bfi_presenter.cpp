@@ -268,7 +268,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t24"
+#define BFI_ADDON_VERSION "1.0.79-t25"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -13095,7 +13095,7 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
-    fcap::Watch();                                        // frame capture (test, Ctrl+Shift+G): asked for but can't be made here
+    fcap::Watch(list, s);                                        // frame capture (test, Ctrl+Shift+G): asked for but can't be made here
     TuneHarvest(s);                                       // 1.0.76 test: the self-tune's scores from this slot's last use
     tuneSeq++;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
