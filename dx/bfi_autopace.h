@@ -9,10 +9,21 @@ static std::atomic<bool> on{false};
 static std::atomic<int> state{0};                        // for the window: 0 not needed, 1 trying, 2 in use, 3 didn't help
 static std::atomic<int> slow{0};
 static int secs = 0, wait = 0, fails = 0, dry = 0, idle = 0;
-static double before = 0.0, sum = 0.0;
+static double before = 0.0, sum = 0.0, aim = 0.0;
 constexpr int kHeld = 5, kTry = 11, kSettle = 6, kMaxFails = 3;
-static bool Busy() { return state.load() == 1 || slow.load() > 0; }      // the automatic caps don't step down meanwhile
-static void Stop() { on = false; state = 0; slow = 0; secs = dry = idle = 0; sum = 0.0; }
+static bool cand = false;                                // it could be tried now, by what the last second showed
+static int held = 0;
+// The automatic frame rate cap wants to step down: not during a try, and not for the first seconds while one may come (Oblivion, t31:
+// 43 of 60 fps with GPU work for 77 -- 48 after one short second, 40 five seconds later, and at 40 nothing was short any more).
+static bool HoldsCap(bool wants, double gpuLoad)
+{
+    if (state.load() == 1) return true;
+    if (!wants) { held = std::max(0, held - 1); return false; }
+    if (cand && gpuLoad > 0.0 && gpuLoad < 88.0 && held < 12) { held++; return true; }
+    held = 0;
+    return false;
+}
+static void Stop() { on = false; state = 0; slow = 0; secs = dry = idle = 0; sum = 0.0; cand = false; }
 static void Fail(const char *why, double fps)
 {
     fails++;
@@ -29,7 +40,7 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
     if (mode != 2) { if (on || state) Stop(); fails = 0; wait = 0; return; }
     if (!usable)                                         // a load, a menu without Reflex, frame generation
     {
-        slow = 0; sum = 0.0;
+        slow = 0; sum = 0.0; cand = false;
         if (on && ++idle >= 5) Stop();
         return;
     }
@@ -40,7 +51,7 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
         if (++secs > kSettle) sum += fps;
         if (secs < kTry) return;
         const double after = sum / (kTry - kSettle);
-        if (after >= 1.08 * before || (after >= 0.97 * target && after >= 1.04 * before))
+        if (after >= 1.08 * before || (after >= 0.97 * aim && after >= 1.03 * before))
         {
             state = 2; dry = 0;
             LOGI("BFI Presenter: frame start paced by the presenter (automatic): %.0f frames a second with it, %.0f with the driver's Reflex -- it stays on", after, before);
@@ -54,11 +65,20 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
         if (dry >= 5) Fail("the GPU runs dry with it", fps);
         return;
     }
-    if (wait > 0 || fails >= kMaxFails || !shortOf || !free) { slow = 0; sum = 0.0; return; }
+    // t32: a second near the rate takes one off instead of starting again, and short counts from 3% (43-46 of 48 fps)
+    cand = wait == 0 && fails < kMaxFails;
+    if (!cand || !free) { slow = 0; sum = 0.0; return; }
+    if (!(fps > 15.0 && fps < 0.97 * target))
+    {
+        if (slow > 0) { sum -= sum / slow; slow--; }
+        return;
+    }
     if (state == 3) state = 0;
     sum += fps;
     if (++slow < kHeld) return;
-    before = sum / kHeld;
+    before = sum / slow;
+    if (before > 0.95 * target) { slow = 0; sum = 0.0; return; }      // hardly short: nothing a try could show
+    aim = target;
     LOGI("BFI Presenter: the driver's Reflex may hold the game back: %.0f frames a second of %.0f with the GPU at %.0f%% -- trying the presenter's own pacing (ReflexOwnPacing=2)",
          before, target, gpuLoad);
     slow = 0; secs = 0; sum = 0.0; state = 1; on = true;

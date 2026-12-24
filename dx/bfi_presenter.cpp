@@ -270,7 +270,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t31"
+#define BFI_ADDON_VERSION "1.0.79-t32"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -8176,7 +8176,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // 3 s to settle after a switch, 8 after a hitch (t4-t5: 5, then 3). 1.0.76 t17: a game streams in the area as
                         // play starts after a load and stalls in the seconds after (Oblivion: 107-168 ms gaps 1.5 s after the hitch
                         // guard resumed, and a second at 20.0 fps 5 s after one -- read as 40 failing, it went to 30 for 42 s)
-                        else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0)
+                        else if (t - autoT >= 3.0 && t - autoHitchT >= 8.0 && autop::state.load() != 1)   // 1.0.79: the rate stays while ReflexOwnPacing=2 tries
                         {
                             const double r = ladder[cur], fps = g_status.gameFps;
                             // t11: video memory over the game's budget (Witcher 3: 14.3 of 14.2 GB, 24-28 fps at 30 while the GPU waited
@@ -8295,7 +8295,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // at 99% for 12 s before it read short). In all logs so far a step down followed every time. Not where the next rate is far below
                         fullBits = settled && fps >= 0.5 * r ? (((fullBits << 1) | (g_status.gpuLoad >= 97.0 ? 1u : 0u)) & 15u) : 0u;
                         const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3;
-                        if (cur > 0 && !autop::Busy() && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
+                        if (!autop::HoldsCap(cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull), g_status.gpuLoad) && cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                             {
                                 int k = cur - 1;
                                 // straight to a rung the game holds -- t6: one it reads at least (t1-t5: 98% of it; 40.3 fps went past 40 to 30)
@@ -9436,8 +9436,18 @@ static DWORD WINAPI PresenterThread(void *)
                     const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
                     double tgt = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
                     if (tgt <= 0.0 && userCap == 6) tgt = s.capFps;
-                    autop::Tick(s.rfxOwnPace, s.enabled && rs.frames > 0 && Now() - g_rfxRealT.load() < 3.0 && RfxGameLowLatency() && !stNow.fgActive && !FgMaybe() && !hitchPaused,
-                                stNow.gameFps, tgt > 0.0 && (strobe <= 0.0 || tgt < strobe) ? tgt : strobe, stNow.gpuLoad);
+                    if (tgt <= 0.0 || (strobe > 0.0 && tgt > strobe)) tgt = strobe;
+                    const bool reps = rs.frames > 0 && Now() - g_rfxRealT.load() < 3.0, ll = RfxGameLowLatency(), fgM = stNow.fgActive || FgMaybe();
+                    autop::Tick(s.rfxOwnPace, s.enabled && reps && ll && !fgM && !hitchPaused, stNow.gameFps, tgt, stNow.gpuLoad);
+                    static double apT = 0.0; static int apN = 0;
+                    if (s.rfxOwnPace == 2 && t - apT >= 10.0 && apN < 60)
+                    {
+                        apT = t; apN++;
+                        LOGI("BFI Presenter: ReflexOwnPacing automatic: %s; %.0f fps of %.0f, GPU %.0f%%, GPU work %.1f ms a frame; short %d s%s%s%s%s%s",
+                             autop::state == 0 ? "not needed" : autop::state == 1 ? "trying" : autop::state == 2 ? "in use" : "no difference",
+                             stNow.gameFps, tgt, stNow.gpuLoad, rs.gpuActiveMs, autop::slow.load(), reps ? "" : ", no reports", ll ? "" : ", Reflex off",
+                             fgM ? ", frame generation" : "", hitchPaused ? ", BFI paused" : "", s.enabled ? "" : ", BFI off");
+                    }
                 }
                 cost::Tick(stNow, rs);
                 if (rfxf)
