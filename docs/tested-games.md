@@ -35,13 +35,13 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Silent Hill: Townfall | Working | XeSS frame generation 2× through OptiScaler (the game has none): 60 shown / 30 rendered, Refresh + automatic frame cap | v1.0.37 | ReShade as `dxgi.dll`, OptiScaler as `d3d12.dll` with `LoadReShade = false`; Frame pacing Smooth (see the notes) |
 | Resonance: A Plague Tale | Working without FG | Game won't start with FG + presenter | v0.19 | Force VSync on, Reflex off, Queue ahead on |
 | Ratchet & Clank: Rift Apart | Working without FG | Must be off | v1.0.16 | Exclusive fullscreen; FG off; change resolution once to start BFI; Half refresh + Lowest latency (Refresh + automatic frame cap also works) |
-| Returnal | Working without FG | Highlights flicker, frame cap can't pace it | v0.27 | FG off. Automatic frame cap works from v1.0.14 |
-| Pragmata | Working | Refresh cap + automatic frame cap with FG 2× or 3× (60 of 60), or Half refresh + Apply the cap with Reflex's frame limit | v1.0.19 | Resize the game's swap chain to start BFI (`PresenterResize=2`, set by the Manager: the game recreates its swap chain after starting, with HDR on), or change the resolution once or switch the display mode to windowed and back to borderless; don't use ShortFuse's DLSS 5 add-on (even set to off it breaks frame generation's pacing) |
+| Returnal | Working | Works (DLSS, v1.0.79), but not together with RenoDX: highlights flicker, also without BFI ([notes](#returnal)) | v0.27 | Refresh rate + automatic frame cap. Change frame generation only from the main menu, or restart the game after changing it |
+| Pragmata | Working | Refresh cap + automatic frame cap with FG 2× or 3× (60 of 60), Smooth pacing; a full 60 also where Reflex held it back (v1.0.79), or Half refresh + Apply the cap with Reflex's frame limit | v1.0.19 | Resize the game's swap chain to start BFI (`PresenterResize=2`, set by the Manager: the game recreates its swap chain after starting, with HDR on), or change the resolution once or switch the display mode to windowed and back to borderless; don't use ShortFuse's DLSS 5 add-on (even set to off it breaks frame generation's pacing) |
 | Resident Evil 4 (2023) | Working without OptiScaler | Not tested | v0.40 | No OptiScaler; Quarter refresh below 60 fps. Refresh + automatic frame cap with **Presenter's own cap without frame generation** (`AutoCapOwnWithoutFg=1`): held at the frame start, a steady 27 ms from frame start to flash, 60 of 60 (v1.0.27); its Reflex limit shows frames in pairs |
 | Control | Working | Works (2×, 3×, 4× with the [Control-FG](https://github.com/Frooglemcdoo/Control-FG) mod, also with DLSS 5); Refresh cap | v0.54 | G-SYNC off (with it on, VRR took over in heavy scenes and the strobe flickered); G-SYNC-off freeze gone as of v0.54. v1.0.39, 3× frame generation, Lowest latency: 0.05–0.19 frames missing a second (1.7 in v1.0.38), about 28 ms from release to flash |
 | Exodus (demo) | Working | Not tested | v1.0.66 | HUD capture with its HUD settings, motion blur off in `Engine.ini`, DLSS off and on once per launch ([notes](#exodus-demo)) |
-| Control: Resonant | Working | Not working: drops to about 30 fps (known issue, v1.0.63) | v1.0.63 | DLSS Balanced, Quarter refresh (30 fps at 120 Hz) with frame warp, or, with more headroom, the frame rate cap at 35 fps with Reflex's frame limit and frame warp's Even pacing (v1.0.73; [notes](#control-resonant)) |
-| Clive Barker's Hellraiser: Revival | Working | Not tested | v1.0.72 | Two setups (v1.0.76): **frame warp** with the HUD capture settings and the CRT hand-off at a 45 fps Frame rate cap, or **Smooth** pacing + **Catch up after a hitch** at Refresh rate + automatic frame cap (60 fps); native HDR via `Engine.ini` and RenoDX ([notes](#clive-barkers-hellraiser-revival)) |
+| Control: Resonant | Working | Works since v1.0.79 (DLSS; the driver's Reflex held it at about 30 fps before) | v1.0.63 | DLSS Balanced, Quarter refresh (30 fps at 120 Hz) with frame warp, or, with more headroom, the frame rate cap at 35 fps with Reflex's frame limit and frame warp's Even pacing (v1.0.73; [notes](#control-resonant)) |
+| Clive Barker's Hellraiser: Revival | Working | Works (DLSS 2×, v1.0.79): Refresh rate + automatic frame cap, a steady 60 | v1.0.72 | With frame generation as on the left; without it the automatic **frame rate cap** set to 60 with **frame warp**'s Even pacing and the HUD capture settings; native HDR via `Engine.ini` and RenoDX ([notes](#clive-barkers-hellraiser-revival)) |
 | Marvel's Spider-Man 2 | Working | Works in borderless (the game's "Fullscreen"), not in exclusive fullscreen; Refresh + automatic frame cap (v1.0.20) | v1.0.16 | Recommended without FG and ray tracing, in exclusive fullscreen (BFI starts with the game); with FG: borderless and change resolution once to start BFI |
 | Sifu | Working (DX11) | Not tested | — | Borderless window |
 | God of War (2018) | Working (DX11) | Frame warp and interpolation with the game's own motion (DLSS, v1.0.58) | v0.60 | Borderless window |
@@ -107,7 +107,7 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Castlevania: Belmont's Curse (demo) | Standard setup |
 | Cocoon | Standard setup |
 | Crash Bandicoot N. Sane Trilogy | Standard setup |
-| Days Gone | Standard setup |
+| Days Gone | Standard setup (DX11). Frame warp uses the motion measured from the picture. Automatic frame rate cap: 40-48 fps at 4K, set to 59 (v1.0.79) |
 | Dead Space (2023) | Standard setup; Frame pacing Lowest latency (about 37 ms from release to flash against about 44 ms with Smooth, v1.0.22). Refresh + automatic frame cap with Reflex's limit is the quickest: about 24 ms from frame start to flash against about 37 ms with the presenter's cap (v1.0.27). With the Ishimura patch, enable Reflex in `IshimuraPatch.ini`: with it off there, the automatic frame cap can't use Reflex's limit and falls back to the presenter's own cap. v1.0.39, ReflexAlign on by default: 0.09–0.19 frames missing a second at 34 ms from release to flash (0.22 without it); without frame generation -- OptiScaler's own frame generation, if switched on, halves the game to 30 real fps and feels sluggish |
 | Dishonored 2 | Standard setup |
 | FAR: Lone Sails | Standard setup |
@@ -138,7 +138,7 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Stray | Standard setup |
 | The Callisto Protocol | Standard setup. Frame generation off: Refresh cap + automatic frame cap holds 60 of 60 with just-in-time release, about 25 ms from release to flash. FSR frame generation through OptiScaler (v1.0.26, Async on, HUD fix off, `FramerateLimit = 0`): 60 of 60, about 28–34 ms, no flicker (peak highlights look slightly doubled with Variable MPRT). XeSS frame generation: bright lights flicker under BFI as in Returnal |
 | The Dark Pictures Anthology: Directive 8020 | Works with DLSS 5 and FG 2× (Refresh cap) |
-| The Elder Scrolls IV: Oblivion Remastered | Works with DLSS 5; frame generation off (artifacts). 2 frames per cycle at Half refresh + Smooth + Apply the cap with Reflex's frame limit (see the notes below). Or the frame rate cap (v1.0.73) with Reflex's frame limit (the default): 30 fps outdoors (the game is CPU-limited there), 40 indoors; or the automatic frame rate cap (v1.0.74) at 45, which moves between 40 and 45 by itself (see the notes) |
+| The Elder Scrolls IV: Oblivion Remastered | Works with DLSS 5; frame generation off (artifacts). Recommended since v1.0.79: the automatic frame rate cap set to 60 with frame warp's Even pacing, and Pace Reflex games itself on Automatic, the default ([notes](#the-elder-scrolls-iv-oblivion-remastered)) |
 | The Last of Us Part I | Works with DLSS 5. Needs `TypedBackBufferDesc=1` (the default; it crashed without it) |
 | The Vanishing of Ethan Carter Redux | Standard setup |
 | The Witcher 3: Wild Hunt (patch 4.04, DirectX 12) | Works with DLSS 5 and FG 2× (v1.0.19): Refresh cap with the automatic frame cap, or Half refresh + Apply the cap with Reflex's frame limit (60 of 60). Without frame generation (v1.0.73): the frame rate cap at 30 fps with Reflex's frame limit (the default) held 29.5–30.5 fps at 60–75% GPU; 40 fell to 32–33 in heavier areas. The automatic frame rate cap (v1.0.74) moves between 30 and 40 by itself; lower the textures if the frame rate collapses after some minutes (video memory: at 4K on a 16 GB card it passed its 14.2 GB budget after about 4 minutes in two v1.0.78 runs, and dropped from 30 to about 20 fps). Close launchers left open in the background: they take graphics card time and video memory too |
@@ -211,6 +211,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### God of War Ragnarök
 
+- **v1.0.79:** leave **Pace Reflex games itself** on Automatic: it isn't used here, and set to On it made the frame times uneven (the driver's Reflex works well in this game). A fixed frame rate cap of 40 or 45 fps was about three times more even than running free, with half the delay. The flicker in the menus with frame warp is gone.
 - The game destroys and recreates its swap chain when loading a save. BFI pauses during loading and, since the later swap-chain fixes, resumes on its own without a resolution toggle.
 - Load crashes and hangs in versions before v0.24 came from Steam's `gameoverlayrenderer64.dll` hook, which is injected even with the Steam overlay and Steam Input disabled.
 - An RTSS 118 fps cap (left over from VRR) throttled the strobe to 118 Hz and flashed twice a second: remove it.
@@ -277,6 +278,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Silent Hill: Townfall
 
+- **For the least delay (v1.0.79):** no frame generation and no interpolation, the frame rate cap at 40 or 45 fps with frame warp's Even pacing, and DLSS one step lower if the graphics card is full. Interpolation shows the picture about 50 ms later.
 - The game has no frame generation; XeSS frame generation (XeFG) with XeLL through OptiScaler works: 60 shown / 30 rendered a second at the Refresh rate cap with the automatic frame cap (v1.0.37).
 - **Load ReShade itself, not through OptiScaler:** ReShade as `dxgi.dll`, OptiScaler as `d3d12.dll`, `LoadReShade = false` in `OptiScaler.ini`. With OptiScaler loading `ReShade64.dll`, XeFG created the real swap chain on a GPU queue ReShade hadn't wrapped (ReShade.log: "Skipping swap chain because it was created without a proxy Direct3D device"), so neither ReShade's effects nor BFI ran.
 - **OptiScaler only works here as `d3d12.dll`.** Under its other names (`winmm.dll`, `version.dll`, ...) OptiScaler loads, but ReShade as `dxgi.dll` doesn't. SCSKiller's recorder also puts a `d3d12.dll` in the game folder, so turn off **Record while I play** on Townfall's page in SCSKiller.
@@ -313,6 +315,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Control: Resonant
 
+- **v1.0.79: DLSS frame generation works**, at Refresh rate with the automatic frame cap. The driver's Reflex counted the presenter's own presents and held the game at about 30 fps with the graphics card half idle; **Free frame generation when Reflex holds it back** (on by default) switches its low latency mode off meanwhile: 69 fps in the same spot with no cap.
 - v1.0.64, RTX 5080, 4K: without frame generation the game can't hold 60 fps. At Refresh with the automatic frame cap it ran 37–57 fps with the graphics card at 99%: refreshes missed in most 10-s windows (up to 115), and the strobe flickered, with frame warp and with Queue one refresh ahead. The presenter's own share was 1–1.5 ms per frame.
 - **DLSS Balanced and Quarter refresh** (30 fps at 120 Hz): the card at 79–91%, no missed refreshes in 10 minutes, with frame warp's interpolation (even pacing) and with filling missing frames alike. DLSS Quality ran past the game's video memory budget: 6–20 fps until it was lowered.
 - Best feel (v1.0.65): **Quarter refresh** with frame warp's **interpolation** and **Apply the cap with Reflex's frame limit**. With Reflex's frame limit the game's frame took 12–17 ms from its start to the present; with the presenter's own cap about 92 ms at the same 30 fps. Filling missing frames instead feels more responsive (interpolation shows each frame one frame later) but moves more choppily; with **Even pacing** on, turning **Ease off as the motion slows** off made it steadier.
@@ -322,13 +325,18 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Clive Barker's Hellraiser: Revival
 
+- **Recommended (v1.0.79, full game, 4K, DLSS), one of these two:**
+  - **With DLSS frame generation: Refresh rate + automatic frame cap.** It holds a steady 60 (30 rendered) with the graphics card at about 40%. It works since v1.0.79.
+  - **Without frame generation: Game frame cap Frame rate, set to 60, with Automatic**, and **frame warp with Even pacing**. It moves between 36 and 45 fps as areas get heavier. Leave **Pace Reflex games itself** on Automatic: where the driver's Reflex holds the game back it brought 43 to 52 fps. Lower DLSS one step if the graphics card stays full.
+  - With either: the **HUD capture** settings below, and the **CRT hand-off** if you use CRT-Standalone with frame warp.
+- The game crashed once right after starting with frame generation in a test build of v1.0.79; not since, in three runs, but the cause isn't known for certain.
 - **The demo** (v1.0.72 test build, 4K, DLSS, Reflex, RenoDX, without frame generation): **Refresh rate with the automatic frame cap**. The game's Reflex reports say a frame takes about 4 ms, but uncapped it holds only 67–109 of 120 fps, so the cap steps down to one game frame per strobe cycle (60 fps) and its tries at Refresh rate keep failing, as they should.
 - **Frame warp** (fill missing frames) is worth having on in the demo: at the 60 fps cap the game still missed about one strobe cycle every 2 seconds (up to 18 a second in heavy scenes), and frame warp filled 1,068 of 1,101 in 30 minutes with the game's own motion vectors and depth, for about 0.05 ms of the presenter's time per refresh. Camera cuts the game flags are left as they are.
 - The automatic frame cap works only while BFI is on: with BFI off (e.g. at the start) it waits, and it picks up as soon as BFI is switched on (logged since v1.0.72).
-- **The full game, recommended (v1.0.72): Custom cap at 3 refreshes per game frame (40 fps at 120 Hz) with frame warp's Even pacing.** At 60 fps the full game drops frames in heavier areas whatever the DLSS setting (its own CPU stalls and render thread, not the GPU), which shows as frame-time spikes; at 40 fps it holds steady, with room for DLSS Quality. Frame warp rather than interpolation: interpolation waits for the next frame, about 40 ms behind at 40 fps.
+- **The full game, v1.0.72: Custom cap at 3 refreshes per game frame (40 fps at 120 Hz) with frame warp's Even pacing.** At 60 fps the full game drops frames in heavier areas whatever the DLSS setting (its own CPU stalls and render thread, not the GPU), which shows as frame-time spikes; at 40 fps it holds steady, with room for DLSS Quality. Frame warp rather than interpolation: interpolation waits for the next frame, about 40 ms behind at 40 fps.
 - **Frame rate cap (v1.0.73): 45 fps with frame warp's Even pacing, held by the presenter at the frame start** (turn off **Hold it with Reflex's frame limit**). The game held 45.0 fps at 1 frame ahead (dips to 41–44 with the graphics card at 98–100%). Reflex's frame limit stuttered here. The game's own frame times vary by more than a strobe cycle, so about one flash a second still shows a frame a cycle early or late; Even pacing evens most of it out. At 50 fps the card was at its limit and frames ahead went to 2.
 - **Automatic frame rate cap (v1.0.77), Frame rate at 60, with frame warp:** moves between 36, 40 and 45 fps by itself, in one or two steps when an area gets heavier. 40 and 45 are as even as 36 while the graphics card has room. Before v1.0.77 it stayed at a rate too long with the card full, and could stay at 36 for good.
-- **Recommended setups (v1.0.76, full game, 4K, DLSS):** the game's own frame times have spikes (its CPU stalls and streaming), so pick one of these two:
+- **Earlier setups (v1.0.76, full game, 4K, DLSS):** the game's own frame times have spikes (its CPU stalls and streaming), so pick one of these two:
   - **With frame warp:** Frame rate cap at **45 fps**, frame warp (fill missing frames) with the game's own motion, the **HUD capture** settings below and the **CRT hand-off** for CRT-Standalone. Frame warp fills the flashes the 45 fps leaves on the 60 Hz strobe. It needs GPU headroom: preparing the game's motion takes 1.7–2.7 ms a frame at 4K, so at 60 fps the game drops to 49–56 fps with it.
   - **Without frame warp:** **Refresh rate** + **Automatic frame cap** (steps down to 60 fps), Frame pacing **Smooth** with **Catch up after a hitch** (`SmoothCatchUp=1`). In a 52 s test it showed 7 repeated flashes, all in one hitch, and none otherwise. With **Lowest latency** the game is released only 18–20 ms before its flash, which leaves 0–2 ms for its spikes: 0.4–1 repeated flashes a second at a full 60, and bursts of 4–11 a second in heavier areas.
 - **HUD:** the game hands over no HUD-less picture without DLSS frame generation, so turn on the **HUD capture** and, under it, **Find full-screen passes drawn indexed** (`HudCaptureIndexedPasses=1`), then **restart the game** -- the HUD is found only from the next start. Without it the HUD capture finds nothing here and the HUD moves with the picture. Works with `r.HDR.UI.CompositeMode` at 0 or 1.
@@ -347,8 +355,9 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Returnal
 
+- **v1.0.79: DLSS frame generation works**, at Refresh rate with the automatic frame cap. **Not with RenoDX:** the generated frames lose the bright highlights the real ones have, so white parts such as the suit flicker. It happens with BFI off as well, and not without RenoDX: use one or the other.
 - **v1.0.39, ReflexAlign:** where the game's frames finish doesn't always follow the frame start, so in some sessions ReflexAlign went round the strobe cycle (−72 ms, +188 ms); since 1.0.39 it then switches off for the session. With it settled: 1.03 frames missing a second, 32.9 ms from release to flash, 27 flashes a minute (1.0.38: 1.13, 33.2 ms, 39). With RenoDX's DLSS 5 neural rendering add-ons loaded the GPU load is high; try without them if flashes bother you.
-- FG off: frame generation caused menu freezes and flickering UI elements, and with v1.0.13 bright highlights flicker under BFI (the lit refresh mixes real and generated frames unevenly).
+- Before v1.0.79, FG off: frame generation caused menu freezes and flickering UI elements, and with v1.0.13 bright highlights flicker under BFI (the lit refresh mixes real and generated frames unevenly).
 - v1.0.19: the presenter applies Reflex frame limits in the game's Reflex sleep call, including the game's own 16,666 µs limit, so they no longer collapse it (the driver's limit counted the presenter's own presents). Before: any Reflex frame limit collapsed the game to 7–8 fps, including the game's own 16,666 µs limit, which it switches on and off by itself. From v1.0.14 the automatic frame cap notices the collapse, takes the limit out (the game's own too) for the rest of the session and caps with the presenter instead: a steady 60 fps without FG. Without a Reflex limit nothing paces DLSS-G here, which is another reason to keep FG off.
 - Remaining flashes (about 5 per minute) coincide with the game's own GPU hitches of 100–276 ms. Buffer reuse (v0.27) removed the presenter's own GPU stalls.
 - A realtime GPU queue needs Steam itself run as administrator (v0.81); not yet measured in this game.
@@ -357,6 +366,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Pragmata
 
+- **v1.0.79: frame generation reaches a full 60.** The driver's Reflex held 2x DLSS frame generation at 52-53 fps with the graphics card at about 75%; with **Free frame generation when Reflex holds it back** (on by default) it runs at 60, checked twice in one session. Frame generation still hands its frames over in bunches at times (up to half of the flashes repeated with Lowest latency pacing, with and without this), so use **Smooth** pacing with it, as below.
 - **v1.0.39, no frame generation, ReflexAlign:** ReflexAlign moved the frame start 27 ms within a minute without the frames following it, so it switches itself off for the session ("alignment went round the strobe cycle" in `ReShade.log`). After that: 0.40 frames missing a second, 36.5 ms from release to flash (38.5–38.8 ms before).
 - Uses REFramework (loads as `dinput8.dll`); its harmless memory-probe exceptions appear at the top of `BFIPresenter_crash.txt`.
 - Steam's overlay hooks on Present and ResizeBuffers1 hung and crashed the game until v0.34, which calls DXGI directly past them.
@@ -370,11 +380,17 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### The Elder Scrolls IV: Oblivion Remastered
 
+- **Recommended (v1.0.79, 4K, DLSS, no frame generation):**
+  - **Game frame cap: Frame rate, set to 60, with Automatic** and **Hold it with Reflex's frame limit** on (the default). It runs at 60 indoors and moves between 40 and 48 outdoors.
+  - **Frame warp with Even pacing**, **Edge dilation** 1-2 (**Self-tune** settled there; 10 is far too much), and **Capture the HUD from the game's drawing** on.
+  - **Pace Reflex games itself: Automatic** (the default). The driver's Reflex held the game back: 34 fps with it, 49 with the presenter's pacing in a standing test. In play it switched itself on when the game fell short, and 40, later 45 fps held.
+  - **CRT hand-off** if you use CRT-Standalone with frame warp; it costs less than before.
+  - Close other programs that use video memory (e.g. a browser): the game is close to its limit at 4K.
 - **Frame generation off.** It is very buggy in this game and shows a lot of artifacts.
 - **Automatic frame rate cap (v1.0.74), Frame rate at 45:** moved between 40 and 45 by itself (about a third of the time at 45 in a 7-minute run), now and then trying 48 and going back. 45 is at the edge here (42–47 fps with the graphics card at 77–85%: the game's CPU side), so it steps down to 40 in heavier spots and up again after 15 s with room. Frequent hitches in this game don't drop the rate on their own.
 - **Automatic frame rate cap, v1.0.78:** outdoors the game itself falls to 29–35 fps with the graphics card at 65–75%, so the cap goes to 30 there, tries 36 now and then and goes back. The same with a fixed 45, so it isn't the cap.
 - **Frame rate cap (v1.0.73) with Reflex's frame limit (the default):** 10–24 ms from the game's simulation to its present. Outdoors and in towns the game is limited by the CPU (29–37 fps under a 40 fps cap with the graphics card at 63–78%), so use 30 there; 40 holds in lighter areas.
-- **Recommended (v1.0.17): 2 frames per cycle with Half refresh + Frame pacing Smooth + Apply the cap with Reflex's frame limit**, especially with DLSS 5. Just-in-time release is at its limit most of the time here: the game's frames take nearly the whole cap interval, so there is no room left to release them later, and Reflex's own frame limit paces them more evenly.
+- **Without frame warp (v1.0.17): 2 frames per cycle with Half refresh + Frame pacing Smooth + Apply the cap with Reflex's frame limit**, especially with DLSS 5. Just-in-time release is at its limit most of the time here: the game's frames take nearly the whole cap interval, so there is no room left to release them later, and Reflex's own frame limit paces them more evenly.
 
 ### Control
 
@@ -400,6 +416,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### God of War (2018)
 
+- **v1.0.79, 4K, DLSS, frame rate cap:** **45 fps with Even pacing off** holds best (graphics card at 87-90%), about 47 ms from frame start to flash. **40 fps with Even pacing on** is the most even. At Refresh rate it ran at 50-56 fps with the card full, about 64 ms. The automatic cap moves between 40 and 45.
 - DirectX 11 game, runs through the add-on's own presenter. Use a borderless window.
 - **v1.0.58: frame warp and interpolation take the game's own motion vectors and depth** from its DLSS calls (DLSS Quality tested), with the DLSS 5 DX11 bridge loaded or not. Before, DX11 games used the motion measured from the picture. If the overlay still shows warp after switching to interpolation mid-session, restart the game.
 - **Reflex: turn it on (with markers) in the game's menu.** From v1.0.58 the presenter picks it up on its own (`DX11GamePresent` automatic) and the frame limit runs at the game's Reflex sleep.
@@ -465,6 +482,7 @@ How **Capture the HUD from the game's drawing** (DX) and **Keep the HUD still (H
 
 ### Indiana Jones and the Great Circle (Vulkan)
 
+- **v1.0.79:** 2x frame generation holds a steady 60 with the frame rate cap too, not only at Refresh rate, and is found again within seconds after the game's menu, where it is switched off. Without frame generation the automatic frame rate cap settled at 40-45 fps (47-49 uncapped, 4K, ray reconstruction).
 - **Recommended: keep video memory below the budget, with headroom.** Lower **Texture Pool Size** (and DLSS Performance at 4K on a 16 GB card) until the game stays a few hundred MB under the budget Windows gives it; Ctrl+Shift+K writes the use and the budget to `BFIPresenterVK.log`, and the presenter warns in the status box when the game goes over. Over the budget the GPU stalls now and then: presentation slows, the swap chain gets rebuilt again and again (automatic recovery), frame generation drops its generated frames and the Reflex frame limit is lost, with BFI flickering. Then 2× frame generation + Refresh rate cap + automatic frame cap, 3 presenter buffers.
 - Flashes 10–20 times a minute at Half refresh, more at Refresh: with the GPU fully loaded, the presenter's draw sometimes misses its vblank and the present call blocks a refresh. Frame generation doesn't help.
 - Queue one refresh ahead (VK 0.8.2) doesn't hold here: the NVIDIA Vulkan present path accepts only one pending present, with 3 or 4 buffers. "Prefer native" present method made it worse.

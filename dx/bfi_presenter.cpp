@@ -270,7 +270,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.79-t35"
+#define BFI_ADDON_VERSION "1.0.79"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -423,7 +423,7 @@ struct Settings
     int   capReflex = 0;      // the game frame cap applied with Reflex's frame limit in games that use Reflex (opt-in)
     int   capFpsReflex = 1;   // 1.0.73: the frame rate cap held by Reflex's frame limit in games that use Reflex (default on)
     int   fgReflexFix = 1;    // FrameGenReflexFix (1.0.79): the driver's low latency mode off while it holds frame generation back (common/bfi_fgreflex.h)
-    int   rfxOwnPace = 0;     // ReflexOwnPacing (1.0.79 test): the frame start paced by the presenter instead of the driver's Reflex (dx/bfi_simpace.h)
+    int   rfxOwnPace = 2;     // ReflexOwnPacing (1.0.79 test): the frame start paced by the presenter instead of the driver's Reflex (dx/bfi_simpace.h)
     int   capFpsAuto = 0;     // 1.0.74 (test): the frame rate cap picks its rate itself, from a ladder at simple fractions of the strobe rate
     int   autoCapOwn = 0;     // AutoCapOwnWithoutFg: 0 = Reflex games step down with Reflex's limit; 1 = the presenter's own cap while frame generation is off
     int   learnPerGame = 1;      // LearnPerGame: the automatic frame cap starts from what it found for the game last time
@@ -684,7 +684,7 @@ static void LoadSettings(Settings &s)
     s.capReflex = IniInt("CapWithReflex", 0) ? 1 : 0;
     s.capFpsReflex = IniInt("CapFpsWithReflex", 1) ? 1 : 0;
     s.fgReflexFix = std::max(0, std::min(2, IniInt("FrameGenReflexFix", 1)));
-    s.rfxOwnPace = std::max(0, std::min(2, IniInt("ReflexOwnPacing", 0)));
+    s.rfxOwnPace = std::max(0, std::min(2, IniInt("ReflexOwnPacing", 2)));
     s.capFpsAuto = IniInt("CapFpsAuto", 0) ? 1 : 0;
     s.reflexAlign = IniInt("ReflexAlign", 1) ? 1 : 0;
     s.reflexAlignCoarse = IniInt("ReflexAlignCoarse", 1) ? 1 : 0;
@@ -19396,16 +19396,16 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             {
                 ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-                ImGui::Combo("Pace Reflex games itself (test)", &s.rfxOwnPace, "Off\0On\0Automatic\0");
+                ImGui::Combo("Pace Reflex games itself", &s.rfxOwnPace, "Off\0On\0Automatic\0");
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
                     ImGui::SetTooltip("Try this when a game with NVIDIA Reflex runs clearly slower with the presenter than without it and\n"
                                       "the GPU isn't fully busy. The driver's Reflex counts the presenter's own presents too and can hold\n"
                                       "the game back (Oblivion Remastered: 34 instead of 49 fps). The presenter then starts each game\n"
                                       "frame itself, shortly before the GPU is free.\n"
-                                      "Automatic: tried only when the game is short of its frame rate with the GPU under 88 %% busy, and\n"
-                                      "kept only if the frame rate rises (the try takes about 10 s).\n"
+                                      "Automatic (default): tried only when the game is short of its frame rate with the GPU under 88 %% busy,\n"
+                                      "and kept only if the frame rate rises (the try takes about 10 s).\n"
                                       "On: always. Can make frames uneven where Reflex works well (God of War Ragnarok).\n"
-                                      "DirectX 12, without frame generation. Off by default. ReflexOwnPacing (0 off, 1 on, 2 automatic).");
+                                      "DirectX 12, without frame generation. ReflexOwnPacing (0 off, 1 on, 2 automatic).");
                 if (s.rfxOwnPace)
                 {
                     static const char *kAp[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };

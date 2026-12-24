@@ -7,6 +7,28 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.0.79] — 2026-12-24
+
+**Merry Christmas! Games that NVIDIA Reflex held back run faster, DLSS frame generation works in more of them, and frame warp's edges are cleaner.**
+
+- **[DX] [Vulkan] Frame generation no longer held back by Reflex.** `FrameGenReflexFix` (**Free frame generation when Reflex holds it back**, on by default): the driver's Reflex times a game by the presents it sees, and those are the presenter's own, repeats included. Control: Resonant with DLSS frame generation stayed at about 30 fps with the graphics card half idle; it now reaches 69 in the same spot. Pragmata went from 53 to a full 60. The driver's low latency mode is switched off only when this happens, and on again if the frame rate doesn't rise.
+- **[DX] Reflex games paced by the presenter where that helps.** `ReflexOwnPacing` (**Pace Reflex games itself**, Automatic by default, DirectX 12, without frame generation): the same hold without frame generation. Oblivion Remastered ran at 34 fps with room on the graphics card, now at 49. Automatic tries it for about 11 seconds when a game is short of its rate with the card under 88% busy, and keeps it only if the frame rate rises. The window says whether it is in use, or why not.
+- **[DX] [Vulkan] Automatic frame rate cap: a full graphics card alone no longer lowers the rate.** It stepped down after 3 seconds at 97%, even when the game held its rate: God of War (2018) went from 45 to 36 fps and ran at 55 right after without the cap. Now frames must fall short or be skipped as well.
+- **[DX] [Vulkan] Automatic frame rate cap: 58 or 59 on the slider counts as 60.** It stopped at 48 before, because 60 is the next rate. Without Automatic the slider is exact, as before.
+- **[DX] Frame warp: follows the motion as it slows or speeds up.** **Ease off as the motion slows** only held a moved flash back when the camera stopped. Its successor, **Follow the motion as it slows or speeds up** (same ini setting, on by default), also moves it further when the camera gets going, so the next frame doesn't jump ahead. If a steady turn shakes in a game with uneven frame times, lower its **Strength**.
+- **[DX] [Vulkan] Frame warp: the right motion more often.** On walls and roads, and in the gap behind a moving character or car, moved flashes picked a neighbour's motion too often.
+- **[DX] Frame warp: smoother outlines.** `FrameWarpSmoothEdges` (**Smooth the edges of what is moved (test)**, on by default): outlines of characters and objects looked stepped on moved flashes. Edge dilation also leaves less of a rim.
+- **[DX] Frame warp: a dark rim over the screen.** Some games darken the edges of the picture with their HUD (Oblivion Remastered). The scene under it was taken for HUD and stood still outside an ellipse; it now moves with the rest.
+- **[DX] Frame warp: menus over a still scene don't flicker.** In God of War Ragnarök's menus with the HUD capture on.
+- **[DX] CRT hand-off: faster, and no black screen.** The finished picture is shown with a small shader of its own, and flashes that show the same picture aren't drawn again. The driver prepares the hand-off's shaders in the background; the screen could go black for seconds before.
+- **[DX] Reflex's reports come back after frame generation is switched off.** They could stay missing for the rest of the session, and what depends on them with them.
+- **[DX] Games aren't held while the shaders are made.** The first start after an update can take up to about half a minute before BFI begins; the game now goes on loading meanwhile.
+- **[DX] DLSS frame generation recognised by NVIDIA's updated plugin too.** It has another file name (Hellraiser: Revival). Its self-tune and pacing now wait until frame generation is ruled out; the graphics card had hung there once, which hasn't come back in three runs, but the cause isn't proven.
+- **[Vulkan] Frame generation found more reliably.** Also while presentation is slowed and after its frame limit was given up, and again within seconds after a game's menu switched it off (Indiana Jones). Its limit now works with the frame rate cap as well, not only at Refresh rate.
+- **[DX] [Vulkan] For bug reports: cost test.** Ctrl+Shift+T while standing still: parts of the presenter are switched off in turn for a few minutes, and a text file beside the log says what each costs. Tones mark the start and the end.
+- **[DX] For bug reports: frame capture.** Ctrl+Shift+G writes six game frames with their motion to files beside the log (DirectX 12).
+- **[Docs]** Settings guide and example ini: the new settings and hotkeys, the automatic frame rate cap's rules, what Even pacing costs. Tested games: frame generation now listed as working in Control: Resonant, Hellraiser: Revival and Returnal (Returnal not together with RenoDX: highlights flicker, also without BFI); new recommended settings for Oblivion Remastered and Hellraiser: Revival; God of War (2018) and Ragnarök, Pragmata, Silent Hill: Townfall, Days Gone, Indiana Jones.
+
 ## [Manager 1.3.26] — 2026-12-23
 
 - **[Manager] Test game.** A button in the **Tools** row: it gets BFI Test Game on first use, adds it to the game list for installing ReShade and BFI Presenter, and starts it.
