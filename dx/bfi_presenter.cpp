@@ -272,7 +272,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t2"
+#define BFI_ADDON_VERSION "1.0.80-t3"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1248,10 +1248,13 @@ static void CountPresent()
 
 
 // The game's video memory use and budget, in MB (common/bfi_vram.h: the kernel, D3DKMT).
+static std::atomic<double> g_vramSys{-1.0};             // MB the game has in system memory (1.0.80 t3)
 static bool VramMB(double &use, double &budget)
 {
     bool unavailable = false;
-    const bool ok = bfi_vram::Query(use, budget, &unavailable);
+    double sys = -1.0;
+    const bool ok = bfi_vram::Query(use, budget, &unavailable, &sys);
+    if (ok) g_vramSys = sys;
     if (unavailable) LOGI("BFI Presenter: video memory use not available (D3DKMT)");
     return ok;
 }
@@ -5688,7 +5691,7 @@ static DWORD WINAPI PresenterThread(void *)
                               "rfx_gpu_active_ms,rfx_sim_ms,rfx_submit_ms,rfx_queue_ms,rendered_fps,align_slack_p10_ms,align_shift_ms,"
                               "frame_repeats,warp_state,warp_filled,warp_ahead,warp_pass_gpu_ms,warp_passes,draw_gpu_ms,draw_warped_gpu_ms,"
                               "sec_block_ms,rfx_tick_ms,vram_ms,stats_max_ms,ip_state,ip_between,ip_asis,pic_repeats,"
-                              "gpu_load,gpu_game,gpu_stalls_10s,gpu_wait_max_ms,queue_ahead_auto,cap_fps,cap_fps_auto\n");
+                              "gpu_load,gpu_game,gpu_stalls_10s,gpu_wait_max_ms,queue_ahead_auto,cap_fps,cap_fps_auto,vram_mb,vram_budget_mb,sysmem_mb\n");
         }
         else if (!s.log && logf)
         {
@@ -8022,6 +8025,30 @@ static DWORD WINAPI PresenterThread(void *)
                     LOGI("BFI Presenter: video memory back under the budget (%.0f of %.0f MB)", vu, vbud);
                 }
                 g_status.vramOver = on; g_status.vramUse = vu; g_status.vramBudget = vbud;
+                // 1.0.80 t3: for the log -- Control Resonant's frames took the GPU twice as long for 80 s, then half again at once
+                // (58 / 28 ms, the presenter's own pass the same): memory moved to system memory would do that
+                {
+                    static double sysLog = -1.0e9; static int n = 0;
+                    const double sy = g_vramSys.load();
+                    if (have && sy >= 0.0 && fabs(sy - sysLog) >= 256.0 && n < 100)
+                    {
+                        n++; sysLog = sy;
+                        LOGI("BFI Presenter: video memory: %.0f of %.0f MB in use, %.0f MB in system memory", vu, vbud, sy);
+                    }
+                    static Settings was; static bool wasOk = false;
+                    EnterCriticalSection(&g_cfgLock);
+                    const Settings nowS = g_shared;
+                    LeaveCriticalSection(&g_cfgLock);
+                    if (wasOk && memcmp(&was, &nowS, sizeof(Settings)) != 0)
+                    {
+                        const IniSync::Keys a = SettingsKeys(was), b = SettingsKeys(nowS);
+                        std::string d; int k = 0;
+                        for (size_t i = 0; i < a.size() && i < b.size(); i++)
+                            if (a[i].second != b[i].second && k++ < 8) d += (d.empty() ? "" : ", ") + b[i].first + "=" + b[i].second + " (was " + a[i].second + ")";
+                        if (k) LOGI("BFI Presenter: setting changed: %s", d.c_str());
+                    }
+                    was = nowS; wasOk = true;
+                }
                 g_status.crtMB = (double)(g_bytesCrtGame.load() + g_bytesCrtPres.load()) / 1048576.0;
                 {
                     // the CRT hand-off's per-frame picture only with video memory to spare (1 GB under the budget; again
@@ -9523,7 +9550,7 @@ static DWORD WINAPI PresenterThread(void *)
                 cost::Tick(stNow, rs);
                 if (rfxf)
                 {
-                    fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d\n",
+                    fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d,%.0f,%.0f,%.0f\n",
                             t, stNow.gameFps, userCap, perNow, stNow.autoCapDown, stNow.autoCapProbe, stNow.fgActive, s.pacingMode,
                             s.capJit, stNow.lrState, stNow.lrEst, stNow.aheadInUse, rs.limitUs,
                             relN ? relSum / relN : -1.0, relN ? relMax : -1.0, relN, rs.frames, rs.simGpuMs, rs.simPresentMs,
@@ -9537,7 +9564,8 @@ static DWORD WINAPI PresenterThread(void *)
                             (Now() - t) * 1000.0, g_rtMs.load(), secVramMs, secStatsMs,
                             !s.warpInterp ? -3 : stNow.ipNow, secIpBetween, secIpAsIs, stNow.picRepeats,
                             stNow.gpuLoad, stNow.gpuGame, stNow.gpuStalls, stNow.gpuWaitMax, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1,
-                            userCap == 6 && !stNow.fgActive ? (double)s.capFps : 0.0, autoFpsNow > 0.0f ? 1 : 0);   // 1.0.74: the frame rate cap's rate in use, and whether it is the automatic one's
+                            userCap == 6 && !stNow.fgActive ? (double)s.capFps : 0.0, autoFpsNow > 0.0f ? 1 : 0,
+                            stNow.vramUse, stNow.vramBudget, g_vramSys.load());   // 1.0.74: the frame rate cap's rate in use, and whether it is the automatic one's
                     secWarpPassMs = secDrawWarpMs = secDrawPlainMs = 0.0;
                     secWarpPassN = secDrawWarpN = secDrawPlainN = 0;
                     fflush(rfxf);
