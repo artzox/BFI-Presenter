@@ -272,7 +272,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t6"
+#define BFI_ADDON_VERSION "1.0.80-t7"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -375,6 +375,7 @@ struct Settings
                               // part of a move past the rendered frame eases off as the game's motion slows (1 = on)
     float warpMaxGameFg = 1.0f;    // FrameWarpGameMotionMaxAheadFG: with the game's motion and frame generation, at most this
                               // many shown frames ahead (0.10 until 1.0.79: generated frames showed doubled edges further out)
+    int   fgQueue = 1;        // FrameGenQueue (1.0.80 t7 test, ini only): with that, frames kept from piling up (common/bfi_fgqueue.h)
     int   warpFgMatch = 1;    // FrameWarpGameMotionFGMatch (1.0.80 t2 test, ini only): with frame generation, the vectors of the newest
                               // frame the GPU has finished (0 = the newest recorded, as before)
     int   warpGameCheck = 1;  // FrameWarpGameMotionCheck (test, ini only): every 2 s the game's motion and the measured one in the log
@@ -595,6 +596,7 @@ static void LoadSettings(Settings &s)
     s.warpGameHud = IniInt("FrameWarpGameHud", 1) != 0 ? 1 : 0;
     s.warpGameFg = IniInt("FrameWarpGameMotionWithFG", 0) ? 1 : 0;
     s.warpFgLag = std::max(-1, std::min(1, IniInt("FrameWarpGameMotionFGLag", 1)));
+    s.fgQueue = IniInt("FrameGenQueue", 1) ? 1 : 0;
     s.warpFgMatch = IniInt("FrameWarpGameMotionFGMatch", 1) ? 1 : 0;
     s.warpEase = IniInt("FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
@@ -4756,6 +4758,7 @@ static bool RfxGameLowLatency() { return false; }
 #endif
 #include "../common/bfi_fgreflex.h"                   // frame generation freed from the driver's Reflex hold
 #include "bfi_autopace.h"                             // ReflexOwnPacing=2: the presenter's pacing only where it helps
+namespace fgq { static void Report(double t, bool on); }   // common/bfi_fgqueue.h
 namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
@@ -9555,6 +9558,7 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
                 pace::Learn(rs, stNow.gameFps);
+                fgq::Report(t, fgr::Active());
                 if (!cost::Running() && !g_dx11.load())
                 {
                     const bool ll = RfxGameLowLatency();
@@ -11197,6 +11201,7 @@ static int __cdecl hk_NvSetSleepMode(IUnknown *dev, NvSleepParams *p)
 // the start of each frame, one rendered frame per (limit x frame-generation factor), and the driver gets
 // no limit of its own.
 typedef int (__cdecl *PFN_NvSleep)(IUnknown *);
+#include "../common/bfi_fgqueue.h"                    // with frame generation freed from the driver's Reflex: no frames piled up
 static PFN_NvSleep       g_nvSleep = nullptr, o_NvSleep = nullptr;
 static int               g_sleepHooked = 0;           // 0 not tried, 1 hooked, -1 couldn't
 static std::atomic<long> g_sleepCalls{0};
@@ -11218,6 +11223,12 @@ static int __cdecl hk_NvSleep(IUnknown *dev)
         static thread_local HANDLE ptimer = nullptr;
         if (!ptimer) ptimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
         pace::Wait(ptimer);
+    }
+    if (g_shared.fgQueue && fgr::Active() && g_status.fgActive && !FgIdle())
+    {
+        static thread_local HANDLE qtimer = nullptr;
+        if (!qtimer) qtimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+        fgq::Wait(qtimer);
     }
     const int us = g_sleepLimitUs.load();
     if (us > 0)
@@ -11576,6 +11587,7 @@ namespace gmo
 static void NoteSetTags(const slp::Tag *tags, uint32_t n, void *cmd);
 static void NoteConsts(const slp::Consts &c);
 static void OnEvaluate(const slp::Base **in, uint32_t n, void *cmd);
+static void MarkQueue(void *cmd);
 static void AfterEvaluate(const slp::Base **in, uint32_t n, void *cmd, void *caller);
 }
 namespace slp
@@ -11617,6 +11629,7 @@ static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs,
     const int r = o_Evaluate(feature, frame, inputs, n, cmd);
     g_slDepth--;
     if (r == 0 && (feature == 0 || feature == 1001)) gmo::AfterEvaluate(inputs, n, cmd, BFI_RETADDR());   // its output, for the HUD mask
+    if (r == 0 && (feature == 0 || feature == 1001)) gmo::MarkQueue(cmd);                                 // FrameGenQueue
     return r;
 }
 
@@ -11885,6 +11898,27 @@ static void EnsureMarkers()
     if (FAILED(capMk->Map(0, &r, &m)) || !m) { SafeRelease(capMk); return; }
     capMkMap = (volatile uint32_t *)m;
     for (int i = 0; i < 8; i++) capMkMap[i] = 0;
+}
+// FrameGenQueue: after the game's upscaler call the GPU writes its number, so the game's thread sees how far behind it is.
+static const int kQMark = 17;
+static void MarkQueue(void *cmd)
+{
+    if (!g_shared.fgQueue || !g_status.fgActive || !g_device || !cmd || g_dx11.load()) return;
+    ID3D12GraphicsCommandList *cl = nullptr;
+    if (FAILED(((IUnknown *)cmd)->QueryInterface(__uuidof(ID3D12GraphicsCommandList), (void **)&cl)) || !cl) return;
+    {
+        std::lock_guard<std::mutex> l(lk);
+        EnsureMarkers();
+        if (capMk)
+        {
+            uint32_t v = fgq::rec.load() + 1;
+            if (!v) v = 1;
+            Mark(cl, kQMark, v);
+            fgq::done.store(capMkMap + kQMark);
+            fgq::rec.store(v);
+        }
+    }
+    cl->Release();
 }
 static void CaptureMarkers(char *out, size_t n)
 {
@@ -15386,6 +15420,7 @@ static void ReflexServe11()
 #else
 static int ReflexGameLimitUs() { return 0; }
 static void ReflexTick(int, ReflexSecond &out) { out = ReflexSecond(); }
+namespace fgq { static void Report(double, bool) {} }
 namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static bool Active() { return false; } static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
 static void ReflexServe11() {}
 #endif
