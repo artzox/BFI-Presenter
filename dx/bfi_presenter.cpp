@@ -66,6 +66,7 @@
 #include "../common/bfi_warpclock.h"
 #include "../common/bfi_fgmatch.h"
 #include "../common/bfi_evenpause.h"
+#include "../common/bfi_loadpause.h"
 #include "../common/bfi_pack.h"
 #include "../common/bfi_keys.h"
 #include "../common/bfi_ui.h"
@@ -112,6 +113,7 @@ static int  HudModeNow();                        // the HUD mask's way of compar
 static int  LayerNow();                          // the HUD layer drawn lately (its kind, -1 none; 1.0.59)
 static bool CapPaused();                         // the HUD capture paused itself for the session (1.0.60)
 static bool SceneBad();                          // its scene copy (t20) found not to match the frame (1.0.60)
+static void LetGo(UINT s);                       // frame warp's memory freed (1.0.80 t13)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
@@ -120,6 +122,7 @@ static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
 #else
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
 {
+static inline void LetGo(UINT) {}
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
@@ -281,7 +284,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t12"
+#define BFI_ADDON_VERSION "1.0.80-t13"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -308,6 +311,7 @@ struct Settings
     int   warpGameHud = 1;    // FrameWarpGameHud: keep the HUD still with the game's HUD-less picture, where it gives one
     int   warpPauseLb = 1;    // FrameWarpPauseCutscenes: no frame warp while a cutscene is letterboxed through DLSS (its output
                               // smaller than the screen, e.g. Townfall)
+    int   warpLoadPause = 1;  // FrameWarpLoadPause (1.0.80 t13): waits and frees its memory while a load fills the video memory
     int   warpEvenPause = 1;  // FrameWarpEvenPause (1.0.80 t11): only the missing flashes while the graphics card is full
     int   warpEven = 0;       // FrameWarpEvenPacing: every strobe cycle moved to where the game's motion is, where the game's
                               // own motion is used; elsewhere missing frames are filled as usual
@@ -639,6 +643,7 @@ static void LoadSettings(Settings &s)
     s.warpMaxGameFg = std::max(0.1f, std::min(1.5f, IniFloat("FrameWarpGameMotionMaxAheadFG", 1.0f)));
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpEvenPause = IniInt("FrameWarpEvenPause", 1) ? 1 : 0;
+    s.warpLoadPause = IniInt("FrameWarpLoadPause", 1) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
     s.warpSoftFill = std::max(0.0f, std::min(1.0f, IniFloat("FrameWarpSoftFill", 0.0f)));
@@ -999,6 +1004,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     I("FrameWarpEvenPacing", s.warpEven);
     I("FrameWarpEvenPause", s.warpEvenPause);
+    I("FrameWarpLoadPause", s.warpLoadPause);
     I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
     F("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
     F("FrameWarpGameMotionScale", s.warpGameScale);
@@ -3579,7 +3585,7 @@ namespace hp { static void AtPresent(); static void Start(); static bool Running
 namespace hc { static void AtPresent(); static void SetBB11(uint64_t); static bool UiTexture(); }
 static ID3D11Texture2D *Stage11(UINT s);   // DX11: the staging frame on the game's device (1.0.60, the HUD layer)
 // (hc: HUD capture, 1.0.60 test, dx/bfi_hudcap.h; hp: its probe, dx/bfi_hudprobe.h)
-namespace pfx { static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(bool *window); static ID3D11Texture2D *Take11(bool *window); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
+namespace pfx { static void TakeAway(ID3D12Resource *&a, ID3D12Resource *&b); static UINT64 Bytes12(); static ID3D12Resource *Peek12(); static ID3D12Resource *Take12(bool *window); static ID3D11Texture2D *Take11(bool *window); static void Release(); static void Register(bool on); static bool OverlayOpen(); }
 
 // ABL guard: the screen average of the brightest refresh in the cycle when
 // every 32x18 cell's lit value is capped at C. Plain strobe: the lit refresh.
@@ -5659,6 +5665,7 @@ static DWORD WINAPI PresenterThread(void *)
         // and each shown twice (60 Hz motion), which also made a CRT shader's
         // own BFI flicker (Twelve Minutes, Vulkan layer).
         if (!s.enabled) s.frames = 1;
+        if (lpause::hold.load()) s.frameWarp = 0;   // 1.0.80 t13: a level loads into full video memory (common/bfi_loadpause.h)
         userCap = s.gameCap;
         // 1.0.73: the frame rate cap has its own Reflex choice, on by default (CapFpsWithReflex): Reflex's limit was the quicker
         // of the two in Control: Resonant, Oblivion Remastered and The Witcher 3; Half and Quarter keep CapWithReflex (off)
@@ -8083,6 +8090,25 @@ static DWORD WINAPI PresenterThread(void *)
                     LOGI("BFI Presenter: video memory back under the budget (%.0f of %.0f MB)", vu, vbud);
                 }
                 g_status.vramOver = on; g_status.vramUse = vu; g_status.vramBudget = vbud;
+                {
+                    // frame warp waits, its memory freed, while a level loads into full video memory (common/bfi_loadpause.h)
+                    EnterCriticalSection(&g_cfgLock);
+                    const bool want = g_shared.frameWarp && g_shared.warpGame && g_shared.warpLoadPause;
+                    LeaveCriticalSection(&g_cfgLock);
+                    const double hz = g_status.displayHz > 1.0 ? g_status.displayHz : g_status.refreshHz;
+                    const double strobe = hz > 0.0 ? hz / std::max(1, s.enabled ? s.frames : 2) : 0.0;
+                    const double tgt = userCap == 6 && s.capFps > 1.0f && s.capFps < strobe ? (double)s.capFps : userCap >= 3 && userCap != 6 ? 0.0 : strobe;
+                    const lpause::Event e = lpause::Tick(have && want && !g_dx11.load() && !cost::Running(), vu, vbud, g_status.gameFps, tgt, g_status.gpuLoad);
+                    static int n = 0;
+                    if (e != lpause::kNothing && n++ < 60)
+                    {
+                        if (e == lpause::kLoad || e == lpause::kSlow)
+                            LOGI("BFI Presenter: frame warp waits and frees its video memory: %s (%.0f of %.0f MB, %.0f fps of %.0f) (FrameWarpLoadPause)",
+                                 e == lpause::kLoad ? "a level is loading" : "the game is slow with the video memory full", vu, vbud, g_status.gameFps, tgt);
+                        else LOGI("BFI Presenter: frame warp is back after %d s: %s (%.0f of %.0f MB, %.0f fps of %.0f)", lpause::len,
+                                  e == lpause::kBack ? "the game holds its rate" : "the game didn't reach its rate without it either", vu, vbud, g_status.gameFps, tgt);
+                    }
+                }
                 // 1.0.80 t3: for the log -- Control Resonant's frames took the GPU twice as long for 80 s, then half again at once
                 // (58 / 28 ms, the presenter's own pass the same): memory moved to system memory would do that
                 {
@@ -10253,6 +10279,7 @@ static HRESULT SubmitGameFrameLocked()
     gt::Mark(g_copyList, gt::Q_P1);
     gmo::AtPresent(g_copyList, s);            // frame warp: this frame's motion from the game's own vectors and depth
     gt::Mark(g_copyList, gt::Q_P2);
+    gmo::LetGo(s);                            // its memory freed while it waits for a load
     {
         // FrameWarpStillBeforeEffects: the frame from before ReShade's effects, kept with the slot (dx/bfi_prefx.h)
         bool preOk = false, preWin = false;
@@ -12189,10 +12216,10 @@ static DXGI_FORMAT MvView(DXGI_FORMAT f)
     }
 }
 
-static bool On() { return g_shared.frameWarp != 0 && g_shared.warpGame != 0; }   // DX11 too since 1.0.58 (direct DLSS calls)
+static bool On() { return g_shared.frameWarp != 0 && g_shared.warpGame != 0 && !lpause::hold.load(); }   // DX11 too since 1.0.58 (direct DLSS calls)
 // With frame generation the game's motion isn't used (FrameWarpGameMotionWithFG=0, the default): its vectors, depth and
 // HUD-less picture aren't copied either (1.0.49: they were, on every upscaler call, for nothing)
-static bool FgUnused() { return (g_status.fgActive && !g_shared.warpGameFg) || (g_status.warpOn == 1 && !g_status.ipCan); }
+static bool FgUnused() { return lpause::hold.load() || !g_shared.frameWarp || (g_status.fgActive && !g_shared.warpGameFg) || (g_status.warpOn == 1 && !g_status.ipCan); }
 // (and while frame warp waits -- the game's frame rate outside its range, no steady rate: nothing is filled, so the
 // game's motion isn't prepared either. Returnal's loading stalls: this step took up to 75 ms of a 93 ms frame there.)
 
@@ -14626,6 +14653,47 @@ static void AtPresent11(UINT s)
     if (!logged) { logged = true; LOGI("BFI Presenter: frame warp, the game's own motion (DX11): motion texture %ux%u drawn on the game's context", flowW, flowH); }
 }
 
+// 1.0.80 t13: frame warp's textures let go while it waits for a load (lpause::hold). At the game's Present, once this frame's copy into
+// slot s is recorded. Nothing is released here: a texture goes on the list of retired ones and is released 3 s (5 s where a list of
+// the game's may hold it) later, when no queue reads it. All are made anew at their next use.
+static void LetGo(UINT s)
+{
+    static bool was = false;
+    static double offT = 0.0;
+    const double tn = Now();
+    if (g_shared.frameWarp) offT = 0.0; else if (offT == 0.0) offT = tn;
+    const bool hold = lpause::hold.load() || (offT > 0.0 && tn - offT > 10.0);   // switched off for 10 s: too (until then it kept it all)
+    if (g_dx11.load() || (!hold && !was)) return;
+    std::lock_guard<std::mutex> l(lk);
+    if (hold && !was)
+    {
+        auto put = [&](ID3D12Resource *&r) { if (r) retired.push_back({ r, tn }); r = nullptr; };
+        for (int i = 0; i < kRing; i++) { put(ring[i].mv); put(ring[i].depth); ring[i] = Entry(); }
+        for (int i = 0; i < kHist; i++) hist[i] = Entry();
+        pendN = 0; latest = -1;
+        put(hudCopy); hudW = hudH = 0; hudFmt = DXGI_FORMAT_UNKNOWN; hudLive = false; hudCopyT = -10.0; hudMaskOk = false;
+        put(uiCopy); uiW = uiH = 0; uiFmt = DXGI_FORMAT_UNKNOWN; uiLive = false; uiCopyT = -10.0;
+        put(uiCap[0]); put(uiCap[1]); uiCapT[0] = uiCapT[1] = -10.0; uiCapFresh = false;
+        ID3D12Resource *pa = nullptr, *pb = nullptr;
+        pfx::TakeAway(pa, pb); put(pa); put(pb);
+        fgs::count.Reset();
+        std::lock_guard<std::mutex> l2(flowLk);
+        auto drop = [&](ID3D12Resource *&r) { if (r) flowRetired.push_back({ r, tn }); r = nullptr; };
+        for (UINT i = 0; i < kStage; i++) { drop(flow[i]); slotPend[i] = slotOk[i] = false; slotId[i] = 0; slotLayerGen[i] = 0; }
+        drop(hudRaw[0]); drop(hudRaw[1]); drop(hudMask);
+        flowW = flowH = 0; flowGen++;
+        for (int i = 0; i < kLayerN; i++) { drop(layerTex[i]); layerGen[i]++; }
+        layerW = layerH = 0; layerFmt = DXGI_FORMAT_UNKNOWN; layerViews++;
+    }
+    was = hold;
+    // the slots' frames from before ReShade's effects, one by one as each slot is written again (its last reader is done by then)
+    if (hold && s < kStage && g_pre[s]) { retired.push_back({ g_pre[s], tn }); g_pre[s] = nullptr; g_preOk[s] = false; g_preGen++; }
+    for (size_t i = 0; i < retired.size();)
+        if (tn - retired[i].second > 5.0) { retired[i].first->Release(); retired[i] = retired.back(); retired.pop_back(); } else i++;
+    std::lock_guard<std::mutex> l2(flowLk);
+    for (size_t i = 0; i < flowRetired.size();)
+        if (tn - flowRetired[i].t > 3.0) { flowRetired[i].r->Release(); flowRetired[i] = flowRetired.back(); flowRetired.pop_back(); } else i++;
+}
 static void Release()
 {
     std::lock_guard<std::mutex> l(lk);

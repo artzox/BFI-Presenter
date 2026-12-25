@@ -40,7 +40,7 @@ static bool Wanted()
     return false;                              // 32-bit: ReShade's back buffer call has another return convention there
 #else
     // (not while frame warp waits -- the game's frame rate outside its range: nothing is moved, so nothing needs it; 1.0.50)
-    return g_shared.frameWarp && g_shared.warpStillPre && g_active.load() && (g_status.warpOn != 1 || g_status.ipCan);
+    return g_shared.frameWarp && !lpause::hold.load() && g_shared.warpStillPre && g_active.load() && (g_status.warpOn != 1 || g_status.ipCan);
 #endif
 }
 
@@ -189,6 +189,8 @@ static UINT64 Bytes12() { return ResBytes(clean12) + ResBytes(win12); }
 static ID3D12Resource *Peek12() { return (captured && Wanted() && !g_dx11.load()) ? clean12 : nullptr; }
 // At the game's Present: this frame's copy for the slot, once (null if there is none this frame); *window: the one from right
 // before ReShade's window, else the one from before the effects.
+// 1.0.80 t13: this frame's two copies handed over to be released later (frame warp waits for a load, gmo::LetGo)
+static void TakeAway(ID3D12Resource *&a, ID3D12Resource *&b) { a = clean12; b = win12; clean12 = win12 = nullptr; captured = winCaptured = false; }
 static ID3D12Resource *Take12(bool *window)
 {
     const bool c = captured, w = winCaptured; captured = winCaptured = false; *window = w;

@@ -451,6 +451,7 @@ static void FillRows(const Status &st, Settings &s)
             "Only flashes without a new frame. Lowest cost. Best close to the strobe rate.",
             "Every flash, so all steps are the same size. Best at 40-48 fps on a 60 Hz strobe. More graphics card time." };
         ui::Choice("Which flashes", s.warpEven, kDef.warpEven, kMain, { "Only missing", "Even pacing" }, kW[s.warpEven ? 1 : 0]);
+        if (lpause::hold.load()) ui::Warn("Waiting: a level is loading and the video memory is full. Back once the game holds its rate.");
         if (s.warpEven && s.gameCap != 6)
             ui::Toggle("Pause it when the card is full", s.warpEvenPause, kDef.warpEvenPause, kFull, "While the graphics card is full and the game falls short, only the missing flashes are filled, "
                        "if that brings frames back. Not with the frame rate cap.");
