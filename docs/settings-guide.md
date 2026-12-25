@@ -44,7 +44,7 @@ How many refreshes make up one flash cycle: 2 means "one lit, one dark". 3 or 4 
   <img src="img/frames-per-cycle-light.png" alt="The same 1/15 s at 120 Hz with 2 frames, 240 Hz with 4, 360 Hz with 6, 360 Hz with 6 inverted, and 120 Hz with 2 frames at 30 fps: more frames per cycle give a shorter flash but less light; inverted is bright but barely sharper; at 30 fps each image is flashed twice." width="760">
 </picture>
 
-**Gain vs blur** · `Gain` · default: 0.5 (recommended 1.0)\
+**Gain vs blur** · `Gain` · default: 0.8 (0.5 before v1.0.80)\
 How much of the lost brightness to win back. At 0.5 the lit frame looks exactly like the normal picture, so the overall image is half as bright. At 1.0 the lit frame is boosted to make up the difference, so the average brightness is close to normal.\
 *When to change it:* use 1.0 on bright displays (most OLEDs in HDR). With the **ABL guard** on and its budget set to your panel's full-white brightness, bright scenes stay steady at 1.0. Lower it only if the screen still dims in bright scenes (ABL guard off, or its budget set too high), or in SDR, where there is little room above white and bright highlights get compressed and look flat.
 
@@ -663,4 +663,4 @@ Everything in the settings window is kept in `BFIPresenter.ini`, next to the gam
 
 ---
 
-Defaults shown are the ones in `BFIPresenter.ini`. Gain ships at 0.5 (no change in the lit frame); 1.0 is the recommended setting on bright displays. Strobing flickers at 60 Hz by design; if you are sensitive to flicker or flashing images, take care and use Ctrl+Shift+B to turn it off.
+Defaults shown are the ones in `BFIPresenter.ini`. Gain ships at 0.8 since v1.0.80 (0.5, no change in the lit frame, before; a file that has a value keeps it); 1.0 gives full brightness on bright displays. Strobing flickers at 60 Hz by design; if you are sensitive to flicker or flashing images, take care and use Ctrl+Shift+B to turn it off.

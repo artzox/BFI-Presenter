@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "../../common/bfi_inisync.h"
+#include "../../common/bfi_keys.h"
 static std::string g_log;
 static void Say(const char *f, ...) { char b[4096]; va_list a; va_start(a, f); vsnprintf(b, sizeof(b), f, a); va_end(a); g_log += b; g_log += "\n"; }
 #define LOGI(...) Say(__VA_ARGS__)

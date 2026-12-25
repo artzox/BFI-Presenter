@@ -85,7 +85,7 @@ Both read the same `BFIPresenter.ini` with the same keys, so one ini works for e
 
 **Recommended settings:**
 
-- **Method Variable MPRT, Gain 1.0** for full brightness (Gain 0.5, the default, keeps the lit refresh as the game drew it, at half the average brightness). In HDR, set `AblGuardBudgetNits` to the panel's full-white brightness (250 for the Sony A95L).
+- **Method Variable MPRT, Gain 1.0** for full brightness (Gain 0.5 keeps the lit refresh as the game drew it, at half the average brightness; the default is 0.8). In HDR, set `AblGuardBudgetNits` to the panel's full-white brightness (250 for the Sony A95L).
 - Game holds 120 fps: Refresh cap + Lowest latency (the defaults).
 - Game holds 60 or more but not 120: leave the Refresh cap and the automatic frame cap on (it steps down to one frame per strobe cycle by itself), or pick Half refresh.
 - **With frame generation** (DLSS FG, FSR FG, XeSS FG; not Lossless Scaling, see above): the **Refresh** cap when frame generation's output is well above the strobe rate (Half refresh would throw half the generated frames away). In NVIDIA Reflex games (DX) keep it at Refresh with the automatic frame cap on, also when the output is only about the strobe rate: it steps down with Reflex's frame limit, one presented frame per strobe cycle, and since v1.0.19 that is far quicker than Half refresh (Alan Wake 2 with 3×: about 42 ms from the game's frame start to the GPU against about 140 ms). Without Reflex (and in the Vulkan layer), when the output is only about the strobe rate (e.g. 60 at 120 Hz: 2× at about 30 rendered fps, 3× at about 20), **Half refresh + Smooth** gives every generated frame a flash. Lossless Scaling worked with its VSync set to 1/2.

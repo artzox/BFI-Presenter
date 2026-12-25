@@ -297,7 +297,7 @@ struct Settings
     int   enabled  = 1;       // 0 = passthrough (presenter still owns timing)
     int   method   = 1;       // 0 = BFI, 1 = Variable MPRT (brightness budget)
     int   frames   = 2;       // sub-frames per cycle (2 = 60 Hz strobe at 120 Hz)
-    float gain     = 0.5f;    // average light kept; lit gain = frames x gain
+    float gain     = 0.8f;    // average light kept; lit gain = frames x gain
     float dfloor   = 0.0f;    // dark frame floor, fraction of the signal
     int   sine     = 0;
     int   invert   = 0;
@@ -473,7 +473,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.enabled  = KvInt(kv, "Enabled", 1);
     s.method   = KvInt(kv, "Method", 1) ? 1 : 0;
     s.frames   = Clamp(KvInt(kv, "Frames", 2), 2, 8);
-    s.gain     = Clamp(KvFloat(kv, "Gain", 0.5f), 0.1f, 1.0f);
+    s.gain     = Clamp(KvFloat(kv, "Gain", 0.8f), 0.1f, 1.0f);
     s.dfloor   = Clamp(KvFloat(kv, "DarkFloor", 0.0f), 0.0f, 1.0f);
     s.sine     = KvInt(kv, "SineBFI", 0);
     s.invert   = KvInt(kv, "InvertCycle", 0);

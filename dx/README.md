@@ -77,7 +77,7 @@ Settings apply immediately. **Save to BFIPresenter.ini** keeps them (it writes o
 |---|---|---|
 | Method (Ctrl+Shift+M) | `Method` (1) | 0 = BFI: lit + black refreshes, highlights rolled off at the ceiling. 1 = Variable MPRT (Blur Busters): a brightness budget per pixel; light above the ceiling spills into the dark refresh instead of clipping |
 | Frames per cycle | `Frames` (2) | Refreshes per strobe cycle: 2 = 60 Hz strobe at 120 Hz. More = shorter persistence, more flicker, less brightness |
-| Gain vs blur | `Gain` (0.5) | Average light kept. 0.5 = lit refresh unchanged (half the average brightness); 1.0 = full brightness (BFI rolls off highlights, MPRT spills them) |
+| Gain vs blur | `Gain` (0.8) | Average light kept. 0.5 = lit refresh unchanged (half the average brightness); 1.0 = full brightness (BFI rolls off highlights, MPRT spills them) |
 | Dark frame floor | `DarkFloor` (0.0) | Light left in the dark refresh. Higher = less flicker and less visible held refreshes, a bit more blur |
 | Highlight roll-off / knee | `HighlightRolloff` (1), `RolloffKnee` (0.75) | BFI method only: hue-preserving shoulder toward the ceiling instead of per-channel clipping |
 | Sine BFI | `SineBFI` (0) | Brightness follows a sine over the cycle instead of on/off |

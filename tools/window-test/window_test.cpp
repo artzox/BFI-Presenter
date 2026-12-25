@@ -1,0 +1,161 @@
+// The settings window (dx/bfi_window.h) in the whole add-on, drawn and clicked without a game. See run.sh.
+#include "../../dx/bfi_presenter.cpp"
+void Init(const char *font, float px);
+void Frame(int w, int h, float mx, float my, bool down, float wheel, void (*draw)());
+void Key(int k, bool d);
+void Save(const char *path, int w, int h);
+static int W = 700, H = 1000, bad = 0, checks = 0;
+static float MX = -10, MY = -10;
+static void Draw() { draw_overlay(nullptr); }
+static void Run(int n = 3, bool down = false, float wheel = 0) { for (int i = 0; i < n; i++) Frame(W, H, MX, MY, down, i ? 0 : wheel, Draw); }
+#define CHECK(c) do { checks++; if (!(c)) { bad++; printf("FAILED line %d: %s\n", __LINE__, #c); } } while (0)
+// Text places: the test wraps the table's Button and TextUnformatted to note where each one is drawn
+struct Hit { std::string t; float x, y; };
+static std::vector<Hit> hits;
+static bool (*realButton)(const char *, const ImVec2 &);
+static bool (*realSmall)(const char *);
+static void (*realText)(const char *, const char *);
+static bool (*realSF)(const char *, float *, float, float, const char *, ImGuiSliderFlags);
+static std::string rowName;
+static bool NoteButton(const char *l, const ImVec2 &s) { const ImVec2 p = ui::ScreenPos(); hits.push_back({ rowName + "|" + l, p.x + 8, p.y + 8 }); return realButton(l, s); }
+static bool NoteSmall(const char *l) { const ImVec2 p = ui::ScreenPos(); hits.push_back({ rowName + "|" + l, p.x + 8, p.y + 5 }); return realSmall(l); }
+static void NoteText(const char *a, const char *b) { rowName = b ? std::string(a, b) : std::string(a); const ImVec2 p = ui::ScreenPos(); hits.push_back({ std::string("text|") + rowName, p.x + 5, p.y + 6 }); realText(a, b); }
+static bool NoteSF(const char *l, float *v, float a, float b, const char *f, ImGuiSliderFlags g) { const ImVec2 p = ui::ScreenPos(); hits.push_back({ rowName + "|slider", p.x + 20, p.y + 8 }); return realSF(l, v, a, b, f, g); }
+static bool Find(const std::string &t, float &x, float &y) { hits.clear(); Run(1); for (auto &h : hits) if (h.t == t || (t[0] == '|' && h.t.size() > t.size() && h.t.compare(h.t.size() - t.size(), t.size(), t) == 0)) { x = h.x; y = h.y; return true; } return false; }
+static bool Shows(const std::string &t) { float x, y; return Find(t, x, y); }
+static bool ShowsPart(const std::string &t) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.find(t) != std::string::npos) return true; return false; }
+static bool Click(const std::string &t)
+{
+    float x, y;
+    if (!Find(t, x, y)) { printf("not there: %s\n", t.c_str()); bad++; return false; }
+    MX = x; MY = y; Run(2); Run(2, true); Run(2); return true;
+}
+static void Shot(const char *n) { Run(3); std::string p = std::string("out/") + n + ".ppm"; Save(p.c_str(), W, H); }
+static void Good()
+{
+    Status &t = g_status;
+    t = Status();
+    t.managed = 1; t.running = 1; t.refreshHz = 120; t.displayHz = 120; t.gameFps = 45; t.gpuLoad = 86; t.gpuGame = 78; t.relFlashMs = 47; t.outType = 2; t.width = 3840; t.height = 2160;
+    t.buffers = 3; t.presBufs = 3; t.autoFps = 45; t.rfxGameUses = 1; t.warpOn = 2; t.warpCycles = 60; t.warpAvg = 0.42; t.warpRate = 0.75; t.warpGameState = 1; t.warpSrc = 1; t.warpGameVia = 1;
+    t.vramUse = 11800; t.vramBudget = 12800; t.ownMB = 420; t.warpHud = 1; t.queued = 1; t.format = 24;
+    snprintf(t.reason, sizeof(t.reason), "Managing the swap chain (3 buffers, 3840x2160).");
+}
+// ReShade's log
+extern "C" __declspec(dllexport) void ReShadeLogMessage(HMODULE, int, const char *m) { (void)m; }
+int main(int argc, char **argv)
+{
+    reshade::internal::get_reshade_module_handle(GetModuleHandleA(nullptr));
+    InitializeCriticalSection(&g_cfgLock);
+    { LARGE_INTEGER f; QueryPerformanceFrequency(&f); g_qpcFreq = (double)f.QuadPart; }
+    char dir[MAX_PATH]; GetCurrentDirectoryA(MAX_PATH, dir);
+    SetEnvironmentVariableA("LOCALAPPDATA", dir);
+    snprintf(g_iniPath, sizeof(g_iniPath), "%s\\game\\BFIPresenter.ini", dir);
+    snprintf(g_logPath, sizeof(g_logPath), "%s\\game\\BFIPresenter_log.csv", dir);
+    const float px = argc > 2 ? (float)atof(argv[2]) : 14.0f;
+    Init(argv[1], px);
+    W = (int)(W * px / 14); H = (int)(H * px / 14);
+    auto *T = const_cast<imgui_function_table *>(imgui_function_table_instance());
+    realButton = T->Button; T->Button = NoteButton; realSmall = T->SmallButton; T->SmallButton = NoteSmall; realText = T->TextUnformatted; T->TextUnformatted = NoteText; realSF = T->SliderFloat; T->SliderFloat = NoteSF;
+    LoadShared();
+    // ---- the defaults: a new ini gives the same settings as the structure
+    {
+        Settings d;
+        const auto a = SettingsKeys(d), b = SettingsKeys(g_shared);
+        for (size_t i = 0; i < a.size(); i++) if (a[i].second != b[i].second) printf("default differs: %s %s / %s\n", a[i].first.c_str(), a[i].second.c_str(), b[i].second.c_str());
+        CHECK(std::fabs(g_shared.gain - 0.8f) < 1e-4f);
+    }
+    Run(3);
+    CHECK(!ui::g.full);                                     // a new install starts in Simple
+    Shot("a_waiting");
+    Good();
+    g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpEven = 1; g_shared.hudCapture = 1;
+    Sleep(1600); Run(3);
+    Shot("b_simple_play");
+    const char *tabs[] = { "Play", "Picture", "Frame pacing", "Frame warp", "Help" };
+    for (int full = 0; full < 2; full++)
+    {
+        Click(full ? "|Full" : "|Simple");
+        CHECK(ui::g.full == (full != 0));
+        H = (int)((full ? 1500 : 1350) * px / 14);
+        for (int i = 0; i < 5; i++) { Click(std::string("|") + tabs[i]); CHECK(window::tab == i); MX = MY = -10; char n[32]; snprintf(n, sizeof(n), "%d%d_%s", full, i, tabs[i]); Shot(n); }
+    }
+    CHECK(keys::UserInt("Window", "Full", -1) == 1 && keys::UserInt("Window", "Tab", -1) == 4);
+    H = (int)(1500 * px / 14);
+    // ---- saving, undo, reset
+    Click("|Save"); Sleep(600); Run(3);
+    CHECK(Shows("text|All saved for this game"));
+    CHECK((int)GetPrivateProfileIntA("BFI", "FrameWarpEvenPacing", 0, g_iniPath) == 1);
+    Click("|Play");
+    Click("Which flashes|Only missing"); CHECK(g_shared.warpEven == 0); Sleep(600); Run(2); CHECK(Shows("text|1 change not saved"));
+    Click("Which flashes|Even pacing"); CHECK(g_shared.warpEven == 1);
+    Click("|Undo"); CHECK(g_shared.warpEven == 0);
+    g_shared.osd = 1;                                        // a shortcut used meanwhile stays
+    Click("|Undo"); CHECK(g_shared.warpEven == 1 && g_shared.osd == 1); g_shared.osd = 0;
+    // the caps and what they stand for
+    const struct { const char *n; int cap, au; } caps[] = { { "Fixed", 6, 0 }, { "Refresh rate", 1, 0 }, { "Off", 0, 0 }, { "One per cycle", 4, 0 }, { "Half", 2, 0 }, { "Quarter", 3, 0 }, { "Custom", 5, 0 }, { "Automatic", 6, 1 } };
+    for (auto &c : caps) { Click(std::string("Game frame cap|") + c.n); CHECK(g_shared.gameCap == c.cap && (c.cap != 6 || g_shared.capFpsAuto == c.au)); CHECK(g_gameCap.load() == c.cap); }
+    g_shared.gameCap = 1; g_shared.capFps = 45; g_shared.capFpsAuto = 0; Click("Game frame cap|Automatic"); CHECK(g_shared.capFps == 60.0f);
+    // filling
+    Click("Fill them with|Interpolation"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 3);
+    Click("Which flashes|Only missing"); CHECK(g_shared.warpInterp == 1);
+    Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
+    Click("Which flashes|Automatic"); CHECK(g_shared.warpInterp == 3);
+    Click("Fill them with|Repeat"); CHECK(g_shared.frameWarp == 0);
+    Click("Fill them with|Frame warp"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 0);
+    Click("Frame pacing|Smooth"); CHECK(g_shared.pacingMode == 0);
+    Click("Frame pacing|Lowest latency"); CHECK(g_shared.pacingMode == 1);
+    // picture
+    Click("|Picture");
+    CHECK(!ShowsPart("Roll-off knee")); Click("Method|BFI"); CHECK(g_shared.method == 0); CHECK(ShowsPart("Roll-off knee")); Click("Method|Variable MPRT"); CHECK(g_shared.method == 1);
+    Click("Output|HDR10"); CHECK(g_shared.output == 2); CHECK(!ShowsPart("SDR white")); Click("Output|Auto"); CHECK(g_shared.output == -1);
+    // motion vectors, self-tune, the HUD
+    Click("|Frame warp");
+    Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); CHECK(!ShowsPart("Keep the HUD still"));
+    Click("Game's motion vectors|Always"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 1);
+    Click("Game's motion vectors|Without FG"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 0);
+    Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); CHECK(ShowsPart("Prefer less dilation")); Click("Self-tune dilation|Off");
+    Click("Less on slow edges|Off##sw"); CHECK(g_shared.warpDilAuto == 1); CHECK(ShowsPart("text|Edge dilation, at most")); Click("Less on slow edges|On##sw");
+    CHECK(!ShowsPart("HUD curve")); Click("|+ Adjust the HUD"); CHECK(ShowsPart("HUD curve"));
+    CHECK(Now() - g_hudAdjT.load() > 1.0);
+    { float x, y; CHECK(Find("HUD curve|slider", x, y)); MX = x + 60; MY = y; Run(2); Run(3, true); CHECK(Now() - g_hudAdjT.load() < 0.3); CHECK(g_shared.hudCurve != 0.0f); MX += 40; Run(2, true); const float v = g_shared.hudCurve;
+      Shot("z_drag"); Run(3); CHECK(g_shared.hudCurve == v); Click("|Undo"); CHECK(g_shared.hudCurve == 0.0f); }
+    // the help area
+    { float x, y; CHECK(Find("text|Furthest ahead", x, y)); MX = x; MY = y; Run(3); CHECK(ui::g.helpHead == "Furthest ahead" && !ui::g.helpText.empty()); Shot("z_help"); }
+    // ---- shortcut keys
+    Click("|Help");
+    auto press = [&](std::initializer_list<int> ks) { for (int k : ks) Key(k, true); Run(3); for (int k : ks) Key(k, false); Run(3); };
+    Click("Frame warp on or off|Ctrl+Shift+W"); CHECK(keys::listening.load() == keys::Warp); CHECK(!keys::Pressed(keys::Bfi));
+    press({ ImGuiMod_Ctrl, ImGuiMod_Shift, ImGuiKey_B }); CHECK(keys::listening.load() == keys::Warp && window::keyMsg.find("already used") != std::string::npos); Shot("z_clash");
+    press({ ImGuiKey_X }); CHECK(keys::listening.load() == keys::Warp);
+    press({ ImGuiKey_F9 }); CHECK(keys::listening.load() < 0 && keys::combo[keys::Warp].load() == VK_F9);
+    { char b[64]; CHECK(keys::UserText("Keys", "KeyFrameWarp", b, 64) && !strcmp(b, "F9")); }
+    Click("Split screen|Ctrl+Shift+C"); press({ ImGuiKey_Escape }); CHECK(keys::listening.load() < 0 && keys::combo[keys::Split].load() == keys::Default(keys::Split));
+    Click("Split screen|Ctrl+Shift+C"); press({ ImGuiKey_Delete }); CHECK(keys::combo[keys::Split].load() == 0);
+    WritePrivateProfileStringA("BFI", "KeyOsd", "Alt+Num5", g_iniPath); LoadShared();
+    CHECK(keys::combo[keys::OsdShow].load() == (keys::kAlt | VK_NUMPAD5) && keys::from[keys::OsdShow].load() == 2);
+    CHECK(keys::combo[keys::Warp].load() == VK_F9 && keys::combo[keys::Split].load() == 0); Shot("z_keys");
+    CHECK(keys::Expand("a {warp} b {split}") == "a F9 b no key set");
+    WritePrivateProfileStringA("BFI", "KeyOsd", nullptr, g_iniPath); LoadShared(); CHECK(keys::combo[keys::OsdShow].load() == keys::Default(keys::OsdShow));
+    CHECK(keys::Parse("ctrl + shift + f12") == (keys::kCtrl | keys::kShift | VK_F12) && keys::Parse("bla") < 0 && keys::Parse("none") == 0 && keys::Parse("Ctrl") < 0);
+    // ---- the log: this session, every start
+    CHECK(g_shared.log == 0); Click("|Start timing log"); CHECK(g_shared.log == 1 && g_shared.logAll == 0); Click("|Stop timing log"); CHECK(g_shared.log == 0);
+    Click("Log on every start|Off##sw"); CHECK(g_shared.log == 1 && g_shared.logAll == 1); Click("|Save"); CHECK(GetPrivateProfileIntA("BFI", "Log", 0, g_iniPath) == 1);
+    LoadShared(); CHECK(g_shared.log == 1); Click("Log on every start|On##sw"); CHECK(g_shared.log == 0); Click("|Save");
+    Click("|Mark this moment"); CHECK(g_markAsk.load());
+    { hits.clear(); Click("|Frame warp"); hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, 5, "text|") == 0) CHECK(h.t.find("##") == std::string::npos); }
+    // ---- the status box in trouble
+    Click("|Play"); Click("|Simple"); H = (int)(1000 * px / 14);
+    auto state = [&](const char *n, const char *key) { Sleep(1600); Run(3); Sleep(1600); Run(3); CHECK(ShowsPart(key)); MX = MY = -10; Shot(n); };
+    Good(); g_status.gpuLoad = 99; g_status.gameFps = 28; g_status.autoFps = 30; state("s1_card", "the graphics card is full");
+    Good(); g_shared.capFpsAuto = 0; g_shared.capFps = 48; g_status.autoFps = 0; g_status.gameFps = 41; g_status.gpuLoad = 71; state("s2_game", "Uneven: the game makes 41 of 48 fps");
+    Click("|Let it choose: Automatic"); CHECK(g_shared.capFpsAuto == 1);
+    Good(); g_status.limitSuspect = true; state("s3_limit", "something limits the presenter");
+    Good(); g_status.flashHint = 1; g_status.gpuStalls = 4; g_status.gpuWaitMax = 14; state("s4_flash", "refreshes keep being missed"); Click("|Use 4 presenter buffers"); CHECK(g_shared.presBuffers == 4);
+    Good(); g_shared.frameWarp = 0; state("s5_fill", "repeat the last frame"); Click("|Use Even pacing"); CHECK(g_shared.frameWarp == 1 && g_shared.warpEven == 1);
+    Good(); g_status.vramOver = true; g_status.vramUse = 13400; state("s6_vram", "video memory is full");
+    Good(); g_shared.enabled = 0; state("s7_off", "BFI is off"); g_shared.enabled = 1;
+    // ---- a narrow window
+    W = (int)(430 * px / 14); Click("|Full"); Click("|Frame warp"); Shot("n_narrow");
+    printf("%d checks, %d failed\n", checks, bad);
+    return bad;
+}
