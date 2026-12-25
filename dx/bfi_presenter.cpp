@@ -272,7 +272,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t3"
+#define BFI_ADDON_VERSION "1.0.80-t4"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1824,15 +1824,16 @@ static void WaitFence(ID3D12Fence *f, UINT64 v, HANDLE ev)
     }
 }
 
-// Once per game frame (its present thread), before the frames-ahead wait: true from the third frame in a row over 80 ms apart, until
-// frames come under 60 ms apart again.
+// Once per game frame (its present thread), before the frames-ahead wait: true while the last 6 frames took over half a second (under
+// 12 frames a second: a load), until 6 frames take under a third of a second again. (t3 asked for three long frames in a row: the
+// loads of Control Resonant's main menu come in turns of 6 and 180 ms, and the wait came back each time.)
 static bool AheadSlow()
 {
-    static double last = 0.0; static int run = 0;
-    const double t = Now(), iv = t - last;
-    if (last > 0.0) { if (iv > 0.080) { if (run < 3) run++; } else if (run < 3 || iv < 0.060) run = 0; }
-    last = t;
-    return run >= 3;
+    static double at[6] = {}; static int k = 0; static bool slow = false;
+    const double t = Now(), was = at[k];
+    at[k] = t; k = (k + 1) % 6;
+    if (was > 0.0) slow = t - was > (slow ? 0.333 : 0.5);
+    return slow;
 }
 
 // 8-bit back buffers may be viewed as sRGB by the game. Real swap chain
@@ -8530,6 +8531,19 @@ static DWORD WINAPI PresenterThread(void *)
                 // War Ragnarok: limit on, off, on... and heavy stutter). A change also needs 3 seconds
                 // in a row (on) or 5 (off).
                 bool fg = fgWas;
+                // The game switched frame generation on or off since the last second: looked at before the counts, which are still from
+                // before the switch (t3: five seconds of menu counts were held against it right after it came back in Control Resonant --
+                // "isn't followed any more", and 6 s at 30-40 frames a second)
+                bool fgBack = false;
+                {
+                    static double sigSeen = 0.0;
+                    const double st = g_fgSigT.load();
+                    if (st != sigSeen)
+                    {
+                        sigSeen = st; fgVotes = 0;
+                        fgBack = g_fgSigOk.load() && g_fgSig.load() == 2 && Now() - st < 2.0;
+                    }
+                }
                 if (Now() - g_fgPresentT.load() > 3.0) { g_fgSettled.store(false); fgPlain = 0; }   // DLSS-G not presenting: open again when it does
                 if (Now() - g_rfxRenderedT.load() < 3.0 && g_rfxRenderedFps.load() > 1.0)
                 {
@@ -8581,16 +8595,7 @@ static DWORD WINAPI PresenterThread(void *)
                     fgVotes = 0;
                 }
                 fpsPrevSec = g_status.gameFps;
-                {
-                    // switched on again by the game: at once, not after 3 seconds of counts
-                    static double sigSeen = 0.0;
-                    const double st = g_fgSigT.load();
-                    if (st != sigSeen)
-                    {
-                        sigSeen = st; fgVotes = 0;
-                        if (g_fgSigOk.load() && g_fgSig.load() == 2 && !fgWas && Now() - st < 2.0) fg = true;
-                    }
-                }
+                if (fgBack) { fg = true; fgVotes = 0; }          // switched on again by the game: at once, not after 3 seconds of counts
                 g_fgActiveNow = fg;
                 if (fg != fgWas)
                 {
