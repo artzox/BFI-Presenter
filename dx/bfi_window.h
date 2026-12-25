@@ -96,6 +96,7 @@ static Head Headline(const Status &st, const Settings &s)
     if (st.vsyncOverridden) return { 2, "vsync", "Tearing: the driver ignores VSync" };
     if (st.vramOver) return { 2, "vram", "Uneven: the video memory is full" };
     if (st.driftOn) return { 1, "drift", "Uneven: the game's clock drifts" };
+    if (evp::state.load() == 2 && s.warpEven) return { 1, "evenpause", "Even pacing is paused: the graphics card is full" };
     if (st.flashHint) return { 1, "flash", "Flicker: refreshes keep being missed" };
     const double cap = CapRate(st, s);
     // Automatic goes down by itself until its lowest rate: short of the rate only counts there
@@ -126,7 +127,7 @@ static std::string Limits(const Status &st, const Settings &s, const Head &h)
     const double cap = CapRate(st, s);
     if (st.gpuLoad >= 97.0)
     {
-        snprintf(b, sizeof(b), "the graphics card is full%s.", s.frameWarp && !s.warpInterp && s.warpEven && st.warpOn == 2
+        snprintf(b, sizeof(b), "the graphics card is full%s.", s.frameWarp && !s.warpInterp && s.warpEven && !evp::paused.load() && st.warpOn == 2
                  ? ". Even pacing takes part of it (5-10 % at 4K in God of War, 2-3 % with only the missing flashes)" : "");
         return b;
     }
@@ -204,6 +205,13 @@ static void StatusBox(const Status &st, Settings &s)
         {
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "At this frame rate, frame warp with Even pacing makes the steps even. No added delay.");
             if (ImGui::SmallButton("Use Even pacing")) { s.frameWarp = 1; s.warpInterp = 0; s.warpEven = 1; }
+        }
+        else if (!strcmp(cur.key, "evenpause"))
+        {
+            Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "Only the missing flashes are filled now, so the game gets its frames back. Lower the game's settings a little and Even pacing returns.");
+            if (ImGui::SmallButton("Keep it on anyway")) s.warpEvenPause = 0;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Turn it off")) s.warpEven = 0;
         }
         else if (!strcmp(cur.key, "short") && s.gameCap == 6 && !s.capFpsAuto)
         {
@@ -443,6 +451,11 @@ static void FillRows(const Status &st, Settings &s)
             "Only flashes without a new frame. Lowest cost. Best close to the strobe rate.",
             "Every flash, so all steps are the same size. Best at 40-48 fps on a 60 Hz strobe. More graphics card time." };
         ui::Choice("Which flashes", s.warpEven, kDef.warpEven, kMain, { "Only missing", "Even pacing" }, kW[s.warpEven ? 1 : 0]);
+        if (s.warpEven && s.gameCap != 6)
+            ui::Toggle("Pause it when the card is full", s.warpEvenPause, kDef.warpEvenPause, kFull, "While the graphics card is full and the game falls short, only the missing flashes are filled, "
+                       "if that brings frames back. Not with the frame rate cap.");
+        if (s.warpEven && evp::state.load() == 2) ui::Warn("Paused now: the graphics card is full. Lower the game's settings to get it back.");
+        else if (s.warpEven && evp::state.load() == 3) ui::Warn("The graphics card is full, and pausing Even pacing didn't help. Lower the game's settings.");
         if (s.warpEven && st.fgActive && !s.warpGameFg)
             ui::Note("With frame generation only the missing flashes are moved now: Even pacing needs Game's motion vectors on Always.");
         else if (st.fgActive && s.warpGameFg && s.warpMaxGameFg < 0.5f)
@@ -1166,24 +1179,44 @@ static void Draw()
     // ---------------------------------------------------------------- status: a fixed height, so the settings don't move
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_FrameBg]);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.7f, em * 0.5f));
-    ImGui::BeginChild("##status", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 7.0f + em), ImGuiChildFlags_AlwaysUseWindowPadding, 0);
+    ImGui::BeginChild("##status", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 7.7f + em), ImGuiChildFlags_AlwaysUseWindowPadding, 0);
     StatusBox(st, s);
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
     // ---------------------------------------------------------------- tabs
     {
-        const float w = ui::Avail().x, pad = ImGui::GetStyle().FramePadding.x * 2.0f + em * 0.8f;
+        // 1.0.80 t11: larger, the whole width, in a colour of their own on a line in the colour of the one open (they looked like the
+        // settings' own buttons and were missed)
+        ImGui::Dummy(ImVec2(0.0f, em * 0.15f));
+        ImGui::SetWindowFontScale(1.2f);
+        const float w = ui::Avail().x, pad = ImGui::GetStyle().FramePadding.x * 2.0f + em * 0.5f, gap = 3.0f;
+        float all = gap * (Tabs - 1);
+        for (int i = 0; i < Tabs; i++) all += ui::TextW(kTabs[i]) + pad;
+        const float more = all < w ? (w - all) / Tabs : 0.0f;    // (too narrow: they wrap as they are)
         float x = 0.0f;
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, em * 0.4f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
         for (int i = 0; i < Tabs; i++)
         {
-            const float t = ui::TextW(kTabs[i]) + pad;
-            if (i && x + 2.0f + t <= w) { ImGui::SameLine(0.0f, 2.0f); x += 2.0f + t; } else x = t;
-            ui::PushOn(tab == i);
+            float t = std::floor(ui::TextW(kTabs[i]) + pad + more);
+            if (i == Tabs - 1 && more > 0.0f) t = std::floor(w - x - gap);   // to the edge
+            if (i && x + gap + t <= w + 1.0f) { ImGui::SameLine(0.0f, gap); x += gap + t; } else { if (i) ImGui::Dummy(ImVec2(0.0f, gap)); x = t; }
+            const bool on = tab == i;
+            ImGui::PushStyleColor(ImGuiCol_Button, on ? ui::kTabOn : ui::kTabOff);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? ui::kTabOn : ui::kOnHover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ui::kTabOn);
+            ImGui::PushStyleColor(ImGuiCol_Text, on ? ui::kTabText : ui::kWhite);
             if (ImGui::Button(kTabs[i], ImVec2(t, 0.0f)) && tab != i) { tab = i; ui::g.at.clear(); ui::g.helpHead.clear(); ui::g.helpText.clear(); Listen(-1); keys::UserWriteInt("Window", "Tab", i); }
             ui::PopOn();
         }
-        ImGui::Separator();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::kTabOn);
+        ImGui::BeginChild("##tabline", ImVec2(0.0f, std::max(3.0f, em * 0.22f)), 0, 0);
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+        ImGui::SetWindowFontScale(1.0f);
+        ImGui::Dummy(ImVec2(0.0f, 1.0f));
     }
     // ---------------------------------------------------------------- the tab's settings, the help area, the footer
     const float line = ImGui::GetTextLineHeightWithSpacing(), sp = ImGui::GetStyle().ItemSpacing.y;

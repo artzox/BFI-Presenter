@@ -22,7 +22,7 @@ void Init(const char *font, float px)
     F(GetIO); F(GetStyle); F(IsWindowAppearing); F(EndChild); F(GetFontSize); F(GetFrameHeight); F(GetTextLineHeightWithSpacing); F(GetCursorPosX); F(GetCursorPosY);
     F(SetCursorPosX); F(SetCursorPosY); F(SetCursorScreenPos); F(AlignTextToFramePadding); F(BeginDisabled); F(EndDisabled); F(BeginGroup); F(EndGroup); F(Button);
     F(SmallButton); F(Dummy); F(Indent); F(Unindent); F(IsAnyItemActive); F(IsItemHovered); F(IsKeyDown); F(NewLine); F(PopID); F(PopStyleColor); F(PopStyleVar);
-    F(PopTextWrapPos); F(PushTextWrapPos); F(SameLine); F(Separator); F(SetNextItemWidth); F(SliderFloat); F(SliderInt); F(TextUnformatted);
+    F(PopTextWrapPos); F(PushTextWrapPos); F(SameLine); F(Separator); F(SetNextItemWidth); F(SetWindowFontScale); F(SliderFloat); F(SliderInt); F(TextUnformatted);
     T.BeginChild = [](const char *a, const ImVec2 &b, ImGuiChildFlags c, ImGuiWindowFlags d) { return R::BeginChild(a, b, c, d); };
     T.PushID = [](const char *a) { R::PushID(a); };
     T.PushID4 = [](int a) { R::PushID(a); };

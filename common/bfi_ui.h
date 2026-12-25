@@ -41,6 +41,7 @@ static inline ImVec2 ScreenPos()
     return r;
 }
 
+static const ImVec4 kTabOn(0.49f, 0.75f, 0.96f, 1.0f), kTabOff(0.17f, 0.30f, 0.44f, 1.0f), kTabText(0.03f, 0.08f, 0.13f, 1.0f);   // the tabs
 static const ImVec4 kAccent(0.49f, 0.75f, 0.96f, 1.0f), kOn(0.14f, 0.41f, 0.62f, 1.0f), kOnHover(0.18f, 0.49f, 0.73f, 1.0f),
                     kGreen(0.50f, 0.82f, 0.63f, 1.0f), kAmber(1.0f, 0.75f, 0.2f, 1.0f), kRed(1.0f, 0.42f, 0.35f, 1.0f),
                     kWhite(1.0f, 1.0f, 1.0f, 1.0f);

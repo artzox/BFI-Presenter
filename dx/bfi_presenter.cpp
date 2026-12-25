@@ -65,6 +65,7 @@
 #include "../common/bfi_clockdrift.h"
 #include "../common/bfi_warpclock.h"
 #include "../common/bfi_fgmatch.h"
+#include "../common/bfi_evenpause.h"
 #include "../common/bfi_pack.h"
 #include "../common/bfi_keys.h"
 #include "../common/bfi_ui.h"
@@ -280,7 +281,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t10"
+#define BFI_ADDON_VERSION "1.0.80-t11"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -307,6 +308,7 @@ struct Settings
     int   warpGameHud = 1;    // FrameWarpGameHud: keep the HUD still with the game's HUD-less picture, where it gives one
     int   warpPauseLb = 1;    // FrameWarpPauseCutscenes: no frame warp while a cutscene is letterboxed through DLSS (its output
                               // smaller than the screen, e.g. Townfall)
+    int   warpEvenPause = 1;  // FrameWarpEvenPause (1.0.80 t11): only the missing flashes while the graphics card is full
     int   warpEven = 0;       // FrameWarpEvenPacing: every strobe cycle moved to where the game's motion is, where the game's
                               // own motion is used; elsewhere missing frames are filled as usual
     int   warpInterp = 0;          // FrameWarpInterpolate: one frame behind while frames are missing (test, 1.0.51): 0 off,
@@ -636,6 +638,7 @@ static void LoadSettings(Settings &s)
     s.warpGuard = IniInt("FrameWarpGuard", 1) ? 1 : 0;
     s.warpMaxGameFg = std::max(0.1f, std::min(1.5f, IniFloat("FrameWarpGameMotionMaxAheadFG", 1.0f)));
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
+    s.warpEvenPause = IniInt("FrameWarpEvenPause", 1) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
     s.warpSoftFill = std::max(0.0f, std::min(1.0f, IniFloat("FrameWarpSoftFill", 0.0f)));
@@ -995,6 +998,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpGameMotionWithFG", s.warpGameFg);
     F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg);
     I("FrameWarpEvenPacing", s.warpEven);
+    I("FrameWarpEvenPause", s.warpEvenPause);
     I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg);
     F("FrameWarpGameMotionEaseStrength", s.warpEaseStr);
     F("FrameWarpGameMotionScale", s.warpGameScale);
@@ -6210,7 +6214,7 @@ static DWORD WINAPI PresenterThread(void *)
             warpAhead = 0.0;
         }
         else if (cycleStart)
-            warpAhead = warpClock.Cycle((s.warpEven && s.warpGame && gmo::StateFast() > 0 && (!g_status.fgActive || s.warpGameFg)) ? 2 : 1, pickId, pickTime, tVb, (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0),
+            warpAhead = warpClock.Cycle((s.warpEven && !evp::paused.load() && s.warpGame && gmo::StateFast() > 0 && (!g_status.fgActive || s.warpGameFg)) ? 2 : 1, pickId, pickTime, tVb, (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0),
                                         s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
@@ -6435,7 +6439,7 @@ static DWORD WINAPI PresenterThread(void *)
                 c.warpEase = (s.warpEase && (g_status.fgActive || s.warpEaseNoFg)) ? s.warpEaseStr : 0.0f;
             }
             // Even pacing is for the game's motion only: a frame that arrived in time isn't moved by the measured motion.
-            else if (s.warpEven && warpClock.repeats == 0) c.warp = 0.0f;
+            else if (s.warpEven && !evp::paused.load() && warpClock.repeats == 0) c.warp = 0.0f;
             else c.warp = (float)(floor(warpAhead / (double)(pickId - warpOld) * 256.0 + 0.5) / 256.0);
 #ifdef _WIN64
             if (s.warpInputEase && c.warp > 0.0f) c.warp = (float)(floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
@@ -9587,6 +9591,23 @@ static DWORD WINAPI PresenterThread(void *)
                     fgr::Tick(s.fgReflexFix, stNow.fgActive != 0, ll, stNow.gameFps, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, stNow.gpuLoad,
                               FgIdle() || (stNow.fgActive && g_rfxRenderedFps.load() > 1.0 && stNow.gameFps < 1.25 * g_rfxRenderedFps.load()));
                     if (fgr::proved.exchange(false)) g_learnFgFix = true;
+                }
+                {
+                    // Even pacing paused while the graphics card is full (common/bfi_evenpause.h)
+                    const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
+                    double tgt = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
+                    if (tgt <= 0.0 || (strobe > 0.0 && tgt > strobe)) tgt = strobe;
+                    const evp::Event ev = evp::Tick(s.warpEven && s.warpEvenPause && s.frameWarp && !s.warpInterp && s.warpGame && userCap != 6 && (!stNow.fgActive || s.warpGameFg),
+                                                    s.enabled && !hitchPaused && !cost::Running() && gmo::StateFast() > 0 && stNow.warpOn >= 1, stNow.gameFps, tgt, stNow.gpuLoad);
+                    static int evLogs = 0;
+                    if (ev != evp::kNothing && evLogs++ < 60)
+                    {
+                        if (ev == evp::kTry) LOGI("BFI Presenter: Even pacing: the graphics card is full (%.0f%%) and the game makes %.0f of %.0f fps -- trying with only the missing "
+                                                  "flashes filled (FrameWarpEvenPause)", stNow.gpuLoad, evp::before, tgt);
+                        else if (ev == evp::kKept) LOGI("BFI Presenter: Even pacing paused: %.0f fps without it, %.0f with it. Lower the game's settings a little to get it back", evp::after, evp::before);
+                        else if (ev == evp::kNoGain) LOGI("BFI Presenter: Even pacing goes on: pausing it made no difference (%.0f fps, %.0f before). The game's settings are too high for this rate", evp::after, evp::before);
+                        else LOGI("BFI Presenter: Even pacing is back: the graphics card has room again (%.0f%%)", stNow.gpuLoad);
+                    }
                 }
                 if (!cost::Running() && !g_dx11.load())
                 {
@@ -19114,6 +19135,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
     d.gameFps = g_status.gameFps; d.refreshHz = g_status.refreshHz; d.frames = g_shared.frames;
     d.lost = g_status.frameSkips; d.repeated = g_status.frameRepeats; d.missed = g_status.late; d.now = Now();
     d.paused = g_status.hitchPaused; d.bfiOn = g_shared.enabled != 0 && g_status.running; d.relFlashMs = g_status.relFlashMs;
+    d.evenPaused = evp::state.load() == 2;
     d.warpOn = g_status.warpOn; d.warped = g_status.warpCycles; d.warpAhead = g_status.warpAvg;
     d.ipNow = g_status.ipNow; d.ipCan = g_status.ipCan; d.ipBetween = g_status.ipBetween;
     // which motion: what the last second's moved cycles used, or (none moved) what the game hands over -- unless frame
