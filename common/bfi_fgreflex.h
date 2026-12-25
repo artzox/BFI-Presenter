@@ -12,6 +12,8 @@ static std::atomic<int> state{0};                        // for the window: 0 no
 static int slow = 0, secs = 0, wait = 0, tries = 0;
 static double before = 0.0, after = 0.0, sum = 0.0;
 static bool helped = false;                              // in this session: straight on the next time
+static std::atomic<bool> learnt{false};                  // 1.0.80 t10: in an earlier session of this game (LearnPerGame): straight on
+static std::atomic<bool> proved{false};                  // a try has just helped: to be kept for the game
 static bool Active() { return on.load() && !cost::keepDrv.load(); }
 static void Off() { on = false; slow = secs = 0; sum = 0.0; }
 static void Stop() { Off(); state = 0; wait = 0; }
@@ -43,7 +45,7 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
         after = sum / 4.0;
         if (after >= 1.15 * before || (after >= 0.97 * target && after >= 1.04 * before))
         {
-            state = 2; helped = true;
+            state = 2; helped = true; proved = true;
             LOGI("BFI Presenter: frame generation: %.0f frames a second with the driver's low latency mode off, %.0f with it -- it stays off while "
                  "frame generation runs", after, before);
         }
@@ -56,11 +58,11 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
         }
         return;
     }
-    if (mode >= 2 || helped)
+    if (mode >= 2 || helped || learnt.load())
     {
         if (++slow < 2) return;
         on = true; state = 2;
-        LOGI("BFI Presenter: frame generation: the driver's low latency mode switched off (%s)", mode >= 2 ? "FrameGenReflexFix=2" : "it helped earlier in this session");
+        LOGI("BFI Presenter: frame generation: the driver's low latency mode switched off (%s)", mode >= 2 ? "FrameGenReflexFix=2" : helped ? "it helped earlier in this session" : "it helped in an earlier session of this game");
         return;
     }
     const bool held = wait == 0 && fps > 5.0 && target > 0.0 && fps < 0.93 * target && gpuLoad > 0.0 && gpuLoad < 80.0;   // 0.8 until t22: Hellraiser went on at 48-58 of 60 for 2.5 minutes

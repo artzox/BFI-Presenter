@@ -280,7 +280,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t9"
+#define BFI_ADDON_VERSION "1.0.80-t10"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4245,6 +4245,7 @@ struct LearnRec
     // hudModes value + 1; 0 = not known) -- the next session starts with it instead of a minute of ways that don't match
     // (007 First Light: about 70 s with the mask over 99% of the picture before "by structure"). Written on its own.
     int    hudCompare = 0;
+    int    fgFix = 0;       // FrameGenReflexFix helped (1.0.80 t10): on at once the next time
     // Self-tune (1.0.76 test, FrameWarpSelfTune = 2): where Edge dilation's scores were best, in half texels + 1 (0 = not known).
     // Written on its own.
     int    tuneDil = 0;
@@ -4259,6 +4260,7 @@ static bool        g_learnDirty = false;
 static std::atomic<bool> g_learnForgetFile{false}, g_learnForgetNow{false};
 static std::atomic<int>  g_learnCrtShort{-1};   // to write: 1 = CrtHandoffMemoryShort, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnIpEven{-1};     // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
+static std::atomic<bool> g_learnFgFix{false};   // to write: FrameGenReflexFix helped (1.0.80 t10)
 static std::atomic<int>  g_learnHudCompare{-1}; // to write: HudMaskCompare (mode + 1), -1 = nothing
 static std::atomic<int>  g_hudCompareRead{0};   // read for this game (mode + 1, 0 = none): gmo starts with it
 static std::atomic<int>  g_learnTuneDil{-1};    // to write: SelfTuneDilateHalf (half texels + 1), -1 = nothing
@@ -4335,6 +4337,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     const int crtShort = g_learnCrtShort.exchange(-1);
     const int ipEven = g_learnIpEven.exchange(-1);
     const int hudCmp = g_learnHudCompare.exchange(-1);
+    const bool fgFixed = g_learnFgFix.exchange(false);
     const int tuneDil = g_learnTuneDil.exchange(-1);
     AcquireSRWLockExclusive(&g_learnLock);
     const bool dirty = g_learnDirty && !forget;
@@ -4347,6 +4350,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
         WritePrivateProfileStringA(cur.c_str(), "CrtHandoffMemoryShort", crtShort ? "1" : nullptr, path);
     if (ipEven >= 0 && !cur.empty() && !forget)
         WritePrivateProfileStringA(cur.c_str(), "InterpolationEvenPacing", ipEven ? "1" : nullptr, path);
+    if (fgFixed && !cur.empty() && !forget) WritePrivateProfileStringA(cur.c_str(), "FrameGenReflexFix", "1", path);
     if (hudCmp >= 0 && !cur.empty() && !forget)
     {
         char hb[8]; snprintf(hb, sizeof(hb), "%d", hudCmp);
@@ -4412,6 +4416,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     r.crtShort = (int)get("CrtHandoffMemoryShort", 0);
     r.ipEven = (int)get("InterpolationEvenPacing", 0);
     r.hudCompare = (int)get("HudMaskCompare", 0);
+    r.fgFix = (int)get("FrameGenReflexFix", 0);
     r.tuneDil = (int)get("SelfTuneDilateHalf", 0);
     AcquireSRWLockExclusive(&g_learnLock);
     g_learnKey = key;
@@ -8873,6 +8878,7 @@ static DWORD WINAPI PresenterThread(void *)
                         // A game (window title) read: start from what it learned once its refresh rate is known.
                         learnGen = g; learnApply = true; learnSavedDown = -1; learnMine = LearnRec();
                         g_hudCompareRead = (learnRead.hudCompare >= 1 && learnRead.hudCompare <= 4) ? learnRead.hudCompare : 0;
+                        fgr::learnt = learnRead.fgFix == 1;
                         g_tuneDilRead = (learnRead.tuneDil >= 1 && learnRead.tuneDil <= 21) ? learnRead.tuneDil : 0;
                     }
                     learnWarm = capOn ? learnWarm + 1 : 0;
@@ -9580,6 +9586,7 @@ static DWORD WINAPI PresenterThread(void *)
                     const double lim = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
                     fgr::Tick(s.fgReflexFix, stNow.fgActive != 0, ll, stNow.gameFps, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, stNow.gpuLoad,
                               FgIdle() || (stNow.fgActive && g_rfxRenderedFps.load() > 1.0 && stNow.gameFps < 1.25 * g_rfxRenderedFps.load()));
+                    if (fgr::proved.exchange(false)) g_learnFgFix = true;
                 }
                 if (!cost::Running() && !g_dx11.load())
                 {
@@ -11604,6 +11611,7 @@ static void NoteSetTags(const slp::Tag *tags, uint32_t n, void *cmd);
 static void NoteConsts(const slp::Consts &c);
 static void OnEvaluate(const slp::Base **in, uint32_t n, void *cmd);
 static void MarkQueue(void *cmd);
+static void MarkFrame(void *cmd);
 static void AfterEvaluate(const slp::Base **in, uint32_t n, void *cmd, void *caller);
 }
 namespace slp
@@ -11645,6 +11653,7 @@ static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs,
     const int r = o_Evaluate(feature, frame, inputs, n, cmd);
     g_slDepth--;
     if (r == 0 && (feature == 0 || feature == 1001)) gmo::AfterEvaluate(inputs, n, cmd, BFI_RETADDR());   // its output, for the HUD mask
+    if (r == 0 && (feature == 0 || feature == 1001)) gmo::MarkFrame(cmd);                                 // for fgs
     if (r == 0 && (feature == 0 || feature == 1001)) gmo::MarkQueue(cmd);                                 // FrameGenQueue
     return r;
 }
@@ -13320,6 +13329,14 @@ static void OutStrip(void *cmd, ID3D12Resource *r, void *caller, int st)
     { std::lock_guard<std::mutex> l(lk); fgs::Output(cl, r, (D3D12_RESOURCE_STATES)st, seq); }
     cl->Release();
 }
+static void MarkFrame(void *cmd)                         // after the upscaler's call: the GPU notes which rendered frame it has got to
+{
+    if (!cmd || !g_device || !fgs::Want()) return;
+    ID3D12GraphicsCommandList *cl = nullptr;
+    if (FAILED(((IUnknown *)cmd)->QueryInterface(__uuidof(ID3D12GraphicsCommandList), (void **)&cl)) || !cl) return;
+    { std::lock_guard<std::mutex> l(lk); fgs::Reached(cl, seq); }
+    cl->Release();
+}
 static void FinishedFrame(void *cmd, void *res)          // from the DLSS hook: frame generation's call has been made
 {
     if (!cmd || !res || !g_device || !fgs::Want()) return;
@@ -14965,6 +14982,7 @@ static void AfterEval(void *cmd, const void *params, void *caller)
     if (!out || !Plaus(out) || FAILED(((IUnknown *)out)->QueryInterface(__uuidof(ID3D12Resource), (void **)&r)) || !r) return;
     gmo::CopyOut(cmd, r, caller);
     gmo::OutStrip(cmd, r, caller, g_shared.dlssOutState);
+    gmo::MarkFrame(cmd);
     r->Release();
 }
 template <int I> static int hk_Eval(void *cl, const Handle *h, const void *params, void *cb)

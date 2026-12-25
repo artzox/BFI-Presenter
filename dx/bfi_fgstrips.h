@@ -11,6 +11,8 @@ static Slot o[kO], f[kF], g[kO];                         // the upscaler's outpu
 static fgm::Strip out[kO], fin[kO], shown;
 static double finT = 0.0;                                // when the last of those was read
 static double offS[3] = {}; static int offN = 0, off = 0;   // how alike a finished frame and the outputs of its number, one and two before are
+static ID3D12Resource *at = nullptr;                      // 1.0.80 t10: on the GPU, the rendered frame its upscaler call was last finished for
+static int behind[3] = {}, unknown = 0;                  // for the log: finished frames that were 0, 1, 2 older than the newest recorded
 static int nOut = 0, nFin = 0, nShown = 0, nClear = 0; static double sBest = 0.0, sSecond = 0.0;   // for the log
 static fgm::Count count;
 static UINT64 k = 0;                                     // shown frames counted
@@ -41,7 +43,7 @@ static bool Copy(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURC
     s.pend = false;
     if (kd == fgm::kNone || d.SampleDesc.Count != 1 || d.Width < 960 || d.Height < 480) return false;
     const UINT w = (UINT)d.Width / 3 / fgm::kGW * fgm::kGW, h = std::max(1u, d.Height / 16 / fgm::kGH) * fgm::kGH, x = ((UINT)d.Width - w) / 2 & ~3u, y = d.Height * 3 / 10 & ~3u;
-    const UINT pitch = (w * bpp + 255u) & ~255u; const UINT64 size = (UINT64)pitch * h;
+    const UINT pitch = (w * bpp + 255u) & ~255u; const UINT64 size = (UINT64)pitch * h + 256;   // and room for a number behind it
     if (w < (UINT)fgm::kGW) return false;
     if (!s.rb || s.size < size)
     {
@@ -81,6 +83,24 @@ static void Output(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOU
     s.id = N; out[N % kO].ok = false; out[N % kO].id = 0;
     Mark(cl, kMark, (uint32_t)N);
 }
+// After the upscaler's call for rendered frame N, on its list: noted on the GPU when it gets there.
+static void Reached(ID3D12GraphicsCommandList *cl, UINT64 N)
+{
+    if (!at)
+    {
+        D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 256; bd.Height = 1; bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&at)))) { at = nullptr; return; }
+    }
+    ID3D12GraphicsCommandList2 *c2 = nullptr;
+    if (FAILED(cl->QueryInterface(__uuidof(ID3D12GraphicsCommandList2), (void **)&c2)) || !c2) return;
+    D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = { at->GetGPUVirtualAddress(), (UINT32)N };
+    D3D12_WRITEBUFFERIMMEDIATE_MODE m = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+    c2->WriteBufferImmediate(1, &p, &m);                 // (a buffer: promoted from COMMON, and back after the list)
+    c2->Release();
+}
 // After frame generation's own call: the finished rendered frame it was handed (in the shader-read state it was read in).
 static void Finished(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, UINT64 N)
 {
@@ -90,6 +110,7 @@ static void Finished(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, UINT64 N)
     if (d.Width != outW || d.Height != outH || s.id == N) return;
     EnsureMarkers();
     if (!capMk || !Copy(cl, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s)) return;
+    if (at) cl->CopyBufferRegion(s.rb, (UINT64)s.pitch * s.h, at, 0, 4);   // which frame the GPU is at as frame generation runs: this one
     s.id = N; fin[N % kO].ok = false; fin[N % kO].id = 0;
     Mark(cl, kMarkB, (uint32_t)N);
 }
@@ -136,7 +157,19 @@ static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
             g[i].pend = false;
             fgm::Make(fin[i], g[i].map, g[i].pitch, (int)g[i].w, (int)g[i].h, g[i].bpp, g[i].kind); fin[i].id = g[i].id; nFin++;
             finT = Now();
-            if (fin[i].ok) Offset(fin[i]);
+            // 1.0.80 t10: which rendered frame it is, as the GPU noted it. The newest one recorded when it was handed over is that one or
+            // the next, by a few milliseconds, and telling them apart by how alike the pictures are (t9) went wrong now and then: the
+            // vectors were a rendered frame off for some seconds (Control Resonant)
+            uint32_t n = 0;
+            if (at) memcpy(&n, g[i].map + (size_t)g[i].pitch * g[i].h, 4);
+            const int64_t d = (int64_t)(uint32_t)g[i].id - (int64_t)n;
+            if (n && d >= 0 && d <= 2) { behind[d]++; fin[i].id = g[i].id - (UINT64)d; }
+            else
+            {
+                unknown++;
+                if (fin[i].ok) Offset(fin[i]);
+                if (fin[i].id > (UINT64)off) fin[i].id -= (UINT64)off; else fin[i].ok = false;
+            }
         }
     const UINT64 fd = g_gameFence->GetCompletedValue();
     for (UINT64 j = k >= (UINT64)kF ? k - kF + 1 : 0; j < k; j++)
@@ -151,10 +184,10 @@ static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
         double b = 0.0, c = 0.0;
         const UINT64 N = fgm::Match(shown, byFin ? fin : out, kO, &b, &c);
         nClear++; sBest += b; sSecond += c;
-        if (N <= (UINT64)(byFin ? off : 0)) continue;
+        if (!N) continue;
         matched++;
         const bool was = count.on; const int moved0 = count.moved;
-        count.Vote(K, j, N - (byFin ? off : 0));
+        count.Vote(K, j, N);
         static int said = 0;
         if ((!was || count.moved != moved0) && count.on && said++ < 100)
             LOGI("BFI Presenter: frame warp with frame generation: %s: shown frame %llu is rendered frame %llu itself (alike %.3f, the next %.3f)",
@@ -179,9 +212,10 @@ static void Report(bool known, bool differs)
     static int logs = 0;
     if (logT > 0.0 && of > 60 && logs++ < 60)
         LOGI("BFI Presenter: frame warp with frame generation: last 10 s: %d of %d shown frames found to be a rendered one; which is which is %s, used for %d; "
-             "going by time would have been wrong for %d of those; the order changed %d times in all. Read: %d shown, %d handed to frame generation (%d behind), %d of the upscaler's; "
-             "alike %.3f, the next %.3f on average", matched, of, count.on ? "known" : "not known", knownN, other, count.moved, nShown, nFin, off, nOut,
+             "going by time would have been wrong for %d of those; the order changed %d times in all. Read: %d shown, %d handed to frame generation (%d, %d, %d of them 0, 1, 2 behind, %d not known), %d of the upscaler's; "
+             "alike %.3f, the next %.3f on average", matched, of, count.on ? "known" : "not known", knownN, other, count.moved, nShown, nFin, behind[0], behind[1], behind[2], unknown, nOut,
              nClear ? sBest / nClear : 0.0, nClear ? sSecond / nClear : 0.0);
+    behind[0] = behind[1] = behind[2] = unknown = 0;
     logT = t; matched = other = of = knownN = nOut = nFin = nShown = nClear = 0; sBest = sSecond = 0.0;
 }
 static void Release()
@@ -192,6 +226,7 @@ static void Release()
     for (fgm::Strip &s : out) s.ok = false;
     for (fgm::Strip &s : fin) s.ok = false;
     finT = 0.0;
+    SafeRelease(at);
     count.Reset(); outW = outH = 0;
 }
 }
