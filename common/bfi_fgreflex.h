@@ -16,7 +16,7 @@ static bool Active() { return on.load() && !cost::keepDrv.load(); }
 static void Off() { on = false; slow = secs = 0; sum = 0.0; }
 static void Stop() { Off(); state = 0; wait = 0; }
 // Once a second. target: the frame rate the game could be shown at (the strobe rate, or the frame limit in use).
-static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, double gpuLoad)
+static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, double gpuLoad, bool idle = false)
 {
     if (wait > 0) wait--;
     if (mode == 0 || !fg || !lowLatency)
@@ -25,6 +25,14 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
                      mode == 0 ? "FrameGenReflexFix=0" : !fg ? "frame generation stopped" : "the game switched it off");
         Off();
         if (state != 3 || !fg) state = 0;
+        return;
+    }
+    // 1.0.80 t2: the game makes no extra frames for now (its menu): nothing to judge by. A try cut short by Control Resonant's menu was
+    // read as "made no difference", and the game then stayed at 30 frames a second for 2 minutes.
+    if (idle)
+    {
+        if (on && state == 1) { Off(); state = 0; LOGI("BFI Presenter: frame generation: the game switched it off during the try -- tried again when it is back"); }
+        slow = 0; if (!on) sum = 0.0;
         return;
     }
     if (on)

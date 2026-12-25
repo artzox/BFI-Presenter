@@ -272,7 +272,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t1"
+#define BFI_ADDON_VERSION "1.0.80-t2"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -375,6 +375,8 @@ struct Settings
                               // part of a move past the rendered frame eases off as the game's motion slows (1 = on)
     float warpMaxGameFg = 0.10f;   // FrameWarpGameMotionMaxAheadFG: with the game's motion and frame generation, at most this
                               // many shown frames ahead (it overshot visibly from about 0.5 in 007 First Light)
+    int   warpFgMatch = 1;    // FrameWarpGameMotionFGMatch (1.0.80 t2 test, ini only): with frame generation, the vectors of the newest
+                              // frame the GPU has finished (0 = the newest recorded, as before)
     int   warpGameCheck = 1;  // FrameWarpGameMotionCheck (test, ini only): every 2 s the game's motion and the measured one in the log
     int   slHooks = 1;        // StreamlineHooks (test, ini only): 0 = Streamline is not hooked at all (no probe, frame warp
                               // with the picture's own motion only) -- to compare a game's frame rate with and without
@@ -593,6 +595,7 @@ static void LoadSettings(Settings &s)
     s.warpGameHud = IniInt("FrameWarpGameHud", 1) != 0 ? 1 : 0;
     s.warpGameFg = IniInt("FrameWarpGameMotionWithFG", 0) ? 1 : 0;
     s.warpFgLag = std::max(-1, std::min(1, IniInt("FrameWarpGameMotionFGLag", 1)));
+    s.warpFgMatch = IniInt("FrameWarpGameMotionFGMatch", 1) ? 1 : 0;
     s.warpEase = IniInt("FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
     s.warpEaseStr = std::max(0.0f, std::min(3.0f, IniFloat("FrameWarpGameMotionEaseStrength", 1.0f)));
@@ -1816,6 +1819,17 @@ static void WaitFence(ID3D12Fence *f, UINT64 v, HANDLE ev)
         f->SetEventOnCompletion(v, ev);
         WaitForSingleObject(ev, 2000);
     }
+}
+
+// Once per game frame (its present thread), before the frames-ahead wait: true from the third frame in a row over 80 ms apart, until
+// frames come under 60 ms apart again.
+static bool AheadSlow()
+{
+    static double last = 0.0; static int run = 0;
+    const double t = Now(), iv = t - last;
+    if (last > 0.0) { if (iv > 0.080) { if (run < 3) run++; } else if (run < 3 || iv < 0.060) run = 0; }
+    last = t;
+    return run >= 3;
 }
 
 // 8-bit back buffers may be viewed as sRGB by the game. Real swap chain
@@ -4735,6 +4749,8 @@ static std::atomic<int> g_sleepLimitUs{0};    // frame limit at the game's Refle
 static std::atomic<bool> g_sleepActive{false};        // the sleep-point limit is in charge: the game's own limit is taken from the driver
 static std::atomic<int>  g_gameOwnUs{0};              // the game's own Reflex limit, applied at the sleep point instead
 static std::atomic<bool> g_sleepFgStrip{false};  // frame generation: the game's own Reflex limit is taken from the driver and not applied
+static std::atomic<int> g_sleepFgLast{1};      // the factor before the game switched frame generation off (1.0.80 t2)
+static std::atomic<bool> g_fgActiveNow{false};
 static std::atomic<int> g_sleepFgFactor{1};   // presents per rendered frame (frame generation), for the sleep-point limit
 static IUnknown *ReflexOwnDevice();
 // The game collapsed under a Reflex frame limit (Returnal: 60 -> 7.5 fps, ours or its own).
@@ -4755,6 +4771,14 @@ static std::atomic<bool>   g_fgCallerDlss{false};  // ... and it was DLSS-G's (a
 // within a second. They wait until it is known: 3 seconds of counts without extra frames settle it, a second with extra ones reopens it.
 static std::atomic<bool>   g_fgSettled{false};
 static bool FgMaybe() { return g_fgCallerDlss.load() && !g_fgSettled.load() && Now() - g_fgPresentT.load() < 2.0; }
+// 1.0.80 t2: DLSS-G sets the swap chain's frame latency to 2 when it starts making frames and back to 1 when it stops (Control
+// Resonant switches it off in each menu) -- known at once, where the frame counts take 3-5 s. In those seconds the limit was still
+// frame generation's (30 rendered frames a second: menus at 30), and back in the game it was the one without. Believed only once the
+// counts have shown frame generation while it was at 2 (g_fgSigOk), and not any more once they disagree.
+static std::atomic<int>    g_fgSig{0};             // 0 not seen, 1 switched off, 2 switched on
+static std::atomic<double> g_fgSigT{0.0};
+static std::atomic<bool>   g_fgSigOk{false};
+static bool FgIdle() { return g_fgSigOk.load() && g_fgSig.load() == 1; }   // frame generation in use, but switched off by the game for now
 static std::atomic<double> g_rfxRenderedFps{0.0}, g_rfxRenderedT{0.0};   // rendered frames/s from Reflex frame numbers
 // Every quarter second of game presents: is a frame-generation DLL on the call stack? DLSS-G presents its
 // real and generated frames from its own thread (sl.dlss_g / nvngx_dlssg); without frame
@@ -8489,7 +8513,16 @@ static DWORD WINAPI PresenterThread(void *)
                         if (fgPlain >= 3) g_fgSettled.store(true); else if (ratio > 1.5) g_fgSettled.store(false);
                         const bool says = fgWas ? ratio > 1.25 : ratio > 1.5;
                         fgVotes = says != fgWas ? fgVotes + 1 : 0;
-                        if (fgVotes >= (fgWas ? 5 : 3)) { fg = says; fgVotes = 0; }
+                        if (fgWas && says && ratio > 1.5 && g_fgSig.load() == 2 && Now() - g_fgSigT.load() > 2.0 && !g_fgSigOk.exchange(true))
+                            LOGI("BFI Presenter: frame generation: the game's frame latency shows when it is switched on and off -- followed at once from now on");
+                        // Switched off by the game (a menu): stays 'active' for 20 s with the limit of plain frames, so a short menu
+                        // changes no cap and frame generation goes on at once after it
+                        if (fgVotes >= (fgWas ? (FgIdle() ? 20 : 5) : 3))
+                        {
+                            fg = says; fgVotes = 0;
+                            if (fgWas && !fg && g_fgSig.load() == 2 && g_fgSigOk.exchange(false))
+                                LOGI("BFI Presenter: frame generation: the game's frame latency says on, the frame counts don't -- it isn't followed any more");
+                        }
                     }
                 }
                 else
@@ -8521,6 +8554,17 @@ static DWORD WINAPI PresenterThread(void *)
                     fgVotes = 0;
                 }
                 fpsPrevSec = g_status.gameFps;
+                {
+                    // switched on again by the game: at once, not after 3 seconds of counts
+                    static double sigSeen = 0.0;
+                    const double st = g_fgSigT.load();
+                    if (st != sigSeen)
+                    {
+                        sigSeen = st; fgVotes = 0;
+                        if (g_fgSigOk.load() && g_fgSig.load() == 2 && !fgWas && Now() - st < 2.0) fg = true;
+                    }
+                }
+                g_fgActiveNow = fg;
                 if (fg != fgWas)
                 {
                     fgWas = fg;
@@ -8548,7 +8592,7 @@ static DWORD WINAPI PresenterThread(void *)
                 // Nor is frame generation switching off: until 5 seconds agree it stays 'active' and the limit keeps
                 // its 2x per rendered frame, so the game runs at half the cap for those seconds (Returnal with frame
                 // generation turned off in the options: "fell to 30 fps", Reflex's limit gone for the session).
-                const bool fgChanging = fgVotes > 0;
+                const bool fgChanging = fgVotes > 0 || Now() - g_fgSigT.load() < 5.0;
                 // 1.0.61: only right after the limit went on (within 20 s, stalls included), and only a real collapse (under
                 // 30 % of one frame per strobe cycle; Returnal ~7 fps, Pragmata ~8). A hitch long after restarted the check, and
                 // a game GPU-bound at 30 fps for a while after it (Returnal, 2 s at 30 after a hitch, 50-60 before) was read as a
@@ -9414,7 +9458,10 @@ static DWORD WINAPI PresenterThread(void *)
                     const double rf = Now() - g_rfxRenderedT.load() < 3.0 ? g_rfxRenderedFps.load() : 0.0;
                     int cand = 1;
                     if (stNow.fgActive && rf > 1.0 && presPrev > 1.0) cand = std::max(2, std::min(4, (int)(presPrev / rf + 0.5)));
-                    if (!stNow.fgActive) cand = 1;
+                    if (!stNow.fgActive || FgIdle()) cand = 1;
+                    // just switched on again: the factor it had
+                    else if (g_fgSigOk.load() && Now() - g_fgSigT.load() < 4.0 && g_sleepFgLast.load() > 1)
+                    { cand = g_sleepFgLast.load(); candPrev = cand; candRun = 3; }
                     // Frame generation on but no rendered count for now (the game's Reflex reports pause for 3-4 s after
                     // some hitches): the factor is kept -- it went to 1x at once and the limit came off (Alan Wake 2, 3x).
                     else if (rf <= 1.0 && g_sleepFgFactor.load() > 1) cand = g_sleepFgFactor.load();
@@ -9450,7 +9497,8 @@ static DWORD WINAPI PresenterThread(void *)
                     const bool ll = RfxGameLowLatency();
                     const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
                     const double lim = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
-                    fgr::Tick(s.fgReflexFix, stNow.fgActive != 0, ll, stNow.gameFps, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, stNow.gpuLoad);
+                    fgr::Tick(s.fgReflexFix, stNow.fgActive != 0, ll, stNow.gameFps, lim > 0.0 && (strobe <= 0.0 || lim < strobe) ? lim : strobe, stNow.gpuLoad,
+                              FgIdle() || (stNow.fgActive && g_rfxRenderedFps.load() > 1.0 && stNow.gameFps < 1.25 * g_rfxRenderedFps.load()));
                 }
                 if (!cost::Running() && !g_dx11.load())
                 {
@@ -10201,6 +10249,8 @@ static HRESULT SubmitGameFrameLocked()
 
     // VSync-like cap: at most one game frame per display refresh.
     const int cap = g_gameCap.load();
+    // 1.0.80 t2: not while frames take over 80 ms (a level load: Control Resonant's main menu, 5 frames a second, 90 ms of each waited
+    // here) -- there is no latency worth holding then, and the game's loading gets the time.
     // Latency limit: before the game starts its next frame, the frame from
     // MaxFramesAhead frames ago must be finished on the GPU, so the game can't
     // queue several frames ahead (each one is ~17 ms of lag at 60 fps).
@@ -10209,7 +10259,7 @@ static HRESULT SubmitGameFrameLocked()
     {
         GameStage(ST_G_CAP);
         const UINT64 need = g_recentFence[(g_frameId - ahead) % 8];
-        WaitFence(g_gameFence, need, g_gameFenceEvent);
+        if (!AheadSlow()) WaitFence(g_gameFence, need, g_gameFenceEvent);
     }
     g_gtAhead = Now();
     if (g_releaseOnSubmit.load()) ReleaseUpTo(g_frameId);   // lowest latency: the game is not paced by the strobe
@@ -10492,6 +10542,23 @@ static HRESULT STDMETHODCALLTYPE hk_SetMFL(IDXGISwapChain2 *sc, UINT n)
     const UINT old = g_maxLatency.exchange(n);
     if (n > old) ReleaseSemaphore(g_waitSem, (LONG)(n - old), nullptr);
     LOGI("BFI Presenter: game frame latency set to %u", n);
+    if (n != old && n <= 2 && g_fgCallerDlss.load())
+    {
+        g_fgSig = (int)n; g_fgSigT = Now();
+        // the limit at the game's Reflex sleep is per rendered frame: without generated frames, the plain one from the next frame on
+        const int f = g_sleepFgFactor.load(), us = g_sleepLimitUs.load();
+        if (n == 1 && g_fgSigOk.load() && f > 1)
+        {
+            g_sleepFgLast = f; g_sleepFgFactor = 1;
+            if (us > 0) g_sleepLimitUs = us / f;
+        }
+        else if (n == 2 && g_fgSigOk.load() && f == 1 && g_sleepFgLast.load() > 1 && g_fgActiveNow.load())
+        {
+            const int l = g_sleepFgLast.load();
+            g_sleepFgFactor = l;
+            if (us > 0) g_sleepLimitUs = us * l;
+        }
+    }
     return S_OK;
 }
 
@@ -11658,6 +11725,13 @@ static std::mutex lk;
 static Entry ring[kRing];
 static int  pend[kRing]; static int pendN = 0;            // filled entries not yet taken by a Present, oldest first
 static int  latest = -1;                                 // the newest filled entry (frame generation: every Present uses it)
+// 1.0.80 t2, frame generation: which entry a shown frame belongs to. It shows a rendered frame only once the GPU has finished it, and by
+// then the game has recorded the next one or more: the newest entry is a later frame's motion (or, its copy not run yet, an older one's).
+// The GPU writes each entry's number once its copies are done (capMk, kMvMark); the newest finished one is used.
+// FrameWarpGameMotionFGMatch=0: the newest recorded, as before.
+static const int kMvMark = 16, kHist = 16;
+static Entry    hist[kHist];                             // each entry's numbers as recorded, by its number (the textures stay ring[]'s)
+static int      mtN = 0, mtBehind = 0, mtMax = 0, mtNone = 0; static double mtT = 0.0;   // for the log
 static int  evalsSec = 0, presSec = 0; static double secT = 0.0;
 static double perEval = 1.0;                             // Presents per upscaler call over the last seconds (2 or 3 with frame generation)
 static int  fgK = 0;                                     // frame generation: shown frames per rendered one, a whole number (0 = not settled)
@@ -12587,6 +12661,7 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
     cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     if (dp) { dst.pResource = e.depth; src.pResource = dp; cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr); }   // subresource 0: the depth plane
     if (nb) cl->ResourceBarrier(nb, post);
+    if (g_status.fgActive) { EnsureMarkers(); Mark(cl, kMvMark, (uint32_t)(seq + 1)); }
     cl->Release();
 
     Map(*tg[1], e.mvW, e.mvH, e.mvMap);
@@ -12602,6 +12677,7 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
     latest = k;
     evalsSec++;
     seq++;
+    hist[seq % kHist] = e;
     via = from;
     const char *srcName = from == 1 ? "DLSS (NGX)" : "Streamline";
     if (g_status.fgActive)
@@ -13137,7 +13213,7 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
             }
             evalsSec = presSec = 0; secT = tn;
         }
-        if (g_status.fgActive)
+        if (g_status.fgActive && !FgIdle())
         {
             // Frame generation: two or three frames are shown per rendered one, and the game's vectors are a rendered
             // frame's motion. Every shown frame uses the newest vectors, for the share of that motion one shown frame
@@ -13147,11 +13223,34 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
             if (latest < 0 || fgK < 2) return false;
             // DLSS frame generation shows the generated frames first, then the rendered one the latest vectors are for:
             // the i-th Present since the upscaler call is fgK-1-i shown frames behind it.
-            if (seq != fgSeqSeen) { fgSeqSeen = seq; fgIdx = 0; } else if (fgIdx < 8) fgIdx++;
+            uint64_t use = seq;
+            if (g_shared.warpFgMatch && !g_dx11.load())
+            {
+                const uint32_t d = capMkMap ? capMkMap[kMvMark] : 0;
+                const bool ok = d > 1 && d <= seq && seq - d < (uint64_t)kHist - 1 && hist[d % kHist].mv == ring[(d - 1) % kRing].mv && hist[d % kHist].mv;
+                mtN++;
+                if (ok) { use = d; mtBehind += (int)(seq - d); mtMax = std::max(mtMax, (int)(seq - d)); } else mtNone++;
+                if (tn - mtT >= 10.0)
+                {
+                    static int logs = 0;
+                    if (mtT > 0.0 && mtN > 60 && logs++ < 40)
+                        LOGI("BFI Presenter: frame warp, the game's own motion with frame generation: last 10 s: the vectors of the newest frame the GPU has "
+                             "finished are used -- %.2f rendered frames behind the newest recorded on average, %d at most (%d of %d frames not known)",
+                             mtN > mtNone ? (double)mtBehind / (mtN - mtNone) : 0.0, mtMax, mtNone, mtN);
+                    mtT = tn; mtN = mtBehind = mtMax = mtNone = 0;
+                }
+            }
+            if (use != fgSeqSeen) { fgSeqSeen = use; fgIdx = 0; } else if (fgIdx < 8) fgIdx++;
             const int lf = g_shared.warpFgLag;
             lag = lf > 0 ? (float)std::max(0, fgK - 1 - fgIdx) : lf < 0 ? -(float)std::min(fgIdx, fgK - 1) : 0.0f;            // not settled yet (or not really generating): the picture's motion
-            k = latest;
             scale = 1.0f / (float)fgK;
+            if (use != seq)
+            {
+                e = hist[use % kHist];
+                ep = hist[(use - 1) % kHist];
+                return true;
+            }
+            k = latest;
         }
         else
         {
@@ -17160,7 +17259,7 @@ static HRESULT SubmitFrame11Core(GetFrame getFrame, ShowOwn showOwn)
 
     // Latency limit and frame cap, as for DX12 games.
     const int ahead = g_maxAhead.load();
-    if (ahead > 0 && g_frameId > (UINT64)ahead)
+    if (ahead > 0 && g_frameId > (UINT64)ahead && !AheadSlow())
         WaitFence(g_gameFence, g_recentFence[(g_frameId - ahead) % 8], g_gameFenceEvent);
     g_gtAhead = Now();
     if (g_releaseOnSubmit.load()) ReleaseUpTo(g_frameId);   // lowest latency: the game is not paced by the strobe

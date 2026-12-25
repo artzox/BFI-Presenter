@@ -443,6 +443,10 @@ static void FillRows(const Status &st, Settings &s)
             "Only flashes without a new frame. Lowest cost. Best close to the strobe rate.",
             "Every flash, so all steps are the same size. Best at 40-48 fps on a 60 Hz strobe. More graphics card time." };
         ui::Choice("Which flashes", s.warpEven, kDef.warpEven, kMain, { "Only missing", "Even pacing" }, kW[s.warpEven ? 1 : 0]);
+        if (s.warpEven && st.fgActive && !s.warpGameFg)
+            ui::Note("With frame generation only the missing flashes are moved now: Even pacing needs Game's motion vectors on Always.");
+        else if (st.fgActive && s.warpGameFg && s.warpMaxGameFg < 0.5f)
+            ui::Note("Moved by %.2f of a frame at most, so gaps are hardly filled: Furthest ahead with FG sets it.", s.warpMaxGameFg);
     }
 }
 static void PacingRow(Settings &s)
