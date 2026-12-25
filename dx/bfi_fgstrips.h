@@ -1,15 +1,21 @@
 // BFI Presenter -- the strips common/bfi_fgmatch.h compares, read back on Direct3D 12 (1.0.80 t8; part of bfi_presenter.cpp, inside
 // namespace gmo; everything here under lk). FrameWarpGameMotionFGPicture=0: by time alone, as before.
+// 1.0.80 t9: the upscaler's output matched no shown frame in Control Resonant (0 of 600 every 10 s: the game's own effects come after
+// it). Frame generation is handed the finished rendered frame, HUD included ("DLSSG.Backbuffer"): that is the frame shown, so its
+// strip is what shown frames are compared with. The upscaler's output only tells which rendered frame that one is.
 namespace fgs
 {
-static const int kO = 8, kF = 8, kMark = 18;             // outputs and shown frames kept, and the GPU's marker for the outputs
+static const int kO = 8, kF = 8, kMark = 18, kMarkB = 19;             // outputs and shown frames kept, and the GPU's marker for the outputs
 struct Slot { ID3D12Resource *rb = nullptr; uint8_t *map = nullptr; UINT64 size = 0, id = 0, fence = 0; UINT w = 0, h = 0, pitch = 0; int bpp = 0; fgm::Kind kind = fgm::kNone; bool pend = false; };
-static Slot o[kO], f[kF];
-static fgm::Strip out[kO], shown;
+static Slot o[kO], f[kF], g[kO];                         // the upscaler's outputs, shown frames, frames handed to frame generation
+static fgm::Strip out[kO], fin[kO], shown;
+static double finT = 0.0;                                // when the last of those was read
+static double offS[3] = {}; static int offN = 0, off = 0;   // how alike a finished frame and the outputs of its number, one and two before are
+static int nOut = 0, nFin = 0, nShown = 0, nClear = 0; static double sBest = 0.0, sSecond = 0.0;   // for the log
 static fgm::Count count;
 static UINT64 k = 0;                                     // shown frames counted
 static UINT outW = 0, outH = 0;                          // the shown frame's size: an output of another size isn't it
-static int  matched = 0, other = 0, of = 0;              // for the log
+static int  matched = 0, other = 0, of = 0, knownN = 0;              // for the log
 static double logT = 0.0;
 
 static fgm::Kind KindOf(DXGI_FORMAT x, int &bpp)
@@ -75,6 +81,39 @@ static void Output(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOU
     s.id = N; out[N % kO].ok = false; out[N % kO].id = 0;
     Mark(cl, kMark, (uint32_t)N);
 }
+// After frame generation's own call: the finished rendered frame it was handed (in the shader-read state it was read in).
+static void Finished(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, UINT64 N)
+{
+    if (!Want() || !N) return;
+    const D3D12_RESOURCE_DESC d = r->GetDesc();
+    Slot &s = g[N % kO];
+    if (d.Width != outW || d.Height != outH || s.id == N) return;
+    EnsureMarkers();
+    if (!capMk || !Copy(cl, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, s)) return;
+    s.id = N; fin[N % kO].ok = false; fin[N % kO].id = 0;
+    Mark(cl, kMarkB, (uint32_t)N);
+}
+// A finished frame just read, against the outputs around it: is it the newest one recorded when it was handed over, or an older one?
+static void Offset(const fgm::Strip &x)
+{
+    double a[3]; int n = 0;
+    for (int d = 0; d < 3 && x.id > (UINT64)d; d++)
+    {
+        const fgm::Strip &q = out[(x.id - d) % kO];
+        if (!q.ok || q.id != x.id - d) return;
+        a[n++] = fgm::Alike(x, q);
+    }
+    if (n < 3 || std::max(a[0], std::max(a[1], a[2])) - std::min(a[0], std::min(a[1], a[2])) < 0.1) return;   // (still)
+    for (int d = 0; d < 3; d++) offS[d] = offS[d] * 0.98 + a[d];
+    if (++offN < 12) return;
+    int b = off;
+    for (int d = 0; d < 3; d++) if (offS[d] > offS[b] * 1.1 + 0.5) b = d;
+    if (b != off)
+    {
+        LOGI("BFI Presenter: frame warp with frame generation: the frame it is handed is %d older than the newest one recorded", b);
+        off = b; count.Reset();
+    }
+}
 // In AtPresent: the shown frame's strip (fr in COMMON), then what earlier ones say. The list's fence value comes after it.
 static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
 {
@@ -83,12 +122,21 @@ static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
     Slot &s = f[k % kF];
     if (Want() && Copy(list, fr, D3D12_RESOURCE_STATE_COMMON, s)) { s.id = k; s.fence = g_gameFenceVal + 1; }
     const uint32_t done = capMkMap ? capMkMap[kMark] : 0;
-    if (!done || !g_gameFence) return;
+    const uint32_t doneB = capMkMap ? capMkMap[kMarkB] : 0;
+    if ((!done && !doneB) || !g_gameFence) return;
     for (int i = 0; i < kO; i++)
-        if (o[i].pend && (int32_t)(done - (uint32_t)o[i].id) >= 0)
+        if (done && o[i].pend && (int32_t)(done - (uint32_t)o[i].id) >= 0)
         {
             o[i].pend = false;
-            fgm::Make(out[i], o[i].map, o[i].pitch, (int)o[i].w, (int)o[i].h, o[i].bpp, o[i].kind); out[i].id = o[i].id;
+            fgm::Make(out[i], o[i].map, o[i].pitch, (int)o[i].w, (int)o[i].h, o[i].bpp, o[i].kind); out[i].id = o[i].id; nOut++;
+        }
+    for (int i = 0; i < kO; i++)
+        if (doneB && g[i].pend && (int32_t)(doneB - (uint32_t)g[i].id) >= 0)
+        {
+            g[i].pend = false;
+            fgm::Make(fin[i], g[i].map, g[i].pitch, (int)g[i].w, (int)g[i].h, g[i].bpp, g[i].kind); fin[i].id = g[i].id; nFin++;
+            finT = Now();
+            if (fin[i].ok) Offset(fin[i]);
         }
     const UINT64 fd = g_gameFence->GetCompletedValue();
     for (UINT64 j = k >= (UINT64)kF ? k - kF + 1 : 0; j < k; j++)
@@ -97,8 +145,20 @@ static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
         if (!q.pend || q.id != j || q.fence > fd) continue;
         q.pend = false;
         fgm::Make(shown, q.map, q.pitch, (int)q.w, (int)q.h, q.bpp, q.kind);
+        nShown++;
         if (!shown.ok) continue;
-        if (const UINT64 N = fgm::Match(shown, out, kO)) { matched++; count.Vote(K, j, N); }
+        const bool byFin = Now() - finT < 1.0;
+        double b = 0.0, c = 0.0;
+        const UINT64 N = fgm::Match(shown, byFin ? fin : out, kO, &b, &c);
+        nClear++; sBest += b; sSecond += c;
+        if (N <= (UINT64)(byFin ? off : 0)) continue;
+        matched++;
+        const bool was = count.on; const int moved0 = count.moved;
+        count.Vote(K, j, N - (byFin ? off : 0));
+        static int said = 0;
+        if ((!was || count.moved != moved0) && count.on && said++ < 100)
+            LOGI("BFI Presenter: frame warp with frame generation: %s: shown frame %llu is rendered frame %llu itself (alike %.3f, the next %.3f)",
+                 was ? "the order changed (a frame left out)" : "which shown frame is which is known now", (unsigned long long)j, (unsigned long long)N, b, c);
     }
 }
 // The rendered frame this shown one belongs to, if known: true, with it and how many shown frames short of it.
@@ -113,21 +173,25 @@ static bool Frame(int K, UINT64 newest, UINT64 &N, int &lag)
 }
 static void Report(bool known, bool differs)
 {
-    of++; if (known && differs) other++;
+    of++; if (known) knownN++; if (known && differs) other++;
     const double t = Now();
     if (t - logT < 10.0) return;
     static int logs = 0;
     if (logT > 0.0 && of > 60 && logs++ < 60)
-        LOGI("BFI Presenter: frame warp with frame generation: last 10 s: %d of %d shown frames found to be the upscaler's own; which is which is %s; going by "
-             "time would have been wrong for %d%s", matched, of, count.on ? "known" : "not known yet (a still picture, or an output that can't be read)", other,
-             count.moved ? "" : " (the count never changed)");
-    logT = t; matched = other = of = 0;
+        LOGI("BFI Presenter: frame warp with frame generation: last 10 s: %d of %d shown frames found to be a rendered one; which is which is %s, used for %d; "
+             "going by time would have been wrong for %d of those; the order changed %d times in all. Read: %d shown, %d handed to frame generation (%d behind), %d of the upscaler's; "
+             "alike %.3f, the next %.3f on average", matched, of, count.on ? "known" : "not known", knownN, other, count.moved, nShown, nFin, off, nOut,
+             nClear ? sBest / nClear : 0.0, nClear ? sSecond / nClear : 0.0);
+    logT = t; matched = other = of = knownN = nOut = nFin = nShown = nClear = 0; sBest = sSecond = 0.0;
 }
 static void Release()
 {
     for (Slot &s : o) { SafeRelease(s.rb); s = Slot(); }
     for (Slot &s : f) { SafeRelease(s.rb); s = Slot(); }
+    for (Slot &s : g) { SafeRelease(s.rb); s = Slot(); }
     for (fgm::Strip &s : out) s.ok = false;
+    for (fgm::Strip &s : fin) s.ok = false;
+    finT = 0.0;
     count.Reset(); outW = outH = 0;
 }
 }

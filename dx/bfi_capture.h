@@ -8,10 +8,12 @@ namespace fcap
 {
 constexpr int kN = 6;
 struct Part { ID3D12Resource *rb = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; UINT x = 0, y = 0, w = 0, h = 0, bpp = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; };
-struct Frame { Part pic, mv, dp; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; };
-struct Job { Frame f[kN]; int n = 0; ID3D12Fence *fence = nullptr; std::string head; char base[MAX_PATH] = {}; };
+struct Frame { Part pic, mv, dp; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; std::string more; };
+struct Job { Frame f[kN]; int n = 0; ID3D12Fence *fence = nullptr; std::string head; char base[MAX_PATH] = {}; bool moved = false; };
 static std::atomic<double> dueT{0.0};                    // when the capture starts (0 = none asked for)
 static std::atomic<bool> busy{false};
+static std::atomic<double> movedT{0.0};                   // t9: moved flashes with frame generation wanted from then on
+static Job *movedJob = nullptr;                          // the presenter's thread only
 static Job *job = nullptr;                               // the game's present thread only
 static double askedT = 0.0;
 
@@ -19,6 +21,7 @@ static void Ask()                                        // the hotkey (presente
 {
     if (busy.load() || dueT.load() > 0.0) return;
     dueT = Now() + 3.0;
+    movedT = g_status.fgActive ? dueT.load() : 0.0;
     MessageBeep(MB_OK);
     LOGI("BFI Presenter: frame capture: starts in 3 s (Ctrl+Shift+G)");
 }
@@ -126,7 +129,7 @@ static DWORD WINAPI Write(void *arg)
                      "mvInvalid=%.9g\nflags=%u\ndilAhead=%.4g\nreset=%d\n", i, j->n, f.present, (f.t - j->f[0].t) * 1000.0, f.W, f.H, f.uv[0], f.uv[1], f.uv[2], f.uv[3],
                      f.gc.mvScale[0], f.gc.mvScale[1], f.gc.mvMap[0], f.gc.mvMap[1], f.gc.mvMap[2], f.gc.mvMap[3], f.gc.dMap[0], f.gc.dMap[1], f.gc.dMap[2], f.gc.dMap[3],
                      f.gc.mvInvalid, f.gc.flags, f.gc.dilAhead, f.e.reset ? 1 : 0);
-            h += t;
+            h += t; h += f.more;
             std::vector<uint8_t> o;
             if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.rb && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.rb && !PackPart(o, f.dp, "depth", h, false))) break;
             char path[MAX_PATH];
@@ -140,8 +143,9 @@ static DWORD WINAPI Write(void *arg)
         }
     if (ok == j->n) { LOGI("BFI Presenter: frame capture: %d frames written, %.0f MB, %.1f s (%s_1.bfc ...)", ok, mb, Now() - t0, j->base); MessageBeep(MB_ICONASTERISK); }
     else { LOGW("BFI Presenter: frame capture: only %d of %d frames could be written (%s)", ok, j->n, j->base); MessageBeep(MB_ICONHAND); }
+    const bool own = !j->moved;
     Free(j);
-    busy = false;
+    if (own) busy = false;
     return 0;
 }
 static void GiveUp(const char *why)
@@ -169,6 +173,14 @@ static bool Begin()                                      // the first frame: a n
     }
     if (job->fence != g_gameFence) { GiveUp("the game's device changed"); return false; }
     return true;
+}
+static void More(Frame &f, UINT64 id, int s, float warp, float lag)   // t9: what the frame was taken for
+{
+    const FgSlot k = FgSlotOf(s);
+    char t[260];
+    snprintf(t, sizeof(t), "game=%llu,%d\ntaken=%d,%llu,%d\nbytime=%llu,%d\nnewest=%llu\nmoved=%.4g,%.4g\n", (unsigned long long)id, s, k.by, (unsigned long long)k.N, k.sh,
+             (unsigned long long)k.Nt, k.sht, (unsigned long long)k.newest, warp, lag);
+    f.more = t;
 }
 static void Middle(Frame &f, UINT s)                     // the kept part of the picture
 {
@@ -198,6 +210,7 @@ static void Watch(ID3D12GraphicsCommandList *list, UINT s)
         Frame &f = job->f[job->n];
         Middle(f, s);
         f.present = (unsigned)job->n;
+        More(f, g_stageId[s], s, 0.0f, 0.0f);
         D3D12_RESOURCE_BARRIER b = Transition(g_stage[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         list->ResourceBarrier(1, &b);
         const bool ok = Copy(list, g_stage[s], f.pic);
@@ -236,4 +249,46 @@ static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, cons
     if (f.dp.rb) Rect(f.dp, f.uv, gc.dMap);
     Finish();
 }
+// The presenter's thread, at the end of a moved flash's draw list (back in RENDER_TARGET; fence: g_presFence's value after it). With
+// frame generation the frames above are the game's own; what frame warp makes of them, and what goes wrong in it, is here.
+static void Moved(ID3D12GraphicsCommandList *list, ID3D12Resource *back, UINT64 fence, int slot, UINT64 id, float warp, float lag)
+{
+    const double due = movedT.load();
+    if (due <= 0.0 || Now() < due) return;
+    const bool over = Now() > due + 3.0;
+    if (!movedJob && (over || !g_presFence)) { movedT = 0.0; return; }
+    if (!movedJob)
+    {
+        movedJob = new Job; movedJob->moved = true;
+        movedJob->fence = g_presFence; movedJob->fence->AddRef();
+        SYSTEMTIME lt; GetLocalTime(&lt);
+        snprintf(movedJob->base, sizeof(movedJob->base), "%.*sBFICapture_%04u%02u%02u_%02u%02u%02u_moved", (int)(strlen(g_logPath) - strlen("BFIPresenter_log.csv")), g_logPath,
+                 lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond);
+        char t[200];
+        snprintf(t, sizeof(t), "version=%s\nformat=%d\nfg=2\nset=dilation %.2f,contact %d,ahead %.2f\n", BFI_ADDON_VERSION, (int)back->GetDesc().Format, DilateUsed(), g_shared.warpContact, g_shared.warpMaxGameFg);
+        movedJob->head = t;
+    }
+    bool ok = true;
+    if (!over && movedJob->fence == g_presFence)
+    {
+        Frame &f = movedJob->f[movedJob->n];
+        const D3D12_RESOURCE_DESC d = back->GetDesc();
+        f.t = Now(); f.W = (UINT)d.Width; f.H = d.Height; f.present = (unsigned)movedJob->n; f.gc = GConsts();
+        f.pic.w = f.W / 2 & ~1u; f.pic.h = f.H * 3 / 5 & ~1u; f.pic.x = (f.W - f.pic.w) / 2 & ~1u; f.pic.y = (f.H - f.pic.h) / 2 & ~1u;
+        f.uv[0] = (float)f.pic.x / f.W; f.uv[1] = (float)f.pic.y / f.H; f.uv[2] = (float)(f.pic.x + f.pic.w) / f.W; f.uv[3] = (float)(f.pic.y + f.pic.h) / f.H;
+        More(f, id, slot, warp, lag);
+        D3D12_RESOURCE_BARRIER b = Transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(1, &b);
+        ok = Copy(list, back, f.pic);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+        f.fence = fence;
+        if (ok) movedJob->n++;
+    }
+    if (ok && !over && movedJob->n < kN) return;
+    Job *j = movedJob; movedJob = nullptr; movedT = 0.0;
+    HANDLE h = j->n ? CreateThread(nullptr, 0, Write, j, 0, nullptr) : nullptr;
+    if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); }
+}
 } // namespace fcap
+static void CaptureMoved(ID3D12GraphicsCommandList *list, ID3D12Resource *back, UINT64 fence, int slot, UINT64 id, float warp, float lag) { fcap::Moved(list, back, fence, slot, id, warp, lag); }

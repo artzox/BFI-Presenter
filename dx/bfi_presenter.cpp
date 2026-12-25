@@ -85,6 +85,10 @@ static void SetUiSparse();   // 1.0.73: the game redraws its HUD texture only wh
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
+// For the timing log and the captures: what each stored frame was taken for. by: 0 not with frame generation, 1 time, 2 the pictures.
+struct FgSlot { UINT64 N = 0, newest = 0, Nt = 0; int sh = 0, sht = 0, by = 0, moved = 0; };
+static FgSlot FgSlotOf(int s);
+static void CaptureMoved(ID3D12GraphicsCommandList *list, ID3D12Resource *back, UINT64 fence, int slot, UINT64 id, float warp, float lag);
 static ID3D12Resource *FlowRes(int s);
 static UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE base, UINT stride);
 static ID3D12Resource *FlowFor(int s, UINT gen);
@@ -125,6 +129,9 @@ static inline void SetUiSparse() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
+struct FgSlot { UINT64 N = 0, newest = 0, Nt = 0; int sh = 0, sht = 0, by = 0, moved = 0; };
+static inline FgSlot FgSlotOf(int) { return FgSlot(); }
+static inline void CaptureMoved(ID3D12GraphicsCommandList *, ID3D12Resource *, UINT64, int, UINT64, float, float) {}
 static inline ID3D12Resource *FlowRes(int) { return nullptr; }
 static inline UINT WriteFlowSrvs(D3D12_CPU_DESCRIPTOR_HANDLE, UINT) { return 0; }
 static inline ID3D12Resource *FlowFor(int, UINT) { return nullptr; }
@@ -273,7 +280,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t8"
+#define BFI_ADDON_VERSION "1.0.80-t9"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -378,6 +385,7 @@ struct Settings
                               // many shown frames ahead (0.10 until 1.0.79: generated frames showed doubled edges further out)
     int   fgQueue = 1;        // FrameGenQueue (1.0.80 t7 test, ini only): with that, frames kept from piling up (common/bfi_fgqueue.h)
     int   warpFgPic = 1;      // FrameWarpGameMotionFGPicture (1.0.80 t8, ini only): which shown frame is which told from the pictures
+    int   fgHudMask = 1;      // FrameGenHudMask (1.0.80 t9, ini only): the HUD mask with frame generation: 0 never, 1 where needed, 2 always
     int   warpFgMatch = 1;    // FrameWarpGameMotionFGMatch (1.0.80 t2 test, ini only): with frame generation, the vectors of the newest
                               // frame the GPU has finished (0 = the newest recorded, as before)
     int   warpGameCheck = 1;  // FrameWarpGameMotionCheck (test, ini only): every 2 s the game's motion and the measured one in the log
@@ -600,6 +608,7 @@ static void LoadSettings(Settings &s)
     s.warpFgLag = std::max(-1, std::min(1, IniInt("FrameWarpGameMotionFGLag", 1)));
     s.fgQueue = IniInt("FrameGenQueue", 1) ? 1 : 0;
     s.warpFgPic = IniInt("FrameWarpGameMotionFGPicture", 1) ? 1 : 0;
+    s.fgHudMask = std::max(0, std::min(2, IniInt("FrameGenHudMask", 1)));
     s.warpFgMatch = IniInt("FrameWarpGameMotionFGMatch", 1) ? 1 : 0;
     s.warpEase = IniInt("FrameWarpGameMotionEase", 1) ? 1 : 0;
     s.warpEaseNoFg = IniInt("FrameWarpGameMotionEaseNoFG", 1) ? 1 : 0;
@@ -5715,7 +5724,8 @@ static DWORD WINAPI PresenterThread(void *)
                 fprintf(logf, "time_ms,present,slot,frame_id,frame_age_ms,interval_ms,present_count,sync_refresh_count,"
                               "bfi,method,frames,gain,floor,rolloff,pacing,cap,ahead,vblank,queue_ahead,queued,"
                               "wait_vblank_ms,wait_gpu_ms,submit_ms,present_ms,hitch_paused,ceiling_nits,lit_avg_nits,raw_avg_nits,"
-                              "lr_state,lr_lead_ms,lr_est_ms,lr_margin_ms,smooth_catchup,paired,ip,ip_pos\n");
+                              "lr_state,lr_lead_ms,lr_est_ms,lr_margin_ms,smooth_catchup,paired,ip,ip_pos,"
+                              "warp,warp_src,fg_by,fg_frame,fg_short,fg_frame_time,fg_short_time,fg_newest,fg_order_changes\n");
                 LOGI("BFI Presenter: timing log started: %s", path);
             }
             snprintf(path, sizeof(path), "%.*sBFIPresenter_reflex_%04u%02u%02u_%02u%02u%02u.csv",
@@ -7317,6 +7327,7 @@ static DWORD WINAPI PresenterThread(void *)
             list->ResourceBarrier(1, &mb);
             measFence = reserve;
         }
+        if (c.warp != 0.0f && !darkOne) gmo::CaptureMoved(list, real[bi], reserve, pick, pickId, c.warp, c.warpLag);   // frame capture (test)
         br[0] = Transition(real[bi], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         br[1] = Transition(g_stage[pick], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         list->ResourceBarrier(2, br);
@@ -9631,7 +9642,8 @@ static DWORD WINAPI PresenterThread(void *)
             EnterCriticalSection(&g_cfgLock);
             lrLog.lrState = g_status.lrState; lrLog.lrEst = g_status.lrEst; lrLog.lrMargin = g_status.lrMargin;
             LeaveCriticalSection(&g_cfgLock);
-            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%d,%.4f\n", t * 1000.0,
+            const gmo::FgSlot fgNow = gmo::FgSlotOf(pick);
+            fprintf(logf, "%.3f,%llu,%u,%llu,%.3f,%.3f,%d,%d,%d,%d,%d,%.2f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%d,%.0f,%.1f,%.1f,%d,%.3f,%.3f,%.3f,%d,%d,%d,%.4f,%.3f,%u,%d,%llu,%d,%llu,%d,%llu,%d\n", t * 1000.0,
                     (unsigned long long)presents, c.slot,
                     (unsigned long long)pickId, (t - pickTime) * 1000.0, (t - lastT) * 1000.0,
                     sok ? (int)st.PresentCount : -1, sok ? (int)st.SyncRefreshCount : -1,
@@ -9639,7 +9651,8 @@ static DWORD WINAPI PresenterThread(void *)
                     g_maxAhead.load(), s.pacing, s.queueAhead, queuedNow,
                     (tVb - tLoop0) * 1000.0, (tFence - tVb) * 1000.0, (tSub - tFence) * 1000.0, (tPres - tSub) * 1000.0, hitchPaused ? 1 : 0, c.ceilLin * 80.0f, hotArea, rawAvg,
                     lrLog.lrState, g_lrLead.load() * 1000.0, lrLog.lrEst, lrLog.lrMargin, s.smoothCatchUp, pairIter ? 1 : 0,
-                    ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), ipOn ? ipP : -1.0);
+                    ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), ipOn ? ipP : -1.0,
+                    c.warp, (unsigned)c.warpSrc, fgNow.by, (unsigned long long)fgNow.N, fgNow.sh, (unsigned long long)fgNow.Nt, fgNow.sht, (unsigned long long)fgNow.newest, fgNow.moved);
         }
         // A queued refresh is shown one refresh after the lit one it follows: the next interval is counted from there
         // (or the lit refresh after it, two vblanks on, would read as a missed refresh).
@@ -13307,7 +13320,17 @@ static void OutStrip(void *cmd, ID3D12Resource *r, void *caller, int st)
     { std::lock_guard<std::mutex> l(lk); fgs::Output(cl, r, (D3D12_RESOURCE_STATES)st, seq); }
     cl->Release();
 }
-static bool fgOld = false;                               // the shown frame is known to belong to an older one than the newest recorded
+static void FinishedFrame(void *cmd, void *res)          // from the DLSS hook: frame generation's call has been made
+{
+    if (!cmd || !res || !g_device || !fgs::Want()) return;
+    ID3D12GraphicsCommandList *cl = nullptr; ID3D12Resource *r = nullptr;
+    if (SUCCEEDED(((IUnknown *)cmd)->QueryInterface(__uuidof(ID3D12GraphicsCommandList), (void **)&cl)) && cl &&
+        SUCCEEDED(((IUnknown *)res)->QueryInterface(__uuidof(ID3D12Resource), (void **)&r)) && r)
+    { std::lock_guard<std::mutex> l(lk); fgs::Finished(cl, r, seq); }
+    SafeRelease(r); SafeRelease(cl);
+}
+// For the timing log and the captures: what each stored frame was taken for. by: 0 not with frame generation, 1 time, 2 the pictures.
+static FgSlot fgTook, fgSlot[kStage];
 static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
 {
     int k;
@@ -13361,16 +13384,16 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
             const int lf = g_shared.warpFgLag;
             // 1.0.80 t8: by the pictures, where they say (common/bfi_fgmatch.h)
             fgs::k++;
-            fgOld = false;
             if (lf > 0)
             {
                 UINT64 N = 0; int short_ = 0;
                 const bool known = fgs::Frame(fgK, seq, N, short_) && seq - N < (UINT64)kRing && N > 0 && hist[N % kHist].mv == ring[(N - 1) % kRing].mv && hist[N % kHist].mv;
                 fgs::Report(known, known && (N != use || short_ != std::max(0, fgK - 1 - fgIdxT)));
+                fgTook.N = known ? N : use; fgTook.newest = seq; fgTook.Nt = use; fgTook.sht = std::max(0, fgK - 1 - fgIdxT);
+                fgTook.sh = known ? short_ : fgTook.sht; fgTook.by = known ? 2 : 1; fgTook.moved = fgs::count.moved;
                 if (known)
                 {
                     fgIdx = fgK - 1 - short_; lag = (float)short_; scale = 1.0f / (float)fgK;
-                    fgOld = N != seq;
                     e = hist[N % kHist];
                     ep = seq - (N - 1) < (UINT64)kRing ? hist[(N - 1) % kHist] : Entry();
                     return true;
@@ -13414,6 +13437,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
     float scale = 1.0f, lag = 0.0f;
+    fgTook = FgSlot();
     const bool took = Take(e, ep, scale, lag);
     if (took && g_status.fgActive && fgK >= 2 && list)
     {
@@ -13421,6 +13445,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         ID3D12Resource *const pre = pfx::Peek12();       // from before ReShade's effects where it is kept
         fgs::Shown(list, pre ? pre : g_stage[s], fgK);
     }
+    fgSlot[s] = fgTook;
     if (!took) return;
     if (!e.mv || !EnsureGpu() || !EnsureFlow(e.mvW, e.mvH)) return;
     // the rendered frame before's vectors (how much the motion kept up), where they are the same kind
@@ -13574,7 +13599,27 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // 1.0.80 t5: not from one of frame generation's own frames -- the HUD-less picture is a rendered frame's, half a step or
     // more away, and everything that moved between them counted as HUD and stood still. The rendered frame's mask is kept.
     const bool genFrame = g_status.fgActive && fgIdx < fgK - 1;
-    if (genFrame || (fgOld && g_status.fgActive)) {}         // (there is one HUD-less copy, the newest frame's)
+    // 1.0.80 t9: with frame generation the HUD-less copy is often a later frame's than the one shown: whatever moved between them
+    // (windows, bricks) counted as HUD and stood still in patches while the rest moved -- buildings torn into a checkerboard (Control
+    // Resonant: 11-14% of the picture in motion, 2% standing still; clean whenever the mask had switched itself off). So: no mask
+    // where the game's own HUD layer is captured, and else only from a frame known by the pictures to be the copy's own.
+    bool ownHud = false;
+    if (g_status.fgActive && g_shared.fgHudMask < 2 && g_shared.hudLayer && !layerFailed)
+    {
+        std::lock_guard<std::mutex> l(lk);
+        const double newest = std::max(uiCapT[0], uiCapT[1]);
+        ownHud = (uiCap[0] || uiCap[1]) && newest > 0.0 && (uiSparse.load() || Now() - newest < 0.1);
+    }
+    static bool pairedOnce = false;
+    if (fgTook.by == 2) pairedOnce = true;
+    const bool otherFrame = g_status.fgActive && (fgTook.by == 2 ? fgTook.N != fgTook.newest : pairedOnce && g_shared.fgHudMask < 2);
+    if (ownHud || (g_status.fgActive && g_shared.fgHudMask == 0))
+    {
+        hudMaskOk = false;
+        static bool said = false;
+        if (!said) { said = true; LOGI("BFI Presenter: frame warp with frame generation: the HUD mask is left out%s", ownHud ? " -- the game's own HUD layer is captured" : " (FrameGenHudMask=0)"); }
+    }
+    else if (genFrame || otherFrame) {}
     else if (hl && hlForMask)
     {
         D3D12_RESOURCE_BARRIER hb[4]; UINT nh = 0;
@@ -14022,6 +14067,7 @@ static bool PauseNow(UINT64 id, bool letterbox, const char **why)
 }
 
 // The presenter: is frame `id` in slot s warped with the game's motion? 0 no, 1 vectors and depth, 2 vectors only.
+static FgSlot FgSlotOf(int s) { return (s >= 0 && s < (int)kStage) ? fgSlot[s] : FgSlot(); }
 static float SlotLag(int s) { return (s >= 0 && s < (int)kStage) ? slotLag[s] : 0.0f; }
 static int SlotFor(int s, UINT64 id)
 {
@@ -14896,6 +14942,22 @@ template <int I> static int hk_Create(void *cl, int feature, void *params, Handl
 // DLSS's output, for the HUD mask without a HUD-less picture: after the call, so the copy is of what DLSS wrote.
 static void AfterEval(void *cmd, const void *params, void *caller)
 {
+    // 1.0.80 t9: frame generation's own call: the finished rendered frame it is handed (one call for each generated frame: the first)
+    if (!usedNow && g_status.fgActive && params && Plaus(params) && gmo::fgs::Want())
+    {
+        static std::atomic<int> slot{0};                 // as in Layout, by a name of its own
+        const int i0 = slot.load();
+        for (int i : { 9, 14 })
+        {
+            if (i0 && i != i0) continue;
+            uint64_t v = 0;
+            if (Get(params, i, "DLSSG.Backbuffer", &v) != kSuccess || !v || !LooksLikeD3D12((void *)(uintptr_t)v)) continue;
+            if (!i0) { slot = i; LOGI("BFI Presenter: frame warp with frame generation: the finished frame DLSS frame generation is handed is read"); }
+            unsigned mi = 0;
+            if (!GetU(params, "DLSSG.MultiFrameIndex", mi) || mi <= 1) gmo::FinishedFrame(cmd, (void *)(uintptr_t)v);
+            return;
+        }
+    }
     if (!usedNow) return;
     usedNow = false;
     void *out = GetRes(params, "Output", nullptr);
