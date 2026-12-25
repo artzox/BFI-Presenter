@@ -163,7 +163,7 @@ static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
             uint32_t n = 0;
             if (at) memcpy(&n, g[i].map + (size_t)g[i].pitch * g[i].h, 4);
             const int64_t d = (int64_t)(uint32_t)g[i].id - (int64_t)n;
-            if (n && d >= 0 && d <= 2) { behind[d]++; fin[i].id = g[i].id - (UINT64)d; }
+            if (n && d >= 0 && d <= 2) { behind[d]++; off = (int)d; fin[i].id = g[i].id - (UINT64)d; }
             else
             {
                 unknown++;

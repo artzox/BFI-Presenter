@@ -281,7 +281,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t11"
+#define BFI_ADDON_VERSION "1.0.80-t12"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -11673,9 +11673,20 @@ static int hk_Evaluate(uint32_t feature, const void *frame, const Base **inputs,
     g_slDepth++;
     const int r = o_Evaluate(feature, frame, inputs, n, cmd);
     g_slDepth--;
-    if (r == 0 && (feature == 0 || feature == 1001)) gmo::AfterEvaluate(inputs, n, cmd, BFI_RETADDR());   // its output, for the HUD mask
-    if (r == 0 && (feature == 0 || feature == 1001)) gmo::MarkFrame(cmd);                                 // for fgs
-    if (r == 0 && (feature == 0 || feature == 1001)) gmo::MarkQueue(cmd);                                 // FrameGenQueue
+    if (feature == 0 || feature == 1001)
+    {
+        // 1.0.80 t12: over its video memory budget Streamline returns a warning (eWarnOutOfVRAM, 39), not 0, and DLSS has run all the
+        // same. It was taken for a failure: no hold of the frames on their way (FrameGenQueue) and no frame numbers from the GPU, just
+        // when frames pile up (Control Resonant: 22-38 fps for 80 s after a load). The numbers are written whatever it returns: the
+        // list is the game's and runs either way.
+        const bool ran = r == 0 || r >= 39;
+        static std::atomic<int> last{0}, said{0};
+        if (last.exchange(r) != r && said.fetch_add(1) < 40)
+            LOGI("BFI Presenter: the game's DLSS call returns %d now%s", r, r == 0 ? " (fine)" : r == 39 ? " (Streamline's warning: out of video memory; DLSS still runs)" : "");
+        if (ran) gmo::AfterEvaluate(inputs, n, cmd, BFI_RETADDR());   // its output, for the HUD mask
+        gmo::MarkFrame(cmd);                                          // for fgs
+        gmo::MarkQueue(cmd);                                          // FrameGenQueue
+    }
     return r;
 }
 
