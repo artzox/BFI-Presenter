@@ -39,9 +39,9 @@ def dx_pass(entry, w, h, consts, reg, texs, nout, lo, fmt='rgba16f'):   # the fo
 class DX:
     name = 'DX'
     @staticmethod
-    def flow(f, contact=True, scale=1.0, mask=None, interp=False):   # interpolation: the vectors as they are (no 8388608)
+    def flow(f, contact=True, scale=1.0, mask=None, interp=False, per=1.0):   # interpolation: the vectors as they are (no 8388608); per: shown frames per rendered one
         fl = 1 | 2 | int(round(f.dil * 2)) << 16 | (2097152 if contact else 0) | (0 if interp else 8388608); m = {5: f.mv, 6: f.depth, 11: f.mvp}
-        def g(flags, thr=0.04, mode=0, kind=0.0): return blob('4f4f4ffI2f4ffIff4f4f4f', [2 / W, 2 / H, scale, scale] + HALF + HALF + [1e9, flags, 1.0, 1.0 if not flags & 8388608 else 2.0] + FULL + [thr, mode, 1.0, kind] + FULL + [0.0] * 4 + [1, 1, 0, 0])
+        def g(flags, thr=0.04, mode=0, kind=0.0): return blob('4f4f4ffI2f4ffIff4f4f4f', [2 / W, 2 / H, scale, scale] + HALF + HALF + [1e9, flags, per, 1.0 if not flags & 8388608 else 2.0] + FULL + [thr, mode, 1.0, kind] + FULL + [0.0] * 4 + [1, 1, 0, 0])
         lay = None
         if mask: 
             ma, lay = mask
@@ -51,9 +51,9 @@ class DX:
         if lay: kind, tx, extra, thr = lay; lay = dx_pass('PSWarpHudLayer', W, H, g(fl | extra, thr, 0, float(kind)), 1, tx, 1, (5, 13))[0]
         return o, lay
     @staticmethod
-    def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False, out=0):
-        fl = 8192 | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, 0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
+    def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False, out=0, lag=None):   # lag: with frame generation, shown frames behind its vectors' frame
+        fl = 8192 | (0 if lag is None else 2048) | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, lag or 0.0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
@@ -189,6 +189,12 @@ def main():
                             for KEEP[0] in (False, True) if s.shade and contact else (False,):
                                 todo.append(('%s/%s/%s%s' % (v.name, s.name, what, ' (shadows kept)' if KEEP[0] else '' if contact else ' (contact off)'), pic[k], regions(k), v.show(f, fl, w, ip, contact), pic[0.0]))
                             KEEP[0] = False
+                    if v is DX and s.name in ('turn', 'orbit', 'walker', 'swing'):   # 2x frame generation: the frame halfway to the next rendered one, and that one, both moved with that one's vectors
+                        fl, _ = v.flow(f, scale=0.5, per=2.0); half = s.frame(round(t - 0.5, 2)); keepc = f.cur, f.prev
+                        for what, c, lag in (('generated', -0.5, 1.0), ('rendered', 0.0, 0.0)):
+                            k = round(c + 0.4, 2); f.cur, f.prev = put(rgba(q8(half if lag else pic[0.0]))), put(rgba(q8(pic[-1.0] if lag else half)))
+                            ids[k] = s.ids(round(t + k, 2)); todo.append(('DX/%s/warp, frame generation, %s frame' % (s.name, what), s.frame(round(t + k, 2)), regions(k), v.show(f, fl, 0.8, lag=lag), half if lag else pic[0.0]))
+                        f.cur, f.prev = keepc
                     if s.name == 'turn':             # vectors at the wrong size must score worse (the test can see it)
                         fl, _ = v.flow(f, scale=0.667); todo.append(('%s/%s/warp (vectors x0.667)' % (v.name, s.name), pic[ah], regions(ah), v.show(f, fl, ah), pic[0.0]))
             if s.name not in ('orbit', 'turn') or t != 10.0 or (only and 'hud' not in only and s.name not in only): flush(); continue

@@ -272,7 +272,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t4"
+#define BFI_ADDON_VERSION "1.0.80-t5"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2462,7 +2462,32 @@ float2 WarpShiftGame(float2 uv)
     // eases off as the motion slows, so a camera coming to a stop isn't pushed past where it stops and snapped back (ep9).
     const float known = clamp(warpLag, 0.0, warp);
     const float k = warpEase > 0.001 ? pow(max(bestK, 0.0), bestK > 1.0 ? min(warpEase, 1.0) : warpEase) : 1.0;   // warpEase: the strength (1 = before 1.0.49)
-    const float s = known + (warp - known) * k;
+    float s = known + (warp - known) * k;
+    // 1.0.80 (t5), a generated frame: the motion above is checked where the vectors' (rendered) frame has things, but the picture is
+    // taken from the generated one, where what is in front stood elsewhere: background that comes out from behind it by then is
+    // still hidden there, and what was taken was the thing in front -- a second copy of a character on its trailing side, as wide as
+    // the step (Control Resonant). So: is something nearer over the place taken? Then this pixel goes with that thing's motion,
+    // which leads to the background right beside it (what a rendered frame shows there).
+    if (warpLag > 0.0 && warp > 0.0 && bestNear < 1.5 && (flags & 262144) == 0)
+    {
+        const float2 q = uv - best * s;
+        const float bn = uncovered ? backNear : bestNear;
+        float4 over = float4(0.0, 0.0, 0.0, bn * 1.03);
+        bool found = false;
+        [unroll] for (int o = 0; o < 4; o++)
+        {
+            const float4 a = GameFlow(q + best * (warpLag * float(o) / 3.0));
+            if (a.z < 0.5 || a.w <= over.w) continue;
+            const float4 b = GameFlow(q + a.xy * warpLag);        // where that thing is in the vectors' frame, if it is over q in this one
+            if (b.z > 0.5 && b.w > over.w && length((b.xy - a.xy) * warpLag * osz) < 2.0) { over = b; found = true; }
+        }
+        if (found)
+        {
+            const float ko = warpEase > 0.001 ? pow(max(over.z - 1.0, 0.0), over.z > 2.0 ? min(warpEase, 1.0) : warpEase) : 1.0;
+            best = over.xy;
+            s = known + (warp - known) * ko;
+        }
+    }
     // Uncovered (1.0.51 test, flags & 2048): what comes out from behind something moving in front was hidden in this frame
     // (and, for steady motion, in every frame before it). Taking it with the background's motion takes the thing in front
     // from where it was -- a second, ghost edge behind it. Instead the background beside it is taken: from where the
@@ -13463,7 +13488,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.hudThr = (linear || (gc.hudMode != 0 && gc.hudMode != 4)) ? 0.08f : 0.04f;
 
     // 1. The HUD mask (when the game gives a HUD-less picture)
-    if (hl && hlForMask)
+    // 1.0.80 t5: not from one of frame generation's own frames -- the HUD-less picture is a rendered frame's, half a step or
+    // more away, and everything that moved between them counted as HUD and stood still. The rendered frame's mask is kept.
+    const bool genFrame = g_status.fgActive && fgIdx < fgK - 1;
+    if (genFrame) {}
+    else if (hl && hlForMask)
     {
         D3D12_RESOURCE_BARRIER hb[4]; UINT nh = 0;
         hb[nh++] = Transition(hFrame, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -13667,8 +13696,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gt::Mark(list, gt::Q_M2);
 
     // 3. The HUD layer (1.0.59 test): from the game's HUD colour and transparency (1); its transparency with the HUD-less
-    // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). Only for a rendered frame: the HUD
-    // buffers are a rendered frame's, and with frame generation the generated frames are shown before it.
+    // picture (2); the HUD-less picture alone where it is in the frame's encoding (0). The HUD-less pictures are a rendered
+    // frame's: what needs one (0, 2, 3, 6) is only for those. Frame generation lays the same HUD over its own frames, so the
+    // HUD's own colour or transparency (1, 4, 5) goes for them too (1.0.80 t5: without it the HUD stood still on one flash
+    // and moved with the scene on the next).
     int kind = -1;
     // 1.0.66 t6: HudCaptureAfterHud -- with the game's HUD texture captured, it gives the layer (kind 4, 5: bent and scaled as
     // set); the copies only add what is drawn after it, through the HUD mask
@@ -13702,7 +13733,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
     bool capLess = false;
     { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
-    if (kind < 0 && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
+    if (kind < 0 && !genFrame && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
     {
         // t20: the game's HUD textures' alpha (the larger of the two) and its own scene copied right before it blends them over
         // it (t9 the HUD-less picture, in the frame's encoding) -- the HUD as it was blended: frame - (1 - a) x scene, as with
@@ -13757,7 +13788,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // t33: the game's own HUD buffers, and a HUD texture the capture found besides (what those buffers leave out): its
     // alpha and colour in t10 / t11 (the captures are retired, not released, when replaced)
     if ((kind == 1 || kind == 2) && uiA && !uiAl) { uiAl = uiA; uiAlF = uiAF; }
-    if (kind >= 0 && g_status.fgActive && fgIdx < fgK - 1) kind = -1;
+    if (genFrame && kind != 1 && kind != 4 && kind != 5) kind = -1;
     if (kind >= 0 && EnsureLayer())
     {
         const int r = (int)(layerNext++ % (UINT)kLayerN);

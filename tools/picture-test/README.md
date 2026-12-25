@@ -18,11 +18,14 @@ the bumper: Keep contact edges with the object, on and off), also with its
 shadow on three kinds of road (Keep shadows with the object, off and on); someone walking past; a camera going round someone; thin bars; a fast
 turn, also with vectors at 0.667 of their size, with uneven frames, and coming to a stop (Ease off as the motion slows).
 
+**Frame generation** (DX): the frame halfway between two rendered ones and the rendered one after it, both moved with the rendered
+one's vectors, for the walk past, the turn and the two cameras going round someone (`orbit`, and faster: `swing`).
+
 **HUDs**: panels solid and see-through, thin text, a crosshair, a soft shadow, a glow with no transparency -- found as games hand them
 over or draw them: not at all; the frame copied before and after the HUD, also with a last pass changing the whole picture, and in HDR10; a
 HUD texture; that and the scene before it; the buffers for frame generation.
 
 **Not covered**: what the presenter's own code decides around the shaders (which frame is used, when a pass runs, finding the HUD
-in a game's drawing), frame generation, the CRT hand-off, camera cuts, timing.
+in a game's drawing, which of frame generation's frames is which), the CRT hand-off, camera cuts, timing.
 
 A new problem in a game: add the scene or the way of drawing that shows it, see it score badly, then fix it.

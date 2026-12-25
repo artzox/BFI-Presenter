@@ -115,6 +115,8 @@ SCENES = [
     Scene('walker', lambda t: (0.0, 1.3, 0.0, 0.0), [Card(-0.3, 0.3, 0, 1.8, 3.4, person, personmask, vx=0.07)], Card(-60, 60, 0, 9, 9, bricks)),
     # the camera moves sideways round someone standing: what is near moves more than what is far
     Scene('orbit', lambda t: (0.09 * t, 1.4, 0.0, -0.012 * t), [Card(-0.3, 0.3, 0, 1.8, 3.0, person, personmask)], WALL(14)),
+    # the camera swings round the character it follows: he stays put, everything behind him races past
+    Scene('swing', lambda t: (-3*np.sin(0.09*(t-10)), 1.4, 3-3*np.cos(0.09*(t-10)), 0.09*(t-10)), [Card(-0.3, 0.3, 0, 1.8, 3.0, person, personmask)], WALL(14)),
     # thin bars in front of a far wall
     Scene('fence', lambda t: (0.045 * t, 1.1, 0.0, 0.0), [Card(-6, 6, 0, 1.6, 3.2, rail, bars)], Card(-60, 60, 0, 9, 11, bricks)),
     # a fast turn on the spot
