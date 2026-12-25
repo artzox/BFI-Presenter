@@ -272,7 +272,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t5"
+#define BFI_ADDON_VERSION "1.0.80-t6"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -292,7 +292,7 @@ struct Settings
     int   splitSeam = 0;      // soft seam width in pixels (0 = hard edge)
     int   frameWarp = 0;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
                               // along the camera's motion instead of lit again (no frame is held back: no added latency)
-    float warpMax = 0.8f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 1.0 before 1.0.45)
+    float warpMax = 1.0f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 0.8 from 1.0.45 to 1.0.79)
     int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (30-95)
     int   warpGame = 1;       // FrameWarpGameMotion: use the game's own motion vectors and depth where it hands them to
                               // its upscaler (Streamline / DLSS, D3D12, 64-bit); otherwise the motion measured from the picture
@@ -373,8 +373,8 @@ struct Settings
     int   dlssOutState = 8;   // DlssOutputState (ini only): the state DLSS's output is in after its call (8 = unordered access)
     int   warpEase = 1;       // FrameWarpGameMotionEase (test, ini only): with the game's motion and frame generation, the
                               // part of a move past the rendered frame eases off as the game's motion slows (1 = on)
-    float warpMaxGameFg = 0.10f;   // FrameWarpGameMotionMaxAheadFG: with the game's motion and frame generation, at most this
-                              // many shown frames ahead (it overshot visibly from about 0.5 in 007 First Light)
+    float warpMaxGameFg = 1.0f;    // FrameWarpGameMotionMaxAheadFG: with the game's motion and frame generation, at most this
+                              // many shown frames ahead (0.10 until 1.0.79: generated frames showed doubled edges further out)
     int   warpFgMatch = 1;    // FrameWarpGameMotionFGMatch (1.0.80 t2 test, ini only): with frame generation, the vectors of the newest
                               // frame the GPU has finished (0 = the newest recorded, as before)
     int   warpGameCheck = 1;  // FrameWarpGameMotionCheck (test, ini only): every 2 s the game's motion and the measured one in the log
@@ -583,7 +583,7 @@ static void LoadSettings(Settings &s)
     s.splitPos = std::max(5, std::min(95, IniInt("SplitComparePosition", 50)));
     s.splitSeam = std::max(0, std::min(400, IniInt("SplitCompareSeamPx", 0)));
     s.frameWarp = IniInt("FrameWarp", 0) != 0 ? 1 : 0;      // 2 (even pacing, test builds t1-t2) is gone: fill
-    s.warpMax = std::max(0.25f, std::min(1.5f, IniFloat("FrameWarpMaxAhead", 0.8f)));
+    s.warpMax = std::max(0.25f, std::min(1.5f, IniFloat("FrameWarpMaxAhead", 1.0f)));
     s.warpMinRate = std::max(30, std::min(95, IniInt("FrameWarpMinRate", 75)));
     s.warpGame = IniInt("FrameWarpGameMotion", 1) != 0 ? 1 : 0;
     s.warpGameSign = IniInt("FrameWarpGameMotionSign", 1) < 0 ? -1 : 1;
@@ -620,7 +620,7 @@ static void LoadSettings(Settings &s)
     s.crtTexState = IniInt("CrtTextureState", 0xC0);
     s.dlssOutState = IniInt("DlssOutputState", 8);
     s.warpGuard = IniInt("FrameWarpGuard", 1) ? 1 : 0;
-    s.warpMaxGameFg = std::max(0.1f, std::min(1.5f, IniFloat("FrameWarpGameMotionMaxAheadFG", 0.10f)));
+    s.warpMaxGameFg = std::max(0.1f, std::min(1.5f, IniFloat("FrameWarpGameMotionMaxAheadFG", 1.0f)));
     s.warpEven = IniInt("FrameWarpEvenPacing", 0) ? 1 : 0;
     s.warpPauseLb = IniInt("FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.warpWholePx = IniInt("FrameWarpWholePixels", 0) ? 1 : 0;
@@ -3888,6 +3888,12 @@ static bool ShaderGet(ID3DBlob **out, bool *stopped)
                 WaitForSingleObject(g_waitSem, 0);           // free: taken and put back; not free: one given
                 ReleaseGameSlot();
             }
+#ifdef _WIN64
+            // 1.0.80 t6: the hooks for the game's vectors go in meanwhile (25 s here), not after it: which DLSS feature is which is
+            // only seen as the game creates them
+            static double hookT = 0.0;
+            if (Now() - hookT >= 1.0) { hookT = Now(); slp::Tick(hookT); ngx::Tick(hookT); }
+#endif
             if (!told && Now() - t0 > 2.0)
             {
                 told = true;
@@ -11791,6 +11797,7 @@ static const int kMvMark = 16, kHist = 16;
 static Entry    hist[kHist];                             // each entry's numbers as recorded, by its number (the textures stay ring[]'s)
 static int      mtN = 0, mtBehind = 0, mtMax = 0, mtNone = 0; static double mtT = 0.0;   // for the log
 static int  evalsSec = 0, presSec = 0; static double secT = 0.0;
+static std::atomic<double> slFeedT{-1e9};               // when Streamline last handed over a frame's vectors (1.0.80 t6)
 static double perEval = 1.0;                             // Presents per upscaler call over the last seconds (2 or 3 with frame generation)
 static int  fgK = 0;                                     // frame generation: shown frames per rendered one, a whole number (0 = not settled)
 static int  fgKNext = 0, fgKSecs = 0;
@@ -12737,6 +12744,7 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
     seq++;
     hist[seq % kHist] = e;
     via = from;
+    if (from == 0) slFeedT = Now();
     const char *srcName = from == 1 ? "DLSS (NGX)" : "Streamline";
     if (g_status.fgActive)
         SetState(e.hasDepth ? 1 : 2, "the game's motion vectors (%ux%u)%s from %s are used, with frame generation: each shown frame moves by 1/%.0f of a rendered frame's motion",
@@ -14647,6 +14655,16 @@ static void OnEval(void *cmd, const Handle *h, const void *params)
         nFeat[known ? f.feature : -1]++;
         if (known && f.feature != kSR && f.feature != kRR) { nOther++; return; }
         if (!known) nUnknown++;
+        // 1.0.80 t6: Streamline hands over this game's vectors already. A feature created before the hook (the first start with new
+        // shaders hooks late) can be DLSS frame generation's own, called once a rendered frame too: taken for the upscaler, each frame
+        // counted twice, 2x read as no frame generation, and the vectors weren't used at all (Control Resonant)
+        if (Now() - gmo::slFeedT.load() < 1.0)
+        {
+            static bool said = false;
+            if (!known && !said) { said = true; LOGI("BFI Presenter: DLSS (NGX): a feature created before the hook is left alone -- Streamline hands over this game's motion vectors"); }
+            nSl++;
+            return;
+        }
         if (!Layout(params)) return;
     }
     void *mv = GetRes(params, "MotionVectors", "#\x27");
