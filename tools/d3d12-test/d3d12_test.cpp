@@ -88,6 +88,50 @@ static void Play(double secs, bool hud = true, bool dlss = true) { const double 
 static double MB() { return (double)gmo::Bytes() / 1048576.0; }
 static int Pre() { int n = 0; for (auto p : g_pre) n += p != nullptr; return n; }
 static void Alive(const char *w) { const HRESULT h = g_device->GetDeviceRemovedReason(); CHECK(h == S_OK); printf("%-52s %6.1f MB, %d slots with textures, layer %.0f %.0f %.0f, device %s\n", w, MB(), Pre(), layerAt[0], layerAt[1], layerAt[2], h == S_OK ? "fine" : "LOST"); fflush(stdout); }
+// 1.0.80 t18: a flash drawn between two frames by the presenter's own root signature, search pass and picture shader. A bar that moved 40 pixels has
+// to stand halfway; again in the same moment the search isn't made anew; and with other motion sizes its texture is.
+static void Between(PFN_D3DCompile comp)
+{
+    ID3DBlob *pick = nullptr, *pic = nullptr; const double t0 = Now();
+    CHECK(Compile(comp, "PSIpPick", "ps_5_0", &pick)); printf("  the search compiled in %.0f s\n", Now() - t0); fflush(stdout); const double t1 = Now();
+    CHECK(Compile(comp, "PSMain", "ps_5_0", &pic)); printf("  the picture's shader in %.0f s\n", Now() - t1); fflush(stdout);
+    ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false)); IpPick ip; CHECK(ip.Init(g_device, rs, g_shBlob[0], pick)); if (!ip.Ok()) return;
+    ID3D12PipelineState *pso = nullptr; D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = rs; pd.VS = { g_shBlob[0]->GetBufferPointer(), g_shBlob[0]->GetBufferSize() }; pd.PS = { pic->GetBufferPointer(), pic->GetBufferSize() };
+    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15; pd.SampleMask = UINT_MAX; pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM; pd.SampleDesc.Count = 1; CHECK(SUCCEEDED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))));
+    // 0 newer, 1 older, 2 newer's motion, 3 older's motion, 4 the target; 5 the search's answer; the HUD layer 6
+    ID3D12Resource *tx[7] = {}; ID3D12DescriptorHeap *rh = nullptr, *vh = nullptr; D3D12_DESCRIPTOR_HEAP_DESC d = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 8, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 }; g_device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&rh));
+    d = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 }; g_device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&vh)); const UINT vs = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto R = [&](int i) { auto h = rh->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * rstep; return h; }; auto V = [&](int i) { auto h = vh->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * vs; return h; }; auto G = [&](int i) { auto h = vh->GetGPUDescriptorHandleForHeapStart(); h.ptr += i * vs; return h; };
+    D3D12_RESOURCE_BARRIER b[6];
+    for (int run = 0; run < 3; run++)
+    {
+        const UINT mw = run == 2 ? 480 : 556, mh = run == 2 ? 270 : 314;
+        ID3D12GraphicsCommandList *l = Open(pres, g_presFence);
+        if (run != 1)
+        {
+            for (int i = 0; i < 7; i++) if (i != 5 && !(run == 2 && (i < 2 || i == 4 || i == 6))) { tx[i] = Tex(i == 2 || i == 3 ? mw : W, i == 2 || i == 3 ? mh : H, i == 2 || i == 3 ? DXGI_FORMAT_R16G16B16A16_FLOAT : i == 6 ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R10G10B10A2_UNORM, true); g_device->CreateRenderTargetView(tx[i], nullptr, R(i)); g_device->CreateShaderResourceView(tx[i], nullptr, V(i)); }
+            const float sky[4] = { .2f, .3f, .4f, 1 }, car[4] = { .8f, .1f, .1f, 1 }, m[4] = { 40.0f / W, 0, 1, .3f }, one[4] = { 1, 1, 1, 1 }, none[4] = {}; const D3D12_RECT rn = { 440, 100, 640, 400 }, ro = { 400, 100, 600, 400 }, hud = { 500, 20, 560, 60 };
+            for (int i : { 0, 1, 2, 3, 6 }) { b[0] = Transition(tx[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET); if (run == 2 && (i < 2 || i == 6)) continue; l->ResourceBarrier(1, b); l->ClearRenderTargetView(R(i), i < 2 ? sky : i == 6 ? none : m, 0, nullptr);
+                if (i < 2) l->ClearRenderTargetView(R(i), car, 1, i ? &ro : &rn); if (i == 6) l->ClearRenderTargetView(R(i), one, 1, &hud); b[0] = Transition(tx[i], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON); l->ResourceBarrier(1, b); }
+        }
+        Constants c; memset(&c, 0, sizeof(c)); c.frames = 2; c.method = 2; c.gain = .5f; c.knee = .75f; c.ceilLin = 1; c.srcPerOutX = c.srcPerOutY = 1; c.warp = -.5f; c.warpPrevN = 1; c.warpSrc = 1; c.warpZoom = 1; c.warpFixMode = 256 + 128; c.flags = 8192u | 262144u | 2097152u;
+        for (int i : { 0, 1, 2, 3 }) b[i] = Transition(tx[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); b[4] = Transition(tx[6], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); b[5] = Transition(tx[4], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET); l->ResourceBarrier(6, b);
+        l->SetDescriptorHeaps(1, &vh); l->SetGraphicsRootSignature(rs); l->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
+        for (int i = 1; i < 14; i++) if (i != 9 && i != 8 && i != 10 && i != 13) l->SetGraphicsRootDescriptorTable(i, G(i == 5 || i == 7 ? 1 : i == 4 ? 2 : i == 11 ? 3 : i == 12 ? 6 : 0));
+        const UINT64 v = ++g_presFenceVal; CHECK(ip.Size(g_device, tx[2], V(5), [&](UINT64 f) { WaitFence(g_presFence, f, g_gameFenceEvent); }));
+        IpPick::Key k; memset(&k, 0, sizeof(k)); k.id = 5; k.prev = 4; k.a = tx[2]; k.b = tx[3]; k.warp = c.warp; k.mode = c.warpFixMode; k.flags = IpPick::KeyFlags(c.flags); ip.Draw(l, k, G(3), G(5), v);
+        const D3D12_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 }; const D3D12_RECT sc = { 0, 0, (LONG)W, (LONG)H }; auto rt = R(4); l->SetPipelineState(pso); l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc); l->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); l->DrawInstanced(3, 1, 0, 0); for (auto &x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter); b[5].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE; l->ResourceBarrier(6, b);
+        D3D12_TEXTURE_COPY_LOCATION ds = {}, s = {}; ds.pResource = rb; ds.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; ds.PlacedFootprint.Footprint = { DXGI_FORMAT_R10G10B10A2_UNORM, W, 260, 1, (W * 4 + 255) & ~255u }; s.pResource = tx[4]; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; D3D12_BOX bx = { 0, 0, 0, W, 260, 1 };
+        l->CopyTextureRegion(&ds, 0, 0, 0, &s, &bx); b[0] = Transition(tx[4], D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON); l->ResourceBarrier(1, b);
+        Send(pres, g_presQueue, g_presFence, v); while (g_presFence->GetCompletedValue() < v) Sleep(1); uint8_t *q = nullptr; rb->Map(0, nullptr, (void **)&q); auto red = [&](int X, int Y) { return (int)(*(uint32_t *)(q + Y * ((W * 4 + 255) & ~255u) + X * 4) & 1023); };
+        int l0 = -1, l1 = -1; for (int x = 0; x < (int)W; x++) if (red(x, 250) > 500) { if (l0 < 0) l0 = x; l1 = x; } printf("  between two frames, motion %ux%u: the bar at %d-%d (420-619), searches %d, used again %d\n", mw, mh, l0, l1, ip.made, ip.reused);
+        CHECK(std::abs(l0 - 420) <= 1 && std::abs(l1 - 619) <= 1); CHECK(std::abs(red(530, 40) - 205) <= 2 && std::abs(red(100, 250) - 205) <= 2); rb->Unmap(0, nullptr); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
+        CHECK(run == 0 ? ip.made == 1 && ip.reused == 0 : run == 1 ? ip.made == 1 && ip.reused == 1 : ip.made == 2);
+    }
+    ip.Free();
+}
 int main()
 {
     reshade::internal::get_reshade_module_handle(GetModuleHandleA(nullptr));
@@ -123,6 +167,9 @@ int main()
     { gmo::EnsureLayer(false); Play(2); Alive("the full layer"); CHECK(!gmo::LayerSmall()); CHECK(layerAt[0] == 1 && layerAt[1] == 0); }
     lag = true; Play(3); lag = false; Alive("the presenter's reads a frame late");
     Play(13); Alive("13 s on: idle slots given back"); int used = 0; for (auto t : g_slotUsed) used += Now() - t < 10.0; printf("  %d slots gone round, %d with textures\n", used, Pre()); CHECK(Pre() <= used);
+    Between((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile"));
+    ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 4.0, 60) && ipbrake::on.load()); ipbrake::on = false;
+    ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::Second(true, 4.0, 60));
     ReleaseFrameResources(); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); return 0;
 }

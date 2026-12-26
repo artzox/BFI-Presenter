@@ -288,7 +288,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t17"
+#define BFI_ADDON_VERSION "1.0.80-t18"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2750,8 +2750,13 @@ bool FetchWarped(float2 pos, out float3 c)
         if (lHere.a > kLayerSolid && lHere.r >= 0.0) return false;          // solid HUD: as rendered
     }
     gEdgeSeen = false;
-    float2 d = WarpShift(cp * inv) * size;
-    if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
+    const bool both = (flags & 262144) != 0 && ((uint)warpFixMode & 256u) != 0;   // interpolation from both frames (IpBoth)
+    float2 d = float2(0.0, 0.0);
+    [branch] if (!both)
+    {
+        d = WarpShift(cp * inv) * size;
+        if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
+    }
     if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
     if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
     // 1.0.79 (warpFixMode & 64, FrameWarpSmoothEdges): the motion is half the frame's size, so the edge of something moved came out
@@ -2774,15 +2779,12 @@ bool FetchWarped(float2 pos, out float3 c)
             gFillSeen = k0; gSoftBack = k1; gSoftAxis = k2; gContact = false;
         }
     }
-    const bool both = (flags & 262144) != 0 && ((uint)warpFixMode & 256u) != 0;   // interpolation from both frames (IpBoth)
     if (!soft && !both && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (lHere.r >= 0.0 && Still(int2(cp), size)) return false;   // under a dark rim (red below 0) an even sky is the same in every frame
     [branch] if (both)
     {
         float2 at;
-        // (the HUD mask alone: no layer, or HUD the layer's source leaves out -- held as rendered, as in a warped flash; t15 moved it)
-        if (warpSrc != 0 && (!layer || (lHere.a <= 0.0 && lHere.r >= 0.0)) && GameFlow(cp * inv).w < -0.5) return false;
         if (!IpBoth(cp, size, layer, lHere, c, at)) return false;
         gSrcPos = at;
         return true;
@@ -3026,9 +3028,12 @@ float3 IpPic(bool newer, float2 p, float2 size, bool layer)
     if (newer) return PicCR(src, p, inv);
     return PicCR(srcPrev, p, inv);
 }
-bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
+// 1.0.80 t18: a pass of its own (PSIpPick), at the motion's size and once per moment shown: x, y = the motion, z = 0 both frames, 1 the
+// newer, 2 the one before, 3 as rendered. In the picture's own shader (t15 to t17) it ran for every pixel of every refresh, and the shader
+// had grown so large that even a flash as rendered took 0.41 ms instead of 0.25; in a fast turn a flash took 7 ms.
+float4 IpChoose(float2 uv, float2 size, bool layer)
 {
-    const float2 inv = 1.0 / size, uv = cp * inv;
+    const float2 inv = 1.0 / size, cp = uv * size;
     const float f = 1.0 + warp, g = -warp;                // the moment shown: f after the frame before, g before the newer one
     // 1.0.80 t17, first the cheap way: most of the picture is one surface, or several moving as one -- the motions around lie on a plane, so
     // do the distances, and both frames show the thing there. Then nothing has to be searched. (t16 searched wherever the motions around
@@ -3058,17 +3063,9 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
             [branch] if (a.z > 0.5 && a.w > -0.5 && abs(a.w - mid.w) < 0.1 * mid.w && length((a.xy - v) * g * size) < max(1.5, 0.08 * length(v * size) * g) &&
                          b.z > 0.5 && b.w > -0.5 && dw < 0.1 && !HudAt(layer, qn, size) && !HudAt(layer, qo, size))
             {
-                at = qn * size;
-                c = IpPic(true, at, size, layer);
-                const float3 co = IpPic(false, qo * size, size, layer), df = abs(IpTone(c) - IpTone(co));
                 // (a shadow or a reflection moves over it: the search below looks into that)
-                [branch] if (max(max(df.r, df.g), df.b) < 0.04 || IpDiff(uv, v, f, g, size) <= 0.03)
-                {
-                    if (((uint)warpFixMode & 16u) == 0) c = lerp(co, c, f);
-                    gFromPrev = false; gFillSeen = 0;
-                    if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
-                    return true;
-                }
+                const float3 df = abs(IpTone(src.SampleLevel(linClamp, qn, 0).rgb) - IpTone(srcPrev.SampleLevel(linClamp, qo, 0).rgb));
+                [branch] if (max(max(df.r, df.g), df.b) < 0.04 || IpDiff(uv, v, f, g, size) <= 0.03) return float4(v, 0.0, 1.0);
             }
         }
     }
@@ -3111,6 +3108,7 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         }
         [loop] for (int j2 = 0; j2 < nd; j2++) if (length((done[j2] - v) * size) < same) { seen = true; break; }
         if (seen) continue;
+        if (nd >= 7) break;                               // (never more than this, however wild the motion: the cost has a ceiling)
         done[nd++] = v;
         const float2 qn = uv + v * g, qo = uv - v * f;
         const float4 b = OldFlow(qo);
@@ -3160,15 +3158,11 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
             float eb2 = 0.5 * e;
             [unroll] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb2 && !HudOn(layer, uv, alt[k2], f, g, size)) { eb2 = e2; mb = alt[k2]; } }
         }
-        const float2 pn = cp + mb * g * size, po = cp - mb * f * size;
-        c = IpPic(true, pn, size, layer);
-        if (((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, po, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
-        at = pn;
+        return float4(mb, 0.0, 0.5);
     }
     else if (one)
     {
-        at = cp + (newer ? m1 * g : -m1 * f) * size;
-        c = IpPic(newer, at, size, layer);
+        const float2 at = cp + (newer ? m1 * g : -m1 * f) * size;
         // One frame alone can't be checked against the other -- but if both show the same thing along with what is in front, or standing
         // still, and this is something else, it isn't what belongs here (the lit road shown in the shadow right under a car)
         const float2 alt1[3] = { m[2], m[4], float2(0.0, 0.0) };
@@ -3178,8 +3172,9 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         {
             const float2 ma = alt1[k1];
             const float3 s = lerp(srcPrev.SampleLevel(linClamp, uv - ma * f, 0).rgb, src.SampleLevel(linClamp, uv + ma * g, 0).rgb, f), df = abs(IpTone(s) - IpTone(IpMean(newer, at * inv, size)));
-            if (max(max(df.r, df.g), df.b) > 0.06) { c = s; at = cp + ma * g * size; }
+            if (max(max(df.r, df.g), df.b) > 0.06) return float4(ma, 0.0, 0.5);
         }
+        return float4(m1, newer ? 1.0 : 2.0, 0.5);
     }
     else
     {
@@ -3194,26 +3189,37 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
             if (ev < ea) { ea = ev; ma0 = v; }
         }
     }
-    if (ea < 0.02)
-    {
-        // in neither, by the vectors (where an arm meets the body, their edges a pixel or two off): what the two pictures agree on
-        const float2 pn = cp + ma0 * g * size;
-        c = lerp(IpPic(false, cp - ma0 * f * size, size, layer), IpPic(true, pn, size, layer), f);
-        at = pn;
-    }
-    else
+    // in neither, by the vectors (where an arm meets the body, their edges a pixel or two off): what the two pictures agree on
+    if (ea < 0.02) return float4(ma0, 0.0, 0.25);
     {
         // in neither: along with what is in front, the gap is in the same place of it -- where one of the frames shows the scene there
         const float2 qn = uv + m[4] * g, qo = uv - m[4] * f;
         const float4 a = GameFlow(qn), b = OldFlow(qo);
         const bool sn = a.z > 0.5 && a.w > -0.5 && a.w < near * 0.97 && InPic(qn) && !HudAt(layer, qn, size), so = b.z > 0.5 && b.w > -0.5 && b.w < near * 0.97 && InPic(qo) && !HudAt(layer, qo, size);
-        if (sn && (g < f || !so)) { at = qn * size; c = IpPic(true, at, size, layer); }
-        else if (so) { at = qo * size; c = IpPic(false, at, size, layer); }
-        else if (hudBy) return false;                     // the scene here is under the HUD in both: as rendered
-        else { at = clamp(uv + gap, 0.0, 1.0) * size; c = src.SampleLevel(linClamp, at * inv, 0).rgb; }
+        if (sn && (g < f || !so)) return float4(m[4], 1.0, 0.0);
+        if (so) return float4(m[4], 2.0, 0.0);
+        if (hudBy) return float4(0.0, 0.0, 3.0, 0.0);     // the scene here is under the HUD in both: as rendered
+        return g >= 0.25 ? float4(gap / g, 1.0, 0.0) : float4(-gap / f, 2.0, 0.0);
     }
     }
-    gFromPrev = nb <= -0.5 && one && !newer; gFillSeen = nb <= -0.5 && !one ? 2 : 0;   // FrameWarpInterpolateDebug
+}
+bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
+{
+    c = float3(0.0, 0.0, 0.0); at = cp;
+    const float f = 1.0 + warp, g = -warp;
+    uint w, h;
+    ipFlow.GetDimensions(w, h);
+    const float4 p = ipFlow.Load(int3(clamp(int2(cp / size * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+    if (p.z > 2.5) return false;
+    const float2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
+    at = p.z > 1.5 ? po : pn;
+    [branch] if (p.z > 1.5) c = IpPic(false, po, size, layer);
+    else
+    {
+        c = IpPic(true, pn, size, layer);
+        [branch] if (p.z < 0.5 && ((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, po, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
+    }
+    gFromPrev = p.z > 1.5; gFillSeen = p.w < 0.1 ? 2 : 0;   // FrameWarpInterpolateDebug
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
     return true;
 }
@@ -3778,6 +3784,23 @@ float DecayShare(uint s, float phi, float T, float n)
 float3 CrtColour(float2 pos) { return Fetch(pos); }
 #endif
 // @CRT_HANDOFF@
+// Interpolation from both frames, the search (IpChoose), drawn at the game motion's size with t13 = the motion of the frame before.
+float4 PSIpPick(float4 pos : SV_Position) : SV_Target
+{
+    uint w, h, sw, sh;
+    flowTex.GetDimensions(w, h);
+    src.GetDimensions(sw, sh);
+    const float2 uv = pos.xy / float2(w, h), size = float2(sw, sh);
+    const bool layer = (flags & 2097152) != 0;
+    if (GameFlow(uv).w < -0.5)
+    {
+        // (the HUD mask alone: no layer, or HUD the layer's source leaves out -- held as rendered, as in a warped flash; t15 moved it)
+        const float4 l = layer ? LayerTexel(int2(uv * size)) : float4(0.0, 0.0, 0.0, 0.0);
+        if (l.a <= 0.0 && l.r >= 0.0) return float4(0.0, 0.0, 3.0, 0.0);
+    }
+    WarpShiftGame(uv);                                    // gIpBest, gIpBack, gIpFront: where the search starts
+    return IpChoose(uv, size, layer);
+}
 float4 PSMain(float4 pos : SV_Position) : SV_Target
 {
     float3 c = CrtColour(pos.xy);
@@ -3871,6 +3894,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
 
 #include "bfi_warp.h"   // frame warp: motion between the last two frames (its shaders and passes)
 
+struct Constants;
 struct Constants
 {
     uint32_t outType, slot, frames, method;
@@ -3900,6 +3924,85 @@ struct Constants
                                              // 1.0.75 test: FrameWarpZoom (factor, 1 = off)
 };
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
+
+// The presenter's root signature: b0 the constants (0), t0 the frame (1), t1 (2), t2 (3), t3 (4), t4 (5), t5 (6), t6 (7), t7-t10 (8), b1 (9),
+// t11-t12 (10), t13 (11), t14 (12), t15-t16 (13).
+static bool MakeRootSig(ID3D12Device *dev, ID3D12RootSignature **out, bool cbv = true);   // cbv false: tools/d3d12-test (the software driver has no room for it)
+// Interpolation from both frames, the search (PSIpPick): a pass at the motion's size, drawn once per moment and read by the picture's shader as t13.
+struct IpPick
+{
+    ID3D12PipelineState *pso = nullptr; ID3D12Resource *tex = nullptr; ID3D12DescriptorHeap *rtv = nullptr;
+    UINT w = 0, h = 0; bool failed = false; UINT64 fence = 0;
+    struct Key { UINT64 id, prev; const void *a, *b, *l; float warp, mode; uint32_t flags; UINT gen; } key = {};
+    int made = 0, reused = 0;
+    static uint32_t KeyFlags(uint32_t f) { return f & (262144u | 2097152u | 1024u); }
+    bool Init(ID3D12Device *dev, ID3D12RootSignature *rs, ID3DBlob *vs, ID3DBlob *ps)
+    {
+        if (!vs || !ps) return false;
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
+        pd.pRootSignature = rs; pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() }; pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+        pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; pd.SampleMask = UINT_MAX;
+        pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT; pd.SampleDesc.Count = 1;
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 1;
+        return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))) && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv)));
+    }
+    bool Ok() const { return pso && rtv && !failed; }
+    // Its texture, at the motion's size (the view at srvCpu). Nothing of the presenter's may still read the one before: wait() waits for that.
+    template <class F> bool Size(ID3D12Device *dev, ID3D12Resource *flow, D3D12_CPU_DESCRIPTOR_HANDLE srvCpu, F wait)
+    {
+        const D3D12_RESOURCE_DESC fd = flow->GetDesc();
+        if (tex && w == (UINT)fd.Width && h == fd.Height) return true;
+        if (tex) { wait(fence); SafeRelease(tex); }
+        w = (UINT)fd.Width; h = fd.Height; key = {};
+        D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd = {}; rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+        rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tex)))) { failed = true; return false; }
+        dev->CreateRenderTargetView(tex, nullptr, rtv->GetCPUDescriptorHandleForHeapStart());
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Format = rd.Format; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
+        dev->CreateShaderResourceView(tex, &sv, srvCpu);
+        return true;
+    }
+    // The picture's root signature, constants and textures are set, with the motion of the frame before as t13 (old). Leaves its result there
+    // and the pipeline, target and viewport for the caller to set.
+    void Draw(ID3D12GraphicsCommandList *list, const Key &k, D3D12_GPU_DESCRIPTOR_HANDLE old, D3D12_GPU_DESCRIPTOR_HANDLE result, UINT64 fenceNow)
+    {
+        fence = fenceNow;
+        if (memcmp(&key, &k, sizeof(k)) == 0) { reused++; list->SetGraphicsRootDescriptorTable(11, result); return; }   // the cycle's other refreshes
+        key = k; made++;
+        list->SetGraphicsRootDescriptorTable(11, old);
+        D3D12_RESOURCE_BARRIER b = Transition(tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ResourceBarrier(1, &b);
+        const D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f }; const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
+        const D3D12_CPU_DESCRIPTOR_HANDLE rt = rtv->GetCPUDescriptorHandleForHeapStart();
+        list->SetPipelineState(pso); list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc); list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+        list->ResourceBarrier(1, &b);
+        list->SetGraphicsRootDescriptorTable(11, result);
+    }
+    void Free() { SafeRelease(pso); SafeRelease(tex); SafeRelease(rtv); }
+};
+// The brake: a flash drawn between two frames costs more than this for three seconds (the search and the picture, ms at the GPU) -- the simple
+// way from then on, until the game is restarted or the setting is switched off and on. t16 and t17 took 5 to 9 ms and halved the game's rate.
+namespace ipbrake
+{
+static std::atomic<bool> on{false};
+static int over = 0;
+constexpr double kMs = 3.0;
+static bool Second(bool both, double ms, int flashes)      // once a second; true: just pulled
+{
+    if (!both) { over = 0; return false; }
+    if (flashes < 10 || ms < 0.0) return false;
+    over = ms > kMs ? over + 1 : 0;
+    if (over < 3 || on.load()) return false;
+    on = true; over = 0;
+    return true;
+}
+}
 namespace hp { static void AtPresent(); static void Start(); static bool Running(); static int Done(); static void SetBB11(uint64_t); }
 namespace hc { static void AtPresent(); static void SetBB11(uint64_t); static bool UiTexture(); }
 static ID3D11Texture2D *Stage11(UINT s);   // DX11: the staging frame on the game's device (1.0.60, the HUD layer)
@@ -4022,6 +4125,87 @@ static double AblAvgAt(const float *cells, double C, bool rolling, int frames, b
 typedef HRESULT (WINAPI *PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
                                         LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 
+static bool MakeRootSig(ID3D12Device *dev, ID3D12RootSignature **out, bool cbv)
+{
+    ID3DBlob *rsBlob = nullptr, *rsErr = nullptr;
+    D3D12_DESCRIPTOR_RANGE range = {};
+    range.RangeType          = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    range.NumDescriptors     = 1;
+    range.BaseShaderRegister = 0;
+    D3D12_DESCRIPTOR_RANGE rangeApl = range;
+    rangeApl.BaseShaderRegister = 1;                   // t1: the APL Limiter's value (or its cells)
+    D3D12_DESCRIPTOR_RANGE rangeNew = range;
+    rangeNew.BaseShaderRegister = 2;                   // t2: split comparison's newest game frame
+    D3D12_DESCRIPTOR_RANGE rangeFlow = range;
+    rangeFlow.BaseShaderRegister = 3;                  // t3: frame warp's motion
+    D3D12_DESCRIPTOR_RANGE rangePrev = range;
+    rangePrev.BaseShaderRegister = 4;                  // t4: frame warp's frame shown before
+    D3D12_DESCRIPTOR_RANGE rangePreC = range;
+    rangePreC.BaseShaderRegister = 5;                  // t5: this frame from before ReShade's effects (FrameWarpStillBeforeEffects)
+    D3D12_DESCRIPTOR_RANGE rangePreP = range;
+    rangePreP.BaseShaderRegister = 6;                  // t6: and the frame shown before, likewise
+    D3D12_DESCRIPTOR_RANGE rangeCrt = range;
+    rangeCrt.BaseShaderRegister = 7; rangeCrt.NumDescriptors = 4;   // t7-t10: CRT hand-off's halation, glow, wide glow, the frame before ReShade's window
+    D3D12_DESCRIPTOR_RANGE rangeCrtPost = range;
+    rangeCrtPost.BaseShaderRegister = 11; rangeCrtPost.NumDescriptors = 2;   // t11-t12: CRT hand-off's pass before, grain's texture
+    D3D12_DESCRIPTOR_RANGE rangeIp = range;
+    rangeIp.BaseShaderRegister = 13;                   // t13: frame interpolation's motion at the moment shown (1.0.54 test)
+    D3D12_DESCRIPTOR_RANGE rangeLayer = range;
+    rangeLayer.BaseShaderRegister = 14;                // t14: the HUD layer (1.0.59 test)
+    D3D12_DESCRIPTOR_RANGE rangeFix = range;
+    rangeFix.BaseShaderRegister = 15; rangeFix.NumDescriptors = 2;                  // t15: where the measured motion replaces the game's (1.0.75 test)
+    D3D12_ROOT_PARAMETER params[14] = {};
+    params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants.ShaderRegister = 0;
+    params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
+    params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[1].DescriptorTable.NumDescriptorRanges = 1;
+    params[1].DescriptorTable.pDescriptorRanges   = &range;
+    params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[2] = params[1];
+    params[2].DescriptorTable.pDescriptorRanges   = &rangeApl;
+    params[3] = params[1];
+    params[3].DescriptorTable.pDescriptorRanges   = &rangeNew;
+    params[4] = params[1];
+    params[4].DescriptorTable.pDescriptorRanges   = &rangeFlow;
+    params[5] = params[1];
+    params[5].DescriptorTable.pDescriptorRanges   = &rangePrev;
+    params[6] = params[1];
+    params[6].DescriptorTable.pDescriptorRanges   = &rangePreC;
+    params[7] = params[1];
+    params[7].DescriptorTable.pDescriptorRanges   = &rangePreP;
+    params[8] = params[1];
+    params[8].DescriptorTable.pDescriptorRanges   = &rangeCrt;
+    params[9].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;   // b1: CRT hand-off's settings
+    params[9].Descriptor.ShaderRegister = 1;
+    params[9].ShaderVisibility          = D3D12_SHADER_VISIBILITY_PIXEL;
+    if (!cbv) { params[9] = {}; params[9].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; params[9].Constants.ShaderRegister = 1; params[9].Constants.Num32BitValues = 1; params[9].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL; }
+    params[10] = params[1];
+    params[10].DescriptorTable.pDescriptorRanges  = &rangeCrtPost;
+    params[11] = params[1];
+    params[11].DescriptorTable.pDescriptorRanges  = &rangeIp;
+    params[12] = params[1];
+    params[12].DescriptorTable.pDescriptorRanges  = &rangeLayer;
+    params[13] = params[1];
+    params[13].DescriptorTable.pDescriptorRanges  = &rangeFix;
+    D3D12_STATIC_SAMPLER_DESC samp = {};
+    samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    samp.MaxLOD = D3D12_FLOAT32_MAX;
+    samp.ShaderRegister = 0;
+    samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {};
+    rsd.NumParameters = 14;
+    rsd.pParameters   = params;
+    rsd.NumStaticSamplers = 1;
+    rsd.pStaticSamplers   = &samp;
+    bool ok = SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr));
+    ok = ok && SUCCEEDED(dev->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(), IID_PPV_ARGS(out)));
+    SafeRelease(rsBlob); SafeRelease(rsErr);
+    return ok;
+}
+
 static bool Compile(PFN_D3DCompile compile, const char *entry, const char *target, ID3DBlob **out)
 {
     ID3DBlob *err = nullptr;
@@ -4077,10 +4261,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpHudLayer",                                        // the HUD layer (kWarpShader, 1.0.59 test)
                                          "PSWarpFix",                                             // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
                                          "PSWarpScore",                                           // self-tune: Edge dilation reaches scored (kWarpShader, 1.0.76 test)
-                                         "PSWarpShade" };                                         // the light on moving ground (kWarpShader, 1.0.77 test)
+                                         "PSWarpShade",                                           // the light on moving ground (kWarpShader, 1.0.77 test)
+                                         "PSIpPick" };                                         // the light on moving ground (kWarpShader, 1.0.77 test)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 19;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 20;
+static const int kShIpPick = 19;                 // interpolation from both frames: which motion, from which frame (1.0.80 t18)
 static const int kShWarpShade = 18;              // FrameWarpKeepShadows (1.0.77 test)
 static const int kShWarpScore = 17;              // FrameWarpSelfTuneMeasure (1.0.76 test)
 static const int kShWarpFix = 16;                // FrameWarpMeasuredWhereWrong's map (1.0.75 test)
@@ -5267,7 +5453,7 @@ static DWORD WINAPI PresenterThread(void *)
     ID3D12GraphicsCommandList *list = nullptr;
     ID3D12RootSignature *rootSig = nullptr;
     ID3D12PipelineState *pso = nullptr, *psoMeas = nullptr;
-    ID3DBlob *vs = nullptr, *ps = nullptr, *psMeas = nullptr, *psAplC = nullptr, *psAplR = nullptr, *rsBlob = nullptr, *rsErr = nullptr;
+    ID3DBlob *vs = nullptr, *ps = nullptr, *psMeas = nullptr, *psAplC = nullptr, *psAplR = nullptr;
     ID3D12Resource *measRt = nullptr, *measRb = nullptr;
     // Frame warp's GPU time (timing log): four timestamps per real buffer -- around frame warp's own passes and
     // around the per-refresh draw -- read back when that buffer is next recorded (its list is done by then).
@@ -5303,6 +5489,8 @@ static DWORD WINAPI PresenterThread(void *)
     UINT64 ipLastId = 0;
     float  ipLastBack = -1.0f;
     bool   ipFailed = false, ipLogged = false, ipOutSrv = false;   // ipOutSrv: the resolved motion is in PIXEL_SHADER_RESOURCE
+    IpPick ipPick;                           // interpolation from both frames, the search (1.0.80 t18)
+    bool   secIpBoth = false;                // drawn from both frames this second (for the brake)
     double warpAhead = 0.0;                  // this strobe cycle: game frames ahead of the frame it shows
     // Interpolation while frames are missing (FrameWarpInterpolate, test 1.0.51): at the first missing frame the presenter
     // falls one game frame behind and shows each strobe cycle at a point between two finished frames (ipP, in frame ids):
@@ -5390,6 +5578,7 @@ static DWORD WINAPI PresenterThread(void *)
     const UINT kIpSrv = kRingSrv + 8;                            // frame interpolation: u0-u2 (landing x, y, resolved), then the resolved as t13
     UINT   ringGenSeen = ~0u, ringRtGen = 0, ringRtSeen = ~0u;
     const UINT kLayerSrv = kIpSrv + 4;                           // the HUD layers (1.0.59 test, gmo), as t14
+    const UINT kIpPickSrv = kLayerSrv + 4;                       // interpolation from both frames: the search's answer, as t13
     UINT   layerViewsSeen = ~0u;
     UINT   crtGrainReused = 0, crtGrainMade = 0;                // moved flashes: with their frame's grain, with their own
     double crtGrainLogT = 0.0;
@@ -5425,7 +5614,7 @@ static DWORD WINAPI PresenterThread(void *)
     hd.NumDescriptors = n;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 4;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59)   // the stage frames, the APL Limiter's cells and its 1x1 average,
+    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 4 + 1;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59), + 1: the search's answer   // the stage frames, the APL Limiter's cells and its 1x1 average,
                                                                        // frame warp's textures, the game's own motion per stage slot
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
@@ -5475,80 +5664,7 @@ static DWORD WINAPI PresenterThread(void *)
 
     if (ok)
     {
-        D3D12_DESCRIPTOR_RANGE range = {};
-        range.RangeType          = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        range.NumDescriptors     = 1;
-        range.BaseShaderRegister = 0;
-        D3D12_DESCRIPTOR_RANGE rangeApl = range;
-        rangeApl.BaseShaderRegister = 1;                   // t1: the APL Limiter's value (or its cells)
-        D3D12_DESCRIPTOR_RANGE rangeNew = range;
-        rangeNew.BaseShaderRegister = 2;                   // t2: split comparison's newest game frame
-        D3D12_DESCRIPTOR_RANGE rangeFlow = range;
-        rangeFlow.BaseShaderRegister = 3;                  // t3: frame warp's motion
-        D3D12_DESCRIPTOR_RANGE rangePrev = range;
-        rangePrev.BaseShaderRegister = 4;                  // t4: frame warp's frame shown before
-        D3D12_DESCRIPTOR_RANGE rangePreC = range;
-        rangePreC.BaseShaderRegister = 5;                  // t5: this frame from before ReShade's effects (FrameWarpStillBeforeEffects)
-        D3D12_DESCRIPTOR_RANGE rangePreP = range;
-        rangePreP.BaseShaderRegister = 6;                  // t6: and the frame shown before, likewise
-        D3D12_DESCRIPTOR_RANGE rangeCrt = range;
-        rangeCrt.BaseShaderRegister = 7; rangeCrt.NumDescriptors = 4;   // t7-t10: CRT hand-off's halation, glow, wide glow, the frame before ReShade's window
-        D3D12_DESCRIPTOR_RANGE rangeCrtPost = range;
-        rangeCrtPost.BaseShaderRegister = 11; rangeCrtPost.NumDescriptors = 2;   // t11-t12: CRT hand-off's pass before, grain's texture
-        D3D12_DESCRIPTOR_RANGE rangeIp = range;
-        rangeIp.BaseShaderRegister = 13;                   // t13: frame interpolation's motion at the moment shown (1.0.54 test)
-        D3D12_DESCRIPTOR_RANGE rangeLayer = range;
-        rangeLayer.BaseShaderRegister = 14;                // t14: the HUD layer (1.0.59 test)
-        D3D12_DESCRIPTOR_RANGE rangeFix = range;
-        rangeFix.BaseShaderRegister = 15; rangeFix.NumDescriptors = 2;                  // t15: where the measured motion replaces the game's (1.0.75 test)
-        D3D12_ROOT_PARAMETER params[14] = {};
-        params[0].ParameterType            = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants.ShaderRegister = 0;
-        params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
-        params[0].ShaderVisibility         = D3D12_SHADER_VISIBILITY_PIXEL;
-        params[1].ParameterType                       = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[1].DescriptorTable.NumDescriptorRanges = 1;
-        params[1].DescriptorTable.pDescriptorRanges   = &range;
-        params[1].ShaderVisibility                    = D3D12_SHADER_VISIBILITY_PIXEL;
-        params[2] = params[1];
-        params[2].DescriptorTable.pDescriptorRanges   = &rangeApl;
-        params[3] = params[1];
-        params[3].DescriptorTable.pDescriptorRanges   = &rangeNew;
-        params[4] = params[1];
-        params[4].DescriptorTable.pDescriptorRanges   = &rangeFlow;
-        params[5] = params[1];
-        params[5].DescriptorTable.pDescriptorRanges   = &rangePrev;
-        params[6] = params[1];
-        params[6].DescriptorTable.pDescriptorRanges   = &rangePreC;
-        params[7] = params[1];
-        params[7].DescriptorTable.pDescriptorRanges   = &rangePreP;
-        params[8] = params[1];
-        params[8].DescriptorTable.pDescriptorRanges   = &rangeCrt;
-        params[9].ParameterType             = D3D12_ROOT_PARAMETER_TYPE_CBV;   // b1: CRT hand-off's settings
-        params[9].Descriptor.ShaderRegister = 1;
-        params[9].ShaderVisibility          = D3D12_SHADER_VISIBILITY_PIXEL;
-        params[10] = params[1];
-        params[10].DescriptorTable.pDescriptorRanges  = &rangeCrtPost;
-        params[11] = params[1];
-        params[11].DescriptorTable.pDescriptorRanges  = &rangeIp;
-        params[12] = params[1];
-        params[12].DescriptorTable.pDescriptorRanges  = &rangeLayer;
-        params[13] = params[1];
-        params[13].DescriptorTable.pDescriptorRanges  = &rangeFix;
-        D3D12_STATIC_SAMPLER_DESC samp = {};
-        samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        samp.MaxLOD = D3D12_FLOAT32_MAX;
-        samp.ShaderRegister = 0;
-        samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rsd = {};
-        rsd.NumParameters = 14;
-        rsd.pParameters   = params;
-        rsd.NumStaticSamplers = 1;
-        rsd.pStaticSamplers   = &samp;
-        ok = SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsBlob, &rsErr));
-        ok = ok && SUCCEEDED(g_device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                                           IID_PPV_ARGS(&rootSig)));
+        ok = MakeRootSig(g_device, &rootSig);
     }
     if (ok && csIp[0] && csIp[1] && csIp[2] && csIp[3])
     {
@@ -5594,6 +5710,11 @@ static DWORD WINAPI PresenterThread(void *)
         pd.RTVFormats[0]    = g_desc.Format;
         pd.SampleDesc.Count = 1;
         ok = SUCCEEDED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
+        if (ok && !ipPick.Init(g_device, rootSig, vs, g_shBlob[kShIpPick]))
+        {
+            ipPick.Free();
+            LOGW("BFI Presenter: frame interpolation: the pass for drawing from both frames could not be made -- the simple way is used");
+        }
         if (!ok) LOGE("BFI Presenter: CreateGraphicsPipelineState failed");
         // ABL guard: a 32x18 float target, its view and a readback buffer.
         if (ok && psMeas)
@@ -6734,10 +6855,11 @@ static DWORD WINAPI PresenterThread(void *)
                 { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
                 const char *pauseWhy = nullptr;
                 if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
-                else if (s.warpInterpBoth && !s.warpInterpSplat && gsrc == 1 && gmo::SlotFor(warpPrev, warpPrevId) == 1 &&
+                else if (s.warpInterpBoth && !ipbrake::on.load() && ipPick.Ok() && !s.warpInterpSplat && gsrc == 1 && gmo::SlotFor(warpPrev, warpPrevId) == 1 &&
                          (gFlowOld = gmo::FlowFor(warpPrev, gameFlowGen)) != nullptr && gFlowOld != gFlow)
                 {
                     c.warpFixMode += 256.0f;
+                    secIpBoth = true;
                     static bool said = false;
                     if (!said) { said = true; LOGI("BFI Presenter: frame interpolation: drawn from both frames (FrameWarpInterpolateBoth)"); }
                 }
@@ -7023,7 +7145,7 @@ static DWORD WINAPI PresenterThread(void *)
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         // Frame warp: a frame's first refresh measures its brightness pyramid (one pass over the frame, four tiny
         // ones); the motion from the frame before is measured only when the frame is shown moved, once per pair.
-        const bool tsOn = tsHeap && (logf || cost::Running());   // timed only while the timing log or the cost test runs
+        const bool tsOn = tsHeap && (logf || cost::Running() || gFlowOld);   // timed only while the timing log or the cost test runs, and for ipbrake
         tsCrtN[bi] = 0;
         if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 0);
         // Frame warp check: the two motions read back (a cycle or more later), averaged and logged.
@@ -7379,13 +7501,34 @@ static DWORD WINAPI PresenterThread(void *)
             nsrv.ptr += (UINT64)(pickNew2 >= 0 ? pickNew2 : pick) * srvStride;
             list->SetGraphicsRootDescriptorTable(3, nsrv);
         }
+        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 2);
+        if (gFlowOld)                                     // interpolation from both frames: which motion, from which frame (counted as part of the flash)
+        {
+            D3D12_CPU_DESCRIPTOR_HANDLE pc = srvHeap->GetCPUDescriptorHandleForHeapStart(); pc.ptr += (SIZE_T)kIpPickSrv * srvStride;
+            D3D12_GPU_DESCRIPTOR_HANDLE pg = srvHeap->GetGPUDescriptorHandleForHeapStart(), og = pg;
+            pg.ptr += (UINT64)kIpPickSrv * srvStride; og.ptr += (UINT64)(kGameFlowSrv + (UINT)warpPrev) * srvStride;
+            if (ipPick.Size(g_device, gFlow, pc, [&](UINT64 v) { for (int i = 0; i < 2000 && g_presFence->GetCompletedValue() < v; i++) Sleep(1); }))
+            {
+                IpPick::Key k; memset(&k, 0, sizeof(k));
+                k.id = pickId; k.prev = warpPrevId; k.a = gFlow; k.b = gFlowOld; k.l = hudLay; k.warp = c.warp; k.mode = c.warpFixMode;
+                k.flags = IpPick::KeyFlags(c.flags); k.gen = gameFlowGen;
+                ipPick.Draw(list, k, og, pg, reserve);
+                list->SetPipelineState(pso);
+            }
+            else
+            {
+                // no texture for it: this flash the simple way (and all from now on, ipPick.Ok)
+                c.warpFixMode -= 256.0f;
+                list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
+                LOGW("BFI Presenter: frame interpolation: no memory for drawing from both frames -- the simple way is used");
+            }
+        }
         D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)g_desc.Width, (float)g_desc.Height, 0.0f, 1.0f };
         D3D12_RECT sc = { 0, 0, (LONG)g_desc.Width, (LONG)g_desc.Height };
         list->RSSetViewports(1, &vp);
         list->RSSetScissorRects(1, &sc);
         list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        if (tsOn) list->EndQuery(tsHeap, D3D12_QUERY_TYPE_TIMESTAMP, kTsQ * bi + 2);
         // CRT hand-off: the main shader's CRT build, with this slot's halation and glow and the shader's settings
         const bool crtDraw = (c.flags & 65536u) != 0 && psoCrt;
         const bool darkOne = s.enabled && c.frames >= 2 && c.slot != 0;
@@ -9994,6 +10137,25 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                 }
                 cost::Tick(stNow, rs);
+                if (!s.warpInterp || !s.warpInterpBoth) ipbrake::on = false;
+                if (ipbrake::Second(secIpBoth && !cost::Running(), secDrawWarpN ? secDrawWarpMs / secDrawWarpN : -1.0, secDrawWarpN))
+                    LOGW("BFI Presenter: frame interpolation: drawing from both frames costs %.1f ms a flash at the GPU -- the simple way from now on (FrameWarpInterpolateBoth off and on tries again)",
+                         secDrawWarpMs / secDrawWarpN);
+                if (stNow.ipNow > 0 && secDrawWarpN)
+                {
+                    // what interpolation costs, every 10 s: a drawn refresh (two to a flash at 120 Hz), and the search made once for both
+                    static double sum = 0.0, most = 0.0, sayT = 0.0; static int cnt = 0, m0 = 0, r0 = 0;
+                    const double ms = secDrawWarpMs / secDrawWarpN;
+                    sum += secDrawWarpMs; cnt += secDrawWarpN; most = std::max(most, ms);
+                    if (sayT <= 0.0) { sayT = t; m0 = ipPick.made; r0 = ipPick.reused; }
+                    if (t - sayT >= 10.0)
+                    {
+                        LOGI("BFI Presenter: frame interpolation's cost at the GPU, last 10 s: %.2f ms a drawn refresh (%.2f in the worst second), %d of them; searches %d, used again %d%s",
+                             sum / cnt, most, cnt, ipPick.made - m0, ipPick.reused - r0, ipbrake::on.load() ? "; the simple way" : "");
+                        sum = most = 0.0; cnt = 0; sayT = t; m0 = ipPick.made; r0 = ipPick.reused;
+                    }
+                }
+                secIpBoth = false;
                 if (rfxf)
                 {
                     fprintf(rfxf, "%.3f,%.1f,%d,%d,%d,%d,%d,%d,%d,%d,%.2f,%d,%d,%.2f,%.2f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.2f,%.2f,%d,%d,%d,%.2f,%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%.1f,%.1f,%d,%.2f,%d,%.1f,%d,%.0f,%.0f,%.0f\n",
@@ -10012,10 +10174,10 @@ static DWORD WINAPI PresenterThread(void *)
                             stNow.gpuLoad, stNow.gpuGame, stNow.gpuStalls, stNow.gpuWaitMax, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1,
                             userCap == 6 && !stNow.fgActive ? (double)s.capFps : 0.0, autoFpsNow > 0.0f ? 1 : 0,
                             stNow.vramUse, stNow.vramBudget, g_vramSys.load());   // 1.0.74: the frame rate cap's rate in use, and whether it is the automatic one's
-                    secWarpPassMs = secDrawWarpMs = secDrawPlainMs = 0.0;
-                    secWarpPassN = secDrawWarpN = secDrawPlainN = 0;
                     fflush(rfxf);
                 }
+                secWarpPassMs = secDrawWarpMs = secDrawPlainMs = 0.0;
+                secWarpPassN = secDrawWarpN = secDrawPlainN = 0;
                 relSum = relMax = 0.0; relN = 0;
                 secIpBetween = secIpAsIs = 0;
             }
@@ -10107,9 +10269,8 @@ static DWORD WINAPI PresenterThread(void *)
     for (int i = 0; i < kIpPasses; i++) { SafeRelease(csIp[i]); SafeRelease(ipPso[i]); }
     for (int i = 0; i < 3; i++) SafeRelease(ipRes[i]);
     SafeRelease(ipRs);
+    ipPick.Free();
     SafeRelease(rootSig);
-    SafeRelease(rsBlob);
-    SafeRelease(rsErr);
     SafeRelease(vs);
     SafeRelease(ps);
     SafeRelease(list);

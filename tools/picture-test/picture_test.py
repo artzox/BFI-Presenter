@@ -11,8 +11,8 @@ def sh(*a):
 def build():
     rd = lambda p: open(os.path.join(ROOT, p), encoding='utf-8').read()
     cut = lambda s, n: s[s.index('static const char %s[] = R"HLSL(' % n):].split('R"HLSL(', 1)[1].split(')HLSL"', 1)[0]
-    main = rd('dx/bfi_presenter.cpp'); open(T + '/main.hlsl', 'w').write(cut(main, 'kShader')); open(T + '/warp.hlsl', 'w').write(cut(rd('dx/bfi_warp.h'), 'kWarpShader'))
-    for f, e in (('main', 'PSMain'), ('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
+    main = rd('dx/bfi_presenter.cpp'); PASS[0] = 'PSIpPick' in main; open(T + '/main.hlsl', 'w').write(cut(main, 'kShader')); open(T + '/warp.hlsl', 'w').write(cut(rd('dx/bfi_warp.h'), 'kWarpShader'))
+    for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
         sh('glslangValidator', '-D', '-V', '-S', 'frag', '-e', e, '--source-entrypoint', e, '--hlsl-offsets', '--stb', 'frag', '0', '--ssb', 'frag', '100', '--scb', 'frag', '200', T + '/%s.hlsl' % f, '-o', T + '/%s.spv' % e)
     open(T + '/v.vert', 'w').write('#version 450\nvoid main(){vec2 u=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);gl_Position=vec4(u*2.0-1.0,0,1);}'); sh('glslangValidator', '-V', T + '/v.vert', '-o', T + '/v.spv')
     vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
@@ -28,6 +28,7 @@ def get(o): return np.fromfile(o[0], np.float32).reshape(o[2], o[1], 4)
 ZERO = None
 SMALL = '--small-layer' in sys.argv   # 1.0.80 t14: the one-channel HUD layer where the presenter uses it (kinds 4, 5); with --keep / --against: the same picture as the full one
 BOTH = '--both' in sys.argv     # 1.0.80 t15: interpolation from both frames
+PASS = [False]  # 1.0.80 t18: the search in a pass of its own
 KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
 MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
@@ -59,6 +60,7 @@ class DX:
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
         if interp and BOTH: t[13] = f.oldflow
+        if interp and BOTH and PASS[0]: t[13] = dx_pass('PSIpPick', flow[1], flow[2], c, 0, t, 1, (0, 17))[0]
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
         return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 17), 'rgba32f')[0]
 class VK:

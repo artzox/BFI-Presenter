@@ -452,6 +452,7 @@ static void FillRows(const Status &st, Settings &s)
         ui::Choice("Which flashes##ip", w, 0, kMain, { "Automatic", "Only missing", "Even pacing" }, kW[w]);
         if (w != w0) s.warpInterp = toIni[w];
         ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "Checks every place in both frames: cleaner gaps between arms and body, and shadows that stay put. A little more graphics card time.");
+        if (ipbrake::on.load()) ui::Warn("Drawing from both frames cost too much graphics card time, so the simple way is used now. Switch this off and on to try again.");
         const int ip = st.ipNow;
         ui::Note("%s", ip == -1 ? "Not with frame generation: the last frame is moved instead." :
                        ip == -2 ? "Needs the game's motion vectors: the last frame is moved instead." :
