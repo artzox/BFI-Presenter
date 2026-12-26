@@ -43,6 +43,9 @@ def person(x, y):
 def personmask(x, y):
     head = (x * x + (y - 1.62) ** 2) < 0.135 ** 2; body = (np.abs(x) < 0.24) & (y > 0.8) & (y < 1.46)
     legs = (np.abs(np.abs(x) - 0.12) < 0.085) & (y <= 0.82); return head | body | legs
+def armsmask(x, y):         # hands on the hips: the scene shows between each arm and the body, and between the legs
+    a = np.abs(x); up = np.abs(a - (0.24 + (1.42 - y) * 0.72)) < 0.05; low = np.abs(a - (0.24 + (y - 0.86) * 0.72)) < 0.05
+    return personmask(x, y) | (up & (y <= 1.44) & (y >= 1.14)) | (low & (y < 1.14) & (y > 0.84))
 def rail(x, y): return rgb(*(3 * [0.12 + 0.05 * np.sin(y * 9)]))
 def bars(x, y): return ((x % 0.30) < 0.035) | (np.abs(y - 1.35) < 0.03) | (np.abs(y - 0.25) < 0.03)
 
@@ -117,6 +120,9 @@ SCENES = [
     Scene('orbit', lambda t: (0.09 * t, 1.4, 0.0, -0.012 * t), [Card(-0.3, 0.3, 0, 1.8, 3.0, person, personmask)], WALL(14)),
     # the camera swings round the character it follows: he stays put, everything behind him races past
     Scene('swing', lambda t: (-3*np.sin(0.09*(t-10)), 1.4, 3-3*np.cos(0.09*(t-10)), 0.09*(t-10)), [Card(-0.3, 0.3, 0, 1.8, 3.0, person, personmask)], WALL(14)),
+    # hands on the hips while the camera swings round, slowly and fast: small windows of scene that belong to neither edge
+    Scene('arms', lambda t: (-3*np.sin(0.025*(t-10)), 1.4, 3-3*np.cos(0.025*(t-10)), 0.025*(t-10)), [Card(-0.6, 0.6, 0, 1.8, 3.0, person, armsmask)], WALL(14)),
+    Scene('arms fast', lambda t: (-3*np.sin(0.07*(t-10)), 1.4, 3-3*np.cos(0.07*(t-10)), 0.07*(t-10)), [Card(-0.6, 0.6, 0, 1.8, 3.0, person, armsmask)], WALL(14)),
     # thin bars in front of a far wall
     Scene('fence', lambda t: (0.045 * t, 1.1, 0.0, 0.0), [Card(-6, 6, 0, 1.6, 3.2, rail, bars)], Card(-60, 60, 0, 9, 11, bricks)),
     # a fast turn on the spot

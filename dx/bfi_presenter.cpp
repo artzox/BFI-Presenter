@@ -288,7 +288,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t14"
+#define BFI_ADDON_VERSION "1.0.80-t15"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -323,6 +323,7 @@ struct Settings
                                    // 1 only the missing frames drawn between two (the rest as rendered), 2 even pacing (every cycle at its time),
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
+    int   warpInterpBoth = 1;      // FrameWarpInterpolateBoth (1.0.80 t15): each place checked in both frames, and mixed from both where both show it (IpBoth)
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpDebug = 0;     // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, cyan nothing found
     int   warpFillDebug = 0;       // FrameWarpFillUncoveredDebug: tint uncovered pixels (test)
@@ -669,6 +670,7 @@ static void LoadSettings(Settings &s)
     s.warpInterp = std::max(0, std::min(3, IniInt("FrameWarpInterpolate", 0)));   // 1 only the missing frames, 2 even pacing, 3 automatic
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
+    s.warpInterpBoth = IniInt("FrameWarpInterpolateBoth", 1) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
@@ -1037,6 +1039,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpInterpolate", s.warpInterp);
     I("FrameWarpInterpolateByTime", s.warpInterpTime);
     I("FrameWarpInterpolateSplat", s.warpInterpSplat);
+    I("FrameWarpInterpolateBoth", s.warpInterpBoth);
     I("AutoReloadIni", s.autoReload);
     I("Osd", s.osd);
     I("OsdCorner", s.osdCorner);
@@ -2396,6 +2399,7 @@ static bool gFromPrev = false;   // interpolation (flags & 262144): this pixel i
 static float2 gSoftAxis = float2(0.0, 0.0);   // FrameWarpSoftFill (1.0.70 t1): the front's move against the background, game-frame pixels
 static float gSoftBack = 2.0;                 // and how near the background is (GameFlow w)
 static bool gContact = false;    // 1.0.76 test (warpFixMode & 4): uncovered ground next to something riding along, kept in place
+static float2 gIpBest = float2(0.0, 0.0), gIpBack = float2(0.0, 0.0), gIpFront = float2(0.0, 0.0);   // the search's motions, for IpBoth (1.0.80)
 static int gIpDbg = 0;           // FrameWarpInterpolateDebug (flags & 1048576): 1 pushed forward won, 2 frame before (pushed forward), 3 nothing valid, 4 the search won
 float2 WarpShiftGame(float2 uv)
 {
@@ -2457,6 +2461,7 @@ float2 WarpShiftGame(float2 uv)
     if ((flags & 524288) != 0) gIpDbg = bestI >= 3 ? 1 : bestI >= 0 ? 4 : (sp.z > 0.1 && sp.z < 0.75) ? 2 : 3;
     const bool uncovered = bestNear < 0.0;
     if (uncovered) gFillSeen = 2;
+    gIpBest = uncovered ? backOwn : best; gIpBack = backOwn; gIpFront = front;
     // 1.0.76 test (warpFixMode & 4, as the Vulkan layer t27): uncovered, not with interpolation, and the farthest point found is
     // not clearly farther than this pixel and moves clearly slower -- ground coming out from under something riding along with
     // the camera (a car), not background from behind something: that point is the thing itself, so it stays in place
@@ -2699,6 +2704,8 @@ float3 HudBack(float3 c, float4 lHere, float4 lThere)
     return lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
 }
 bool LayerHud(float4 l) { return l.a > 0.0 && l.r >= 0.0; }
+float3 PicCR(Texture2D<float4> t, float2 p, float2 inv);
+bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at);
 // 1.0.80 t14, the small layer (warpFixMode & 128): one channel -- 1 held as rendered (its colour is this frame's own), below 0 a dark
 // rim, minus the light it lets through. Read back as the full one is.
 float4 LayerTexel(int2 q)
@@ -2767,9 +2774,17 @@ bool FetchWarped(float2 pos, out float3 c)
             gFillSeen = k0; gSoftBack = k1; gSoftAxis = k2; gContact = false;
         }
     }
-    if (!soft && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
+    const bool both = (flags & 262144) != 0 && ((uint)warpFixMode & 256u) != 0;   // interpolation from both frames (IpBoth)
+    if (!soft && !both && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (lHere.r >= 0.0 && Still(int2(cp), size)) return false;   // under a dark rim (red below 0) an even sky is the same in every frame
+    [branch] if (both)
+    {
+        float2 at;
+        if (!IpBoth(cp, size, layer, lHere, c, at)) return false;
+        gSrcPos = at;
+        return true;
+    }
     float2 p = cp - d;
     const float2 pRaw = p;                                // before it is kept inside the frame (Soften uncertain fill, the screen's edge)
     if ((flags & 4096) != 0) p = EdgeMirror(p, size);
@@ -2940,6 +2955,145 @@ bool FetchWarped(float2 pos, out float3 c)
     c += src.SampleLevel(linClamp, float2(t3.x,  t3.y),  0).rgb * (w3.x  * w3.y);
     if (layer) c = HudBack(c, lHere, lThere);
     return true;
+}
+
+// Interpolation from both frames (1.0.80 t15, warpFixMode & 256; t13 = the motion made for the frame before). The picture between two
+// frames has things only one of them shows, and at each end of a move something else is hidden. So each motion this pixel could have is
+// checked at both ends: is that thing really there, in the newer frame and in the one before? Shown in both: the two pictures mixed by
+// time (what doesn't follow the vectors, a shadow or a reflection, fades over instead of jumping). In one: from that one. In neither (a
+// small gap between arm and body with the scene racing past behind it): what the gap itself shows in one of the frames. Before, what
+// the newer frame hid was taken from the frame before unseen -- in such a gap that was another piece of the arm.
+float4 OldFlow(float2 uv)
+{
+    uint w, h;
+    ipFlow.GetDimensions(w, h);
+    float4 g = ipFlow.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+    if (g.z > 3.5) g.z -= 4.0;
+    return g;
+}
+bool InPic(float2 uv) { return all(uv >= 0.0) && all(uv <= 1.0); }
+// How much the two frames differ along a motion, over a small area (the parts of the picture smaller than it cancel out).
+float3 IpTone(float3 c) { return (flags & 1024) != 0 ? max(c, 0.0) / (1.0 + max(c, 0.0)) : c; }
+float IpDiff(float2 uv, float2 m, float f, float g, float2 size)
+{
+    const float2 r = 4.0 * size.y / 1080.0 / size;
+    float3 s = float3(0.0, 0.0, 0.0);
+    [unroll] for (int i = 0; i < 5; i++)
+    {
+        const float2 o = i == 4 ? float2(0.0, 0.0) : float2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y);
+        s += IpTone(src.SampleLevel(linClamp, uv + m * g + o, 0).rgb) - IpTone(srcPrev.SampleLevel(linClamp, uv - m * f + o, 0).rgb);
+    }
+    s = abs(s) / 5.0;
+    return max(max(s.r, s.g), s.b);
+}
+float3 IpMean(bool newer, float2 uv, float2 size)
+{
+    const float2 r = 4.0 * size.y / 1080.0 / size;
+    float3 s = float3(0.0, 0.0, 0.0);
+    [unroll] for (int i = 0; i < 4; i++)
+    {
+        const float2 o = float2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y);
+        if (newer) s += src.SampleLevel(linClamp, uv + o, 0).rgb; else s += srcPrev.SampleLevel(linClamp, uv + o, 0).rgb;
+    }
+    return s * 0.25;
+}
+bool HudAt(bool layer, float2 uv, float2 size) { return layer && LayerHud(LayerTexel(int2(clamp(uv * size, 0.0, size - 1.0)))); }
+bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
+{
+    const float2 inv = 1.0 / size, uv = cp * inv;
+    const float f = 1.0 + warp, g = -warp;                // the moment shown: f after the frame before, g before the newer one
+    float2 m[5];
+    m[0] = gIpBest; m[1] = gIpBack; m[2] = gIpFront;
+    // what is farthest and nearest around, in both frames (a gap narrower than a step: every step of the search lands on the arm)
+    float far = 2.0, near = -1.0;
+    m[3] = m[4] = m[0];
+    float2 gap = float2(0.0, 0.0);
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        const float a = (float)k * 0.7853982;
+        const float2 o = float2(cos(a), sin(a)) * ((k & 1) != 0 ? 0.011 : 0.022) * size.y * inv;
+        const float4 n0 = GameFlow(uv + o), n1 = OldFlow(uv + o);
+        if (n0.z > 0.5 && n0.w > -0.5) { if (n0.w < far) { far = n0.w; m[3] = n0.xy; gap = o; } if (n0.w > near) { near = n0.w; m[4] = n0.xy; } }
+        if (n1.z > 0.5 && n1.w > -0.5) { if (n1.w < far) { far = n1.w; m[3] = n1.xy; gap = float2(0.0, 0.0); } if (n1.w > near) { near = n1.w; m[4] = n1.xy; } }
+    }
+    float2 mb = m[0], m1 = m[0];
+    float nb = -1.0, n1w = -1.0;                          // the nearest shown in both; in one
+    bool one = false, newer = true;
+    [loop] for (int i = 0; i < 5; i++)
+    {
+        const float2 qn = uv + m[i] * g, qo = uv - m[i] * f;
+        const float4 a = GameFlow(qn), b = OldFlow(qo);
+        const float px = length(m[i] * size), tn = max(2.0, 0.15 * px * g), to = max(2.0, 0.45 * px * f);
+        const bool inN = InPic(qn) && a.z > 0.5 && a.w > -0.5 && length((a.xy - m[i]) * g * size) < tn && !HudAt(layer, qn, size);
+        // (the frame before's vectors are for the step before: where the newer frame has the thing, its distance tells it -- a camera
+        // coming to a stop has other vectors there)
+        const float dw = abs(a.w - b.w) / max(max(a.w, b.w), 1e-6);
+        const bool fits = length((b.xy - m[i]) * f * size) < to;
+        const bool inO = InPic(qo) && b.z > 0.5 && b.w > -0.5 && ((inN && dw < 0.1) || fits) && !HudAt(layer, qo, size);
+        // (the road rushing at the camera is a good deal nearer a frame later)
+        if (inN && inO && dw < (fits ? 0.35 : 0.1)) { if (a.w > nb * 1.03) { nb = a.w; mb = m[i]; } }
+        // in one only: the newer frame's word first (these are the vectors of this very step); the one before's where there is none, and only
+        // if something nearer covers the place in the newer frame or it is outside the picture there
+        else if (inN) { if (!newer || a.w > n1w * 1.03) { n1w = a.w; m1 = m[i]; newer = true; one = true; } }
+        else if (inO && !(one && newer) && (!InPic(qn) || a.w > b.w * 1.03 || a.w < -0.5)) { if (b.w > n1w * 1.03) { n1w = b.w; m1 = m[i]; newer = false; one = true; } }
+    }
+    if (nb > -0.5 && !(one && newer && n1w > nb * 1.15))
+    {
+        // Something that doesn't go with the vectors (a shadow under a car, a reflection): the two pictures differ there. If they agree
+        // clearly better along with what is in front, or standing still, it goes that way.
+        const float e = IpDiff(uv, mb, f, g, size);
+        [branch] if (e > 0.03)
+        {
+            float2 alt[3] = { m[2], m[4], float2(0.0, 0.0) };
+            float eb = 0.5 * e;
+            const float2 m0 = mb;
+            [unroll] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb) { eb = e2; mb = alt[k2]; } }
+        }
+        const float2 pn = cp + mb * g * size, po = cp - mb * f * size;
+        c = PicCR(src, pn, inv);
+        if (((uint)warpFixMode & 16u) == 0) c = lerp(PicCR(srcPrev, po, inv), c, f);   // (Keep shadows with the object goes by the newer frame)
+        at = pn;
+    }
+    else if (one)
+    {
+        at = cp + (newer ? m1 * g : -m1 * f) * size;
+        if (newer) c = PicCR(src, at, inv); else c = PicCR(srcPrev, at, inv);
+        // One frame alone can't be checked against the other -- but if both show the same thing along with what is in front, or standing
+        // still, and this is something else, it isn't what belongs here (the lit road shown in the shadow right under a car)
+        const float2 alt1[3] = { m[2], m[4], float2(0.0, 0.0) };
+        float e1 = 0.02; int k1 = -1;
+        [unroll] for (int k3 = 0; k3 < 3; k3++) { const float e2 = IpDiff(uv, alt1[k3], f, g, size); if (e2 < e1) { e1 = e2; k1 = k3; } }
+        [branch] if (k1 >= 0)
+        {
+            const float2 ma = alt1[k1];
+            const float3 s = lerp(srcPrev.SampleLevel(linClamp, uv - ma * f, 0).rgb, src.SampleLevel(linClamp, uv + ma * g, 0).rgb, f), df = abs(IpTone(s) - IpTone(IpMean(newer, at * inv, size)));
+            if (max(max(df.r, df.g), df.b) > 0.06) { c = s; at = cp + ma * g * size; }
+        }
+    }
+    else
+    {
+        // in neither: along with what is in front, the gap is in the same place of it -- where one of the frames shows the scene there
+        const float2 qn = uv + m[4] * g, qo = uv - m[4] * f;
+        const float4 a = GameFlow(qn), b = OldFlow(qo);
+        const bool sn = a.z > 0.5 && a.w > -0.5 && a.w < near * 0.97 && InPic(qn), so = b.z > 0.5 && b.w > -0.5 && b.w < near * 0.97 && InPic(qo);
+        if (sn && (g < f || !so)) { at = qn * size; c = PicCR(src, at, inv); }
+        else if (so) { at = qo * size; c = PicCR(srcPrev, at, inv); }
+        else { at = clamp(uv + gap, 0.0, 1.0) * size; c = src.SampleLevel(linClamp, at * inv, 0).rgb; }
+    }
+    gFromPrev = nb <= -0.5 && one && !newer; gFillSeen = nb <= -0.5 && !one ? 2 : 0;   // FrameWarpInterpolateDebug
+    if (layer && LayerHud(lHere)) c = lHere.rgb + (1.0 - lHere.a) * c;
+    return true;
+}
+float3 PicCR(Texture2D<float4> t, float2 p, float2 inv)
+{
+    const float2 tc = floor(p - 0.5) + 0.5, f = p - tc;
+    const float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    const float2 t0 = (tc - 1.0) * inv, t3 = (tc + 2.0) * inv, t12 = (tc + w2 / w12) * inv;
+    // (without its four corners, worth 1 % at most)
+    float3 c = t.SampleLevel(linClamp, float2(t12.x, t0.y), 0).rgb * (w12.x * w0.y) + t.SampleLevel(linClamp, float2(t0.x, t12.y), 0).rgb * (w0.x * w12.y) +
+               t.SampleLevel(linClamp, t12, 0).rgb * (w12.x * w12.y) + t.SampleLevel(linClamp, float2(t3.x, t12.y), 0).rgb * (w3.x * w12.y) +
+               t.SampleLevel(linClamp, float2(t12.x, t3.y), 0).rgb * (w12.x * w3.y);
+    return c / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
 }
 
 // 1.0.75 (FrameWarpZoom): the frame read between its pixels, Catmull-Rom as a moved flash is (9 bilinear taps; t9-t10
@@ -6414,6 +6568,7 @@ static DWORD WINAPI PresenterThread(void *)
         // the cycle's refreshes compare equal and drawn buffers can still be reused.
         UINT64 warpOld = 0;
         ID3D12Resource *gFlow = nullptr;                // this refresh's motion texture from the game's motion
+        ID3D12Resource *gFlowOld = nullptr;             // and the frame before's, for interpolation from both frames (1.0.80 t15)
         if (StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT) c.flags |= 1024u;
         bool ipDrawn = false;
         if (ipCycle && warpPrev >= 0 && warpPrevId == ipA && g_stageId[warpPrev] == ipA && pickId == ipA + 1)
@@ -6446,6 +6601,14 @@ static DWORD WINAPI PresenterThread(void *)
                 { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
                 const char *pauseWhy = nullptr;
                 if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
+                else if (s.warpInterpBoth && !s.warpInterpSplat && gsrc == 1 && gmo::SlotFor(warpPrev, warpPrevId) == 1 &&
+                         (gFlowOld = gmo::FlowFor(warpPrev, gameFlowGen)) != nullptr && gFlowOld != gFlow)
+                {
+                    c.warpFixMode += 256.0f;
+                    static bool said = false;
+                    if (!said) { said = true; LOGI("BFI Presenter: frame interpolation: drawn from both frames (FrameWarpInterpolateBoth)"); }
+                }
+                else gFlowOld = nullptr;
             }
         }
         bool menuStill = false;
@@ -6691,6 +6854,7 @@ static DWORD WINAPI PresenterThread(void *)
             {
                 D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 list->ResourceBarrier(1, &b4);
+                if (gFlowOld) { b4 = Transition(gFlowOld, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); list->ResourceBarrier(1, &b4); }
             }
             if (hudLay)
             {
@@ -6706,7 +6870,11 @@ static DWORD WINAPI PresenterThread(void *)
         list->SetGraphicsRootSignature(rootSig);
         list->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
         list->SetGraphicsRootDescriptorTable(1, srv);
-        list->SetGraphicsRootDescriptorTable(11, srv);                     // t13: read only with flags & 524288 (set below)
+        {
+            D3D12_GPU_DESCRIPTOR_HANDLE of = srv;                          // t13: read only with flags & 524288 (set below), or the frame before's motion
+            if (gFlowOld) { of = srvHeap->GetGPUDescriptorHandleForHeapStart(); of.ptr += (UINT64)(kGameFlowSrv + (UINT)warpPrev) * srvStride; }
+            list->SetGraphicsRootDescriptorTable(11, of);
+        }
         {
             D3D12_GPU_DESCRIPTOR_HANDLE lt = srv;                          // t14: read only with flags & 2097152
             if (hudLay) { lt = srvHeap->GetGPUDescriptorHandleForHeapStart(); lt.ptr += (UINT64)(kLayerSrv + (UINT)hudLayR) * srvStride; }
@@ -7399,6 +7567,7 @@ static DWORD WINAPI PresenterThread(void *)
             {
                 D3D12_RESOURCE_BARRIER b4 = Transition(gFlow, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
                 list->ResourceBarrier(1, &b4);
+                if (gFlowOld) { b4 = Transition(gFlowOld, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON); list->ResourceBarrier(1, &b4); }
             }
             if (hudLay)
             {

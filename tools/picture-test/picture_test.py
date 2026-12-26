@@ -27,6 +27,7 @@ def blob(fmt, v): cnt[0] += 1; n = '%s/c%d.bin' % (T, cnt[0]); open(n, 'wb').wri
 def get(o): return np.fromfile(o[0], np.float32).reshape(o[2], o[1], 4)
 ZERO = None
 SMALL = '--small-layer' in sys.argv   # 1.0.80 t14: the one-channel HUD layer where the presenter uses it (kinds 4, 5); with --keep / --against: the same picture as the full one
+BOTH = '--both' in sys.argv     # 1.0.80 t15: interpolation from both frames
 KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
 MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
@@ -54,9 +55,10 @@ class DX:
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False, out=0, lag=None):   # lag: with frame generation, shown frames behind its vectors' frame
         fl = 8192 | (0 if lag is None else 2048) | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, lag or 0.0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (128.0 if layer and DX.small else 0.0) + (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, lag or 0.0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (128.0 if layer and DX.small else 0.0) + (256.0 if interp and BOTH else 0.0) + (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
+        if interp and BOTH: t[13] = f.oldflow
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
         return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 17), 'rgba32f')[0]
 class VK:
@@ -179,12 +181,15 @@ def main():
                     b = i == 3; low = b & ~np.roll(b, -1, 0) & (np.arange(H)[:, None] > H // 2); m = np.zeros_like(b)
                     for n in range(2, 26): m |= np.roll(low, n, 0)
                     r['contact'] = m & ~b
+                if 'arms' in s.name: b = i == 3; r['gaps'] = np.logical_or.accumulate(b, 1) & np.logical_or.accumulate(b[:, ::-1], 1)[:, ::-1] & ~b
                 if s.shade: r['shadow edge'] = s.shaded(round(t + k, 2))
                 return r
             if not only or any(o != 'hud' for o in only):
                 f.cur, f.prev = put(rgba(q8(pic[0.0]))), put(rgba(q8(pic[-1.0])))
-                for v in (DX, VK):
+                for v in ((DX,) if '--dx' in args else (DX, VK)):
                     for contact in (True, False) if 'car' in s.name else (True,):
+                        if v is DX and BOTH:
+                            now = f.mv, f.depth, f.mvp; om, od = s.game(t - 1); f.mv, f.depth, f.mvp = put(om), put(od), put(s.game(t - 2)[0]); f.oldflow, _ = v.flow(f, contact, interp=True); f.mv, f.depth, f.mvp = now
                         for what, k, w, ip in (('warp', ah, ah, False), ('interp', back, back, True)):
                             fl, _ = v.flow(f, contact, interp=ip)
                             for KEEP[0] in (False, True) if s.shade and contact else (False,):
