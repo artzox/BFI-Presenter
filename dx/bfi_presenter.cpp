@@ -288,7 +288,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t16"
+#define BFI_ADDON_VERSION "1.0.80-t17"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3004,6 +3004,7 @@ float3 IpMean(bool newer, float2 uv, float2 size)
 bool HudAt(bool layer, float2 uv, float2 size)
 {
     if (!layer) return false;
+    if (!any(hudLayer.SampleLevel(linClamp, uv, 0) != 0.0)) return false;   // (t17: nothing near, one read)
     // (and a pixel beside it: the picture is read between pixels)
     const float2 p = uv * size;
     const float4 l = LayerTexel(int2(clamp(p + float2(-1.0, -1.0), 0.0, size - 1.0))), k = LayerTexel(int2(clamp(p + float2(1.0, 1.0), 0.0, size - 1.0)));
@@ -3029,32 +3030,77 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
 {
     const float2 inv = 1.0 / size, uv = cp * inv;
     const float f = 1.0 + warp, g = -warp;                // the moment shown: f after the frame before, g before the newer one
+    // 1.0.80 t17, first the cheap way: most of the picture is one surface, or several moving as one -- the motions around lie on a plane, so
+    // do the distances, and both frames show the thing there. Then nothing has to be searched. (t16 searched wherever the motions around
+    // differed at all -- in a camera turn that is the whole picture: 4.5 to 9 ms a flash at 4K instead of 1.7, and the game at 22 fps.)
+    float4 ring[8];
+    float2 ro[8];
+    [unroll] for (int k = 0; k < 8; k++)
+    {
+        const float a = (float)k * 0.7853982;
+        ro[k] = float2(cos(a), sin(a)) * ((k & 1) != 0 ? 0.011 : 0.022) * size.y * inv;
+        ring[k] = GameFlow(uv + ro[k]);
+    }
+    const float4 mid = GameFlow(uv);
+    bool smooth_ = mid.z > 0.5 && mid.w > -0.5;
+    [unroll] for (int k4 = 0; k4 < 4; k4++)
+    {
+        const float4 u = ring[k4], v = ring[k4 + 4], d2 = u + v - 2.0 * mid;
+        if (min(u.z, v.z) < 0.5 || min(u.w, v.w) < -0.5 || length(d2.xy * size) > 1.0 + 0.02 * length(mid.xy * size) || abs(d2.w) > 0.06 * mid.w) smooth_ = false;
+    }
+    [branch] if (smooth_)
+    {
+        const float2 v = gIpBest, qn = uv + v * g, qo = uv - v * f;
+        [branch] if (InPic(qn) && InPic(qo))
+        {
+            const float4 a = GameFlow(qn), b = OldFlow(qo);
+            const float dw = abs(a.w - b.w) / max(max(a.w, b.w), 1e-6);
+            [branch] if (a.z > 0.5 && a.w > -0.5 && abs(a.w - mid.w) < 0.1 * mid.w && length((a.xy - v) * g * size) < max(1.5, 0.08 * length(v * size) * g) &&
+                         b.z > 0.5 && b.w > -0.5 && dw < 0.1 && !HudAt(layer, qn, size) && !HudAt(layer, qo, size))
+            {
+                at = qn * size;
+                c = IpPic(true, at, size, layer);
+                const float3 co = IpPic(false, qo * size, size, layer), df = abs(IpTone(c) - IpTone(co));
+                // (a shadow or a reflection moves over it: the search below looks into that)
+                [branch] if (max(max(df.r, df.g), df.b) < 0.04 || IpDiff(uv, v, f, g, size) <= 0.03)
+                {
+                    if (((uint)warpFixMode & 16u) == 0) c = lerp(co, c, f);
+                    gFromPrev = false; gFillSeen = 0;
+                    if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
+                    return true;
+                }
+            }
+        }
+    }
     float2 m[13];
     m[0] = gIpBest; m[1] = gIpBack; m[2] = gIpFront;
     // what is farthest and nearest around, in both frames (a gap narrower than a step: every step of the search lands on the arm)
     float far = 2.0, near = -1.0;
     m[3] = m[4] = m[0];
     float2 gap = float2(0.0, 0.0), lo = m[0], hi = m[0];
-    [unroll] for (int k = 0; k < 8; k++)
+    [unroll] for (int k1 = 0; k1 < 8; k1++)
     {
-        const float a = (float)k * 0.7853982;
-        const float2 o = float2(cos(a), sin(a)) * ((k & 1) != 0 ? 0.011 : 0.022) * size.y * inv;
-        const float4 n0 = GameFlow(uv + o), n1 = OldFlow(uv + o);
-        m[5 + k] = m[0];
-        if (n0.z > 0.5 && n0.w > -0.5) { m[5 + k] = n0.xy; if (n0.w < far) { far = n0.w; m[3] = n0.xy; gap = o; } if (n0.w > near) { near = n0.w; m[4] = n0.xy; } }
+        const float4 n0 = ring[k1], n1 = OldFlow(uv + ro[k1]);
+        m[5 + k1] = m[0];
+        if (n0.z > 0.5 && n0.w > -0.5) { m[5 + k1] = n0.xy; if (n0.w < far) { far = n0.w; m[3] = n0.xy; gap = ro[k1]; } if (n0.w > near) { near = n0.w; m[4] = n0.xy; } }
         if (n1.z > 0.5 && n1.w > -0.5) { if (n1.w < far) { far = n1.w; m[3] = n1.xy; gap = float2(0.0, 0.0); } if (n1.w > near) { near = n1.w; m[4] = n1.xy; } }
-        lo = min(lo, min(m[5 + k], m[4])); hi = max(hi, max(m[5 + k], m[4]));
+        lo = min(lo, min(m[5 + k1], m[4])); hi = max(hi, max(m[5 + k1], m[4]));
     }
     // 1.0.80 t16: where several motions meet (an arm, a running leg), every one found around is tried, and each is first led to the place it
     // comes from: a limb turns, so its motion isn't the same from one pixel to the next, and a search from this pixel alone often missed it.
-    const int count = length((hi - lo) * size) > 1.5 ? 13 : 5;
-    float2 mb = m[0], m1 = m[0], m2 = m[0];
-    float nb = -1.0, eb = 1e9, n1w = -1.0, n2w = -1.0;    // shown in both; in one, with what hides it in the other; in the newer, unexplained
-    bool newer = true;
-    float2 ma0 = m[0]; float ea = 1e9; bool hudBy = false, hudNew = false; float hudW = -1.0; float2 mh = m[0];                    // the motion the two pictures agree on best, whatever the vectors say
+    const int count = !smooth_ && length((hi - lo) * size) > 1.5 ? 13 : 5;
+    const float same = 0.5 + 0.01 * length(m[0] * size);
+    float2 mb = m[0], m1 = m[0], m2 = m[0], done[13];
+    int nd = 0;
+    float nb = -1.0, eb = -1.0, n1w = -1.0, n2w = -1.0;   // shown in both; in one, with what hides it in the other; in the newer, unexplained
+    bool newer = true, hudBy = false, hudNew = false;
+    float hudW = -1.0; float2 mh = m[0];
     [loop] for (int i = 0; i < count; i++)
     {
         float2 v = m[i];
+        bool seen = false;                                // (t17: one of these already? most found around are)
+        [loop] for (int j = 0; j < nd; j++) if (length((done[j] - v) * size) < same) { seen = true; break; }
+        if (seen) continue;
         float4 a = GameFlow(uv + v * g);
         [loop] for (int r = 0; r < (count > 5 ? 3 : 1); r++)
         {
@@ -3063,29 +3109,35 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
             if (a2.z < 0.5 || a2.w < -0.5 || length((a2.xy - a.xy) * g * size) >= length((a.xy - v) * g * size)) break;
             v = a.xy; a = a2;
         }
+        [loop] for (int j2 = 0; j2 < nd; j2++) if (length((done[j2] - v) * size) < same) { seen = true; break; }
+        if (seen) continue;
+        done[nd++] = v;
         const float2 qn = uv + v * g, qo = uv - v * f;
         const float4 b = OldFlow(qo);
-        const bool hN = HudAt(layer, qn, size), hO = HudAt(layer, qo, size);
-        hudBy = hudBy || hN || hO;
         const float px = length(v * size), tn = max(1.5, 0.08 * px * g), to = max(2.0, 0.45 * px * f);
-        const bool inN = InPic(qn) && a.z > 0.5 && a.w > -0.5 && length((a.xy - v) * g * size) < tn && !hN;
         // (the frame before's vectors are for the step before: where the newer frame has the thing, its distance tells it -- a camera
         // coming to a stop has other vectors there)
         const float dw = abs(a.w - b.w) / max(max(a.w, b.w), 1e-6);
         const bool fits = length((b.xy - v) * f * size) < to;
-        const bool okO = InPic(qo) && b.z > 0.5 && b.w > -0.5 && !hO;
+        bool inN = InPic(qn) && a.z > 0.5 && a.w > -0.5 && length((a.xy - v) * g * size) < tn, okO = InPic(qo) && b.z > 0.5 && b.w > -0.5;
+        const bool hN = HudAt(layer, qn, size), hO = HudAt(layer, qo, size);
+        hudBy = hudBy || hN || hO;
+        inN = inN && !hN; okO = okO && !hO;
         const bool inO = okO && ((inN && dw < 0.1) || fits);
-        const float ev = count > 5 ? IpDiff(uv, v, f, g, size) : 0.0;
-        if (count > 5 && ev < ea && !hN && !hO && InPic(qn) && InPic(qo)) { ea = ev; ma0 = v; }
-        // (the road rushing at the camera is a good deal nearer a frame later)
         // (its place in the one before under the HUD: nothing says it wasn't there -- as good as shown in both, from the newer alone)
         if (inN && hO && (hudW < 0.0 || a.w > hudW * 1.03)) { hudW = a.w; mh = v; hudNew = true; }
         else if (hN && InPic(qo) && b.z > 0.5 && b.w > -0.5 && !hO && fits && !hudNew && b.w > hudW * 1.03) { hudW = b.w; mh = v; }
+        // (the road rushing at the camera is a good deal nearer a frame later)
         if (inN && inO && dw < (fits ? 0.35 : 0.1))
         {
             // the nearest shown in both -- if the two pictures agree along it about as well as along the best of the others
-            const float e = ev;
-            if (nb < 0.0 || (a.w > nb * 1.03 ? e < 2.0 * eb + 0.02 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.02 < eb)) { nb = a.w; eb = e; mb = v; }
+            if (nb < 0.0) { nb = a.w; mb = v; }
+            else
+            {
+                if (eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
+                const float e = IpDiff(uv, v, f, g, size);
+                if (a.w > nb * 1.03 ? e < 2.0 * eb + 0.02 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.02 < eb) { nb = a.w; eb = e; mb = v; }
+            }
         }
         // in one only: something nearer covers its place in the other one, or it is outside the picture there
         else if (inN && (!InPic(qo) || !okO || b.w > a.w * 1.03)) { if (a.w > n1w * 1.03 || !newer) { n1w = a.w; m1 = v; newer = true; } }
@@ -3096,11 +3148,12 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
     if (hudW > 0.0 && hudW > max(nb, n1w) * 1.03) { nb = -1.0; n1w = hudW; m1 = mh; newer = hudNew; }
     if (n1w < -0.5 && n2w > -0.5) { n1w = n2w; m1 = m2; newer = true; }
     const bool one = n1w > -0.5;
+    if (nb > -0.5 && eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
     if (nb > -0.5 && !(one && newer && n1w > nb * 1.15 && (count == 5 || eb > 0.04)))
     {
         // Something that doesn't go with the vectors (a shadow under a car, a reflection): the two pictures differ there. If they agree
         // clearly better along with what is in front, or standing still, it goes that way.
-        const float e = IpDiff(uv, mb, f, g, size);
+        const float e = eb;
         [branch] if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
         {
             float2 alt[3] = { m[2], m[4], float2(0.0, 0.0) };
@@ -3128,7 +3181,20 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
             if (max(max(df.r, df.g), df.b) > 0.06) { c = s; at = cp + ma * g * size; }
         }
     }
-    else if (ea < 0.02)
+    else
+    {
+    float2 ma0 = m[0]; float ea = 1e9;                    // the motion the two pictures agree on best, whatever the vectors say
+    [branch] if (count > 5)
+    {
+        [loop] for (int i2 = 0; i2 < nd; i2++)
+        {
+            const float2 v = done[i2];
+            if (!InPic(uv + v * g) || !InPic(uv - v * f) || HudOn(layer, uv, v, f, g, size)) continue;
+            const float ev = IpDiff(uv, v, f, g, size);
+            if (ev < ea) { ea = ev; ma0 = v; }
+        }
+    }
+    if (ea < 0.02)
     {
         // in neither, by the vectors (where an arm meets the body, their edges a pixel or two off): what the two pictures agree on
         const float2 pn = cp + ma0 * g * size;
@@ -3145,6 +3211,7 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         else if (so) { at = qo * size; c = IpPic(false, at, size, layer); }
         else if (hudBy) return false;                     // the scene here is under the HUD in both: as rendered
         else { at = clamp(uv + gap, 0.0, 1.0) * size; c = src.SampleLevel(linClamp, at * inv, 0).rgb; }
+    }
     }
     gFromPrev = nb <= -0.5 && one && !newer; gFillSeen = nb <= -0.5 && !one ? 2 : 0;   // FrameWarpInterpolateDebug
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
