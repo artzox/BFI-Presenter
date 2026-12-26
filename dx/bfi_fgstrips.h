@@ -33,6 +33,23 @@ static fgm::Kind KindOf(DXGI_FORMAT x, int &bpp)
     default: return fgm::kNone;
     }
 }
+// 1.0.80 t20, without frame generation: two upscaler calls are waiting at every Present. Either the game is that far ahead (frame generation's
+// plugin presents on a thread of its own), or a call without a Present (a load) was left over, and from then on every frame got the vectors
+// of the one before it (Hellraiser). The pictures say which.
+static fgm::Late late;
+static bool two = false, dropOne = false; static double twoT = 0.0, lateRestT = 0.0; static int nTwo = 0, nAll = 0;
+static UINT64 k1 = 0, tookN = 0, ownN[kF] = {};
+static const UINT64 kOne = 1ull << 40;                    // ids of shown frames without frame generation: apart from the others
+static void Waiting(int n)                                // at each Present: how many calls are waiting
+{
+    nAll++; if (n >= 2) nTwo++;
+    const double t = Now();
+    if (t - twoT < 0.5) return;
+    const bool was = two;
+    two = nAll >= 8 && nTwo * 10 >= nAll * 9; nTwo = nAll = 0; twoT = t;
+    if (two && !was) late.Reset();
+}
+static bool WantOne() { return two && g_shared.warpFgPic && !g_status.fgActive && !g_dx11.load() && Now() >= lateRestT; }
 static bool Want() { return g_shared.warpFgPic && g_shared.warpGameFg && g_status.fgActive && !g_dx11.load(); }
 // The strip of r (in state st) into a slot: a third of the width, above the middle, where the HUD and a character seldom are.
 static bool Copy(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_STATES st, Slot &s)
@@ -74,7 +91,7 @@ static bool Copy(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURC
 // After the upscaler call for entry N, on its list: its output's strip.
 static void Output(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_STATES st, UINT64 N)
 {
-    if (!Want() || !N) return;
+    if ((!Want() && !WantOne()) || !N) return;
     const D3D12_RESOURCE_DESC d = r->GetDesc();
     Slot &s = o[N % kO];
     if (d.Width != outW || d.Height != outH || (s.pend && s.id == N)) return;
@@ -194,6 +211,41 @@ static void Shown(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, int K)
                  was ? "the order changed (a frame left out)" : "which shown frame is which is known now", (unsigned long long)j, (unsigned long long)N, b, c);
     }
 }
+// In AtPresent without frame generation: the shown frame's strip, taken for rendered frame N; then what the ones read back say.
+static void ShownOne(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, UINT64 N)
+{
+    if (!WantOne() || !N || !g_gameFence) return;
+    const D3D12_RESOURCE_DESC d = fr->GetDesc();
+    outW = (UINT)d.Width; outH = d.Height;
+    k1++;
+    Slot &s = f[k1 % kF];
+    if (Copy(list, fr, D3D12_RESOURCE_STATE_COMMON, s)) { s.id = kOne + k1; s.fence = g_gameFenceVal + 1; ownN[k1 % kF] = N; }
+    const uint32_t done = capMkMap ? capMkMap[kMark] : 0;
+    if (!done) return;
+    for (int i = 0; i < kO; i++)
+        if (o[i].pend && (int32_t)(done - (uint32_t)o[i].id) >= 0)
+        { o[i].pend = false; fgm::Make(out[i], o[i].map, o[i].pitch, (int)o[i].w, (int)o[i].h, o[i].bpp, o[i].kind); out[i].id = o[i].id; }
+    const UINT64 fd = g_gameFence->GetCompletedValue();
+    for (int i = 0; i < kF; i++)
+    {
+        Slot &q = f[i];
+        if (!q.pend || q.id < kOne || q.id + 1 >= kOne + k1 || q.fence > fd) continue;   // (not this one, nor the one before: the output after may still be on its way)
+        const fgm::Strip &x = out[ownN[i] % kO], &y = out[(ownN[i] + 1) % kO];
+        q.pend = false;
+        if (!x.ok || x.id != ownN[i] || !y.ok || y.id != ownN[i] + 1) continue;
+        fgm::Make(shown, q.map, q.pitch, (int)q.w, (int)q.h, q.bpp, q.kind);
+        if (!shown.ok) continue;
+        const int r = late.Add(fgm::Alike(shown, x), fgm::Alike(shown, y));
+        if (!r) continue;
+        static int said = 0;
+        if (said++ < 20)
+            LOGI("BFI Presenter: frame warp, the game's own motion: two upscaler calls wait at each Present; by the pictures the frames shown are %s (alike %.1f, the next %.1f, over %d frames)",
+                 r == 2 ? "one newer than the vectors used for them -- one call left over, put right" : "the ones the vectors are for", late.a, late.b, late.n);
+        dropOne = r == 2; late.Reset(); lateRestT = Now() + (r == 2 ? 1.0 : 10.0);
+        for (Slot &z : f) z.pend = false;
+        return;
+    }
+}
 // The rendered frame this shown one belongs to, if known: true, with it and how many shown frames short of it.
 static bool Frame(int K, UINT64 newest, UINT64 &N, int &lag)
 {
@@ -228,5 +280,6 @@ static void Release()
     finT = 0.0;
     SafeRelease(at);
     count.Reset(); outW = outH = 0;
+    late.Reset(); two = dropOne = false; lateRestT = 0.0;
 }
 }

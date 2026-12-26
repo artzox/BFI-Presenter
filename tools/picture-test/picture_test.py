@@ -100,11 +100,6 @@ class Pair:                                                                     
     def shown(s, sc): return s.enc(s.last(blend(sc)))
     def dx(s, f, sc): b, a = put(rgba(s.enc(sc))), put(rgba(s.enc(blend(sc)))); return ((a, b, 0.04, 4), (3, {8: a, 9: b, 12: f.cur, 10: ZERO}, 0, 0.04))
     def vk(s, f, sc): return put(rgba(s.enc(blend(sc)))), put(rgba(s.enc(sc))), 0
-class PairOverlay(Pair):                                                        # and something faint over the whole picture drawn with the HUD (Hellraiser: bright walls held still)
-    faint = staticmethod(lambda sc: sc * 0.94)
-    def shown(s, sc): return s.enc(s.last(blend(s.faint(sc))))
-    def dx(s, f, sc): b, a = put(rgba(s.enc(sc))), put(rgba(s.enc(blend(s.faint(sc))))); return ((a, b, 0.04, 4), (3, {8: a, 9: b, 12: f.cur, 10: ZERO}, 0, 0.04))
-    vk = None
 class NoCapture(Pair):                                                          # nothing found: only what stands still is held (for scale)
     def dx(s, f, sc): return None
     def vk(s, f, sc): return None
@@ -141,7 +136,7 @@ class TextureSceneRim(TextureRim):
     name = 'texture+scene, dark rim'
     def dx(s, f, sc):
         u = q8(rgba(hc + hglow, ra)); return (None, (6, {8: put(u), 9: put(rgba(q8(sc))), 10: put(u[..., 3:]), 11: put(u[..., [1, 0]]), 12: f.cur}, 16777216, 0.04))
-HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), PairOverlay('pair, faint overlay'), PairOverlay('pair, faint overlay HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim(), TextureSceneRimHdr(), TextureSceneRimHdrMask()]
+HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim(), TextureSceneRimHdr(), TextureSceneRimHdrMask()]
 
 def near(m, r): return binary_dilation(m, iterations=r)
 def main():

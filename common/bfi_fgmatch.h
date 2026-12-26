@@ -100,6 +100,21 @@ static inline uint64_t Match(const Strip &f, const Strip *out, int n, double *be
     if (second) *second = c;
     return cnt >= 2 && b >= 0.75 && c < 0.8 && 1.0 - b < 0.25 * (1.0 - c) ? id : 0;
 }
+// 1.0.80 t20: without frame generation: is the shown frame the rendered one it was taken for, or the one after it? Decided over a second or
+// two of movement: how alike it is to the upscaler's outputs for both. 0 not known yet, 1 the one it was taken for, 2 the one after.
+struct Late
+{
+    double a = 0.0, b = 0.0; int n = 0;
+    void Reset() { a = b = 0.0; n = 0; }
+    int Add(double own, double next)
+    {
+        if (std::fabs(own - next) < 0.05) return 0;      // hardly any movement between them
+        a = a * 0.95 + own; b = b * 0.95 + next;
+        if (++n < 12) return 0;
+        const double m = 0.05 * std::min(n, 20);
+        return b > a + m ? 2 : a > b + m ? 1 : 0;
+    }
+};
 // The count: shown frame k + c counts K to each rendered frame.
 struct Count
 {

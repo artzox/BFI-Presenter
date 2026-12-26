@@ -556,43 +556,6 @@ float RimLight(float2 uv, float tol)
     [unroll] for (int m = 0; m < 9; m++) if (abs(y[m] - r * x[m]) > tol * r * x[m] + 0.02 * r * xs / 9.0 + 0.002) return -1.0;
     return max(r, 0.02);
 }
-// 1.0.80 t19: the HUD capture's two copies (the same encoding, the same place): how far they are apart at q. With a linear picture
-// relative to the light, as everywhere here.
-float PairDiff(float3 f, float3 h)
-{
-    const float3 e = abs(f - h);
-    float d = max(max(e.r, e.g), e.b);
-    if ((gFlags & 8) != 0) d /= 0.2 + max(max(max(abs(f.r), abs(f.g)), abs(f.b)), max(max(abs(h.r), abs(h.g)), abs(h.b)));
-    return d;
-}
-// Something faint over the whole picture that the game draws with its HUD (a slight darkening, a tint, grain): over the bright parts
-// of the scene it is more than the threshold, and those parts were held as HUD while the rest moved (Hellraiser: walls torn,
-// candles doubled, with warp and with interpolation). RimLight looks at the corners, which are black there, and only at darkening.
-// 24 points over the picture: when half of those or more with any light in them are changed, and faintly, the change is over all of it.
-// Returned: what such an overlay can be here (by the light at this place) -- only what is more than that is HUD; 0 = no overlay.
-float WashAllowance(float3 h)
-{
-    uint fw, fh, lw, lh;
-    hFinal.GetDimensions(fw, fh);
-    hLess.GetDimensions(lw, lh);
-    int lit = 0, faint = 0;
-    float flat_ = 0.0, rel = 0.0;
-    [unroll] for (int i = 0; i < 24; i++)
-    {
-        const float2 cu = float2((float(i % 6) + 0.5 + ((i / 6) & 1 ? 0.21 : -0.17)) / 6.0, (float(i / 6) + 0.5) / 4.0);
-        const float3 a = hFinal.Load(int3(int2(cu * float2(fw, fh)), 0)).rgb, b = hLess.Load(int3(int2(cu * gHMap.xy + gHMap.zw), 0)).rgb;
-        const float l = max(max(b.r, b.g), b.b);
-        if (l < 0.04) continue;                           // black: tells nothing
-        lit++;
-        const float d = PairDiff(a, b);
-        if (d < 0.0022 || d > 0.15) continue;             // as it was, or solid HUD
-        faint++; flat_ += d; rel += d / l;
-    }
-    if (lit < 5 || faint * 2 < lit) return 0.0;
-    const float n = 1.0 / float(faint);
-    return min(0.004 + 1.8 * ((gFlags & 8) != 0 ? flat_ * n : max(flat_ * n, rel * n * max(max(h.r, h.g), h.b))), 0.2);
-}
-
 HudOut PSWarpHud(float4 pos : SV_Position)
 {
     float2 uv = pos.xy * gOutTexel;
@@ -612,25 +575,18 @@ HudOut PSWarpHud(float4 pos : SV_Position)
         // beside it (5x5 samples over 3 texels), at half the threshold -- the HUD's soft glow and coloured fringe (Hellraiser's
         // numbers) fell outside the mask, moved with the scene, and the soften fill's smear drew them out into streaks
         float d4 = 0.0;
-        float3 m4 = 0.0;
         [unroll] for (int y = 0; y < 5; y++)
             [unroll] for (int x = 0; x < 5; x++)
             {
                 float2 fu = uv + ((float2(x, y) + 0.5) / 5.0 - 0.5) * 3.0 * gOutTexel;
                 int2 fq = clamp(int2(fu * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
                 int2 lq = clamp(int2(fu * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1);
-                const float3 h4 = hLess.Load(int3(lq, 0)).rgb, e4 = abs(hFinal.Load(int3(fq, 0)).rgb - h4);
+                const float3 e4 = abs(hFinal.Load(int3(fq, 0)).rgb - hLess.Load(int3(lq, 0)).rgb);
                 d4 = max(d4, max(max(e4.r, e4.g), e4.b));
-                m4 = max(m4, h4);
             }
         HudOut o4;
         o4.raw = d4 > gHudThr * 0.5 ? 1.0 : 0.0;
         [branch] if (o4.raw > 0.5 && RimLight(uv, 0.4) >= 0.0) o4.raw = 0.0;
-        [branch] if (o4.raw > 0.5)                             // t19
-        {
-            const float w4 = WashAllowance(m4);
-            if (w4 > 0.0 && d4 <= gHudThr * 0.5 + w4) o4.raw = 0.0;
-        }
         o4.hud = (o4.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
         return o4;
     }
@@ -884,9 +840,7 @@ float4 HudLayerOf(float4 pos, int kind)
         // t9: solid sooner (t1 3x -> 1x the threshold): the colour comes from the frame shown, so a see-through part of the
         // HUD (God of War Ragnarok's compass band) carried the scene under it unmoved into the moved one -- held as rendered
         // now, while only a faint wash over the screen (a small difference) still lets the scene move under it
-        float t0 = gHudThr * 0.25, t1 = gHudThr;
-        // 1.0.80 t19: more than a faint overlay over the whole picture makes here (WashAllowance)
-        [branch] if (d > t0) { const float w3 = WashAllowance(h); t0 += w3; t1 += w3; if (w3 > 0.0 && d <= t0) return float4(0.0, 0.0, 0.0, 0.0); }
+        const float t0 = gHudThr * 0.25, t1 = gHudThr;
         uint uw, uh;
         hUi.GetDimensions(uw, uh);
         if (d <= t0)

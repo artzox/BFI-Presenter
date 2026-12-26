@@ -118,8 +118,14 @@ static std::atomic<uint32_t> secCaps{0}, secFrames{0};
 static std::atomic<command_list *> befList{nullptr}, finList{nullptr};
 static std::atomic<bool> befExec{false}, finExec{false}, befNew{false}, finNew{false};
 static std::atomic<uint32_t> secBefExec{0}, secBefLate{0}, secFinExec{0}, secFinLate{0}, secNoBef{0}, secNoFin{0};
-static void on_execute(command_queue *, command_list *cl)
+static void on_execute(command_queue *q, command_list *cl)
 {
+#ifdef _WIN64
+    if (q && cl && (befList.load() == cl || finList.load() == cl) && !gmo::capOther.load(std::memory_order_relaxed) && g_gameQueue && (ID3D12CommandQueue *)(uintptr_t)q->get_native() != g_gameQueue)
+        gmo::CapOtherQueue("the game draws on another queue than it presents on");
+#else
+    (void)q;
+#endif
     if (cl && befList.load() == cl) befExec = true;
     if (cl && finList.load() == cl) finExec = true;
 }
@@ -629,6 +635,11 @@ static void AtPresent()
             LOGI("BFI Presenter: HUD capture: at the Present, the copy before the HUD on the GPU already in %u frames, its list executed later in %u, none "
                  "made %u; the copy after it: already %u, later %u, none %u", secBefExec.load(), secBefLate.load(), secNoBef.load(), secFinExec.load(),
                  secFinLate.load(), secNoFin.load());
+#ifdef _WIN64
+        if (gmo::capPairN.load() > 0 && logs < 30)
+            LOGI("BFI Presenter: HUD capture: each frame's own copies: %d frames asked for theirs, %d had none; %.0f MB in all", gmo::capPairN.load(), gmo::capPairMiss.load(), gmo::CapPairsMB());
+        gmo::capPairN = 0; gmo::capPairMiss = 0;
+#endif
         secBefExec = secBefLate = secFinExec = secFinLate = secNoBef = secNoFin = 0;
         secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
     }

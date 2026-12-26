@@ -12,6 +12,10 @@ int main(int argc, char **argv)
       Check(c.Of(2, 10, N, lag) && N == 7 && lag == 0, "a matched frame is the rendered one"); Check(c.Of(2, 11, N, lag) && N == 8 && lag == 1, "the next is generated, before the next rendered one");
       c.Vote(2, 14, 10); c.Of(2, 14, N, lag); Check(N == 9, "one odd match changes nothing"); c.Vote(2, 16, 11); c.Of(2, 16, N, lag); Check(N == 11 && lag == 0 && c.moved == 1, "two alike do"); }
     { Count c; uint64_t N; int lag; c.Vote(3, 30, 5); c.Vote(3, 33, 6); Check(c.Of(3, 31, N, lag) && N == 6 && lag == 2 && c.Of(3, 32, N, lag) && N == 6 && lag == 1, "3x: two generated ones"); }
+    { Late l; int r = 0; for (int i = 0; i < 40 && !r; i++) r = l.Add(0.70, 0.93); Check(r == 2, "without frame generation: the shown frame is the one after its vectors"); }
+    { Late l; int r = 0; for (int i = 0; i < 40 && !r; i++) r = l.Add(0.93, 0.70); Check(r == 1, "or its own"); }
+    { Late l; int r = 0; for (int i = 0; i < 200 && !r; i++) r = l.Add(0.930, 0.925); Check(r == 0, "a still picture decides nothing"); }
+    { Late l; int r = 0; for (int i = 0; i < 200 && !r; i++) r = i & 1 ? l.Add(0.9, 0.7) : l.Add(0.7, 0.9); Check(r == 0, "nor does one that says both"); }
     int same = 0, none = 0, wrong = 0, halfNone = 0, halfWrong = 0;
     for (int a = 1; a < argc; a++)
     {

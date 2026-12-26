@@ -84,6 +84,47 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
         layerAt[0] = at(140, 60); layerAt[1] = at(600, 60); layerAt[2] = at(243, 60); rb->Unmap(0, &none0);
     }
 }
+// 1.0.80 t20: the HUD capture where the next frame is drawn before this one's copies are read (frame generation's plugin presents): both copies read
+// for frame N have to be N's, whatever has been captured since. The reading queue is held back, so that every copy after it is long made.
+static void Pairs()
+{
+    ID3D12CommandQueue *q = nullptr; D3D12_COMMAND_QUEUE_DESC qd = {}; g_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
+    ID3D12Fence *hold = nullptr; g_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&hold));
+    ID3D12Resource *t = Tex(W, H, g_desc.Format, true); g_device->CreateRenderTargetView(t, nullptr, Rtv(6));
+    { std::lock_guard<std::mutex> k(gmo::lk); gmo::CapPairsGo(false); if (gmo::hudCopy) gmo::retired.push_back({ gmo::hudCopy, Now() }); if (gmo::hudFinal) gmo::retired.push_back({ gmo::hudFinal, Now() }); gmo::hudCopy = gmo::hudFinal = nullptr; }
+    gmo::hudTagT = -10.0; gmo::capOther = true; Player wr, rd; Make(wr); Make(rd); int wrong = 0, none = 0, n = 0; double mb = 0;
+    const uint64_t s0 = gmo::seq;
+    for (int i = 1; i <= 40; i++)
+    {
+        gmo::seq = s0 + i; ID3D12GraphicsCommandList *l = Open(wr, g_presFence);
+        D3D12_RESOURCE_BARRIER b = Transition(t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET); l->ResourceBarrier(1, &b);
+        const float c0[4] = { (i % 5) / 5.0f, 0, 0, 1 }, c1[4] = { (i % 5) / 5.0f, 1, 0, 1 };
+        l->ClearRenderTargetView(Rtv(6), c0, 0, nullptr); CHECK(gmo::CaptureHudLess(l, t)); l->ClearRenderTargetView(Rtv(6), c1, 0, nullptr); CHECK(gmo::CaptureHudFinal(l, t));
+        if (i % 3 == 0) CHECK(gmo::CaptureHudFinal(l, t));                       // copied again after more of its HUD
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter); l->ResourceBarrier(1, &b); Send(wr, g_presQueue, g_presFence, ++g_presFenceVal);
+        if (i < 2 || i % 7 == 0) continue;                                       // (a frame never shown now and then)
+        // frame i - 1 is shown only now
+        l = Open(rd, g_gameFence); ID3D12Resource *pb = nullptr, *pa = nullptr; bool ok; { std::lock_guard<std::mutex> k(gmo::lk); ok = gmo::CapFor(s0 + i - 1, g_gameFenceVal + 1, pb, pa); }
+        n++; if (!ok) { none++; Send(rd, q, g_gameFence, ++g_gameFenceVal); continue; }
+        D3D12_RESOURCE_BARRIER rr[2] = { Transition(pb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE), Transition(pa, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE) }; l->ResourceBarrier(2, rr);
+        for (int k = 0; k < 2; k++) { D3D12_TEXTURE_COPY_LOCATION d = {}, s = {}; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d.PlacedFootprint.Offset = k * 65536; d.PlacedFootprint.Footprint = { g_desc.Format, 16, 4, 1, 256 };
+            s.pResource = k ? pa : pb; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; D3D12_BOX bx = { 0, 0, 0, 16, 4, 1 }; l->CopyTextureRegion(&d, 0, 0, 0, &s, &bx); }
+        for (auto &x : rr) std::swap(x.Transition.StateBefore, x.Transition.StateAfter); l->ResourceBarrier(2, rr);
+        q->Wait(hold, i); Send(rd, q, g_gameFence, ++g_gameFenceVal);
+        // the game goes on drawing the next frame meanwhile (as far as it gets without a Present)
+        gmo::seq = s0 + i + 1; ID3D12GraphicsCommandList *m = Open(wr, g_presFence); std::swap(b.Transition.StateBefore, b.Transition.StateAfter); m->ResourceBarrier(1, &b);
+        const float c2[4] = { ((i + 1) % 5) / 5.0f, 0, 0, 1 }; m->ClearRenderTargetView(Rtv(6), c2, 0, nullptr); CHECK(gmo::CaptureHudLess(m, t)); CHECK(gmo::CaptureHudFinal(m, t));
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter); m->ResourceBarrier(1, &b); Send(wr, g_presQueue, g_presFence, ++g_presFenceVal); WaitFence(g_presFence, g_presFenceVal, g_gameFenceEvent);
+        hold->Signal(i); WaitFence(g_gameFence, g_gameFenceVal, g_gameFenceEvent);
+        uint8_t *p = nullptr; rb->Map(0, nullptr, (void **)&p); uint32_t v[2]; memcpy(&v[0], p, 4); memcpy(&v[1], p + 65536, 4); rb->Unmap(0, nullptr);
+        const bool ten = g_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM; const float mx = ten ? 1023.0f : 255.0f; const uint32_t mk = ten ? 1023u : 255u; const int gs = ten ? 10 : 8; const float want = ((i - 1) % 5) / 5.0f;
+        if (std::fabs((v[0] & mk) / mx - want) > .01f || std::fabs((v[1] & mk) / mx - want) > .01f || ((v[0] >> gs) & mk) != 0 || ((v[1] >> gs) & mk) != mk) { if (!wrong++) printf("  frame %d: %08x %08x\n", i, v[0], v[1]); }
+        mb = std::max(mb, gmo::CapPairsMB() / (W * H * 8.0 / 1048576.0));
+    }
+    printf("HUD copies read late: %d frames, %d without their own, %d with another frame's, %.0f pairs at most\n", n, none, wrong, mb); fflush(stdout);
+    CHECK(wrong == 0); CHECK(none <= 1); CHECK(mb <= 4.01); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
+    gmo::capOther = false; { std::lock_guard<std::mutex> k(gmo::lk); gmo::CapPairsGo(false); } gmo::hudCopyT = -10.0; g_device->CreateRenderTargetView(hudTex, nullptr, Rtv(6));
+}
 static void Play(double secs, bool hud = true, bool dlss = true) { const double t = Now(); while (Now() - t < secs) { OneFrame(hud, dlss); Sleep(8); } }
 static double MB() { return (double)gmo::Bytes() / 1048576.0; }
 static int Pre() { int n = 0; for (auto p : g_pre) n += p != nullptr; return n; }
@@ -154,6 +195,7 @@ int main()
     g_shared.enabled = 1; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
     gmo::state = 1;
 
+    if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
     CHECK(gmo::LayerSmall()); CHECK(layerAt[0] == 1 && layerAt[1] == 0 && layerAt[2] == 1); CHECK(flowMiss < 5); const double full = MB(); CHECK(full > 5);
     printf("  slots used %llx, no motion for %d and no layer for %d of %d frames\n", (unsigned long long)slotsSeen, flowMiss, layerMiss, frames);
@@ -170,6 +212,7 @@ int main()
     Between((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile"));
     ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 4.0, 60) && ipbrake::on.load()); ipbrake::on = false;
     ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::Second(true, 4.0, 60));
+    if (getenv("PAIRS_FIRST") == nullptr) Pairs();
     ReleaseFrameResources(); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); return 0;
 }

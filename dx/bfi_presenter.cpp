@@ -117,6 +117,7 @@ static void LetGo(UINT s);                       // frame warp's memory freed (1
 static UINT64 Bytes();                           // and how much it has now
 static bool LayerSmall();                        // the HUD layer is the one-channel one (1.0.80 t14)
 static void Release();
+static void CapOtherQueue(const char *why);
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
 static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
@@ -288,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t19"
+#define BFI_ADDON_VERSION "1.0.80-t20"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5356,6 +5357,7 @@ static std::atomic<double> g_rfxRenderedFps{0.0}, g_rfxRenderedT{0.0};   // rend
 // War loads DLSS-G and sets a frame latency of 2 with frame generation off.
 // 1.0.79 t23: DLSS-G's Streamline plugin as NVIDIA updates it over the air has another file name (Hellraiser: Revival:
 // ...\\NGX\\models\\sl_dlss_g_0\\versions\\...\\1B0_E658703.dll), so it is told by its folder. Each module is looked at once.
+static void CapOtherQueueSeen();
 static bool IsUpdatedDlssG(HMODULE m)
 {
     static std::atomic<HMODULE> yes{nullptr}, no[16];
@@ -5368,6 +5370,7 @@ static bool IsUpdatedDlssG(HMODULE m)
     {
         yes.store(m);
         LOGI("BFI Presenter: frame generation: DLSS-G's updated plugin presents (%s)", path);
+        CapOtherQueueSeen();
         return true;
     }
     static std::atomic<unsigned> next{0};
@@ -12451,6 +12454,80 @@ static std::atomic<bool> hudCapFresh{false};             // and one was made sin
 // over the capture covered 0-3% in dark scenes, up to 100% in bright ones), so the HUD is found between these two -- both
 // before that pass -- and only its transparency is taken; its colour comes from the frame shown. COMMON between uses.
 static ID3D12Resource *hudFinal = nullptr;
+// 1.0.80 t20: with frame generation in the game (even switched off) its plugin presents on a queue and a thread of its own: the game's next
+// frame was copied into the same two textures while this one's mask and layer were still made from them -- the copy after the HUD was a
+// whole frame newer, the one before it half: walls torn, in strips and lines (Hellraiser). There every frame's pair is its own, numbered by
+// the upscaler's call it belongs to, and is written again only once it has been read or passed over (four pairs at most).
+// hudCopy and hudFinal are the pair being written; capN its number, capFin: its copy after the HUD is made.
+static DXGI_FORMAT CopyFormat(DXGI_FORMAT f);
+struct CapPair { ID3D12Resource *b, *a; uint64_t N; UINT64 fence; uint64_t made; };
+static std::vector<CapPair> capPairs;                     // under lk: finished ones, and ones free to be written again
+static uint64_t capN = 0, capRead = 0, capMade = 0; static bool capFin = false; static UINT64 capFence = 0;
+static std::atomic<bool> capOther{false};
+static std::atomic<int> capPairN{0}, capPairMiss{0};         // for the log: frames that asked for theirs, and had none
+static void CapOtherQueue(const char *why)
+{
+    if (capOther.exchange(true)) return;
+    LOGI("BFI Presenter: HUD capture: %s -- each frame's copies are kept apart from the next one's", why);
+}
+static bool CapFree(const CapPair &p) { return p.fence <= (g_gameFence ? g_gameFence->GetCompletedValue() : 0) && (p.fence || p.N < capRead); }
+static void CapNext(uint64_t call)                        // under lk: before a frame's copy before its HUD
+{
+    if (!capOther.load()) return;
+    if (capFin && hudCopy && hudFinal)
+    {
+        CapPair n = { nullptr, nullptr, 0, 0, 0 }; bool ok = false;
+        const D3D12_RESOURCE_DESC w = hudCopy->GetDesc();
+        for (size_t i = 0; i < capPairs.size();)
+        {
+            const D3D12_RESOURCE_DESC d = capPairs[i].b->GetDesc();
+            const bool other = d.Width != w.Width || d.Height != w.Height || d.Format != w.Format;
+            if (other) { retired.push_back({ capPairs[i].b, Now() }); retired.push_back({ capPairs[i].a, Now() }); }
+            else if (!ok && CapFree(capPairs[i])) { n = capPairs[i]; ok = true; }
+            else { i++; continue; }
+            capPairs[i] = capPairs.back(); capPairs.pop_back();
+        }
+        if (!ok && capPairs.size() >= 3)                  // none free: the oldest not being read any more, or (all are) this one again
+        {
+            const UINT64 done = g_gameFence ? g_gameFence->GetCompletedValue() : 0; int o = -1;
+            for (size_t i = 0; i < capPairs.size(); i++) if (capPairs[i].fence <= done && (o < 0 || capPairs[i].N < capPairs[o].N)) o = (int)i;
+            if (o < 0) { capFin = false; capFence = 0; capN = call; return; }
+            n = capPairs[o]; capPairs[o] = capPairs.back(); capPairs.pop_back();
+        }
+        capPairs.push_back({ hudCopy, hudFinal, capN, capFence, ++capMade });
+        hudCopy = n.b; hudFinal = n.a;                    // (none: made below, when they are first copied into)
+    }
+    capFin = false; capFence = 0; capN = call;
+}
+// Under lk, at the Present: the pair of the frame that upscaler call N was for (0: not known, the newest finished one), read by the list
+// that ends at this fence value.
+static bool CapFor(uint64_t N, UINT64 fence, ID3D12Resource *&b, ID3D12Resource *&a)
+{
+    int best = -2; uint64_t bn = 0, bm = 0;
+    if (capFin && hudCopy && hudFinal && (!N || capN == N)) { best = -1; bn = capN; }   // (made last)
+    else
+        for (size_t i = 0; i < capPairs.size(); i++)
+            if ((!N || capPairs[i].N == N) && (best == -2 || capPairs[i].made > bm)) { best = (int)i; bn = capPairs[i].N; bm = capPairs[i].made; }
+    if (best == -2) return false;
+    CapPair *p = best >= 0 ? &capPairs[best] : nullptr;
+    b = p ? p->b : hudCopy; a = p ? p->a : hudFinal; (p ? p->fence : capFence) = fence; capRead = bn;
+    const D3D12_RESOURCE_DESC d = b->GetDesc();
+    return (UINT)d.Width == hudW && d.Height == hudH && d.Format == CopyFormat(hudFmt);
+}
+static void CapPairsGo(bool now)                          // under lk
+{
+    for (CapPair &p : capPairs) for (ID3D12Resource *r : { p.b, p.a }) if (r) { if (now) r->Release(); else retired.push_back({ r, Now() }); }
+    capPairs.clear(); capFin = false; capFence = 0; capRead = 0;
+}
+static double CapPairsMB()
+{
+    std::lock_guard<std::mutex> l(lk);
+    double b = 0.0;
+    auto add = [&](ID3D12Resource *r) { if (!r) return; const D3D12_RESOURCE_DESC d = r->GetDesc(); b += (double)d.Width * d.Height * (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4) / 1048576.0; };
+    add(hudCopy); add(hudFinal);
+    for (const CapPair &p : capPairs) { add(p.b); add(p.a); }
+    return b;
+}
 static std::atomic<bool> hudFinalFresh{false};
 // t11: Unreal Engine (Oblivion Remastered) draws its HUD into a texture of its own, the frame's size, cleared each frame,
 // and blends it over the scene with one pass -- that texture's alpha is the HUD's transparency. Copied as the game switches
@@ -12928,6 +13005,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
         return false;
     }
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
+    if (!fromCopy) CapNext(seq);                          // t20
     if (!hudCopy || hudW != (UINT)hd.Width || hudH != hd.Height || hudFmt != hd.Format)
     {
         static double madeT = -10.0;                      // t16: made anew at most once a second
@@ -13007,6 +13085,7 @@ static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src)
     b[1] = Transition(hudFinal, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
     cl->ResourceBarrier(2, b);
     Mark(cl, 3, seq);
+    capFin = true;                                        // t20
     hudFinalFresh = true;
     return true;
 }
@@ -13303,6 +13382,7 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
         for (int i = 0; i < kRing; i++) { SafeRelease(ring[i].mv); SafeRelease(ring[i].depth); ring[i] = Entry(); }
         SafeRelease(hudCopy); hudW = hudH = 0; hudFmt = DXGI_FORMAT_UNKNOWN; hudLive = false; hudModesSet = false;
         SafeRelease(uiCopy); uiW = uiH = 0; uiFmt = DXGI_FORMAT_UNKNOWN; uiLive = false;
+        CapPairsGo(true); SafeRelease(hudFinal);
         for (auto &r : retired) r.first->Release();
         retired.clear();
         pendN = 0; latest = -1; depthFailed = false;
@@ -13905,7 +13985,7 @@ static bool EnsureFlow(UINT mvW, UINT mvH, UINT s)          // 1.0.80 t14: D3D12
 #include "bfi_fgstrips.h"
 static void OutStrip(void *cmd, ID3D12Resource *r, void *caller, int st)
 {
-    if (!cmd || !r || !g_device || !fgs::Want() || !g_shared.hudFromDlss || (g_shared.hudFromDlss < 2 && ::CalledFromOptiScaler(caller))) return;   // (its output's state is OptiScaler's, see CopyOut)
+    if (!cmd || !r || !g_device || (!fgs::Want() && !fgs::WantOne()) || !g_shared.hudFromDlss || (g_shared.hudFromDlss < 2 && ::CalledFromOptiScaler(caller))) return;   // (its output's state is OptiScaler's, see CopyOut)
     ID3D12GraphicsCommandList *cl = nullptr;
     if (FAILED(((IUnknown *)cmd)->QueryInterface(__uuidof(ID3D12GraphicsCommandList), (void **)&cl)) || !cl) return;
     { std::lock_guard<std::mutex> l(lk); fgs::Output(cl, r, (D3D12_RESOURCE_STATES)st, seq); }
@@ -14010,8 +14090,11 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
         }
         else
         {
+            fgs::Waiting(pendN); fgs::tookN = 0;
             if (pendN == 0) return false;                       // no upscaler call since the last Present (a menu, DLSS off)
+            if (fgs::dropOne) { fgs::dropOne = false; if (pendN >= 2) { pend[0] = pend[1]; pendN = 1; } }   // t20: the one left over
             k = pend[0];
+            fgs::tookN = seq > (uint64_t)kRing ? seq - (uint64_t)((((int)((seq - 1) % kRing) - k) + kRing) % kRing) : 0;   // which call that was
             for (int i = 1; i < pendN; i++) pend[i - 1] = pend[i];
             pendN--;
         }
@@ -14030,8 +14113,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     tuneSeq++;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
     slotLayerGen[s] = 0;
-    const bool capFresh = hudCapFresh.exchange(false);   // the HUD capture's copy is this frame's
-    const bool finFresh = hudFinalFresh.exchange(false); // and its copy with the HUD (t7)
+    bool capFresh = hudCapFresh.exchange(false);         // the HUD capture's copy is this frame's
+    bool finFresh = hudFinalFresh.exchange(false);       // and its copy with the HUD (t7)
     const bool uiFresh = uiCapFresh.exchange(false);     // the game's own HUD layer captured (t11)
     if (!On() || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
     Entry e, ep;
@@ -14044,6 +14127,12 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         ID3D12Resource *const pre = pfx::Peek12();       // from before ReShade's effects where it is kept
         fgs::Shown(list, pre ? pre : g_stage[s], fgK);
     }
+    if (took && !g_status.fgActive && list && fgs::WantOne())
+    {
+        std::lock_guard<std::mutex> l(lk);
+        ID3D12Resource *const pre = pfx::Peek12();
+        fgs::ShownOne(list, pre ? pre : g_stage[s], fgs::tookN);
+    }
     fgSlot[s] = fgTook;
     if (!took) return;
     if (!e.mv || !EnsureGpu() || !EnsureFlow(e.mvW, e.mvH, s)) return;
@@ -14053,11 +14142,18 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // stays valid until the Present.
     ID3D12Resource *hl = nullptr; uint32_t hlState = 0; DXGI_FORMAT hlFmt = DXGI_FORMAT_UNKNOWN; float hlMap[4] = {};
     bool hlLive = false;
+    ID3D12Resource *cpB = hudCopy, *cpA = hudFinal;           // the HUD capture's copies of this frame
     {
         std::lock_guard<std::mutex> l(lk);
+        cpB = hudCopy; cpA = hudFinal;
+        if (capOther.load() && hudFromCap && !hudCapScene && (capFin || !capPairs.empty()))   // t20: this frame's own pair
+        {
+            capFresh = finFresh = CapFor(g_status.fgActive ? fgTook.N : fgs::tookN, g_gameFenceVal + 1, cpB, cpA);
+            capPairN++; if (!capFresh) capPairMiss++;
+        }
         if (g_shared.warpGameHud && hudState.load() >= 0 && psoHud && hudMask)
         {
-            if (hudCopy && Now() - hudCopyT < 0.25 && (!hudFromCap || capFresh)) { hl = hudCopy; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
+            if (cpB && Now() - hudCopyT < 0.25 && (!hudFromCap || capFresh)) { hl = cpB; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
             else if (hudLive && Now() - hudLiveT < 0.25)
             {
                 D3D12_RESOURCE_DESC d = {};
@@ -14086,8 +14182,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                 if (ulState == UINT_MAX || ColorView(ulFmt) == DXGI_FORMAT_UNKNOWN) { ul->Release(); ul = nullptr; }
             }
         }
-        if (!hl && hudCopy && !hudFromOut && Now() - hudCopyT < 0.25 && (!hudFromCap || capFresh))
-        { hl = hudCopy; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
+        if (!hl && cpB && !hudFromOut && Now() - hudCopyT < 0.25 && (!hudFromCap || capFresh))
+        { hl = cpB; hl->AddRef(); hlState = D3D12_RESOURCE_STATE_COPY_DEST; hlFmt = hudFmt; memcpy(hlMap, hudMap, sizeof(hlMap)); }
     }
     // The frame the HUD-less picture is compared with: from before ReShade's effects where it is kept (FrameWarpStillBeforeEffects,
     // 1.0.48) -- a CRT shader's mask, grain and glow differ from the HUD-less picture everywhere -- else the finished frame.
@@ -14101,9 +14197,9 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         std::lock_guard<std::mutex> l(lk);
         // t26: the two copies in one encoding, not necessarily the frame's -- the HUD's transparency is found between them,
         // its colour taken from the frame (007 First Light: both linear float, the frame HDR10)
-        capPair = hudFromCap && capFresh && finFresh && hudFinal && hl && !hudFromOut &&
-                  ColorView(hudFinal->GetDesc().Format) == ColorView(hlFmt) && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN;
-        if (capPair) { hFrame = hudFinal; hFrameFmt = ColorView(hudFinal->GetDesc().Format); }
+        capPair = hudFromCap && capFresh && finFresh && cpA && hl && !hudFromOut &&
+                  ColorView(cpA->GetDesc().Format) == ColorView(hlFmt) && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN;
+        if (capPair) { hFrame = cpA; hFrameFmt = ColorView(cpA->GetDesc().Format); }
         const double tc = Now();
         if (capPair) capSeenT = tc;
         else if (g_shared.hudCapture && tc - capSeenT.load() < 5.0) capMissT = tc;
@@ -14180,7 +14276,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // t21: the game's own scene copied right before its HUD is blended over it is in the frame's encoding exactly -- compared
     // as it is (Directive 8020 kept "by structure" from earlier sessions: the mask found 0-1% of the picture, its HUD missed)
     { std::lock_guard<std::mutex> l(lk);
-      if (hl && hl == hudCopy && hudFromCap && hudCapScene && ColorView(hlFmt) == ColorView(StageFormat())) gc.hudMode = 0; }
+      if (hl && hl == cpB && hudFromCap && hudCapScene && ColorView(hlFmt) == ColorView(StageFormat())) gc.hudMode = 0; }
     // t14: the HUD capture's two copies of this frame (before and after its HUD, the same encoding): compared averaged over
     // 3x3 pixels (gHudMode 4) -- Hellraiser in play: the mask covered 96-100% of the picture while the HUD layer from the
     // same two copies held only the HUD; something faint over the whole screen with the HUD (fine noise, a grain) set the
@@ -14459,7 +14555,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
     ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
     bool capLess = false;
-    { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == hudCopy; }
+    { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == cpB; }
     if (kind < 0 && !genFrame && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
     {
         // t20: the game's HUD textures' alpha (the larger of the two) and its own scene copied right before it blends them over
@@ -15185,6 +15281,7 @@ static UINT64 Bytes()                                    // all of frame warp's 
     for (UINT i = 0; i < kStage; i++) b += ResBytes(g_pre[i]);
     std::lock_guard<std::mutex> l(lk);
     for (int i = 0; i < kRing; i++) b += ResBytes(ring[i].mv) + ResBytes(ring[i].depth);
+    for (const CapPair &p : capPairs) b += ResBytes(p.b) + ResBytes(p.a);
     b += ResBytes(hudCopy) + ResBytes(hudFinal) + ResBytes(uiCopy) + ResBytes(uiCap[0]) + ResBytes(uiCap[1]);
     std::lock_guard<std::mutex> l2(flowLk);
     for (UINT i = 0; i < kStage; i++) b += ResBytes(flow[i]);
@@ -15252,6 +15349,7 @@ static void LetGo(UINT s)
         for (int i = 0; i < kHist; i++) hist[i] = Entry();
         pendN = 0; latest = -1;
         put(hudCopy); hudW = hudH = 0; hudFmt = DXGI_FORMAT_UNKNOWN; hudLive = false; hudCopyT = -10.0; hudMaskOk = false;
+        put(hudFinal); CapPairsGo(false);
         put(uiCopy); uiW = uiH = 0; uiFmt = DXGI_FORMAT_UNKNOWN; uiLive = false; uiCopyT = -10.0;
         put(uiCap[0]); put(uiCap[1]); uiCapT[0] = uiCapT[1] = -10.0; uiCapFresh = false;
         ID3D12Resource *pa = nullptr, *pb = nullptr;
@@ -19869,6 +19967,12 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool resize
     LOGI("BFI Presenter: presenter stopped, resources released");
 }
 
+static void CapOtherQueueSeen()
+{
+#ifdef _WIN64
+    gmo::CapOtherQueue("the game's frame generation plugin presents, on a thread of its own");
+#endif
+}
 #include "bfi_prefx.h"      // the frame from before ReShade's effects (FrameWarpStillBeforeEffects)
 #include "bfi_crt.h"        // CRT-Standalone's mask and scanlines after frame warp (CrtStandaloneHandoff)
 #include "bfi_hudprobe.h"   // HUD capture probe (1.0.60 test, HudCaptureProbe=1)
