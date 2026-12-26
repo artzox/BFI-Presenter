@@ -241,7 +241,7 @@ static void ShownOne(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, UINT64
         if (said++ < 20)
             LOGI("BFI Presenter: frame warp, the game's own motion: two upscaler calls wait at each Present; by the pictures the frames shown are %s (alike %.1f, the next %.1f, over %d frames)",
                  r == 2 ? "one newer than the vectors used for them -- one call left over, put right" : "the ones the vectors are for", late.a, late.b, late.n);
-        dropOne = r == 2; late.Reset(); lateRestT = Now() + (r == 2 ? 1.0 : 10.0);
+        dropOne = r == 2; late.need = r == 2 ? 6 : 12; late.Reset(); lateRestT = Now() + (r == 2 ? 1.0 : 10.0);
         for (Slot &z : f) z.pend = false;
         return;
     }

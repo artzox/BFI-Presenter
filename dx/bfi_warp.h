@@ -477,6 +477,18 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
 // differed at this Present and the one before counts (raw AND previous raw): with frame generation every other shown
 // frame is generated, and a generated frame differs from the rendered frame's HUD-less picture wherever things move
 // -- the rendered frame next to it doesn't, so the AND keeps only the HUD.
+//
+// 1.0.80 t21: the same pixel in both. The points looked at lie exactly between two pixels here and there (the middle one of 3x3 or 5x5 over
+// a mask texel of two pixels), and the place was worked out twice, once with each picture's size: where the driver rounded one of them down
+// and the other up, a whole row was compared with the row beside it -- two pictures without any difference were HUD in lines, wherever the
+// scene is bright and detailed (Hellraiser: walls held still in streaks). So: found once where both are the same size, and clear of the edge.
+bool HudSame(uint fw, uint fh) { return gHMap.x == float(fw) && gHMap.y == float(fh) && gHMap.z == 0.0 && gHMap.w == 0.0; }
+int2 HudFinalAt(float2 u, uint fw, uint fh) { return clamp(int2(floor(u * float2(fw, fh) + 0.25)), int2(0, 0), int2(fw, fh) - 1); }
+int2 HudLessAt(float2 u, int2 fq, uint fw, uint fh, uint lw, uint lh)
+{
+    if (HudSame(fw, fh)) return min(fq, int2(lw, lh) - 1);
+    return clamp(int2(floor(u * gHMap.xy + gHMap.zw + 0.25 * gHMap.xy / float2(fw, fh))), int2(0, 0), int2(lw, lh) - 1);
+}
 struct HudOut { float raw : SV_Target0; float hud : SV_Target1; };
 // gHudMode 3 (1.0.47): against DLSS's output -- the scene before post-processing and the HUD -- by structure, not value:
 // tone mapping, grading, bloom and vignette change the values but keep the scene's local structure (a monotone change);
@@ -493,8 +505,8 @@ float HudByStructure(float2 uv, uint fw, uint fh, uint lw, uint lh)
         [unroll] for (int x = 0; x < 6; x++)
         {
             float2 fu = uv + (float2(x, y) - 2.5) * fpx;
-            int2 fq = clamp(int2(fu * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
-            int2 lq = clamp(int2(fu * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1);
+            int2 fq = HudFinalAt(fu, fw, fh);
+            int2 lq = HudLessAt(fu, fq, fw, fh, lw, lh);
             float f = HudLumF(hFinal.Load(int3(fq, 0)).rgb), l = HudLumS(hLess.Load(int3(lq, 0)).rgb);
             sf += f; ss += l; sff += f * f; sss += l * l; sfs += f * l;
         }
@@ -535,8 +547,10 @@ float RimLight(float2 uv, float tol)
         float a = 0.0, b = 0.0;
         [unroll] for (int j = 4; j < 9; j++)
         {
-            a += WLin(hFinal.Load(int3(int2(cu * float2(fw, fh) + o[j] * 3.0), 0)).rgb);
-            b += WLin(hLess.Load(int3(int2((cu + o[j] * 3.0 / float2(fw, fh)) * gHMap.xy + gHMap.zw), 0)).rgb);
+            const float2 cj = cu + o[j] * 3.0 / float2(fw, fh);
+            const int2 cq = HudFinalAt(cj, fw, fh);
+            a += WLin(hFinal.Load(int3(cq, 0)).rgb);
+            b += WLin(hLess.Load(int3(HudLessAt(cj, cq, fw, fh, lw, lh), 0)).rgb);
         }
         if (b < 5.0 * 0.0005) continue;                   // black: tells nothing
         if (a < 0.985 * b) dark++; else not_++;
@@ -546,8 +560,9 @@ float RimLight(float2 uv, float tol)
     [unroll] for (int n = 0; n < 9; n++)
     {
         const float2 u = uv + o[n] * (n < 4 ? 2.0 : 5.0) / float2(fw, fh);
-        x[n] = WLin(hLess.Load(int3(clamp(int2(u * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1), 0)).rgb);
-        y[n] = WLin(hFinal.Load(int3(clamp(int2(u * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).rgb);
+        const int2 uq = HudFinalAt(u, fw, fh);
+        x[n] = WLin(hLess.Load(int3(HudLessAt(u, uq, fw, fh, lw, lh), 0)).rgb);
+        y[n] = WLin(hFinal.Load(int3(uq, 0)).rgb);
         xs += x[n]; ys += y[n];
     }
     if (xs < 9.0 * 0.0005) return ys < 9.0 * 0.0005 ? 1.0 : -1.0;
@@ -579,8 +594,8 @@ HudOut PSWarpHud(float4 pos : SV_Position)
             [unroll] for (int x = 0; x < 5; x++)
             {
                 float2 fu = uv + ((float2(x, y) + 0.5) / 5.0 - 0.5) * 3.0 * gOutTexel;
-                int2 fq = clamp(int2(fu * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
-                int2 lq = clamp(int2(fu * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1);
+                int2 fq = HudFinalAt(fu, fw, fh);
+                int2 lq = HudLessAt(fu, fq, fw, fh, lw, lh);
                 const float3 e4 = abs(hFinal.Load(int3(fq, 0)).rgb - hLess.Load(int3(lq, 0)).rgb);
                 d4 = max(d4, max(max(e4.r, e4.g), e4.b));
             }
@@ -596,8 +611,8 @@ HudOut PSWarpHud(float4 pos : SV_Position)
         [unroll] for (int x = 0; x < 3; x++)
         {
             float2 fu = uv + ((float2(x, y) + 0.5) / 3.0 - 0.5) * gOutTexel;
-            int2 fq = clamp(int2(fu * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
-            int2 lq = clamp(int2(fu * gHMap.xy + gHMap.zw), int2(0, 0), int2(lw, lh) - 1);
+            int2 fq = HudFinalAt(fu, fw, fh);
+            int2 lq = HudLessAt(fu, fq, fw, fh, lw, lh);
             float3 a = hFinal.Load(int3(fq, 0)).rgb, b = hLess.Load(int3(lq, 0)).rgb;
             bool rel = (gFlags & 8) != 0;
             if (gHudMode == 1)

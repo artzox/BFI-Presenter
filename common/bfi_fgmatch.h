@@ -104,13 +104,13 @@ static inline uint64_t Match(const Strip &f, const Strip *out, int n, double *be
 // two of movement: how alike it is to the upscaler's outputs for both. 0 not known yet, 1 the one it was taken for, 2 the one after.
 struct Late
 {
-    double a = 0.0, b = 0.0; int n = 0;
+    double a = 0.0, b = 0.0; int n = 0, need = 12;      // (fewer once it has been one left over before)
     void Reset() { a = b = 0.0; n = 0; }
     int Add(double own, double next)
     {
         if (std::fabs(own - next) < 0.05) return 0;      // hardly any movement between them
         a = a * 0.95 + own; b = b * 0.95 + next;
-        if (++n < 12) return 0;
+        if (++n < need) return 0;
         const double m = 0.05 * std::min(n, 20);
         return b > a + m ? 2 : a > b + m ? 1 : 0;
     }

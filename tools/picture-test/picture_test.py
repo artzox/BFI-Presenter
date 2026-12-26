@@ -139,6 +139,18 @@ class TextureSceneRim(TextureRim):
 HUDS = [NoCapture('none'), Pair('pair'), Pair('pair+last pass', curve), Pair('pair HDR10', enc=hdr), Texture(), TextureScene(), Buffers(), TextureRim(), TextureSceneRim(), TextureSceneRimHdr(), TextureSceneRimHdrMask()]
 
 def near(m, r): return binary_dilation(m, iterations=r)
+def same_picture():
+    # 1.0.80 t21: a picture against itself has no HUD in it, also where the driver rounds the place in one of the two a hair lower (its size a
+    # step off here): whole rows were compared with the ones beside them, and bright detailed walls held still in lines (Hellraiser).
+    rng = np.random.default_rng(5); h, w = 2160 // 4, 3840 // 4; p = put(rgba(np.round(rng.random((h, w, 3)) * 255) / 255)); r = []
+    one, zero = put(np.ones((h // 2, w // 2, 1))), put(np.zeros((h // 2, w // 2, 1))); lo = lambda v: float(np.nextafter(np.float32(v), np.float32(0)))
+    for m in ([float(w), float(h), 0., 0.], [lo(w), lo(h), 0., 0.]):
+        for mode in (0, 4):
+            c = blob('4f4f4ffI2f4ffIff4f4f4f', [2 / w, 2 / h, 1 / w, 1 / h] + [w / 2, h / 2, 0., 0.] * 2 + [1e9, 1 | 2 | 8388608, 1.0, 2.0] + m + [0.04, mode, 1.0, 0.0] + m + [0.] * 4 + [1, 1, 0, 0])
+            r.append(dx_pass('PSWarpHud', w // 2, h // 2, c, 1, {8: p, 9: p, 10: one, 7: zero, 5: put(np.zeros((h // 2, w // 2, 2))), 6: zero, 11: put(np.zeros((h // 2, w // 2, 2)))}, 2, (5, 13))[0])
+    open(T + '/job.txt', 'w').write('\n'.join(job)); q = subprocess.run([T + '/runner', T + '/job.txt', T + '/v.spv'], capture_output=True, text=True); job.clear()
+    if q.returncode: sys.exit('runner: ' + q.stderr)
+    bad = [float((get(x)[..., 0] > 0.5).mean()) for x in r]; print('a picture against itself, held as HUD:', ' '.join('%.1f%%' % (b * 100) for b in bad)); return max(bad) == 0.0
 def main():
     global ZERO
     args = sys.argv[1:]; save = '--save' in args; pics = '--pictures' in args; only = [a for a in args if a[0] != '-']
@@ -146,6 +158,9 @@ def main():
     if keepas: os.makedirs(keepas, exist_ok=True)
     seen = {}; diff = []
     build(); ZERO = put(np.zeros((1, 1, 4))); one = put(np.ones((H // 2, W // 2, 1))); zero = put(np.zeros((H // 2, W // 2, 1)))
+    if '--dx' in args or 'same' in only:
+        ok = same_picture()
+        if 'same' in only or not ok: sys.exit(0 if ok else 1)
     todo = []                                        # (test, truth, regions, output, the frame as it was)
     acc = {}; keep = cnt[0]
     def flush():                                     # one scene at one moment: drawn, scored and its files deleted
