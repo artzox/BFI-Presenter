@@ -749,8 +749,9 @@ float4 HudLayerOf(float4 pos, int kind)
             [unroll] for (int y = -2; y <= 2; y++)
                 [unroll] for (int x = -2; x <= 2; x++)
                 {
-                    const int2 nq = clamp(qb + int2(x, y) * 2, int2(0, 0), int2(fw, fh) - 1);
-                    an = max(an, hFinal.Load(int3(nq, 0)).a);
+                    // (1.0.80 t16, with interpolation: and the pixels between -- every second one alone missed half of the band beside a one-pixel line)
+                    [loop] for (int e = 0; e <= ((gFlags & 8388608u) != 0 ? 0 : 1); e++)
+                        an = max(an, hFinal.Load(int3(clamp(qb + int2(x, y) * 2 + e, int2(0, 0), int2(fw, fh) - 1), 0)).a);
                 }
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
@@ -817,9 +818,11 @@ float4 HudLayerOf(float4 pos, int kind)
             [unroll] for (int y = -2; y <= 2; y++)
                 [unroll] for (int x = -2; x <= 2; x++)
                 {
-                    const int2 nq = clamp(int2(ub * float2(lw, lh)) + int2(x, y) * 2, int2(0, 0), int2(lw, lh) - 1);
-                    const float4 un = hLess.Load(int3(nq, 0));
-                    an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
+                    [loop] for (int e = 0; e <= ((gFlags & 8388608u) != 0 ? 0 : 1); e++)   // t16, as for kind 6
+                    {
+                        const float4 un = hLess.Load(int3(clamp(int2(ub * float2(lw, lh)) + int2(x, y) * 2 + e, int2(0, 0), int2(lw, lh) - 1), 0));
+                        an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
+                    }
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }

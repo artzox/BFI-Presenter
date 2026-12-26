@@ -288,7 +288,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t15"
+#define BFI_ADDON_VERSION "1.0.80-t16"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2781,6 +2781,8 @@ bool FetchWarped(float2 pos, out float3 c)
     [branch] if (both)
     {
         float2 at;
+        // (the HUD mask alone: no layer, or HUD the layer's source leaves out -- held as rendered, as in a warped flash; t15 moved it)
+        if (warpSrc != 0 && (!layer || (lHere.a <= 0.0 && lHere.r >= 0.0)) && GameFlow(cp * inv).w < -0.5) return false;
         if (!IpBoth(cp, size, layer, lHere, c, at)) return false;
         gSrcPos = at;
         return true;
@@ -2997,72 +2999,128 @@ float3 IpMean(bool newer, float2 uv, float2 size)
     }
     return s * 0.25;
 }
-bool HudAt(bool layer, float2 uv, float2 size) { return layer && LayerHud(LayerTexel(int2(clamp(uv * size, 0.0, size - 1.0)))); }
+// t16: only HUD that hides the scene keeps a place from being used. Behind see-through HUD (a panel, text with a shadow) the scene is there:
+// its HUD is taken out of it (IpPic), in both frames -- the HUD stands where it stood. (t15 found nothing at all inside a panel.)
+bool HudAt(bool layer, float2 uv, float2 size)
+{
+    if (!layer) return false;
+    // (and a pixel beside it: the picture is read between pixels)
+    const float2 p = uv * size;
+    const float4 l = LayerTexel(int2(clamp(p + float2(-1.0, -1.0), 0.0, size - 1.0))), k = LayerTexel(int2(clamp(p + float2(1.0, 1.0), 0.0, size - 1.0)));
+    return (l.r >= 0.0 && l.a > 0.85) || (k.r >= 0.0 && k.a > 0.85);
+}
+bool HudOn(bool layer, float2 uv, float2 m, float f, float g, float2 size) { return HudAt(layer, uv + m * g, size) || HudAt(layer, uv - m * f, size); }
+float3 IpPic(bool newer, float2 p, float2 size, bool layer)
+{
+    const float2 inv = 1.0 / size;
+    if (layer)
+    {
+        const float4 l = LayerAt(clamp(p, 0.5, size - 0.5), size);
+        [branch] if (l.r >= 0.0 && (l.a > 0.0 || any(l.rgb > 0.0)))
+        {
+            const float3 s = newer ? src.SampleLevel(linClamp, p * inv, 0).rgb : srcPrev.SampleLevel(linClamp, p * inv, 0).rgb;
+            return max(s - l.rgb, 0.0) / max(1.0 - l.a, 0.1);
+        }
+    }
+    if (newer) return PicCR(src, p, inv);
+    return PicCR(srcPrev, p, inv);
+}
 bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
 {
     const float2 inv = 1.0 / size, uv = cp * inv;
     const float f = 1.0 + warp, g = -warp;                // the moment shown: f after the frame before, g before the newer one
-    float2 m[5];
+    float2 m[13];
     m[0] = gIpBest; m[1] = gIpBack; m[2] = gIpFront;
     // what is farthest and nearest around, in both frames (a gap narrower than a step: every step of the search lands on the arm)
     float far = 2.0, near = -1.0;
     m[3] = m[4] = m[0];
-    float2 gap = float2(0.0, 0.0);
+    float2 gap = float2(0.0, 0.0), lo = m[0], hi = m[0];
     [unroll] for (int k = 0; k < 8; k++)
     {
         const float a = (float)k * 0.7853982;
         const float2 o = float2(cos(a), sin(a)) * ((k & 1) != 0 ? 0.011 : 0.022) * size.y * inv;
         const float4 n0 = GameFlow(uv + o), n1 = OldFlow(uv + o);
-        if (n0.z > 0.5 && n0.w > -0.5) { if (n0.w < far) { far = n0.w; m[3] = n0.xy; gap = o; } if (n0.w > near) { near = n0.w; m[4] = n0.xy; } }
+        m[5 + k] = m[0];
+        if (n0.z > 0.5 && n0.w > -0.5) { m[5 + k] = n0.xy; if (n0.w < far) { far = n0.w; m[3] = n0.xy; gap = o; } if (n0.w > near) { near = n0.w; m[4] = n0.xy; } }
         if (n1.z > 0.5 && n1.w > -0.5) { if (n1.w < far) { far = n1.w; m[3] = n1.xy; gap = float2(0.0, 0.0); } if (n1.w > near) { near = n1.w; m[4] = n1.xy; } }
+        lo = min(lo, min(m[5 + k], m[4])); hi = max(hi, max(m[5 + k], m[4]));
     }
-    float2 mb = m[0], m1 = m[0];
-    float nb = -1.0, n1w = -1.0;                          // the nearest shown in both; in one
-    bool one = false, newer = true;
-    [loop] for (int i = 0; i < 5; i++)
+    // 1.0.80 t16: where several motions meet (an arm, a running leg), every one found around is tried, and each is first led to the place it
+    // comes from: a limb turns, so its motion isn't the same from one pixel to the next, and a search from this pixel alone often missed it.
+    const int count = length((hi - lo) * size) > 1.5 ? 13 : 5;
+    float2 mb = m[0], m1 = m[0], m2 = m[0];
+    float nb = -1.0, eb = 1e9, n1w = -1.0, n2w = -1.0;    // shown in both; in one, with what hides it in the other; in the newer, unexplained
+    bool newer = true;
+    float2 ma0 = m[0]; float ea = 1e9; bool hudBy = false, hudNew = false; float hudW = -1.0; float2 mh = m[0];                    // the motion the two pictures agree on best, whatever the vectors say
+    [loop] for (int i = 0; i < count; i++)
     {
-        const float2 qn = uv + m[i] * g, qo = uv - m[i] * f;
-        const float4 a = GameFlow(qn), b = OldFlow(qo);
-        const float px = length(m[i] * size), tn = max(2.0, 0.15 * px * g), to = max(2.0, 0.45 * px * f);
-        const bool inN = InPic(qn) && a.z > 0.5 && a.w > -0.5 && length((a.xy - m[i]) * g * size) < tn && !HudAt(layer, qn, size);
+        float2 v = m[i];
+        float4 a = GameFlow(uv + v * g);
+        [loop] for (int r = 0; r < (count > 5 ? 3 : 1); r++)
+        {
+            if (a.z < 0.5 || a.w < -0.5 || length((a.xy - v) * g * size) < 0.5) break;
+            const float4 a2 = GameFlow(uv + a.xy * g);
+            if (a2.z < 0.5 || a2.w < -0.5 || length((a2.xy - a.xy) * g * size) >= length((a.xy - v) * g * size)) break;
+            v = a.xy; a = a2;
+        }
+        const float2 qn = uv + v * g, qo = uv - v * f;
+        const float4 b = OldFlow(qo);
+        const bool hN = HudAt(layer, qn, size), hO = HudAt(layer, qo, size);
+        hudBy = hudBy || hN || hO;
+        const float px = length(v * size), tn = max(1.5, 0.08 * px * g), to = max(2.0, 0.45 * px * f);
+        const bool inN = InPic(qn) && a.z > 0.5 && a.w > -0.5 && length((a.xy - v) * g * size) < tn && !hN;
         // (the frame before's vectors are for the step before: where the newer frame has the thing, its distance tells it -- a camera
         // coming to a stop has other vectors there)
         const float dw = abs(a.w - b.w) / max(max(a.w, b.w), 1e-6);
-        const bool fits = length((b.xy - m[i]) * f * size) < to;
-        const bool inO = InPic(qo) && b.z > 0.5 && b.w > -0.5 && ((inN && dw < 0.1) || fits) && !HudAt(layer, qo, size);
+        const bool fits = length((b.xy - v) * f * size) < to;
+        const bool okO = InPic(qo) && b.z > 0.5 && b.w > -0.5 && !hO;
+        const bool inO = okO && ((inN && dw < 0.1) || fits);
+        const float ev = count > 5 ? IpDiff(uv, v, f, g, size) : 0.0;
+        if (count > 5 && ev < ea && !hN && !hO && InPic(qn) && InPic(qo)) { ea = ev; ma0 = v; }
         // (the road rushing at the camera is a good deal nearer a frame later)
-        if (inN && inO && dw < (fits ? 0.35 : 0.1)) { if (a.w > nb * 1.03) { nb = a.w; mb = m[i]; } }
-        // in one only: the newer frame's word first (these are the vectors of this very step); the one before's where there is none, and only
-        // if something nearer covers the place in the newer frame or it is outside the picture there
-        else if (inN) { if (!newer || a.w > n1w * 1.03) { n1w = a.w; m1 = m[i]; newer = true; one = true; } }
-        else if (inO && !(one && newer) && (!InPic(qn) || a.w > b.w * 1.03 || a.w < -0.5)) { if (b.w > n1w * 1.03) { n1w = b.w; m1 = m[i]; newer = false; one = true; } }
+        // (its place in the one before under the HUD: nothing says it wasn't there -- as good as shown in both, from the newer alone)
+        if (inN && hO && (hudW < 0.0 || a.w > hudW * 1.03)) { hudW = a.w; mh = v; hudNew = true; }
+        else if (hN && InPic(qo) && b.z > 0.5 && b.w > -0.5 && !hO && fits && !hudNew && b.w > hudW * 1.03) { hudW = b.w; mh = v; }
+        if (inN && inO && dw < (fits ? 0.35 : 0.1))
+        {
+            // the nearest shown in both -- if the two pictures agree along it about as well as along the best of the others
+            const float e = ev;
+            if (nb < 0.0 || (a.w > nb * 1.03 ? e < 2.0 * eb + 0.02 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.02 < eb)) { nb = a.w; eb = e; mb = v; }
+        }
+        // in one only: something nearer covers its place in the other one, or it is outside the picture there
+        else if (inN && (!InPic(qo) || !okO || b.w > a.w * 1.03)) { if (a.w > n1w * 1.03 || !newer) { n1w = a.w; m1 = v; newer = true; } }
+        else if (inN) { if (a.w > n2w * 1.03) { n2w = a.w; m2 = v; } }
+        else if (inO && !(n1w > -0.5 && newer) && (!InPic(qn) || a.w > b.w * 1.03 || a.w < -0.5)) { if (b.w > n1w * 1.03) { n1w = b.w; m1 = v; newer = false; } }
     }
-    if (nb > -0.5 && !(one && newer && n1w > nb * 1.15))
+    // beside or under see-through HUD: the nearest thing one frame has clear of it, before what is behind that
+    if (hudW > 0.0 && hudW > max(nb, n1w) * 1.03) { nb = -1.0; n1w = hudW; m1 = mh; newer = hudNew; }
+    if (n1w < -0.5 && n2w > -0.5) { n1w = n2w; m1 = m2; newer = true; }
+    const bool one = n1w > -0.5;
+    if (nb > -0.5 && !(one && newer && n1w > nb * 1.15 && (count == 5 || eb > 0.04)))
     {
         // Something that doesn't go with the vectors (a shadow under a car, a reflection): the two pictures differ there. If they agree
         // clearly better along with what is in front, or standing still, it goes that way.
         const float e = IpDiff(uv, mb, f, g, size);
-        [branch] if (e > 0.03)
+        [branch] if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
         {
             float2 alt[3] = { m[2], m[4], float2(0.0, 0.0) };
-            float eb = 0.5 * e;
-            const float2 m0 = mb;
-            [unroll] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb) { eb = e2; mb = alt[k2]; } }
+            float eb2 = 0.5 * e;
+            [unroll] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb2 && !HudOn(layer, uv, alt[k2], f, g, size)) { eb2 = e2; mb = alt[k2]; } }
         }
         const float2 pn = cp + mb * g * size, po = cp - mb * f * size;
-        c = PicCR(src, pn, inv);
-        if (((uint)warpFixMode & 16u) == 0) c = lerp(PicCR(srcPrev, po, inv), c, f);   // (Keep shadows with the object goes by the newer frame)
+        c = IpPic(true, pn, size, layer);
+        if (((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, po, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
         at = pn;
     }
     else if (one)
     {
         at = cp + (newer ? m1 * g : -m1 * f) * size;
-        if (newer) c = PicCR(src, at, inv); else c = PicCR(srcPrev, at, inv);
+        c = IpPic(newer, at, size, layer);
         // One frame alone can't be checked against the other -- but if both show the same thing along with what is in front, or standing
         // still, and this is something else, it isn't what belongs here (the lit road shown in the shadow right under a car)
         const float2 alt1[3] = { m[2], m[4], float2(0.0, 0.0) };
         float e1 = 0.02; int k1 = -1;
-        [unroll] for (int k3 = 0; k3 < 3; k3++) { const float e2 = IpDiff(uv, alt1[k3], f, g, size); if (e2 < e1) { e1 = e2; k1 = k3; } }
+        [unroll] for (int k3 = 0; k3 < 3; k3++) { const float e2 = IpDiff(uv, alt1[k3], f, g, size); if (e2 < e1 && !HudOn(layer, uv, alt1[k3], f, g, size)) { e1 = e2; k1 = k3; } }
         [branch] if (k1 >= 0)
         {
             const float2 ma = alt1[k1];
@@ -3070,18 +3128,26 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
             if (max(max(df.r, df.g), df.b) > 0.06) { c = s; at = cp + ma * g * size; }
         }
     }
+    else if (ea < 0.02)
+    {
+        // in neither, by the vectors (where an arm meets the body, their edges a pixel or two off): what the two pictures agree on
+        const float2 pn = cp + ma0 * g * size;
+        c = lerp(IpPic(false, cp - ma0 * f * size, size, layer), IpPic(true, pn, size, layer), f);
+        at = pn;
+    }
     else
     {
         // in neither: along with what is in front, the gap is in the same place of it -- where one of the frames shows the scene there
         const float2 qn = uv + m[4] * g, qo = uv - m[4] * f;
         const float4 a = GameFlow(qn), b = OldFlow(qo);
-        const bool sn = a.z > 0.5 && a.w > -0.5 && a.w < near * 0.97 && InPic(qn), so = b.z > 0.5 && b.w > -0.5 && b.w < near * 0.97 && InPic(qo);
-        if (sn && (g < f || !so)) { at = qn * size; c = PicCR(src, at, inv); }
-        else if (so) { at = qo * size; c = PicCR(srcPrev, at, inv); }
+        const bool sn = a.z > 0.5 && a.w > -0.5 && a.w < near * 0.97 && InPic(qn) && !HudAt(layer, qn, size), so = b.z > 0.5 && b.w > -0.5 && b.w < near * 0.97 && InPic(qo) && !HudAt(layer, qo, size);
+        if (sn && (g < f || !so)) { at = qn * size; c = IpPic(true, at, size, layer); }
+        else if (so) { at = qo * size; c = IpPic(false, at, size, layer); }
+        else if (hudBy) return false;                     // the scene here is under the HUD in both: as rendered
         else { at = clamp(uv + gap, 0.0, 1.0) * size; c = src.SampleLevel(linClamp, at * inv, 0).rgb; }
     }
     gFromPrev = nb <= -0.5 && one && !newer; gFillSeen = nb <= -0.5 && !one ? 2 : 0;   // FrameWarpInterpolateDebug
-    if (layer && LayerHud(lHere)) c = lHere.rgb + (1.0 - lHere.a) * c;
+    if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
     return true;
 }
 float3 PicCR(Texture2D<float4> t, float2 p, float2 inv)

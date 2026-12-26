@@ -213,6 +213,10 @@ def main():
                     fl, lay = v.flow(f, mask=mk(f, pic[0.0]))
                     r = {'HUD': hudm, 'beside HUD': beside, 'rest': ~near(hudm, 12) & regions(0.5)['rest']}
                     todo.append(('%s/hud on %s/%s' % (v.name, s.name, h.name), h.shown(pic[0.5]), r, v.show(f, fl, 0.5, layer=lay, **({'out': 2} if v is DX and getattr(h, 'out', 0) else {})), h.shown(pic[0.0])))
+                    if v is DX and BOTH:              # the same between the two frames
+                        now = f.mv, f.depth, f.mvp; om, od = s.game(t - 1); f.mv, f.depth, f.mvp = put(om), put(od), put(s.game(t - 2)[0]); f.oldflow, _ = v.flow(f, True, interp=True); f.mv, f.depth, f.mvp = now
+                        fl, lay = v.flow(f, mask=mk(f, pic[0.0]), interp=True)
+                        todo.append(('%s/hud on %s/%s, interp' % (v.name, s.name, h.name), h.shown(pic[back]), r, v.show(f, fl, back, True, layer=lay, **({'out': 2} if getattr(h, 'out', 0) else {})), h.shown(pic[0.0])))
             flush()
     base = {}; bf = HERE + '/baseline.json'
     if os.path.exists(bf): base = json.load(open(bf))
@@ -227,4 +231,4 @@ def main():
         for d in ch: print('  %-46s %7d pixels differ, %6d by more than 2 of 255, the most %d' % d)
     if save: json.dump({**(base if only else {}), **res}, open(bf, 'w'), indent=1); print('saved as the baseline')
     print('%d values, %d worse than the baseline%s' % (len(res), len(worse), '' if base else ' (none saved yet)')); sys.exit(1 if worse and not save else 0)
-main()
+if __name__ == '__main__': main()

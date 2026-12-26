@@ -429,6 +429,7 @@ static void CapRows(const Status &st, Settings &s)
     if (per >= 2 && per % s.frames != 0)
         ui::Warn("%d refreshes per game frame doesn't fit %d frames per cycle: some frames start on a dark refresh and motion judders. Use a multiple of %d.", per, s.frames, s.frames);
 }
+static void MemoryRow(Settings &s);
 static void FillRows(const Status &st, Settings &s)
 {
     int v = !s.frameWarp ? 0 : s.warpInterp ? 2 : 1;
@@ -463,9 +464,6 @@ static void FillRows(const Status &st, Settings &s)
             "Only flashes without a new frame. Lowest cost. Best close to the strobe rate.",
             "Every flash, so all steps are the same size. Best at 40-48 fps on a 60 Hz strobe. More graphics card time." };
         ui::Choice("Which flashes", s.warpEven, kDef.warpEven, kMain, { "Only missing", "Even pacing" }, kW[s.warpEven ? 1 : 0]);
-        if (lpause::hold.load() && lpause::noRoom.load())
-            ui::Warn("Off for now: it needs %.0f MB of video memory and %.0f MB are free. Lower the game's textures one step.", lpause::missing.load(), lpause::spare.load());
-        else if (lpause::hold.load()) ui::Warn("Waiting: a level is loading and the video memory is full. Back once the game holds its rate.");
         if (s.warpEven && s.gameCap != 6)
             ui::Toggle("Pause it when the card is full", s.warpEvenPause, kDef.warpEvenPause, kFull, "While the graphics card is full and the game falls short, only the missing flashes are filled, "
                        "if that brings frames back. Not with the frame rate cap.");
@@ -476,6 +474,21 @@ static void FillRows(const Status &st, Settings &s)
         else if (st.fgActive && s.warpGameFg && s.warpMaxGameFg < 0.5f)
             ui::Note("Moved by %.2f of a frame at most, so gaps are hardly filled: Furthest ahead with FG sets it.", s.warpMaxGameFg);
     }
+    MemoryRow(s);
+}
+// 1.0.80 t16: FrameWarpLoadPause the other way round -- the switch says what it lets you do.
+static void MemoryRow(Settings &s)
+{
+    if (!s.frameWarp || !s.warpGame || g_dx11.load()) return;
+    if (lpause::hold.load() && lpause::noRoom.load())
+        ui::Warn("Off for now: it needs %.0f MB of video memory and %.0f MB are free. Lower the game's textures one step.", lpause::missing.load(), lpause::spare.load());
+    else if (lpause::hold.load()) ui::Warn("Waiting: a level is loading and the video memory is full. Back once the game holds its rate.");
+    int any = s.warpLoadPause ? 0 : 1;
+    const bool held = lpause::hold.load();
+    if (ui::Toggle("Ignore low video memory", any, 0, held ? kMain : kFull, "Frame warp and interpolation then never wait for video memory. For testing, or a game that copes with it. "
+                   "The game can drop to a fraction of its frame rate and stay there until its settings are lowered or it is restarted."))
+        s.warpLoadPause = any ? 0 : 1;
+    if (any) ui::Warn("Not waiting for video memory%s", g_status.vramOver ? ": it is full now. If the game runs far slower than usual, this is why." : ". If the game gets far slower, turn this off.");
 }
 static void PacingRow(Settings &s)
 {
