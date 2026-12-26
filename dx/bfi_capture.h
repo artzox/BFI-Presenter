@@ -8,7 +8,7 @@ namespace fcap
 {
 constexpr int kN = 6;
 struct Part { ID3D12Resource *rb = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; UINT x = 0, y = 0, w = 0, h = 0, bpp = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; };
-struct Frame { Part pic, mv, dp; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; std::string more; };
+struct Frame { Part pic, mv, dp, hb, ha; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; std::string more; };
 struct Job { Frame f[kN]; int n = 0; ID3D12Fence *fence = nullptr; std::string head; char base[MAX_PATH] = {}; bool moved = false; };
 static std::atomic<double> dueT{0.0};                    // when the capture starts (0 = none asked for)
 static std::atomic<bool> busy{false};
@@ -28,7 +28,7 @@ static void Ask()                                        // the hotkey (presente
 static void Free(Job *j)
 {
     if (!j) return;
-    for (int i = 0; i < kN; i++) { SafeRelease(j->f[i].pic.rb); SafeRelease(j->f[i].mv.rb); SafeRelease(j->f[i].dp.rb); }
+    for (int i = 0; i < kN; i++) { SafeRelease(j->f[i].pic.rb); SafeRelease(j->f[i].mv.rb); SafeRelease(j->f[i].dp.rb); SafeRelease(j->f[i].hb.rb); SafeRelease(j->f[i].ha.rb); }
     SafeRelease(j->fence);
     delete j;
 }
@@ -131,7 +131,8 @@ static DWORD WINAPI Write(void *arg)
                      f.gc.mvInvalid, f.gc.flags, f.gc.dilAhead, f.e.reset ? 1 : 0);
             h += t; h += f.more;
             std::vector<uint8_t> o;
-            if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.rb && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.rb && !PackPart(o, f.dp, "depth", h, false))) break;
+            if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.rb && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.rb && !PackPart(o, f.dp, "depth", h, false)) ||
+                (f.hb.rb && !PackPart(o, f.hb, "nohud", h, true)) || (f.ha.rb && !PackPart(o, f.ha, "withhud", h, true))) break;
             char path[MAX_PATH];
             snprintf(path, sizeof(path), "%s_%d.bfc", j->base, i + 1);
             FILE *fp = fopen(path, "wb");
@@ -226,7 +227,9 @@ static void Watch(ID3D12GraphicsCommandList *list, UINT s)
     GiveUp("it needs frame warp on, using the game's own motion (DLSS or another upscaler running)");
 }
 // In AtPresent, with e's copies in COPY_DEST and the frame's in COMMON; the list's fence value comes after it.
-static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, const GConsts &gc, unsigned present)
+// 1.0.80 t19: before, after: the HUD capture's two copies of this frame (or none), before in state bs, after in COMMON -- what the
+// HUD mask and layer are made from.
+static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, const GConsts &gc, unsigned present, ID3D12Resource *before, UINT bs, ID3D12Resource *after)
 {
     const double due = dueT.load();
     if (due <= 0.0 || Now() < due || g_status.fgActive || !g_gameFence) return;
@@ -242,6 +245,19 @@ static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, cons
     const bool ok = Copy(list, g_stage[s], f.pic) && Copy(list, e.mv, f.mv) && (!e.hasDepth || Copy(list, e.depth, f.dp));
     for (UINT i = 0; i < n; i++) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
     list->ResourceBarrier(n, b);
+    if (before && after)
+    {
+        n = 0;
+        if (!(bs & D3D12_RESOURCE_STATE_COPY_SOURCE)) b[n++] = Transition(before, (D3D12_RESOURCE_STATES)bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        b[n++] = Transition(after, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->ResourceBarrier(n, b);
+        const bool okh = Copy(list, before, f.hb) && Copy(list, after, f.ha);
+        for (UINT i = 0; i < n; i++) std::swap(b[i].Transition.StateBefore, b[i].Transition.StateAfter);
+        list->ResourceBarrier(n, b);
+        for (Part *q : { &f.hb, &f.ha })
+            if (q->rb) { if (okh) { const float map[4] = { (float)q->fp.Footprint.Width, (float)q->fp.Footprint.Height, 0.0f, 0.0f }; Rect(*q, f.uv, map); } }
+        f.more = std::string("mask=") + ((gc.flags & 4u) ? "1" : "0") + "," + std::to_string(gc.hudMode) + "\n";
+    }
     f.fence = g_gameFenceVal + 1;                       // signalled right after this list
     job->n++;
     if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }

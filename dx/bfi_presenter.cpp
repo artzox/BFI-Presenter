@@ -288,7 +288,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t18"
+#define BFI_ADDON_VERSION "1.0.80-t19"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -14266,7 +14266,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 
     gt::Mark(list, gt::Q_M0);
 
-    fcap::Record(list, s, e, gc, (unsigned)tuneSeq);
+    fcap::Record(list, s, e, gc, (unsigned)tuneSeq, capPair ? hl : nullptr, hlState, capPair ? hFrame : nullptr);
 
     // 2. The motion texture
     D3D12_RESOURCE_BARRIER b[4] = {

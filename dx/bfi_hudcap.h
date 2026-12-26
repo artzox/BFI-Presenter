@@ -22,8 +22,11 @@ using namespace reshade::api;
 
 static bool enabled = false;
 static std::mutex lk;
-struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; command_list *vpCl = nullptr; float vpW = 0.0f, vpH = 0.0f; };
+struct TL { command_list *cl = nullptr; ID3D12Resource *rt = nullptr; bool full = false; uint32_t gen = 0; command_list *vpCl = nullptr; float vpW = 0.0f, vpH = 0.0f; };
 static thread_local TL tl;
+// 1.0.80 t19: counted up each time the capture is switched on. While it is off nothing is followed, and the game frees textures: what a
+// thread remembers from before is not used again.
+static std::atomic<uint32_t> onGen{0};
 static std::atomic<ID3D12Resource *> lastFull{nullptr};         // the frame-sized target the last full-screen pass went into
 static std::atomic<uint32_t> lastFullAt{0};                       // the Present count when it was marked (t5)
 // 1.0.72 t10: targets marked by an indexed full-screen pass, several at once (Hellraiser: its tone mapping marked the target
@@ -202,7 +205,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     if (On11()) { Bind11(cl, count, rv); return; }
     if (!On()) return;
     ID3D12Resource *r = (count && rv && rv[0].handle) ? hp::ViewRes(rv[0].handle) : nullptr;   // views followed by the probe's table
-    tl.cl = cl; tl.rt = r; tl.full = FrameSized(r);
+    tl.cl = cl; tl.rt = r; tl.full = FrameSized(r); tl.gen = onGen.load(std::memory_order_relaxed);
     if (tl.full && r && g_running.load())
         for (int k = 0; k < 2; k++)
             if (uiCopied[k].load() == r && uiCand[k].load() == nullptr && presents.load() - uiCopiedAt[k].load() <= 1 && uiRecopies.load() < 8)
@@ -229,7 +232,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
 static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
 {
-    if (!On() || tl.cl != cl || !tl.full || !tl.rt) return;
+    if (!On() || tl.cl != cl || !tl.full || !tl.rt || tl.gen != onGen.load(std::memory_order_relaxed)) return;
     // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
@@ -513,6 +516,7 @@ static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t,
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { Draw11(cl, false); return false; }
+    if (!On() || tl.cl != cl || !tl.full) return false;
     // 1.0.72: a full-screen triangle drawn indexed (3 indices, one instance) is a full-screen pass too (Hellraiser: its tone
     // mapping into the frame-sized target, then its HUD as 6-index quads into the same target -- the capture never saw the
     // pass and made no copy). Quads (6 indices) stay HUD draws.
@@ -521,11 +525,9 @@ static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t,
     // the Present) was mistaken for part of it, and the copies after the HUD came from the next frame's scene: the HUD mask
     // covered 96-99% of a moving picture
     bool full = g_shared.hudCaptureIdx && idx == 3 && inst <= 1;   // t18: only with HudCaptureIndexedPasses (Exodus hung with it)
-    if (full && tl.vpCl == cl && tl.rt)
-    {
-        const D3D12_RESOURCE_DESC d = tl.rt->GetDesc();
-        full = tl.vpW >= 0.9f * (float)d.Width && tl.vpH >= 0.9f * (float)d.Height;
-    }
+    // 1.0.80 t19: by the frame's size, which such a target has (tl.full), not asked from the texture: with the capture switched off in the
+    // game the last target was still asked here, long after the game had freed it (a crash in Hellraiser)
+    if (full && tl.vpCl == cl) full = tl.vpW >= 0.9f * (float)g_desc.Width && tl.vpH >= 0.9f * (float)g_desc.Height;
     Draw(cl, full, full); return false;
 }
 static void on_viewports(command_list *cl, uint32_t first, uint32_t count, const viewport *vp)
@@ -676,7 +678,16 @@ static void Sync()
 #ifdef _WIN64
     const bool want = g_shared.hudCapture != 0;
     if (want == enabled) return;
-    if (want) Events(true);
+    if (want)
+    {
+        // 1.0.80 t19: switched on again: nothing remembered from before is used (the game may have freed it), and older marks have aged out
+        lastFull = nullptr; capRes = nullptr; capList = nullptr; befList = nullptr; finList = nullptr;
+        for (int i = 0; i < 4; i++) finals[i] = nullptr;
+        for (int i = 0; i < 2; i++) { uiCand[i] = nullptr; uiCopied[i] = nullptr; uiLast[i] = nullptr; uiDrawn[i] = false; uiAgain[i] = false; }
+        { std::lock_guard<std::mutex> l(lk); for (int i = 0; i < kIdxMarks; i++) idxMark[i] = nullptr; }
+        presents += 8; onGen++;
+        Events(true);
+    }
     enabled = want;
     LOGI("BFI Presenter: HUD capture %s", want ? "on (the HUD taken from the game's own drawing where it hands over none)" : "off");
 #endif

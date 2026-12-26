@@ -12,7 +12,7 @@ int main(int argc, char **argv)
     if (sscanf((const char *)b.data(), "BFC1 %zu%n", &hs, &used) != 1 || used + 1 + hs + 1 > b.size() || hs > 100000) { fprintf(stderr, "not a capture\n"); return 1; }
     const std::string h((const char *)b.data() + used + 1, hs); const size_t base = used + 1 + hs, total = b.size() - 1;
     const std::string pre = argv[2]; FILE *o = fopen((pre + ".txt").c_str(), "wb"); if (!o) return 1; fwrite(h.data(), 1, h.size(), o); fclose(o);
-    for (const char *k : { "picture", "vectors", "depth" })
+    for (const char *k : { "picture", "vectors", "depth", "nohud", "withhud" })
     {
         const size_t i = h.find(std::string(k) + "="); if (i == std::string::npos) continue;
         unsigned x, y, w, hh; int ch, by, fmt, diff; size_t at, len;
