@@ -711,14 +711,13 @@ float4 WashLayer(float k) { return float4(-1.0, 0.0, 0.0, 1.0 - k); }
 // transparency as they are (1); from its transparency alone and the HUD-less picture (2): HUD = frame - (1 - a) x HUD-less;
 // from the HUD-less picture alone (0): the transparency estimated from how much the frame differs from it -- a small
 // difference is scene (nothing kept), a large one solid HUD.
-float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
+float4 HudLayerOf(float4 pos, int kind)
 {
     uint fw, fh;
     hFinal.GetDimensions(fw, fh);
     const int2 q = int2(pos.xy);
     const float2 uv = pos.xy / float2(fw, fh);
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
-    const int kind = (int)(gLayerKind + 0.5);
     if (kind == 6)
     {
         // 1.0.60 t20: the game's HUD textures' alpha (t8, and t10 read as the alpha of the second, or the first again), its
@@ -957,6 +956,16 @@ float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
     const float a = saturate((d - t0) / (t1 - t0));
     return float4(max(f - (1.0 - a) * h, 0.0), a);
 }
+// 1.0.80 t14: gLayerKind + 10 -- the small layer, one channel (16 MB at 4K, not 63). Only for the kinds that are all or nothing (4, 5):
+// where they hold the HUD, its colour is the frame's own, so it needn't be kept: 1 = held, 0 = nothing, below 0 = a dark rim, minus
+// the light it lets through. The presenter puts the colour back (dx/bfi_presenter.cpp, LayerTexel).
+float4 PSWarpHudLayer(float4 pos : SV_Position) : SV_Target
+{
+    const bool small_ = gLayerKind > 9.5;
+    const float4 l = HudLayerOf(pos, (int)(gLayerKind - (small_ ? 10.0 : 0.0) + 0.5));
+    if (!small_) return l;
+    return float4(l.r < 0.0 ? l.a - 1.0 : (l.a > 0.5 ? 1.0 : 0.0), 0.0, 0.0, 0.0);
+}
 
 // 1.0.75 test (FrameWarpMeasuredWhereWrong; as the Vulkan layer's measfix.comp): where the game's motion doesn't fit what
 // moves on the screen (a character whose vectors move him like the scenery), which parts take the motion measured from
@@ -1074,7 +1083,7 @@ float4 PSWarpShade(float4 pos : SV_Position) : SV_Target
             if (g.z < 0.5 || g.w < -0.5 || length(g.xy * toPx - mv) > 0.5 * ml) continue;
             float3 f3 = ta.SampleLevel(linClamp, a * texel2, 0).rgb, p3 = tc.SampleLevel(linClamp, a * texel2, 0).rgb;
             if (all(f3 == p3)) continue;
-            if ((wmode & 2u) != 0u && any(wLayer.SampleLevel(linClamp, a * texel2, 0) > 0.0)) continue;   // the HUD layer
+            if ((wmode & 2u) != 0u && any(wLayer.SampleLevel(linClamp, a * texel2, 0) != 0.0)) continue;   // the HUD layer
             float w = 1.0 - 0.7 * float(i * i) / 25.0, f = WShLum(f3);
             s += w * float2(f, WShLum(p3)); n += w;
             float2 b = a - g.xy * toPx;

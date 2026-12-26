@@ -155,6 +155,7 @@ int main(int argc, char **argv)
     Good(); g_status.vramOver = true; g_status.vramUse = 13400; state("s6_vram", "video memory is full");
     Good(); g_shared.gameCap = 1; g_shared.warpInterp = 0; g_shared.warpEven = 1; g_shared.warpEvenPause = 1; evp::paused = true; evp::state = 2; g_status.gpuLoad = 98; state("s8_evenpause", "Even pacing is paused");
     CHECK(ShowsPart("Lower the game's settings")); Click("|Keep it on anyway"); CHECK(g_shared.warpEvenPause == 0); g_shared.warpEvenPause = 1; Click("|Turn it off"); CHECK(g_shared.warpEven == 0); evp::Stop(); g_shared.gameCap = 6;
+    Good(); lpause::hold = lpause::noRoom = true; lpause::missing = 460; lpause::spare = 320; g_status.vramOver = true; state("s9_noroom", "no room in the video memory"); CHECK(ShowsPart("needs 460 MB and 320 MB")); Click("|Use it anyway"); CHECK(lpause::force.load()); lpause::force = false; g_shared.frameWarp = 1; Click("|Turn frame warp off"); CHECK(g_shared.frameWarp == 0); g_shared.frameWarp = 1; lpause::Stop();
     Good(); g_shared.enabled = 0; state("s7_off", "BFI is off"); g_shared.enabled = 1;
     // ---- a narrow window
     W = (int)(430 * px / 14); Click("|Full"); Click("|Frame warp"); Shot("n_narrow");

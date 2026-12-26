@@ -94,6 +94,7 @@ static Head Headline(const Status &st, const Settings &s)
     if (st.limitSuspect) return { 2, "limit", "Flicker: something limits the presenter" };
     if (st.glPresentBlocked) return { 2, "gl", "Flicker: the presenter's frames are blocked" };
     if (st.vsyncOverridden) return { 2, "vsync", "Tearing: the driver ignores VSync" };
+    if (lpause::hold.load() && lpause::noRoom.load()) return { 1, "noroom", "Frame warp is off: no room in the video memory" };
     if (st.vramOver) return { 2, "vram", "Uneven: the video memory is full" };
     if (st.driftOn) return { 1, "drift", "Uneven: the game's clock drifts" };
     if (evp::state.load() == 2 && s.warpEven) return { 1, "evenpause", "Even pacing is paused: the graphics card is full" };
@@ -205,6 +206,16 @@ static void StatusBox(const Status &st, Settings &s)
         {
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "At this frame rate, frame warp with Even pacing makes the steps even. No added delay.");
             if (ImGui::SmallButton("Use Even pacing")) { s.frameWarp = 1; s.warpInterp = 0; s.warpEven = 1; }
+        }
+        else if (!strcmp(cur.key, "noroom"))
+        {
+            char nb[240];
+            snprintf(nb, sizeof(nb), "It needs %.0f MB and %.0f MB are free. With less than that the game slows down badly. Lower the game's textures one step and frame warp returns by itself.",
+                     lpause::missing.load(), lpause::spare.load());
+            Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], nb);
+            if (ImGui::SmallButton("Use it anyway")) lpause::force = true;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Turn frame warp off")) s.frameWarp = 0;
         }
         else if (!strcmp(cur.key, "evenpause"))
         {
@@ -451,7 +462,9 @@ static void FillRows(const Status &st, Settings &s)
             "Only flashes without a new frame. Lowest cost. Best close to the strobe rate.",
             "Every flash, so all steps are the same size. Best at 40-48 fps on a 60 Hz strobe. More graphics card time." };
         ui::Choice("Which flashes", s.warpEven, kDef.warpEven, kMain, { "Only missing", "Even pacing" }, kW[s.warpEven ? 1 : 0]);
-        if (lpause::hold.load()) ui::Warn("Waiting: a level is loading and the video memory is full. Back once the game holds its rate.");
+        if (lpause::hold.load() && lpause::noRoom.load())
+            ui::Warn("Off for now: it needs %.0f MB of video memory and %.0f MB are free. Lower the game's textures one step.", lpause::missing.load(), lpause::spare.load());
+        else if (lpause::hold.load()) ui::Warn("Waiting: a level is loading and the video memory is full. Back once the game holds its rate.");
         if (s.warpEven && s.gameCap != 6)
             ui::Toggle("Pause it when the card is full", s.warpEvenPause, kDef.warpEvenPause, kFull, "While the graphics card is full and the game falls short, only the missing flashes are filled, "
                        "if that brings frames back. Not with the frame rate cap.");

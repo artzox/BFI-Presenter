@@ -19,6 +19,7 @@ struct OsdData
     bool   bfiOn = true;
     double relFlashMs = -1.0;  // game released -> lit flash (average), -1 = not measured
     int    warpOn = 0;         // frame warp: 0 off, 1 waiting (frame rate outside its range), 2 at work, -1 unavailable
+    int    warpWait = 0;       // frame warp waits (common/bfi_loadpause.h): 1 a level loads into full video memory, 2 no room for it
     bool   evenPaused = false; // Even pacing paused: the graphics card is full (common/bfi_evenpause.h)
     int    ipNow = 0;          // frame interpolation: 1 only the missing frames, 2 even pacing (one frame behind); 0 not now
     int    ipCan = 0;          // 1: frame interpolation can run (ready for the first missing frame)
@@ -171,6 +172,7 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
     else if (d.warpOn == 1 && d.ipCan) ImGui::TextDisabled("frame interpolation: ready (for the first missing frame)");
     else if (d.warpOn == 1) ImGui::TextDisabled("frame warp: waiting (frame rate outside its range)");
     else if (d.warpOn < 0) ImGui::TextColored(kBad, "frame warp: not available");
+    if (d.warpWait) ImGui::TextColored(kWarn, d.warpWait == 2 ? "Frame warp off: no room in the video memory, lower the game's textures" : "Frame warp waits: loading, the video memory is full");
     if (d.evenPaused) ImGui::TextColored(kWarn, "Even pacing paused: the graphics card is full, lower the game's settings");
     if (d.warpOn > 0 && d.warpSrc >= 0)
         ImGui::TextDisabled("  motion: %s%s", d.warpSrc == 1 ? "the game's motion vectors + depth" : d.warpSrc == 2 ? "the game's motion vectors"

@@ -114,6 +114,8 @@ static int  LayerNow();                          // the HUD layer drawn lately (
 static bool CapPaused();                         // the HUD capture paused itself for the session (1.0.60)
 static bool SceneBad();                          // its scene copy (t20) found not to match the frame (1.0.60)
 static void LetGo(UINT s);                       // frame warp's memory freed (1.0.80 t13)
+static UINT64 Bytes();                           // and how much it has now
+static bool LayerSmall();                        // the HUD layer is the one-channel one (1.0.80 t14)
 static void Release();
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
@@ -123,6 +125,8 @@ static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
 {
 static inline void LetGo(UINT) {}
+static inline UINT64 Bytes() { return 0; }
+static inline bool LayerSmall() { return false; }
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
@@ -284,7 +288,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t13"
+#define BFI_ADDON_VERSION "1.0.80-t14"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1461,6 +1465,7 @@ static std::atomic<UINT>      g_preGen{0};                // counts g_pre being 
 static UINT64                 g_stageFence[kStage] = {};   // game-queue fence value of the copy
 static UINT64                 g_stageId[kStage] = {};      // game frame number (0 = empty)
 static double                 g_stageTime[kStage] = {};
+static double                 g_slotUsed[kStage] = {};    // when a frame was last put in the slot (1.0.80 t14)
 static UINT64                 g_readFence[kStage] = {};    // presenter fence value of the last read
 static int                    g_presCurSlot = -1;          // staging slot the presenter is showing (g_lock)
 static int                    g_presCurSlot2 = -1;         // split comparison: the newer frame its side without BFI shows (g_lock)
@@ -2694,6 +2699,33 @@ float3 HudBack(float3 c, float4 lHere, float4 lThere)
     return lHere.rgb + (1.0 - lHere.a) * (c - lThere.rgb) / (1.0 - lThere.a);
 }
 bool LayerHud(float4 l) { return l.a > 0.0 && l.r >= 0.0; }
+// 1.0.80 t14, the small layer (warpFixMode & 128): one channel -- 1 held as rendered (its colour is this frame's own), below 0 a dark
+// rim, minus the light it lets through. Read back as the full one is.
+float4 LayerTexel(int2 q)
+{
+    const float4 v = hudLayer.Load(int3(q, 0));
+    if (((uint)warpFixMode & 128u) == 0) return v;
+    if (v.r < 0.0) return float4(-1.0, 0.0, 0.0, 1.0 + v.r);
+    if (v.r <= 0.5) return float4(0.0, 0.0, 0.0, 0.0);
+    return float4(max(src.Load(int3(q, 0)).rgb, 0.0), 1.0);
+}
+float4 LayerAt(float2 p, float2 size)                     // between texels, as the sampler would
+{
+    const float4 s = hudLayer.SampleLevel(linClamp, p / size, 0);
+    if (((uint)warpFixMode & 128u) == 0) return s;
+    float4 r = float4(0.0, 0.0, 0.0, 0.0);
+    [branch] if (s.r != 0.0)
+    {
+        const float2 t = p - 0.5, f = frac(t);
+        [loop] for (int i = 0; i < 4; i++)
+        {
+            const int2 o = int2(i & 1, i >> 1);
+            const float2 w = o != 0 ? f : 1.0 - f;
+            r += w.x * w.y * LayerTexel(clamp(int2(floor(t)) + o, int2(0, 0), int2(size) - 1));
+        }
+    }
+    return r;
+}
 bool FetchWarped(float2 pos, out float3 c)
 {
     c = float3(0, 0, 0);
@@ -2707,7 +2739,7 @@ bool FetchWarped(float2 pos, out float3 c)
     float4 lHere = float4(0.0, 0.0, 0.0, 0.0);
     if (layer)
     {
-        lHere = hudLayer.Load(int3(int2(cp), 0));
+        lHere = LayerTexel(int2(cp));
         if (lHere.a > kLayerSolid && lHere.r >= 0.0) return false;          // solid HUD: as rendered
     }
     gEdgeSeen = false;
@@ -2748,8 +2780,8 @@ bool FetchWarped(float2 pos, out float3 c)
     float4 lThere = float4(0.0, 0.0, 0.0, 0.0);
     if (layer)
     {
-        lThere = hudLayer.SampleLevel(linClamp, p * inv, 0);
-        if (lThere.r < 0.0 && lThere.r > -0.99) lThere = hudLayer.Load(int3(int2(p), 0));   // beside the rim's end or HUD on it: one or the other
+        lThere = LayerAt(p, size);
+        if (lThere.r < 0.0 && lThere.r > -0.99) lThere = LayerTexel(int2(p));   // beside the rim's end or HUD on it: one or the other
         if (lThere.a > kLayerSolid && lThere.r >= 0.0) return false;         // the scene there is hidden under solid HUD: as rendered
         if (lThere.a <= 0.0 && lThere.r >= 0.0 && Still(int2(p), size)) return false;
         // t23: HUD added on with no alpha (glow) counts as HUD there and here as well
@@ -2977,7 +3009,7 @@ float3 FetchIn(float2 pos)
             else if (((uint)warpFixMode & 16u) != 0)
             {
                 // not on the HUD's layer: it is laid over the scene already
-                if ((flags & 2097152) == 0 || (!LayerHud(hudLayer.Load(int3(int2(pos * srcPerOut), 0))) && !LayerHud(hudLayer.Load(int3(int2(gSrcPos), 0)))))
+                if ((flags & 2097152) == 0 || (!LayerHud(LayerTexel(int2(pos * srcPerOut))) && !LayerHud(LayerTexel(int2(gSrcPos)))))
                     m = KeepShade(m, pos * srcPerOut, gSrcPos);
             }
             return m;
@@ -3026,7 +3058,7 @@ float3 Fetch(float2 pos)
     if ((flags & 4194304) != 0 && (flags & 2097152) != 0)
     {
         // green: held as HUD; blue: a dark rim, the scene moves under it; magenta: the HUD mask holds it although the layer doesn't
-        const float4 l = hudLayer.Load(int3(int2(pos * srcPerOut), 0));
+        const float4 l = LayerTexel(int2(pos * srcPerOut));
         uint w, h;
         src.GetDimensions(w, h);
         if (l.r < 0.0) r = lerp(r, float3(0.0, 0.2, 1.0), 0.35);
@@ -6499,6 +6531,7 @@ static DWORD WINAPI PresenterThread(void *)
             }
             hudLay = gmo::LayerFor(pick, pickId, layerViewsSeen, &hudLayR);
             if (hudLay) c.flags |= 2097152u;
+            if (hudLay && gmo::LayerSmall()) c.warpFixMode += 128.0f;   // 1.0.80 t14: one channel, its colour from the frame
             if (hudLay && (s.warpLayerDebug || Now() - g_hudAdjT.load() < 0.3)) c.flags |= 4194304u;   // t44: tinted where it holds the HUD (FrameWarpHudLayerDebug)
         }
         else if (cycleStart) gmo::LayerGate(c.warp != 0.0f, s.hudLayer && s.warpGameHud);
@@ -8098,13 +8131,16 @@ static DWORD WINAPI PresenterThread(void *)
                     const double hz = g_status.displayHz > 1.0 ? g_status.displayHz : g_status.refreshHz;
                     const double strobe = hz > 0.0 ? hz / std::max(1, s.enabled ? s.frames : 2) : 0.0;
                     const double tgt = userCap == 6 && s.capFps > 1.0f && s.capFps < strobe ? (double)s.capFps : userCap >= 3 && userCap != 6 ? 0.0 : strobe;
-                    const lpause::Event e = lpause::Tick(have && want && !g_dx11.load() && !cost::Running(), vu, vbud, g_status.gameFps, tgt, g_status.gpuLoad);
+                    const lpause::Event e = lpause::Tick(have && want && !g_dx11.load() && !cost::Running(), vu, vbud, g_status.gameFps, tgt, g_status.gpuLoad, lpause::missing.load());
                     static int n = 0;
                     if (e != lpause::kNothing && n++ < 60)
                     {
                         if (e == lpause::kLoad || e == lpause::kSlow)
                             LOGI("BFI Presenter: frame warp waits and frees its video memory: %s (%.0f of %.0f MB, %.0f fps of %.0f) (FrameWarpLoadPause)",
                                  e == lpause::kLoad ? "a level is loading" : "the game is slow with the video memory full", vu, vbud, g_status.gameFps, tgt);
+                        else if (e == lpause::kNoRoom)
+                            LOGI("BFI Presenter: frame warp stays off: it needs %.0f MB of video memory and %.0f MB are free (%.0f of %.0f MB in use). Lower the game's textures one step",
+                                 lpause::missing.load(), std::max(0.0, vbud - vu), vu, vbud);
                         else LOGI("BFI Presenter: frame warp is back after %d s: %s (%.0f of %.0f MB, %.0f fps of %.0f)", lpause::len,
                                   e == lpause::kBack ? "the game holds its rate" : "the game didn't reach its rate without it either", vu, vbud, g_status.gameFps, tgt);
                     }
@@ -10231,19 +10267,26 @@ static HRESULT SubmitGameFrameLocked()
     {
         const UINT64 pdone = g_presFence->GetCompletedValue();
         const UINT64 gdone = g_gameFence->GetCompletedValue();
-        int best = -1;
+        int best = -1, low = -1;
         UINT64 bestId = ~0ull;
+        const UINT64 shown = g_shownGameFrames.load();
         EnterCriticalSection(&g_lock);
         for (UINT i = 0; i < kStage; i++)
         {
             if ((int)i == g_presCurSlot || (int)i == g_presCurSlot2 || (int)i == g_presPrevSlot) continue;
             if (g_readFence[i] > pdone || g_stageFence[i] > gdone) continue;
             if (g_stageId[i] < bestId) { best = (int)i; bestId = g_stageId[i]; }
+            if (low < 0 && g_stageId[i] <= shown) low = (int)i;
         }
         LeaveCriticalSection(&g_lock);
+        // 1.0.80 t14: with frame warp, the first slot whose frame has been shown rather than the oldest -- so no more slots are gone
+        // round than the game needs, and only those have frame warp's textures (48 MB a slot at 4K). Not with interpolation (it
+        // goes back to earlier frames); a frame not shown yet is only taken when there is no other, as before.
+        if (low >= 0 && g_shared.frameWarp && !g_shared.warpInterp) best = low;
         if (best >= 0) s = (UINT)best;
         else g_slotWaits.fetch_add(1);
         g_gtFallback = best < 0;
+        g_slotUsed[s] = Now();
     }
     GameStage(ST_G_SLOT);
     // Allocator for this slot must be idle (previous copy into it finished).
@@ -10312,8 +10355,8 @@ static HRESULT SubmitGameFrameLocked()
         if (tn - countT > 1.0)
         {
             countT = tn;
-            UINT64 b = pfx::Bytes12();
-            for (UINT k = 0; k < kStage; k++) b += ResBytes(g_stage[k]) + ResBytes(g_pre[k]);
+            UINT64 b = gmo::Bytes();                        // all of frame warp's (1.0.80 t14: the HUD layer's, the captures and the motion too)
+            for (UINT k = 0; k < kStage; k++) b += ResBytes(g_stage[k]);
             g_bytesFrames = b;
         }
     }
@@ -12032,7 +12075,7 @@ static DXGI_FORMAT layerFmt = DXGI_FORMAT_UNKNOWN;
 static UINT  layerW = 0, layerH = 0, layerNext = 0;
 static ID3D11Texture2D *layer11[8] = {};                  // DX11 (1.0.60): the layer textures opened on the game's device
 static ID3D11RenderTargetView *layerRtv11[8] = {};
-static ID3D12PipelineState *psoLayer = nullptr; static DXGI_FORMAT psoLayerFmt = DXGI_FORMAT_UNKNOWN;
+static ID3D12PipelineState *psoLayer = nullptr, *psoLayerOld = nullptr; static DXGI_FORMAT psoLayerFmt = DXGI_FORMAT_UNKNOWN;
 static int   slotLayer[kStage];                          // the layer drawn for the frame in this slot (-1 none)
 static UINT  slotLayerGen[kStage] = {}, layerGen[kLayerN] = {};
 static std::atomic<UINT> layerViews{0};                  // bumped when the layer textures are made anew (the presenter's views)
@@ -12653,6 +12696,14 @@ static void CopyOut(void *cmd, ID3D12Resource *src, void *caller, int stateIn = 
     }
     std::lock_guard<std::mutex> l(lk);
     if (Now() - hudRealT < 1.0) return;
+    // 1.0.80 t14: only the HUD mask reads it, and that is left out while the game's own HUD layer is captured with frame generation
+    // (AtPresent, ownHud): not copied then, and its 32 MB back after 5 s
+    if (g_status.fgActive && g_shared.fgHudMask < 2 && g_shared.hudLayer && !layerFailed && (uiCap[0] || uiCap[1]) &&
+        (uiSparse.load() || Now() - std::max(uiCapT[0], uiCapT[1]) < 0.1))
+    {
+        if (hudCopy && hudFromOut && Now() - hudCopyT > 5.0) { retired.push_back({ hudCopy, Now() }); hudCopy = nullptr; hudW = hudH = 0; hudFmt = DXGI_FORMAT_UNKNOWN; }
+        return;
+    }
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
     if (hd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || ColorView(hd.Format) == DXGI_FORMAT_UNKNOWN) return;
     ID3D12GraphicsCommandList *cl = nullptr;
@@ -13190,7 +13241,11 @@ static void TuneTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneL
 
 // The HUD layers (1.0.59): kLayerN textures the staging frames' size, 8-bit (16-bit float for a linear frame), and the
 // pass that draws them (its pipeline made for that format).
-static bool EnsureLayer()
+// 1.0.80 t14: small -- one channel, for the kinds that hold the HUD all or nothing (4, 5): 47 MB at 4K instead of 189. Once another kind
+// has been needed the full one stays for the session (a game going from one to the other would have them made anew each time).
+static bool layerWide = false;
+static bool LayerSmall() { return layerFmt == DXGI_FORMAT_R16_FLOAT; }
+static bool EnsureLayer(bool canSmall = false)
 {
     if (layerFailed || !rtvHeap || !rs || !g_stage[0] || !g_shBlob[kShWarpHudLayer]) return false;
     const D3D12_RESOURCE_DESC sd = g_stage[0]->GetDesc();
@@ -13199,7 +13254,8 @@ static bool EnsureLayer()
     const DXGI_FORMAT sf = StageFormat();
     const bool l8 = sf == DXGI_FORMAT_R8G8B8A8_UNORM || sf == DXGI_FORMAT_B8G8R8A8_UNORM || sf == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                     sf == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || sf == DXGI_FORMAT_R8G8B8A8_TYPELESS || sf == DXGI_FORMAT_B8G8R8A8_TYPELESS;
-    const DXGI_FORMAT fmt = l8 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (!canSmall) layerWide = true;
+    const DXGI_FORMAT fmt = l8 ? DXGI_FORMAT_R8G8B8A8_UNORM : !layerWide && !g_dx11.load() ? DXGI_FORMAT_R16_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
     if (layerTex[0] && layerW == (UINT)sd.Width && layerH == sd.Height && layerFmt == fmt && psoLayer && psoLayerFmt == fmt) return true;
     {
         std::lock_guard<std::mutex> l(flowLk);
@@ -13208,7 +13264,7 @@ static bool EnsureLayer()
         for (UINT i = 0; i < kStage; i++) slotLayerGen[i] = 0;
         layerViews++;
     }
-    if (psoLayerFmt != fmt) SafeRelease(psoLayer);
+    if (psoLayer && psoLayerFmt != fmt) { SafeRelease(psoLayerOld); psoLayerOld = psoLayer; psoLayer = nullptr; }   // (a list on the GPU may still use it)
     if (!psoLayer)
     {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
@@ -13280,14 +13336,15 @@ static bool EnsureLayer()
         layerViews++;
     }
     LOGI("BFI Presenter: frame warp: the HUD layer's textures made (%ux%u, %s, %u MB)", layerW, layerH,
-         fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? "8-bit" : "16-bit float", (unsigned)((UINT64)layerW * layerH * (fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? 4 : 8) * kLayerN >> 20));
+         fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? "8-bit" : fmt == DXGI_FORMAT_R16_FLOAT ? "one channel" : "16-bit float",
+         (unsigned)((UINT64)layerW * layerH * (fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? 4 : fmt == DXGI_FORMAT_R16_FLOAT ? 2 : 8) * kLayerN >> 20));
     return true;
 }
 
 // The motion textures: one vector per pixel of the game's own vectors, at most half the game frame's size (gm1-gm4
 // had one per 4x4 pixels of the frame, coarser than the game's vectors: thin things -- window frames, the edges of
 // columns -- broke into steps and bent).
-static bool EnsureFlow(UINT mvW, UINT mvH)
+static bool EnsureFlow(UINT mvW, UINT mvH, UINT s)          // 1.0.80 t14: D3D12: slot s's only, as slots come into use (16 MB each)
 {
     if (!g_stage[0]) return false;
     const D3D12_RESOURCE_DESC sd = g_stage[0]->GetDesc();
@@ -13301,7 +13358,9 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
             else i++;
     }
     const bool dx11 = g_dx11.load() && g_dev11;
-    if (flow[0] && flowW == w && flowH == h && (!dx11 || flow11[0])) return true;
+    const bool same = flowW == w && flowH == h && (!dx11 || flow11[0]);
+    if (same && flow[s]) return true;
+    if (!same)
     {
         std::lock_guard<std::mutex> l(flowLk);
         const double tn = Now();
@@ -13324,7 +13383,7 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
     rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     ID3D12Resource *nf[kStage] = {};
-    for (UINT i = 0; i < kStage; i++)
+    for (UINT i = dx11 ? 0 : s; i < (dx11 ? kStage : s + 1); i++)
     {
         if (FAILED(g_device->CreateCommittedResource(&hp, dx11 ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON,
                                                      nullptr, IID_PPV_ARGS(&nf[i]))))
@@ -13354,7 +13413,8 @@ static bool EnsureFlow(UINT mvW, UINT mvH)
     }
     {
         std::lock_guard<std::mutex> l(flowLk);
-        for (UINT i = 0; i < kStage; i++) flow[i] = nf[i];
+        for (UINT i = 0; i < kStage; i++) if (nf[i]) flow[i] = nf[i];
+        if (same) { flowGen++; return true; }
     }
     // the HUD mask's textures (optional)
     rd.Format = DXGI_FORMAT_R8_UNORM;
@@ -13523,7 +13583,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     }
     fgSlot[s] = fgTook;
     if (!took) return;
-    if (!e.mv || !EnsureGpu() || !EnsureFlow(e.mvW, e.mvH)) return;
+    if (!e.mv || !EnsureGpu() || !EnsureFlow(e.mvW, e.mvH, s)) return;
     // the rendered frame before's vectors (how much the motion kept up), where they are the same kind
     const bool prevOk = ep.mv && ep.mv != e.mv && ep.mvW == e.mvW && ep.mvH == e.mvH && ep.mvFmt == e.mvFmt && !e.reset;
     // The HUD-less picture for the mask: a copy made this frame (or a few frames ago), or the game's own buffer when it
@@ -13993,11 +14053,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     // alpha and colour in t10 / t11 (the captures are retired, not released, when replaced)
     if ((kind == 1 || kind == 2) && uiA && !uiAl) { uiAl = uiA; uiAlF = uiAF; }
     if (genFrame && kind != 1 && kind != 4 && kind != 5) kind = -1;
-    if (kind >= 0 && EnsureLayer())
+    if (kind >= 0 && EnsureLayer(kind == 4 || kind == 5))
     {
         const int r = (int)(layerNext++ % (UINT)kLayerN);
         GConsts lc = gc;
-        lc.layerKind = (float)kind;
+        lc.layerKind = (float)kind + (LayerSmall() ? 10.0f : 0.0f);
         if (kind == 4 || kind == 5 || kind == 6)             // 1.0.66: FrameWarpHudCurve, the game's HUD texture bent as the game does
         {
             const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
@@ -14552,7 +14612,7 @@ static void AtPresent11(UINT s)
     Entry e, ep;
     float scale = 1.0f, lag = 0.0f;
     if (!Take(e, ep, scale, lag)) return;
-    if (!e.mv11 || !EnsureGpu() || !EnsureGpu11() || !EnsureFlow(e.mvW, e.mvH) || !flowRtv11[s]) return;
+    if (!e.mv11 || !EnsureGpu() || !EnsureGpu11() || !EnsureFlow(e.mvW, e.mvH, s) || !flowRtv11[s]) return;
     const bool prevOk = ep.mv11 && ep.mv11 != e.mv11 && ep.mvW == e.mvW && ep.mvH == e.mvH && ep.mvFmt == e.mvFmt && !e.reset;
     GConsts gc = {};
     gc.outTexel[0] = 1.0f / (float)flowW; gc.outTexel[1] = 1.0f / (float)flowH;
@@ -14656,9 +14716,66 @@ static void AtPresent11(UINT s)
 // 1.0.80 t13: frame warp's textures let go while it waits for a load (lpause::hold). At the game's Present, once this frame's copy into
 // slot s is recorded. Nothing is released here: a texture goes on the list of retired ones and is released 3 s (5 s where a list of
 // the game's may hold it) later, when no queue reads it. All are made anew at their next use.
+static UINT64 Bytes()                                    // all of frame warp's textures
+{
+    UINT64 b = pfx::Bytes12();
+    for (UINT i = 0; i < kStage; i++) b += ResBytes(g_pre[i]);
+    std::lock_guard<std::mutex> l(lk);
+    for (int i = 0; i < kRing; i++) b += ResBytes(ring[i].mv) + ResBytes(ring[i].depth);
+    b += ResBytes(hudCopy) + ResBytes(hudFinal) + ResBytes(uiCopy) + ResBytes(uiCap[0]) + ResBytes(uiCap[1]);
+    std::lock_guard<std::mutex> l2(flowLk);
+    for (UINT i = 0; i < kStage; i++) b += ResBytes(flow[i]);
+    for (int i = 0; i < kLayerN; i++) b += ResBytes(layerTex[i]);
+    return b + ResBytes(hudRaw[0]) + ResBytes(hudRaw[1]) + ResBytes(hudMask);
+}
+// 1.0.80 t14, once a second while frame warp is at work: a slot no frame was put in for 10 s (SubmitGameFrameLocked goes round as few
+// as the game needs) gives its textures back, and so does a second HUD texture not captured for 10 s.
+static void Trim(double tn)
+{
+    bool idle[kStage];
+    EnterCriticalSection(&g_lock);
+    const UINT64 shown = g_shownGameFrames.load();
+    for (UINT i = 0; i < kStage; i++)
+        idle[i] = tn - g_slotUsed[i] > 10.0 && (int)i != g_presCurSlot && (int)i != g_presCurSlot2 && (int)i != g_presPrevSlot && g_stageId[i] <= shown;
+    LeaveCriticalSection(&g_lock);
+    std::lock_guard<std::mutex> l(lk);
+    for (UINT i = 0; i < kStage; i++)
+        if (idle[i] && g_pre[i]) { retired.push_back({ g_pre[i], tn }); g_pre[i] = nullptr; g_preOk[i] = false; g_preGen++; }
+    const double newest = std::max(uiCapT[0], uiCapT[1]);
+    for (int i = 0; i < 2; i++)
+        if (uiCap[i] && tn - uiCapT[i] > 10.0 && newest - uiCapT[i] > 10.0) { retired.push_back({ uiCap[i], tn }); uiCap[i] = nullptr; }
+    for (size_t i = 0; i < retired.size();)
+        if (tn - retired[i].second > 5.0) { retired[i].first->Release(); retired[i] = retired.back(); retired.pop_back(); } else i++;
+    std::lock_guard<std::mutex> l2(flowLk);
+    for (UINT i = 0; i < kStage; i++)
+        if (idle[i] && flow[i]) { flowRetired.push_back({ flow[i], tn }); flow[i] = nullptr; slotPend[i] = slotOk[i] = false; slotId[i] = 0; flowGen++; }
+}
 static void LetGo(UINT s)
 {
     static bool was = false;
+    {
+        // what it has, and what it needs in full (for lpause: whether there is room for it to come back)
+        static double t0 = 0.0, sayT = 0.0; static double full = 0.0;
+        const double tw = Now();
+        if (!g_dx11.load() && tw - t0 >= 1.0)
+        {
+            t0 = tw;
+            const bool at = On() && !FgUnused();
+            if (at && !g_shared.warpInterp) Trim(tw);
+            const double b = (double)Bytes() / 1048576.0;
+            if (at && !lpause::hold.load()) full = std::max(b, full - 2.0);
+            lpause::missing = std::max(0.0, full - b); lpause::full = full;
+            if (sayT == 0.0) sayT = tw;
+            static int says = 0;
+            if (at && tw - sayT >= 30.0 && says < 20)
+            {
+                sayT = tw; says++;
+                int n = 0, m = 0;
+                for (UINT i = 0; i < kStage; i++) { if (tw - g_slotUsed[i] < 10.0) n++; if (g_pre[i]) m++; }
+                LOGI("BFI Presenter: frame warp's video memory: %.0f MB (%d of %u frame slots in use, %d with a frame from before the effects)", b, n, kStage, m);
+            }
+        }
+    }
     static double offT = 0.0;
     const double tn = Now();
     if (g_shared.frameWarp) offT = 0.0; else if (offT == 0.0) offT = tn;
@@ -14713,7 +14830,7 @@ static void Release()
         for (UINT i = 0; i < kStage; i++) slotLayerGen[i] = 0;
         layerW = layerH = 0; layerFmt = DXGI_FORMAT_UNKNOWN; layerViews++;
     }
-    SafeRelease(psoLayer); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
+    SafeRelease(psoLayer); SafeRelease(psoLayerOld); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
     fgs::Release();
     TuneRelease(); SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
@@ -19215,6 +19332,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
     d.lost = g_status.frameSkips; d.repeated = g_status.frameRepeats; d.missed = g_status.late; d.now = Now();
     d.paused = g_status.hitchPaused; d.bfiOn = g_shared.enabled != 0 && g_status.running; d.relFlashMs = g_status.relFlashMs;
     d.evenPaused = evp::state.load() == 2;
+    d.warpWait = !lpause::hold.load() ? 0 : lpause::noRoom.load() ? 2 : 1;
     d.warpOn = g_status.warpOn; d.warped = g_status.warpCycles; d.warpAhead = g_status.warpAvg;
     d.ipNow = g_status.ipNow; d.ipCan = g_status.ipCan; d.ipBetween = g_status.ipBetween;
     // which motion: what the last second's moved cycles used, or (none moved) what the game hands over -- unless frame

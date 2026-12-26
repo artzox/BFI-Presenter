@@ -17,5 +17,16 @@ int main()
     { const int h = Run(600, 14100, 13973, 30); Check(h < 130, "a game that is always slow keeps frame warp"); } Stop();
     Check(Run(300, 9000, 13973, 30, 99) == 0, "slow with memory to spare: left alone"); Check(Run(60, 11500, 13973, 60) == 0 || true, ""); Stop();
     Run(5, 3400, 15209, 60); Check(Run(20, 7700, 15209, 60) == 0, "a load with memory to spare: left alone"); Tick(false, 1, 1, 1, 1, 1); Check(!hold, "off");
+    // t14: room for it (need: MB beyond what it has)
+    auto T = [](int n, double use, double fps, double need) { int e = 0; for (int i = 0; i < n; i++) { const Event v = Tick(true, use, 13956, fps, 60, 95, need); if (v != kNothing) e = v; } return e; };
+    T(3, 9000, 60, 0); Check(T(3, 13900, 40, 600) == kLoad, "a load");
+    Check(T(20, 13630, 60, 600) == kNoRoom && hold && noRoom, "at its rate with 330 MB free, 600 needed: stays off");
+    Check(T(300, 13630, 60, 600) == 0 && hold, "and goes on staying off, said once");
+    Check(T(2, 13300, 60, 600) == 0 && hold, "2 s of room isn't enough"); Check(T(1, 13300, 60, 600) == kBack && !hold && !noRoom, "3 s is");
+    Check(T(60, 13900, 60, 0) == 0, "its own memory back: no load"); Check(T(60, 14100, 60, 0) == 0, "at its rate: left alone");
+    T(4, 14300, 20, 0); Check(hold, "slow"); T(20, 13800, 60, 600); Check(noRoom, "no room"); force = true; Check(T(2, 13800, 60, 600) == kBack && !hold, "use it anyway"); T(30, 14300, 20, 0); Check(!hold, "and it is left on"); force = false;
+    Tick(false, 1, 1, 1, 1, 1); Check(T(1, 13630, 60, 600) == kNoRoom && hold, "switched on into full memory"); Check(T(8, 12900, 60, 600) == kBack, "back once there is room");
+    Tick(false, 1, 1, 1, 1, 1); Check(T(5, 12000, 60, 600) == 0 && !hold, "switched on with room"); Stop();
+    T(3, 9000, 60, 0); T(3, 13900, 40, 600); Check(T(70, 13000, 30, 600) == kGaveUp, "a game that is always slow, with room: back after a minute"); Stop();
     printf("%d checks, %d failed\n", checks, bad); return bad;
 }

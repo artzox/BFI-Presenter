@@ -26,6 +26,7 @@ def new(w, h): cnt[0] += 1; return ('%s/o%d.f32' % (T, cnt[0]), w, h)
 def blob(fmt, v): cnt[0] += 1; n = '%s/c%d.bin' % (T, cnt[0]); open(n, 'wb').write(struct.pack('<' + fmt, *v)); return n
 def get(o): return np.fromfile(o[0], np.float32).reshape(o[2], o[1], 4)
 ZERO = None
+SMALL = '--small-layer' in sys.argv   # 1.0.80 t14: the one-channel HUD layer where the presenter uses it (kinds 4, 5); with --keep / --against: the same picture as the full one
 KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
 MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
@@ -37,7 +38,7 @@ def dx_pass(entry, w, h, consts, reg, texs, nout, lo, fmt='rgba16f'):   # the fo
     for k, x in enumerate(o): job.append('out %d %s %s' % (k, x[0], fmt))
     job.append('run'); return o
 class DX:
-    name = 'DX'
+    name = 'DX'; small = False
     @staticmethod
     def flow(f, contact=True, scale=1.0, mask=None, interp=False, per=1.0):   # interpolation: the vectors as they are (no 8388608); per: shown frames per rendered one
         fl = 1 | 2 | int(round(f.dil * 2)) << 16 | (2097152 if contact else 0) | (0 if interp else 8388608); m = {5: f.mv, 6: f.depth, 11: f.mvp}
@@ -48,12 +49,12 @@ class DX:
             if lay: fl |= lay[2] & 134217728
             if ma: hm = dx_pass('PSWarpHud', W // 2, H // 2, g(fl, *ma[2:]), 1, {8: ma[0], 9: ma[1], 10: f.ones, 7: f.zero, **m}, 2, (5, 13)); m[7] = hm[f.maskout]; fl |= 4
         o = dx_pass('PSWarpGame', W // 2, H // 2, g(fl), 1, m, 1, (5, 13))[0]
-        if lay: kind, tx, extra, thr = lay; lay = dx_pass('PSWarpHudLayer', W, H, g(fl | extra, thr, 0, float(kind)), 1, tx, 1, (5, 13))[0]
+        if lay: kind, tx, extra, thr = lay; small = SMALL and kind in (4, 5); DX.small = small; lay = dx_pass('PSWarpHudLayer', W, H, g(fl | extra, thr, 0, float(kind + (10 if small else 0))), 1, tx, 1, (5, 13))[0]
         return o, lay
     @staticmethod
     def show(f, flow, warp, interp=False, contact=True, layer=None, lin=False, out=0, lag=None):   # lag: with frame generation, shown frames behind its vectors' frame
         fl = 8192 | (0 if lag is None else 2048) | (2097152 if layer else 0) | (262144 if interp else 0) | (1024 if lin else 0)
-        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, lag or 0.0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
+        c = blob('4I4fI8f2f2fI3f2fI2f2f4f4f', [out, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 8 + [1, 1, 0, 0, 0, 0, 0, 0, warp, 1.0, 1, 0, 0, lag or 0.0, 0.0 if interp else 1.0, 0, 0, 0, 0, 0, 1.0, (128.0 if layer and DX.small else 0.0) + (4.0 if contact else 0.0) + (0 if not KEEP[0] else 16), 0])
         t = {0: f.cur, 2: f.cur, 3: flow, 4: f.prev, 5: f.cur, 6: f.prev}
         if layer: t[14] = layer
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
