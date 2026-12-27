@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t24"
+#define BFI_ADDON_VERSION "1.0.80-t25"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -323,6 +323,7 @@ struct Settings
     int   warpInterp = 0;          // FrameWarpInterpolate: one frame behind while frames are missing (test, 1.0.51): 0 off,
                                    // 1 only the missing frames drawn between two (the rest as rendered), 2 even pacing (every cycle at its time),
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
+    int   warpHalf = 0;            // FrameWarpHalfway (1.0.80 t25): between frame warp and interpolation -- half a frame later than Even pacing
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpBoth = 1;      // FrameWarpInterpolateBoth (1.0.80 t15): each place checked in both frames, and mixed from both where both show it (IpBoth)
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
@@ -672,6 +673,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpTime = IniInt("FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = IniInt("FrameWarpInterpolateBoth", 1) ? 1 : 0;
+    s.warpHalf = IniInt("FrameWarpHalfway", 0) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
@@ -1041,6 +1043,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpInterpolateByTime", s.warpInterpTime);
     I("FrameWarpInterpolateSplat", s.warpInterpSplat);
     I("FrameWarpInterpolateBoth", s.warpInterpBoth);
+    I("FrameWarpHalfway", s.warpHalf);
     I("AutoReloadIni", s.autoReload);
     I("Osd", s.osd);
     I("OsdCorner", s.osdCorner);
@@ -5534,6 +5537,7 @@ static DWORD WINAPI PresenterThread(void *)
     UINT64 ipNewestSeen = 0, ipA = 0;
     int    ipSlotA = -1;
     float  ipF = 0.0f;
+    HalfLater half;                          // Halfway (FrameWarpHalfway, 1.0.80 t25)
     bool   ipCycle = false;                  // this strobe cycle is drawn between ipA and the frame picked (ipA + 1)
     bool   ipEven = false;                   // automatic: even pacing in use (else only the missing frames)
     double ipEvenT = 0.0;                    // when it last switched
@@ -6541,6 +6545,7 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                 }
             }
+            if (!ipOn && cycleStart) ipCycle = false;             // (Halfway sets it below)
             if (ipOn && cycleStart)
             {
                 ipCycle = false;
@@ -6691,11 +6696,14 @@ static DWORD WINAPI PresenterThread(void *)
         if (!s.frameWarp || !warp.ok)
         {
             if (warpClock.lastId) { warpClock.Reset(); warp.Forget(); }
-            warpAhead = 0.0;
+            warpAhead = 0.0; half.back = 0.0;
         }
         else if (cycleStart)
-            warpAhead = warpClock.Cycle((s.warpEven && !evp::paused.load() && s.warpGame && gmo::StateFast() > 0 && (!g_status.fgActive || s.warpGameFg)) ? 2 : 1, pickId, pickTime, tVb, (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0),
-                                        s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
+        {
+            const bool halfOn = s.warpHalf && !s.warpInterp && !ipOn && s.warpGame && !g_status.fgActive && gmo::StateFast() > 0;
+            warpClock.low = halfOn && half.back > 0.45 ? -0.1 : 0.0;
+            warpAhead = warpClock.Cycle((((s.warpEven && !evp::paused.load()) || halfOn) && s.warpGame && gmo::StateFast() > 0 && (!g_status.fgActive || s.warpGameFg)) ? 2 : 1, pickId, pickTime, tVb, (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0),
+                                        halfOn ? 1.0 : s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
                                         s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), 0.9 * (s.capFpsAuto ? (s.enabled ? 0.5 : 0.25) : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
@@ -6703,6 +6711,22 @@ static DWORD WINAPI PresenterThread(void *)
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
                                                        : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
+            if (halfOn || half.back > 0.0)
+            {
+                warpAhead = half.At(halfOn && warpClock.engaged, warpClock.rate, warpAhead);
+                if (warpAhead < 0.0 && !ipOn)
+                {
+                    // before the newest frame: drawn between it and the one before it, which may never have been shown
+                    if (warpPrevId + 1 != pickId)
+                        for (UINT i = 0; i < kStage; i++)
+                            if (g_stageId[i] && g_stageId[i] + 1 == pickId && g_stageFence[i] <= done) { warpPrev = (int)i; warpPrevId = g_stageId[i]; g_presPrevSlot = warpPrev; }
+                    if (warpPrev >= 0 && warpPrevId + 1 == pickId && g_stageId[warpPrev] == warpPrevId && g_stageFence[warpPrev] <= done)
+                    { ipCycle = true; ipA = warpPrevId; ipSlotA = warpPrev; ipF = (float)(1.0 + warpAhead); secIpBetween++; }
+                }
+                static bool said = false;
+                if (!said && half.back >= 0.5) { said = true; LOGI("BFI Presenter: frame warp, Halfway: every flash half a game frame later -- drawn between two frames, or moved half a frame at most (%.2f game frames per strobe cycle)", warpClock.rate); }
+            }
+        }
         pickNew = cycleStart && pickId != lastShownId;
         pickRelT = (pickNew && g_relId[pickId % kRel] == pickId) ? g_relT[pickId % kRel] : 0.0;
         // Measured from when the frame's copy finished on the GPU, not from its Present: in God of War Ragnarok
@@ -6932,7 +6956,7 @@ static DWORD WINAPI PresenterThread(void *)
             else if (s.warpEven && !evp::paused.load() && warpClock.repeats == 0) c.warp = 0.0f;
             else c.warp = (float)(floor(warpAhead / (double)(pickId - warpOld) * 256.0 + 0.5) / 256.0);
 #ifdef _WIN64
-            if (s.warpInputEase && c.warp > 0.0f) c.warp = (float)(floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
+            if (s.warpInputEase && c.warp > 0.0f && half.back <= 0.0) c.warp = (float)(floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
 #endif
             c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
@@ -10139,7 +10163,7 @@ static DWORD WINAPI PresenterThread(void *)
                     const double strobe = hzL > 0.0 ? hzL / std::max(1, s.enabled ? s.frames : 1) : 0.0;
                     double tgt = limitUs > 0 ? 1e6 / limitUs : perNow > 1 && hzL > 0.0 ? hzL / perNow : 0.0;
                     if (tgt <= 0.0 || (strobe > 0.0 && tgt > strobe)) tgt = strobe;
-                    const evp::Event ev = evp::Tick(s.warpEven && s.warpEvenPause && s.frameWarp && !s.warpInterp && s.warpGame && userCap != 6 && (!stNow.fgActive || s.warpGameFg),
+                    const evp::Event ev = evp::Tick(s.warpEven && s.warpEvenPause && s.frameWarp && !s.warpInterp && !s.warpHalf && s.warpGame && userCap != 6 && (!stNow.fgActive || s.warpGameFg),
                                                     s.enabled && !hitchPaused && !cost::Running() && gmo::StateFast() > 0 && stNow.warpOn >= 1, stNow.gameFps, tgt, stNow.gpuLoad);
                     static int evLogs = 0;
                     if (ev != evp::kNothing && evLogs++ < 60)
@@ -10172,7 +10196,7 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                 }
                 cost::Tick(stNow, rs);
-                if (!s.warpInterp || !s.warpInterpBoth) ipbrake::on = false;
+                if ((!s.warpInterp && !s.warpHalf) || !s.warpInterpBoth) ipbrake::on = false;
                 if (ipbrake::Second(secIpBoth && !cost::Running(), secDrawWarpN ? secDrawWarpMs / secDrawWarpN : -1.0, secDrawWarpN))
                     LOGW("BFI Presenter: frame interpolation: drawing from both frames costs %.1f ms a flash at the GPU -- the simple way from now on (FrameWarpInterpolateBoth off and on tries again)",
                          secDrawWarpMs / secDrawWarpN);
@@ -10240,7 +10264,7 @@ static DWORD WINAPI PresenterThread(void *)
                     g_maxAhead.load(), s.pacing, s.queueAhead, queuedNow,
                     (tVb - tLoop0) * 1000.0, (tFence - tVb) * 1000.0, (tSub - tFence) * 1000.0, (tPres - tSub) * 1000.0, hitchPaused ? 1 : 0, c.ceilLin * 80.0f, hotArea, rawAvg,
                     lrLog.lrState, g_lrLead.load() * 1000.0, lrLog.lrEst, lrLog.lrMargin, s.smoothCatchUp, pairIter ? 1 : 0,
-                    ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), ipOn ? ipP : -1.0,
+                    ipOn ? (ipCycle ? 2 : 1) : half.back > 0.0 ? (ipCycle ? 4 : 3) : (s.warpInterp ? 0 : -3), ipOn ? ipP : -1.0,
                     c.warp, (unsigned)c.warpSrc, fgNow.by, (unsigned long long)fgNow.N, fgNow.sh, (unsigned long long)fgNow.Nt, fgNow.sht, (unsigned long long)fgNow.newest, fgNow.moved);
         }
         // A queued refresh is shown one refresh after the lit one it follows: the next interval is counted from there
@@ -12831,6 +12855,7 @@ static DXGI_FORMAT MvView(DXGI_FORMAT f)
     }
 }
 
+static bool HalfOn() { return g_shared.warpHalf && !g_status.fgActive; }   // 1.0.80 t25: drawn between two frames now and then: the vectors as they are
 static bool On() { return g_shared.frameWarp != 0 && g_shared.warpGame != 0 && !lpause::hold.load(); }   // DX11 too since 1.0.58 (direct DLSS calls)
 // With frame generation the game's motion isn't used (FrameWarpGameMotionWithFG=0, the default): its vectors, depth and
 // HUD-less picture aren't copied either (1.0.49: they were, on every upscaler call, for nothing)
@@ -14280,10 +14305,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
-    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
+    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp && !HalfOn() ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(DilateUsed())
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp || HalfOn() ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
@@ -15222,10 +15247,10 @@ static void AtPresent11(UINT s)
     memcpy(gc.mvMap, e.mvMap, sizeof(gc.mvMap)); memcpy(gc.dMap, e.dMap, sizeof(gc.dMap));
     gc.mvInvalid = e.mvInvalid;
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
-    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
+    gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp && !HalfOn() ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpDilate)
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp ? 0u : 8388608u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp || HalfOn() ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;

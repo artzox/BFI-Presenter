@@ -101,7 +101,8 @@ int main(int argc, char **argv)
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
     Click("Which flashes|Automatic"); CHECK(g_shared.warpInterp == 3);
     Click("Fill them with|Repeat"); CHECK(g_shared.frameWarp == 0);
-    Click("Fill them with|Frame warp"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 0);
+    Click("Fill them with|Halfway"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 0 && g_shared.warpHalf == 1);
+    Click("Fill them with|Frame warp"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 0 && g_shared.warpHalf == 0);
     Click("Frame pacing|Smooth"); CHECK(g_shared.pacingMode == 0);
     Click("Frame pacing|Lowest latency"); CHECK(g_shared.pacingMode == 1);
     // picture

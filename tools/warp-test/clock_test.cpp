@@ -1,4 +1,5 @@
 #include "../../common/bfi_warpclock.h"
+#include <algorithm>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -40,4 +41,19 @@ int main()
     for (double fps : { 54.0, 57.0, 48.0, 59.5, 60.0, 40.0, 30.0, 70.0 })
         for (int mode = 0; mode <= 1; mode++) Run(mode != 0, fps, 0.8, 1.0, 0.45);
     Run(true, 54, 0.8, 1.0, 0.75, true);
+    // 1.0.80 t25, Halfway: even steps, never more than half a frame past the newest, before it otherwise; frames as rendered at the strobe rate
+    int bad = 0;
+    for (double fps : { 30.0, 36.0, 40.0, 45.0, 48.0, 52.0, 60.0 }) for (double jit : { 0.3, 2.0 })
+    {
+        std::mt19937 rng(7); std::normal_distribution<double> nd(0.0, jit / 1000.0); const double cyc = 1.0 / 60.0; WarpClock c; HalfLater h; double t = 0, id = 0, next = 1.0 / fps, prev = 0, s1 = 0, s2 = 0, hi = -9, lo = 9, sum = 0; int n = 0, past = 0;
+        for (int j = 1; j < 3000; j++)
+        {
+            const double now = j * cyc; while (next + nd(rng) <= now) { t = next; next += 1.0 / fps; id++; } if (id < 1) continue;
+            c.low = h.back > 0.45 ? -0.1 : 0.0; const double a = h.At(true, c.rate, c.Cycle(2, (uint64_t)id, t, now, cyc, 1.0, 0.45)), D = id + a;
+            if (j > 400) { const double st = (D - prev) / (fps * cyc); s1 += st; s2 += st * st; n++; hi = std::max(hi, a); lo = std::min(lo, a); sum += a; past += a > 0; } prev = D;
+        }
+        const double m = s1 / n, sd = std::sqrt(std::max(0.0, s2 / n - m * m)); const bool ok = fps > 59 ? h.back == 0.0 : hi <= 0.5001 && sd < (jit > 1 ? 0.12 : 0.03); bad += !ok;
+        printf("%s halfway %4.0f fps jitter %.1f ms: step sd %.3f, %.2f to %.2f of a frame from the newest, %.2f on average, %.0f%% past it\n", ok ? "ok  " : "FAIL", fps, jit, sd, lo, hi, sum / n, 100.0 * past / n);
+    }
+    return bad;
 }

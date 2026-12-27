@@ -47,6 +47,7 @@ struct WarpClock
     double   rate = 0.0;         // game frames per strobe cycle (0 = not known yet)
     int      repeats = 0;        // cycles in a row without a new frame
     bool     engaged = false;
+    double   low = 0.0;          // 1.0.80 t25: how far behind the newest frame it may go (below 0: Halfway, where that can be drawn)
     double   hint = 0.0, hintUntil = 0.0;   // 1.0.74: a rate just set by the automatic frame rate cap, used before it can be measured
 
     void Reset()
@@ -122,8 +123,8 @@ struct WarpClock
             // new rate is used until it has been measured
             const double r = (now < hintUntil && hint > 0.0) ? hint : locked ? std::floor(rate + 0.5) : rate;
             double a = ahead + r - step;
-            a *= locked ? 0.9 : 0.99;                      // settles back toward the frames as rendered (measuring errors)
-            if (a < 0.0) a = 0.0;
+            a *= locked || a < 0.0 ? 0.9 : 0.99;           // settles back toward the frames as rendered (measuring errors)
+            if (a < low) a = low;
             if (a > maxAhead) a = maxAhead;
             if (!isNew && a < ahead) a = ahead;            // no step backward on a cycle without a new frame
             ahead = a;
@@ -138,5 +139,21 @@ struct WarpClock
         if (a > maxAhead) a = maxAhead;
         if (a > ahead) ahead = a;
         return ahead;
+    }
+};
+
+// 1.0.80 t25, Halfway (FrameWarpHalfway): every flash shown half a game frame later than Even pacing would. The part of the time between two
+// frames that comes out before the newest one is then drawn between the two (nothing guessed), and past it the newest is moved half a frame
+// at most instead of a whole one. On recorded camera movement (Hellraiser, Oblivion, 36-48 fps) that left a quarter of frame warp's misses
+// for 11-14 ms. Near the strobe rate there is nothing to gain, so it goes back to the frames as rendered, slowly, without a jump.
+struct HalfLater
+{
+    double back = 0.0;                                       // how much later, in game frames
+    double At(bool on, double rate, double ahead)            // once per strobe cycle: the place shown, from the newest frame (below 0: before it)
+    {
+        const double to = on && rate > 0.0 && rate < (back > 0.25 ? 0.985 : 0.95) ? 0.5 : 0.0;
+        back = back < to ? std::fmin(to, back + 0.01) : std::fmax(to, back - 0.01);
+        const double a = std::fmax(ahead - back, -1.0 + 1.0 / 64.0);
+        return std::fabs(a) < 1.0 / 64.0 ? 0.0 : a;
     }
 };
