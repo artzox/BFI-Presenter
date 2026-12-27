@@ -11,6 +11,7 @@ static std::atomic<int> slow{0};
 static std::atomic<const char *> why{nullptr};           // for the window: why it can't be used now (null: it can)
 static int secs = 0, wait = 0, fails = 0, dry = 0, idle = 0;
 static double before = 0.0, sum = 0.0, aim = 0.0;
+static int full = 0, unfair = 0; static bool sooner = false;    // 1.0.80 t27, see Tick
 constexpr int kHeld = 5, kTry = 11, kSettle = 6, kMaxFails = 3;
 static bool cand = false;                                // it could be tried now, by what the last second showed
 static int held = 0;
@@ -38,7 +39,10 @@ static void Fail(const char *why, double fps)
 static void Tick(int mode, bool usable, double fps, double target, double gpuLoad)
 {
     if (wait > 0) wait--;
-    if (mode != 2) { if (on || state) Stop(); fails = 0; wait = 0; return; }
+    // 1.0.80 t27: it failed at another rate than the game is held to now (Oblivion: tried at 48 with the GPU full, then two minutes at 26 of 30
+    // with the GPU at 65%, waiting for the next try): that says little about this one. Once for each failure.
+    if (state != 1 && state != 2 && wait > 15 && !sooner && usable && fails < kMaxFails && target > 0.0 && std::fabs(target - aim) > 1.0) { wait = 15; sooner = true; }
+    if (mode != 2) { if (on || state) Stop(); fails = unfair = 0; wait = 0; return; }
     if (!usable)                                         // a load, a menu without Reflex, frame generation
     {
         slow = 0; sum = 0.0; cand = false;
@@ -49,7 +53,7 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
     const bool shortOf = fps > 15.0 && target > 0.0 && fps < 0.93 * target, free = gpuLoad > 0.0 && gpuLoad < 88.0;
     if (state == 1)
     {
-        if (++secs > kSettle) sum += fps;
+        if (++secs > kSettle) { sum += fps; if (gpuLoad >= 95.0) full++; }
         if (secs < kTry) return;
         const double after = sum / (kTry - kSettle);
         if (after >= 1.08 * before || (after >= 0.97 * aim && after >= 1.03 * before))
@@ -57,13 +61,19 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
             state = 2; dry = 0;
             LOGI("BFI Presenter: frame start paced by the presenter (automatic): %.0f frames a second with it, %.0f with the driver's Reflex -- it stays on", after, before);
         }
-        else Fail("made no difference", after);
+        else if (full >= 2 && unfair < 4)                 // t27: the scene filled the GPU meanwhile -- nothing could have shown
+        {
+            unfair++; wait = 20;
+            LOGI("BFI Presenter: frame start paced by the presenter (automatic): the GPU was full during the try (%.0f frames a second, %.0f before) -- tried again soon", after, before);
+            Stop();
+        }
+        else { sooner = false; Fail("made no difference", after); }
         return;
     }
     if (state == 2)
     {
         dry = shortOf && free ? dry + 1 : std::max(0, dry - 1);
-        if (dry >= 5) Fail("the GPU runs dry with it", fps);
+        if (dry >= 5) { sooner = true; Fail("the GPU runs dry with it", fps); }
         return;
     }
     // t32: a second near the rate takes one off instead of starting again, and short counts from 3% (43-46 of 48 fps)
@@ -82,6 +92,6 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
     aim = target;
     LOGI("BFI Presenter: the driver's Reflex may hold the game back: %.0f frames a second of %.0f with the GPU at %.0f%% -- trying the presenter's own pacing (ReflexOwnPacing=2)",
          before, target, gpuLoad);
-    slow = 0; secs = 0; sum = 0.0; state = 1; on = true;
+    slow = 0; secs = full = 0; sum = 0.0; state = 1; on = true;
 }
 }
