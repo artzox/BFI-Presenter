@@ -101,7 +101,12 @@ int main(int argc, char **argv)
     while (std::getline(job, line))
     {
         std::istringstream s(line); std::string op; s >> op;
-        if (op == "pass") { s >> spv >> entry >> stage >> w >> h; bs.clear(); outs.clear(); push.clear(); }
+        if (op == "pass") 
+        {
+            s >> spv >> entry >> stage >> w >> h; bs.clear(); outs.clear(); push.clear();
+            if (texs.size() > 60)                         // (the HUD scenes have hundreds: read again when needed)
+            { for (auto &t : texs) { DestroyImageView(dev, t.second.v, 0); DestroyImage(dev, t.second.i, 0); FreeMemory(dev, t.second.m, 0); } texs.clear(); }
+        }
         else if (op == "ubo") { Bind b{}; std::string f; s >> b.b >> f; auto d = Read(f); Buf u = MakeBuf(d.size() + 16, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT); memcpy(u.p, d.data(), d.size()); b.t = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER; b.u = u.b; bs.push_back(b); }
         else if (op == "push") { std::string f; s >> f; push = Read(f); }
         else if (op == "tex") { Bind b{}; std::string f; uint32_t a, c; s >> b.set >> b.b >> f >> a >> c; b.t = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; b.i = &Tex(f, a, c); bs.push_back(b); }

@@ -15,7 +15,7 @@ def build():
     for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
         sh('glslangValidator', '-D', '-V', '-S', 'frag', '-e', e, '--source-entrypoint', e, '--hlsl-offsets', '--stb', 'frag', '0', '--ssb', 'frag', '100', '--scb', 'frag', '200', T + '/%s.hlsl' % f, '-o', T + '/%s.spv' % e)
     open(T + '/v.vert', 'w').write('#version 450\nvoid main(){vec2 u=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);gl_Position=vec4(u*2.0-1.0,0,1);}'); sh('glslangValidator', '-V', T + '/v.vert', '-o', T + '/v.spv')
-    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
+    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); PASS_VK[0] = os.path.exists(vs + '/ippick.comp') and not sh('glslangValidator', '-V', vs + '/ippick.comp', '-o', T + '/ippick.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
     sh('g++', '-O2', '-std=c++17', '-w', '-I', os.path.join(ROOT, 'third_party/vulkan-headers'), HERE + '/runner.cpp', '-o', T + '/runner', '-ldl')
 job = []; cnt = [0]
 def put(a):
@@ -29,6 +29,7 @@ ZERO = None
 SMALL = '--small-layer' in sys.argv   # 1.0.80 t14: the one-channel HUD layer where the presenter uses it (kinds 4, 5); with --keep / --against: the same picture as the full one
 BOTH = '--both' in sys.argv     # 1.0.80 t15: interpolation from both frames
 PASS = [False]  # 1.0.80 t18: the search in a pass of its own
+PASS_VK = [False]                 # the same in the Vulkan layer (1.0.80 t28)
 KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
 MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
@@ -78,8 +79,13 @@ class VK:
             job.append('pass %s/shademap.spv main comp %d %d' % (T, MW, MH)); job.append('push ' + blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, 256 << 8]))
             for b, x in enumerate((f.cur, flow, f.prev)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
             sm = new(MW, MH); job.append('out 3 %s rgba16f' % sm[0]); job.append('run')
-        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if not KEEP[0] else 8192), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
-        for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, ZERO, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin'), (2, 9, sm, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
+        pick = ZERO; both = interp and BOTH and PASS_VK[0]
+        if both:
+            job.append('pass %s/ippick.spv main comp %d %d' % (T, W // 2, H // 2)); job.append('push ' + blob('fI2I', [warp, 4 if contact else 0, 0, 0]))
+            for b, x in enumerate((f.cur, flow, f.prev, f.oldflow)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
+            pick = new(W // 2, H // 2); job.append('out 4 %s rgba16f' % pick[0]); job.append('run')
+        p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if not KEEP[0] else 8192) | (16384 if both else 0), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
+        for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, pick, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin'), (2, 9, sm, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
         o = new(W, H); job.append('out 1 %s rgba8' % o[0]); job.append('out 2 %s.apl r32f' % o[0]); job.append('run'); return o
 
 class Frame: pass
@@ -205,7 +211,7 @@ def main():
                 f.cur, f.prev = put(rgba(q8(pic[0.0]))), put(rgba(q8(pic[-1.0])))
                 for v in ((DX,) if '--dx' in args else (DX, VK)):
                     for contact in (True, False) if 'car' in s.name else (True,):
-                        if v is DX and BOTH:
+                        if BOTH and (v is DX or PASS_VK[0]):
                             now = f.mv, f.depth, f.mvp; om, od = s.game(t - 1); f.mv, f.depth, f.mvp = put(om), put(od), put(s.game(t - 2)[0]); f.oldflow, _ = v.flow(f, contact, interp=True); f.mv, f.depth, f.mvp = now
                         for what, k, w, ip in (('warp', ah, ah, False), ('interp', back, back, True)):
                             fl, _ = v.flow(f, contact, interp=ip)
@@ -233,7 +239,7 @@ def main():
                     fl, lay = v.flow(f, mask=mk(f, pic[0.0]))
                     r = {'HUD': hudm, 'beside HUD': beside, 'rest': ~near(hudm, 12) & regions(0.5)['rest']}
                     todo.append(('%s/hud on %s/%s' % (v.name, s.name, h.name), h.shown(pic[0.5]), r, v.show(f, fl, 0.5, layer=lay, **({'out': 2} if v is DX and getattr(h, 'out', 0) else {})), h.shown(pic[0.0])))
-                    if v is DX and BOTH:              # the same between the two frames
+                    if BOTH and (v is DX or PASS_VK[0]):              # the same between the two frames
                         now = f.mv, f.depth, f.mvp; om, od = s.game(t - 1); f.mv, f.depth, f.mvp = put(om), put(od), put(s.game(t - 2)[0]); f.oldflow, _ = v.flow(f, True, interp=True); f.mv, f.depth, f.mvp = now
                         fl, lay = v.flow(f, mask=mk(f, pic[0.0]), interp=True)
                         todo.append(('%s/hud on %s/%s, interp' % (v.name, s.name, h.name), h.shown(pic[back]), r, v.show(f, fl, back, True, layer=lay, **({'out': 2} if getattr(h, 'out', 0) else {})), h.shown(pic[0.0])))

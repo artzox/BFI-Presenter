@@ -40,7 +40,7 @@ def frame(t, bgv=(22.0,-7.0), objv=(-9.0,12.0), hud=True):
     return np.clip(f,0,1)
 import sys
 kw=dict(bgv=(0.0,0.0)) if len(sys.argv)>1 and sys.argv[1]=='still' else {}
-for name,t in (('f0',0.0),('f1',1.0),('f15',1.5),('f2',2.0)):
+for name,t in (('f0',0.0),('f05',0.5),('f1',1.0),('f15',1.5),('f2',2.0)):
     a=(frame(t,**kw)*255+0.5).astype(np.uint8)
     np.dstack([a,np.full((H,W,1),255,np.uint8)]).tofile(name+'.rgba')
 print('ok')

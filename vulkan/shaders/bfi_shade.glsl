@@ -254,12 +254,79 @@ bool InOsd(vec2 p)
     vec2 a = vec2(float(pc.osdA & 0xFFFFu), float(pc.osdA >> 16)), b = vec2(float(pc.osdB & 0xFFFFu), float(pc.osdB >> 16));
     return all(greaterThanEqual(p, a)) && all(lessThan(p, b));
 }
+// ---- 1.0.80, interpolation from both frames (warpSrc & 16384; as DX, IpBoth): ippick.comp has found where each place's thing is in the two
+// frames; here the picture is taken from them, both mixed by time or the one that shows it.
+vec3 PicCR(sampler2D t, vec2 p, vec2 inv)
+{
+    vec2 tc = floor(p - 0.5) + 0.5, f = p - tc;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    vec2 t0 = (tc - 1.0) * inv, t3 = (tc + 2.0) * inv, t12 = (tc + w2 / w12) * inv;
+    // (without its four corners, worth 1 % at most)
+    vec3 c = textureLod(t, vec2(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y) + textureLod(t, vec2(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y) +
+             textureLod(t, t12, 0.0).rgb * (w12.x * w12.y) + textureLod(t, vec2(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y) +
+             textureLod(t, vec2(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+    return c / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
+}
+// A menu, or anything else that stands still in both frames, here and all around: 0 no, 1 the same but nothing to see there, 2 the same
+int SameAt(vec2 p, vec2 size)
+{
+    ivec2 q = ivec2(p), top = ivec2(size) - 1;
+    float k = size.y / 1080.0;
+    vec3 lo = vec3(1e9), hi = vec3(-1e9);
+    for (int i = 0; i < 17; i++)
+    {
+        int s = i <= 8 ? int(3.0 * k + 0.5) : int(10.0 * k + 0.5), j = (i - 1) & 7;
+        ivec2 o = i == 0 ? ivec2(0) : ivec2(j == 0 || j == 1 || j == 7 ? s : j >= 3 && j <= 5 ? -s : 0, j >= 1 && j <= 3 ? s : j >= 5 ? -s : 0);
+        ivec2 t = clamp(q + o, ivec2(0), top);
+        vec3 a = texelFetch(src, t, 0).rgb, d = abs(a - texelFetch(srcPrev, t, 0).rgb);
+        if (max(max(d.r, d.g), d.b) > ((pc.flags & 1024u) != 0u ? 0.012 * (0.05 + max(max(a.r, a.g), a.b)) : 0.0025)) return 0;
+        lo = min(lo, a); hi = max(hi, a);
+    }
+    hi -= lo;
+    return max(max(hi.r, hi.g), hi.b) > ((pc.flags & 1024u) != 0u ? 0.03 * (0.05 + max(max(lo.r, lo.g), lo.b)) : 0.02) ? 2 : 1;
+}
+bool MenuFrom(vec2 cp, vec2 p, vec2 size)                  // nothing to see here, but something else that stands still would be drawn
+{
+    vec3 a = texelFetch(src, ivec2(cp), 0).rgb, d = abs(a - textureLod(srcLin, clamp(p / size, 0.0, 1.0), 0.0).rgb);
+    return max(max(d.r, d.g), d.b) > ((pc.flags & 1024u) != 0u ? 0.03 * (0.05 + max(max(a.r, a.g), a.b)) : 0.008) && SameAt(p, size) > 0;
+}
+bool MenuHere(vec2 cp, vec2 p, vec2 size) { int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
+bool IpBoth(vec2 cp, vec2 size, out vec3 c)
+{
+    c = vec3(0.0);
+    float f = 1.0 + pc.warp, g = -pc.warp;
+    ivec2 is = textureSize(ipFlow, 0);
+    vec4 p = texelFetch(ipFlow, clamp(ivec2(cp / size * vec2(is)), ivec2(0), is - 1), 0);
+    if (p.z > 2.5) return false;
+    vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size, inv = 1.0 / size;
+    int a = SameAt(cp, size);
+    if (a == 2 || (a == 1 && ((p.z < 1.5 && MenuFrom(cp, pn, size)) || ((p.z < 0.5 || p.z > 1.5) && MenuFrom(cp, po, size))))) return false;
+    bool older = p.z > 1.5;
+    if (RsWindow(older ? po : pn, 2.0)) return false;     // ReShade's window: nothing is taken from under it
+    gSrcPos = older ? po : pn;
+    if (older) c = PicCR(srcPrev, po, inv);
+    else
+    {
+        c = PicCR(srcLin, pn, inv);
+        if (p.z < 0.5 && (pc.warpSrc & 8192u) == 0u) c = mix(PicCR(srcPrev, po, inv), c, f);   // (Keep shadows with the object goes by the newer frame)
+    }
+    if (p.z > 0.5)                                         // one frame alone: as bright as the mix beside it
+        c = pc.outType == 2u ? max(c + (older ? f : -(1.0 - f)) * p.w, 0.0) : c * (older ? 1.0 + f * p.w : (1.0 + f * p.w) / (1.0 + p.w));
+    gFromPrev = older;
+    if ((pc.flags & 262144u) != 0u && p.z > 0.5) c = mix(c, fract(p.z) > 0.1 ? vec3(1.0, 1.0, 0.0) : older ? vec3(1.0, 0.0, 1.0) : vec3(0.0, 1.0, 1.0), 0.5);
+    return true;
+}
 bool FetchWarped(vec2 fc, out vec3 c)
 {
     c = vec3(0.0);
     vec2 size = vec2(textureSize(src, 0));
     vec2 inv = 1.0 / size;
     if (RsWindow(fc, 0.0)) return false;                  // ReShade's window: as rendered
+    if ((pc.flags & 65536u) != 0u && (pc.warpSrc & 16384u) != 0u)
+    {
+        if (InOsd(fc) || Still(ivec2(fc), size)) return false;
+        return IpBoth(fc, size, c);
+    }
     vec2 d = WarpShift(fc * inv) * size;
     if ((pc.flags & 8192u) != 0u) d = EdgeFade(fc, d, size);
     if (pc.warpSnapX > 0.0) d.x = round(d.x / pc.warpSnapX) * pc.warpSnapX;
@@ -271,6 +338,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.flags & 4096u) != 0u) p = EdgeMirror(p, size);
     if (InOsd(p)) return false;                           // and nothing moved is taken from it
     p = clamp(p, vec2(0.5), size - 0.5);
+    if (MenuHere(fc, p, size)) return false;              // 1.0.80 (as DX): a menu
     // 1.0.60, the HUD capture (as DX's HUD mask): the game's motion marks its HUD (w = -1) -- a HUD pixel is never moved,
     // and no moved pixel is taken from the HUD
     if ((pc.warpSrc & 255u) != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;

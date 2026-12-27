@@ -10,7 +10,8 @@ s=open('../../vulkan/bfi_presenter_vk.cpp',encoding='utf-8').read()
 m=re.search(r'\nstruct Constants\n\{.*?\n\};\n',s,re.S)
 open('gen_constants_vk.h','w').write('#pragma once\n'+m.group(0))
 PY
-[ -f f0.rgba ] || python3 make_frames.py
+[ -f f05.rgba ] || python3 make_frames.py
 g++ -O2 -std=c++17 -I ../../third_party/vulkan-headers vk_warp_test.cpp -o vk_warp_test -ldl
 ./vk_warp_test
 python3 check.py 60 34
+python3 check_between.py

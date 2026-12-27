@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.79"
+#define BFI_VERSION "1.0.80-t28"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -327,6 +327,8 @@ struct Settings
     int   crtHandoff = 0;     // CrtStandaloneHandoff (1.0.54 test, as DX 1.0.49): CRT-Standalone's mask, scanlines and glow drawn by
                               // the presenter after frame warp (bfi_crt_vk.h); read when the presenter starts
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
+    int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
+    int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
                               // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
@@ -500,6 +502,8 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.warpInterpTime = KvInt(kv, "FrameWarpInterpolateByTime", 1) ? 1 : 0;
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
+    s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
+    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
@@ -611,7 +615,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("FrameWarpInterpolateBoth", s.warpInterpBoth); I("FrameWarpHalfway", s.warpHalf); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("FrameGenReflexFix", s.fgReflexFix); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -2647,6 +2651,7 @@ static void PresenterThread(Swapchain *sc)
     // Frame warp (as in the DX add-on): how far ahead each strobe cycle shows its frame, the frame shown before it
     // (kept in the ring), and its GPU time for the timing log.
     WarpClock warpClock;
+    HalfLater half;                          // Halfway (FrameWarpHalfway, 1.0.80)
     double   warpAhead = 0.0;
     int      warpPrev = -1;
     uint64_t warpPrevId = 0;
@@ -3181,6 +3186,7 @@ static void PresenterThread(Swapchain *sc)
             // Frame warp keeps the frame shown before this one in the ring: what is the same in both stands still on
             // the screen (a HUD) and is not moved.
             cycleStartW = cycleStart;
+            if (cycleStart && !ipOn) ipCycle = false;          // (Halfway sets it below, for this cycle)
             if (cycleStart) cycRepeatW = lastShownId && pickId == lastShownId;
             if (!s.frameWarp || !R.warp.ok) { warpPrev = -1; warpPrevId = 0; }
             else if (pick >= 0 && lastShown >= 0 && lastShownId && pickId != lastShownId)
@@ -3339,18 +3345,37 @@ static void PresenterThread(Swapchain *sc)
         if (!s.frameWarp || !R.warp.ok)
         {
             if (warpClock.lastId) { warpClock.Reset(); R.warp.Forget(); }
-            warpAhead = 0.0;
+            warpAhead = 0.0; half.back = 0.0;
         }
         else if (cycleStartW)
-            warpAhead = warpClock.Cycle((s.warpEven && s.warpGame && gvk::State() > 0 && (std::max(1, g_vkFgFactor.load()) <= 1 || s.warpGameFg)) ? 2 : 1,
+        {
+            const bool halfOn = s.warpHalf && !s.warpInterp && !ipOn && !copyMode && s.warpGame && std::max(1, g_vkFgFactor.load()) <= 1 && gvk::State() > 0;
+            warpClock.low = halfOn && half.back > 0.45 ? -0.1 : 0.0;
+            warpAhead = warpClock.Cycle(((s.warpEven || halfOn) && s.warpGame && gvk::State() > 0 && (std::max(1, g_vkFgFactor.load()) <= 1 || s.warpGameFg)) ? 2 : 1,
                                         pickId, pickTime, Now(), (double)s.frames * sc->period.load(),
-                                        s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * s.frames * sc->period.load())) : (double)s.warpMax,
+                                        halfOn ? 1.0 : s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * s.frames * sc->period.load())) : (double)s.warpMax,
                                         // 1.0.74 (as DX): at the frame rate cap Only from gives way to the rate set
                                         s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), 0.9 * (s.capFpsAuto ? (s.enabled ? 0.5 : 0.25) : s.capFps * s.frames * sc->period.load()))
                                                        // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
                                                        : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
+            if (halfOn || half.back > 0.0)
+            {
+                warpAhead = half.At(halfOn && warpClock.engaged, warpClock.rate, warpAhead);
+                if (warpAhead < 0.0 && !ipOn)
+                {
+                    // before the newest frame: drawn between it and the one before it, which may never have been shown
+                    if (warpPrevId + 1 != pickId)
+                        for (uint32_t i = 0; i < kStage; i++)
+                            if (sc->stageId[i] && sc->stageId[i] + 1 == pickId && sc->copyDone[i]) { warpPrev = (int)i; warpPrevId = sc->stageId[i]; sc->presPrevSlot = warpPrev; }
+                    if (warpPrev >= 0 && warpPrev != pick && warpPrevId + 1 == pickId && sc->stageId[warpPrev] == warpPrevId && sc->copyDone[warpPrev])
+                    { ipCycle = true; ipA = warpPrevId; ipSlotA = warpPrev; ipF = (float)(1.0 + warpAhead); secIpBetween++; warpPrevReady = true; }
+                }
+                static bool said = false;
+                if (!said && half.back >= 0.5) { said = true; LOGI("BFI Presenter: frame warp, Halfway: every flash half a game frame later -- drawn between two frames, or moved half a frame at most (%.2f game frames per strobe cycle)", warpClock.rate); }
+            }
+        }
         uint64_t warpOld = 0;
         c.warp = 0.0f; c.warpSrc = 0; c.warpPrevN = 0.0f; c.warpLag = 0.0f;
         c.warpSnapX = s.warpSnapX; c.warpSnapY = s.warpSnapY;
@@ -3424,7 +3449,7 @@ static void PresenterThread(Swapchain *sc)
         }
 #ifdef _WIN64
         // FrameWarpInputEase (as DX 1.0.64): a filled flash moved less as soon as the sticks and the mouse go still
-        if (s.warpInputEase && c.warp > 0.0f) c.warp = (float)(std::floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
+        if (s.warpInputEase && c.warp > 0.0f && half.back <= 0.0) c.warp = (float)(std::floor(c.warp * cin::EaseFactor(s.warpInputEaseMs) * 256.0 + 0.5) / 256.0);
 #endif
         if (s.warpWholePx) c.flags |= 2097152u;   // FrameWarpWholePixels: a moved pixel taken whole
         if (cycleStartW && c.warp != 0.0f) { secWarpCycles++; secWarpSum += warpAhead; secWarpGame += c.warpSrc != 0 ? 1 : 0; }
@@ -3582,6 +3607,18 @@ static void PresenterThread(Swapchain *sc)
                     {
                         if (R.warp.RecordSplat(d, cb, (uint32_t)pick, pickId, -c.warp)) { c.flags |= 131072u; warpTouched = true; }
                         if (!g_ipSplatLogged) { g_ipSplatLogged = true; LOGI("BFI Presenter: frame interpolation: the newer frame's motion is pushed forward to the moment shown (FrameWarpInterpolateSplat)"); }
+                    }
+                    // 1.0.80 (as DX): interpolation from both frames, where both have the game's motion and distance
+                    if ((c.flags & 65536u) && c.warp < 0.0f && s.warpInterpBoth && !s.warpInterpSplat && (c.warpSrc & 255u) == 1u && warpPrev >= 0 &&
+                        sc->gSlotId[warpPrev] == warpPrevId && sc->gSlotDepth[warpPrev])
+                    {
+                        bool made = false;
+                        if (R.warp.RecordPick(d, cb, (uint32_t)pick, (uint32_t)warpPrev, pickId, warpPrevId, c.warp, (c.flags & 1024u) != 0, c.outType == 2, s.warpContact != 0, &made))
+                        {
+                            c.warpSrc |= 16384u; if (made) warpTouched = true;
+                            static bool said = false;
+                            if (!said) { said = true; LOGI("BFI Presenter: frame interpolation: drawn from both frames (FrameWarpInterpolateBoth)"); }
+                        }
                     }
                     if ((c.flags & 65536u) && s.warpInterpDebug) c.flags |= 262144u;
                     if (warpTouched) R.warp.ToShade(d, cb);
@@ -5583,7 +5620,7 @@ static void PresenterThread(Swapchain *sc)
                     (tSub - tFence) * 1000.0, (tPres - tSub) * 1000.0, reuse ? 1 : 0, hitchPaused ? 1 : 0, c.ceilLin * 80.0f,
                     litAvg, rawAvg, lrSt, sc->lrLead.load() * 1000.0, lrE, lrM, qa ? (primeIter ? 2 : qaPrimed ? 1 : 0) : -1, s.smoothCatchUp,
                     relFlashMs, pickReadyMs, c.warp != 0.0f ? warpAhead : 0.0, tsPassMs, tsDrawMs, tsDrawWarped,
-                    ipOn ? (ipCycle ? 2 : 1) : (s.warpInterp ? 0 : -3), cycPicRep, ipOn ? ipP : -1.0,
+                    ipOn ? (ipCycle ? 2 : 1) : half.back > 0.0 ? (ipCycle ? 4 : 3) : (s.warpInterp ? 0 : -3), cycPicRep, ipOn ? ipP : -1.0,
                     g_status.gpuLoad, g_status.gpuStalls, qaSetting == 2 ? (qaAuto ? 1 : 0) : -1, tsCrtMs,
                     g_shared.gameCap == 6 && !g_status.fgActive ? (g_autoFps.load() > 0.0f ? (double)g_autoFps.load() : (double)g_shared.capFps) : 0.0, g_autoFps.load() > 0.0f ? 1 : 0);   // 1.0.74: the frame rate cap's rate in use; automatic   // ip (1.0.53): 2 drawn between two frames, 1 a frame as rendered, 0 not behind, -3 off
             tsPassMs = tsDrawMs = tsCrtMs = -1.0;
@@ -6947,7 +6984,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(DilateUsed())
-             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp ? 0u : 8192u);
+             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? 0u : 8192u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
@@ -10342,13 +10379,15 @@ static void draw_overlay(reshade::api::effect_runtime *)
             }
             // Frame interpolation (as DX 1.0.51): the one choice of how a missing frame is filled; the list shows Automatic second
             {
-                static const int toIni[4] = { 0, 3, 1, 2 }, toUi[4] = { 0, 2, 3, 1 };
-                int ui = toUi[std::max(0, std::min(3, s.warpInterp))];
-                if (ImGui::Combo("Frame interpolation", &ui, "Off: move the last frame (no added latency)\0Automatic\0Only the missing frames\0Even pacing\0"))
-                    s.warpInterp = toIni[ui];
+                static const int toIni[5] = { 0, 0, 3, 1, 2 }, toUi[4] = { 0, 3, 4, 2 };   // second: Halfway (1.0.80)
+                int ui = !s.warpInterp && s.warpHalf ? 1 : toUi[std::max(0, std::min(3, s.warpInterp))];
+                if (ImGui::Combo("Frame interpolation", &ui, "Off: move the last frame (no added latency)\0Halfway: half a frame later\0Automatic\0Only the missing frames\0Even pacing\0"))
+                { s.warpInterp = toIni[ui]; s.warpHalf = ui == 1; }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("How a strobe cycle without a new game frame is filled.\n"
                                                               "Off: the last frame is moved along the motion (frame warp's fill). No added latency; a\n"
                                                               "guess where something uncovers the background (ghost edges behind moving things).\n"
+                                                              "Halfway: every flash half a game frame later. Part of them are drawn between two finished\n"
+                                                              "frames, the others move the last one half a frame at most.\n"
                                                               "On: at the first missing frame the presenter falls one game frame behind (about 17 ms more\n"
                                                               "latency at 60 fps) and draws each gap between the two finished frames around it -- what one\n"
                                                               "of them hides, the other shows, so nothing is made up. Back to the newest frame once the\n"
