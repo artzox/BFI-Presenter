@@ -65,7 +65,7 @@ namespace gvk { static void Tick(double t); static int State(); static bool Lett
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t29"
+#define BFI_VERSION "1.0.80-t30"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -164,6 +164,7 @@ static void Log(const char *lvl, const char *fmt, ...)
 #include "../common/bfi_gpuload.h"
 #include "../common/bfi_vram.h"
 #include "../common/bfi_clockdrift.h"
+#include "../common/bfi_keys.h"        // shortcut keys (1.0.80), and what the settings window remembers
 #include "../common/bfi_inputease.h"   // FrameWarpInputEase (as DX 1.0.64): the controller and mouse
 namespace Osd { inline void FramePush(double tNowSec); inline void AddSecond(int, int, int, double); inline void ResetTotals(double);
                 inline float drawnRect[4] = {}; inline std::atomic<double> drawnT{0.0}; }   // common/bfi_osd.h (included with ImGui further down)
@@ -418,7 +419,8 @@ struct Settings
     int   pacing   = 1;       // wait for vblank before each present
     int   queueAhead = 0;     // keep one extra refresh queued (covers a late draw; +1 refresh latency): 0 off, 1 on, 2 automatic (1.0.57, as DX)
     int   queueDark = 1;      // QueueDarkRefresh (as DX 1.0.43): the cycle's second refresh is drawn and queued right after the lit one
-    int   log      = 0;
+    int   log      = 0;       // a timing log is being written (this session)
+    int   logAll   = 0;       // Log in the ini (1.0.80, as DX): one from every start on
     int   ownQueue = 1;       // present on a queue of the layer's own (else share the game's)
     int   queuePriority = 2;  // PresenterQueuePriority (applies at the next start): 0 off, 1 high, 2 realtime if allowed else high --
                               // the presenter's GPU work on a compute queue of its own family at that global priority
@@ -585,7 +587,8 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.pacing   = KvInt(kv, "WaitForVBlank", 1);
     s.queueAhead = std::max(0, std::min(2, KvInt(kv, "QueueAhead", 0)));
     s.queueDark = KvInt(kv, "QueueDarkRefresh", 1) ? 1 : 0;
-    s.log      = KvInt(kv, "Log", 0);
+    s.logAll   = KvInt(kv, "Log", 0) ? 1 : 0;
+    s.log      = s.logAll;
     s.ownQueue = KvInt(kv, "VulkanOwnQueue", 1) ? 1 : 0;
     s.queuePriority = Clamp(KvInt(kv, "PresenterQueuePriority", 2), 0, 2);
     s.sdrToHdr = Clamp(KvInt(kv, "SdrToHdr", 1), 0, 2);   // 2 = also in DXVK games
@@ -622,7 +625,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("CapGameToRefresh", s.gameCap); I("CapDivisor", s.capDivisor); F("CapFps", s.capFps); I("CapFpsAuto", s.capFpsAuto); I("FramePacing", s.pacingMode); I("MaxFramesAhead", s.maxAhead);
     I("AutoFramesAhead", s.autoAhead); I("SmoothCatchUp", s.smoothCatchUp); I("PresenterBuffers", s.presBuffers); I("VulkanExclusiveFullscreen", s.vkExclusive); I("VulkanAutoRecover", s.vkAutoRecover); I("AblGuard", s.ablGuard); I("AblGuardColor", s.ablColor);
     I("AblGuardBudgetNits", s.ablBudget); k.push_back({"AblCurve", s.ablCurve}); I("HitchGuard", s.hitchGuard); I("HitchGuardLoadingMs", s.hitchGapMs); I("FlashHints", s.flashHints);
-    I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("Log", s.log); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
+    I("WaitForVBlank", s.pacing); I("QueueAhead", s.queueAhead); I("QueueDarkRefresh", s.queueDark); I("Log", s.logAll); I("VulkanOwnQueue", s.ownQueue); I("PresenterQueuePriority", s.queuePriority);
     I("SdrToHdr", s.sdrToHdr); F("SdrWhiteNits", s.sdrWhite); F("SdrHighlightNits", s.sdrHiNits);
     F("SdrHighlightKnee", s.sdrKnee); I("SdrGamma", s.sdrGamma); I("SdrHighlightMethod", s.sdrMethod); F("SdrBoostStart", s.sdrBoostStart); F("SdrBoostRamp", s.sdrBoostRamp); I("SdrBoostSpace", s.sdrBoostSpace); F("SdrBoostColor", s.sdrBoostColor); I("SdrBoostAplLimiter", s.sdrBoostApl); F("SdrGamutExpansion", s.sdrGamut);
     return k;
@@ -631,12 +634,31 @@ static std::mutex g_iniMx;                    // guards g_iniBase and every read
 static IniSync::Keys g_iniBase;               // the settings as the file held them when last read or written
 static std::atomic<uint32_t> g_cfgGen{0};     // counts the settings taken from the file (the settings window checks it)
 static std::atomic<bool> g_iniAgain{false};
+// The shortcut keys: the game's ini, the user's file, the defaults (common/bfi_keys.h)
+static void LoadKeys(const std::map<std::string, std::string> &kv)
+{
+#ifdef _WIN32
+    keys::Load([&](const char *k, char *out, DWORD n)
+    {
+        std::string kl = k;
+        for (char &c : kl) c = (char)tolower((unsigned char)c);
+        const auto it = kv.find(kl);
+        if (it == kv.end()) return false;
+        snprintf(out, n, "%s", it->second.c_str());
+        return out[0] != 0;
+    });
+#else
+    (void)kv;
+#endif
+}
 // Everything as the file has it (at the start, Reload ini, Ctrl+Shift+R).
 static void LoadShared()
 {
     std::lock_guard<std::mutex> li(g_iniMx);
     Settings s;
-    LoadSettings(s, ReadIni());
+    const auto kv = ReadIni();
+    LoadSettings(s, kv);
+    LoadKeys(kv);
     g_iniBase = SettingsKeys(s);
     std::lock_guard<std::mutex> l(g_cfgLock);
     g_shared = s;
@@ -669,6 +691,9 @@ static void MergeIni()
     }
     Settings s;
     LoadSettings(s, kv);                                   // the ini-only settings come from the file either way
+    s.warpLayerDebug = cur.warpLayerDebug;                 // for the session only
+    if (s.logAll == cur.logAll) s.log = cur.log;           // and a log started by its button
+    LoadKeys(kv);
     if (memcmp(&s, &cur, sizeof(Settings)) != 0)
     {
         {
@@ -713,6 +738,8 @@ struct Status
     uint32_t width = 0, height = 0, images = 0, realImages = 0;
     int    format = 0, colorSpace = 0;
     double refreshHz = 0.0, gameFps = 0.0, frameAgeMs = 0.0;
+    double relFlashMs = -1.0;               // 1.0.80 (as DX): a game frame's release to its flash, the last second's average
+    int    presBufs = 0;                    // the presenter's real images (= realImages)
     int    driftOn = 0;                     // the game runs on a clock of its own, a little off the display (common/bfi_clockdrift.h)
     double driftFps = 0.0, driftHz = 0.0, driftSuggest = 0.0, driftSlip = 0.0;
     int    late = 0, frameRepeats = 0, frameSkips = 0, slotWaits = 0, reused = 0;
@@ -1435,12 +1462,16 @@ struct VBlank
 #endif
 };
 
-static bool KeyCombo(int vk)
+// 1.0.80: the shortcuts can be changed in the settings window (common/bfi_keys.h, as DX)
+static std::atomic<bool> g_markAsk{false};                  // "Mark this moment" in the settings window
+static bool KeyCombo(int k)
 {
 #ifdef _WIN32
-    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(vk) & 0x8000);
+    static const char kLetter[] = "BWFCKMSZTGRO";
+    const char *p = strchr(kLetter, k);
+    return p && keys::Pressed((int)(p - kLetter));
 #else
-    (void)vk;
+    (void)k;
     return false;
 #endif
 }
@@ -2701,7 +2732,7 @@ static void PresenterThread(Swapchain *sc)
                     g_shared.frameWarp = g_shared.frameWarp ? 0 : 1;
                     fw = g_shared.frameWarp;
                 }
-                LOGI("BFI Presenter: frame warp %s (Ctrl+Shift+W)", fw ? "on" : "off");
+                LOGI("BFI Presenter: frame warp %s (its shortcut)", fw ? "on" : "off");
             }
             kwarp = kw;
         }
@@ -4143,14 +4174,14 @@ static void PresenterThread(Swapchain *sc)
         // chain does: the game is asked to rebuild it (Ctrl+Shift+O by hand).
         if ((tFence - tAcq) > 0.002 || (tAcq - tVb) > 0.002) slowCount++;
         {
-            const bool mNow = KeyCombo('K');
+            const bool mNow = KeyCombo('K') || g_markAsk.exchange(false);
             // Ctrl+Shift+K: a marker in the log, with a snapshot of the pacing state at the next second, to find
             // a moment the player noticed (a stutter, a lost frame limit) in a long session.
-            if (mNow && !kMark) { LOGI("BFI Presenter: ---- Ctrl+Shift+K marker ----"); markReq = true; }
+            if (mNow && !kMark) { LOGI("BFI Presenter: ---- marker ----"); markReq = true; }
             kMark = mNow;
             const bool kNow = KeyCombo('O');
             // (held keys aren't taken again by the new swap chain's presenter right after a rebuild)
-            if (kNow && !kRebuild && t - g_lastRebuildT > 1.0) { rebuildReq = true; LOGI("BFI Presenter: Ctrl+Shift+O -- rebuilding the swap chain"); }
+            if (kNow && !kRebuild && t - g_lastRebuildT > 1.0) { rebuildReq = true; LOGI("BFI Presenter: rebuilding the swap chain (asked for)"); }
             kRebuild = kNow;
         }
         if (t - slowSecT >= 1.0)
@@ -5374,6 +5405,7 @@ static void PresenterThread(Swapchain *sc)
                     double p10 = -1.0;
                     if (secReadyN >= 10) { std::sort(secReady, secReady + secReadyN); p10 = secReady[secReadyN / 10] * 0.001; }
                     const double relMs = secRelN ? secRelSum / secRelN : 0.0;
+                    { std::lock_guard<std::mutex> l(g_cfgLock); g_status.relFlashMs = secRelN ? relMs : -1.0; }
                     const bool ok = !hitchPaused && fpsA >= 0.98 * capFps && fpsA < 1.05 * capFps;
                     // A game a little slower than the strobe (PCSX2: PS2 NTSC games at 59.94 fps against 60): its frames slide
                     // through the strobe cycle, a repeated flash every ~17 s, and the frame age swings 3-14 ms in between.
@@ -8025,7 +8057,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_CreateSwapchainKHR(VkDevice device, co
         g_status.width = ci->imageExtent.width;
         g_status.height = ci->imageExtent.height;
         g_status.images = sc->nVirt;
-        g_status.realImages = sc->nReal;
+        g_status.realImages = sc->nReal; g_status.presBufs = (int)sc->nReal;
         g_status.format = (int)ci->imageFormat;
         g_status.colorSpace = (int)ci->imageColorSpace;
         g_status.sharedQueue = d->sharedQueue ? 1 : 0;
@@ -9089,52 +9121,6 @@ const char *NAME = "BFI Presenter (Vulkan)";
 extern "C" __declspec(dllexport) const char *DESCRIPTION;
 const char *DESCRIPTION = "Presenter-clocked black frame insertion for Vulkan games (implicit Vulkan layer).";
 
-static const char *kOutputNames = "Auto\0SDR (sRGB)\0HDR scRGB\0HDR10 (PQ)\0";
-
-// Width of a text in the overlay font. ReShade is built with MSVC, which returns ImVec2 (it has
-// constructors) through a hidden pointer; MinGW expects it in registers, so a plain
-// ImGui::CalcTextSize call through ReShade's function table crashes. Call it the MSVC way.
-static float OverlayTextWidth(const char *text)
-{
-    typedef ImVec2 *(*CalcTextSizeMsvc)(ImVec2 *, const char *, const char *, bool, float);
-    ImVec2 r(0.0f, 0.0f);
-    reinterpret_cast<CalcTextSizeMsvc>(imgui_function_table_instance()->CalcTextSize)(&r, text, nullptr, false, -1.0f);
-    return r.x;
-}
-// Width left on the current line, the same way (GetContentRegionAvail returns ImVec2 too).
-static float OverlayAvailWidth()
-{
-    typedef ImVec2 *(*GetContentRegionAvailMsvc)(ImVec2 *);
-    ImVec2 r(0.0f, 0.0f);
-    reinterpret_cast<GetContentRegionAvailMsvc>(imgui_function_table_instance()->GetContentRegionAvail)(&r);
-    return r.x;
-}
-
-// Ko-fi button at the bottom of the overlay. shell32 is loaded on the click only, so the add-on links nothing new.
-static void OpenKofi()
-{
-    typedef HINSTANCE (WINAPI *PFN_ShellExecuteW)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
-    HMODULE sh = LoadLibraryW(L"shell32.dll");
-    PFN_ShellExecuteW se = sh ? (PFN_ShellExecuteW)(void *)GetProcAddress(sh, "ShellExecuteW") : nullptr;
-    if (se) se(nullptr, L"open", L"https://ko-fi.com/artzox", nullptr, nullptr, SW_SHOWNORMAL);
-}
-static void KofiButton()
-{
-    const char *kf = "Support on Ko-fi";
-    const float w = OverlayTextWidth(kf) + ImGui::GetStyle().FramePadding.x * 2;   // not ImGui::CalcTextSize: MSVC return ABI (see OverlayTextWidth)
-    ImGui::SameLine();
-    const float room = OverlayAvailWidth();      // right-aligned when it fits on the line
-    if (room > w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + room - w);
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.50f, 0.78f, 1));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.58f, 0.88f, 1));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.12f, 0.42f, 0.68f, 1));
-    if (ImGui::Button(kf)) OpenKofi();
-    ImGui::PopStyleColor(3);
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("BFI Presenter is free. If it helps you, you can support its development on Ko-fi\n(ko-fi.com/artzox). Opens in your browser.");
-}
-
-
 // ReLimiter (a ReShade add-on, relimiter.addon64) paces the game with its own frame limiter, Present hooks and
 // Reflex markers. In user reports (#26, #27) its limit stacked with the presenter's cap, and its G-SYNC detection
 // kept switching DLSS-G's mode, locking frame generation at ~30 fps (Control) until G-SYNC was off for the game. ReShade may load it after this
@@ -9654,1132 +9640,9 @@ static void on_osd(reshade::api::effect_runtime *rt)
     if (on) Osd::Draw(d, corner, graph != 0, loads != 0, scale);
 }
 
-static void draw_overlay(reshade::api::effect_runtime *)
-{
-    Status st;
-    Settings s;
-    uint32_t cfgGen;
-    {
-        std::lock_guard<std::mutex> l(g_cfgLock);
-        st = g_status;
-        s = g_shared;
-        cfgGen = g_cfgGen.load();
-    }
-    const Settings before = s;
-    const ImVec4 kRed(1.0f, 0.4f, 0.3f, 1.0f), kAmber(1.0f, 0.75f, 0.2f, 1.0f);
-
-    // ================================================================ header
-    ImGui::TextDisabled("BFI Presenter (Vulkan layer) v" BFI_VERSION);
-    bool en = s.enabled != 0;
-    if (ImGui::Checkbox("BFI enabled (Ctrl+Shift+B)", &en)) s.enabled = en ? 1 : 0;
-    // The status line and the warnings sit in a box of fixed height (kStatusLines lines; it scrolls if more are
-    // showing), so the controls below don't move up and down when they change.
-    {
-        const int kStatusLines = 7;
-        const float h = ImGui::GetTextLineHeightWithSpacing() * kStatusLines + ImGui::GetStyle().WindowPadding.y;
-        const ImVec2 box(0.0f, h);
-        ImGui::BeginChild("##status", box, 0, 0);
-    if (st.managed) ImGui::TextWrapped("%s", st.reason);
-    else            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f), "%s", st.reason);
-    // 1.0.57 (as DX): how busy the GPU is, and how often the presenter's refreshes waited behind GPU work for over a refresh
-    if (st.managed && st.gpuLoad >= 0.0)
-    {
-        char gw[160] = "";
-        if (st.gpuStalls > 0)
-            snprintf(gw, sizeof(gw), "; refreshes held up by GPU work: %d in the last 10 s (up to %.0f ms)", st.gpuStalls, st.gpuWaitMax);
-        ImGui::PushStyleColor(ImGuiCol_Text, st.gpuStalls > 0 || st.gpuLoad >= 97.0 ? kAmber : ImGui::GetStyle().Colors[ImGuiCol_TextDisabled]);
-        if (st.gpuGame >= 0.0) ImGui::TextWrapped("GPU %.0f %% (the game %.0f %%)%s", st.gpuLoad, st.gpuGame, gw);
-        else ImGui::TextWrapped("GPU %.0f %%%s", st.gpuLoad, gw);
-        ImGui::PopStyleColor();
-    }
-
-    // ================================================================ warnings (only when something needs attention)
-    if (RelimiterLoaded())
-        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
-                           "ReLimiter is loaded. Its frame limit stacks with the presenter's cap, its G-SYNC handling can switch\n"
-                           "frame generation's mode back and forth (a ~30 fps lock), and its smoothness reading looks worse than\n"
-                           "the screen (the presenter holds each frame for its flash). Remove relimiter.addon64 from the game's\n"
-                           "folder, or turn its limiter off, and use the presenter's frame cap.");
-    if (st.layerOrder == 2)
-        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "The layer is ABOVE ReShade (presents come from %s).\n"
-                           "Re-run install_vulkan_layer.bat so it is registered after ReShade.", st.caller);
-    if (st.managed)
-    {
-        if (st.vramOver)
-            ImGui::TextColored(kRed, "The game uses more video memory than Windows gives it (%.0f of %.0f MB): the GPU stalls,\n"
-                               "presentation slows, frame generation drops frames. Lower its texture or memory settings.",
-                               st.vramUse, st.vramBudget);
-        // 1.0.60: 4 presenter buffers while over the budget (Returnal): offer 3 back, one full-size image less.
-        if (st.vramOver && s.presBuffers == 4 && st.realImages >= 4)
-        {
-            ImGui::TextColored(kRed, "The presenter runs 4 buffers: 3 free one full-size image (about 33 MB at 4K, 66 MB in HDR).");
-            if (ImGui::SmallButton("Use 3 presenter buffers")) { s.presBuffers = 3; SaveKey("PresenterBuffers", "3"); }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Applies when the swap chain is next created: change the resolution or display mode\nonce (and back), or restart the game.");
-        }
-        if (st.limitSuspect)
-            ImGui::TextColored(kRed, "Something holds the presenter below the display's refresh rate: a frame limiter, VRR (G-SYNC)\n"
-                               "or Windows' dynamic refresh rate. Turn off the RTSS limit and NVIDIA's Max Frame Rate (global and for\n"
-                               "this exe), G-SYNC for this game, and Dynamic refresh rate in Windows' display settings.");
-#ifdef _WIN32
-        {
-            // System check: power plan, GPUs, displays (the displays note only while refreshes are missed).
-            std::string always, withFlashes;
-            SysCheck::Lines(g_sysCheck.Get(), always, withFlashes);
-            ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
-            if (!always.empty()) ImGui::TextWrapped("%s", always.c_str());
-            if (!withFlashes.empty() && st.flashHint && s.enabled) ImGui::TextWrapped("%s", withFlashes.c_str());
-            ImGui::PopStyleColor();
-        }
-#endif
-        // The game's own clock a little off the display's (ICO: 59.94 fps on 120.00 Hz): the cause of its flashes,
-        // so it comes before the flash hints.
-        if (st.driftOn)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
-            ImGui::TextWrapped("The game runs at %.2f fps on a clock of its own, the display at %.2f Hz: its frames drift against the "
-                               "strobe cycle (a slip about every %.0f s, with stutter and flashes). Set the display to %.2f Hz for "
-                               "this game.", st.driftFps, st.driftHz, st.driftSlip, st.driftSuggest);
-            ImGui::PopStyleColor();
-        }
-        // Flash hint: when missed refreshes keep coming back, the first step that isn't done yet (the red
-        // warnings above come first).
-        if (!st.driftOn && st.flashHint && s.flashHints && s.enabled && !st.limitSuspect && st.layerOrder != 2)
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
-            // Not when video memory is tight: each buffer is a full-size image (about 33 MB at 4K).
-            const bool vramTight = st.vramOver || (st.vramBudget > 0.0 && st.vramUse > st.vramBudget - 256.0);
-            const bool fits4 = (s.frames == 2 || s.frames == 4) && st.realImages > 0 && st.realImages < 4 && !vramTight;
-            // 1.0.57 (as DX): the GPU at its limit named, with its numbers; Queue one refresh ahead as Automatic or On
-            const bool gpuBound = st.gpuStalls > 0 || st.gpuLoad >= 97.0;
-            const bool qaNow = s.queueAhead == 1 || (s.queueAhead == 2 && st.qaAuto);
-            char gpuWhy[160];
-            if (st.gpuStalls > 0 && st.gpuLoad >= 0.0)
-                snprintf(gpuWhy, sizeof(gpuWhy), "GPU %.0f %%, the presenter's refreshes waited behind the game's GPU work %d times in 10 s, up to %.0f ms",
-                         st.gpuLoad, st.gpuStalls, st.gpuWaitMax);
-            else if (st.gpuStalls > 0)
-                snprintf(gpuWhy, sizeof(gpuWhy), "the presenter's refreshes waited behind the game's GPU work %d times in 10 s, up to %.0f ms",
-                         st.gpuStalls, st.gpuWaitMax);
-            else
-                snprintf(gpuWhy, sizeof(gpuWhy), "the GPU is at %.0f %%", st.gpuLoad);
-            if (fits4 && s.presBuffers == 4)
-                ImGui::TextWrapped("4 presenter buffers apply when the swap chain is made again: press Ctrl+Shift+O, or "
-                                   "restart the game.");
-            else if (fits4)
-            {
-                if (gpuBound)
-                    ImGui::TextWrapped("Flashes: the GPU is at its limit (%s). First try 4 presenter buffers: each refresh then waits "
-                                       "on a buffer the GPU finished longer ago, and refreshes that show the same picture again need no "
-                                       "drawing. No extra latency.", gpuWhy);
-                else
-                    ImGui::TextWrapped("Flashes? Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same "
-                                       "picture again need no drawing. No extra latency.");
-                if (ImGui::SmallButton("Use 4 presenter buffers")) { s.presBuffers = 4; SaveKey("PresenterBuffers", "4"); }
-                ImGui::SameLine();
-            }
-            else if (gpuBound && !qaNow && s.pacing)
-            {
-                ImGui::TextWrapped("Flashes: the GPU is at its limit (%s). Lower the game's settings or resolution until it stays below "
-                                   "about 95 %%, or queue one refresh ahead: a finished refresh waits ready, so a late one doesn't flash "
-                                   "(about %.0f ms more latency; Automatic adds it only while this keeps happening).",
-                                   gpuWhy, st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
-                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; SaveKey("QueueAhead", "2"); }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; SaveKey("QueueAhead", "1"); }
-                ImGui::SameLine();
-            }
-            else if (gpuBound)
-                ImGui::TextWrapped("Still flashing with a refresh queued ahead: the GPU is at its limit (%s). Lower the game's settings or "
-                                   "resolution until it stays below about 95 %%, or use the Half refresh cap.", gpuWhy);
-            else if (s.pacing && !qaNow)
-            {
-                ImGui::TextWrapped("Still flashing? Queue one refresh ahead keeps a finished refresh ready, so a late one doesn't "
-                                   "flash. It adds one refresh of latency (about %.0f ms); Automatic adds it only while refreshes keep "
-                                   "being missed.", st.refreshHz > 1.0 ? 1000.0 / st.refreshHz : 8.0);
-                if (s.queueAhead != 2 && ImGui::SmallButton("Queue one refresh ahead: Automatic")) { s.queueAhead = 2; SaveKey("QueueAhead", "2"); }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Queue one refresh ahead: On")) { s.queueAhead = 1; SaveKey("QueueAhead", "1"); }
-                ImGui::SameLine();
-            }
-            else
-                ImGui::TextWrapped("Still flashing, and the presenter isn't waiting on the GPU: something else holds it up -- background "
-                                   "programs, overlays, or the CPU at its limit. Close what isn't needed, or use the Half refresh cap.");
-            ImGui::PopStyleColor(1);
-            if (ImGui::SmallButton("Hide flash hints")) { s.flashHints = 0; SaveKey("FlashHints", "0"); }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("For this game. Advanced > Flash hints brings them back.");
-        }
-        else if (!s.flashHints && st.late > 0)
-        {
-            if (st.gpuStalls > 0)
-                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: the GPU is holding up the presenter's refreshes\n"
-                                   "(%d times in 10 s, up to %.0f ms). Lower the game's settings, or queue one refresh ahead.", st.gpuStalls, st.gpuWaitMax);
-            else
-                ImGui::TextColored(kAmber, "Missed refreshes break the strobe: check VRR is off and nothing caps the presenter.");
-        }
-        if (st.hitchPaused)
-            ImGui::TextColored(kAmber, "Hitch guard: BFI paused (loading or missed refreshes)");
-        if (st.unevenRep + st.unevenSkip >= 3)
-        {
-            // The cap in effect: one game frame per strobe cycle while the automatic frame cap is down (it warned
-            // "below 120" at 60 fps, the rate the automatic cap had chosen).
-            const bool autoDown = s.gameCap == 1 && s.autoCap && st.autoCapDown && !st.autoCapProbe;
-            // 1.0.74 t16: at the frame rate cap, the rate in use (the automatic one's, not the slider's: it warned "30 of 60 fps"
-            // with the automatic cap at 30); with Automatic only at its lowest rate (above it the cap steps down by itself)
-            const bool fpsCapUi = s.gameCap == 6, autoUi = fpsCapUi && st.autoFps > 0.0f;
-            const double strobeUi = st.refreshHz / std::max(1, s.frames);
-            const bool autoLowest = autoUi && st.autoFps <= std::max(20.0, 0.5 * strobeUi) + 0.5;
-            const double capRate = autoDown ? st.refreshHz / std::max(1, s.frames)
-                                 : fpsCapUi ? (autoUi ? (double)st.autoFps : (double)s.capFps)
-                                 : st.refreshHz / std::max(1, CapPeriod(s.gameCap, s.frames, s.capDivisor));
-            char gp[48] = "";
-            if (st.gpuLoad >= 0.0) snprintf(gp, sizeof(gp), " (GPU %.0f %%)", st.gpuLoad);
-            if (s.gameCap >= 1 && st.gameFps < 0.97 * capRate && (!autoUi || autoLowest))
-                ImGui::TextColored(kAmber, "The game is below the cap's frame rate (%.0f of %.0f fps%s): motion stutters.\n"
-                                   "Lower its settings or resolution, or use a lower cap (Half refresh).", st.gameFps, capRate, gp);
-            else if (!fpsCapUi)   // t16: at the frame rate cap a flash without a new frame is expected (frame warp fills it)
-                ImGui::TextColored(kAmber, "%s", st.fgActive && s.pacingMode == 1
-                    ? "Game frames reach the strobe unevenly: frame generation is handing frames over in bunches,\n"
-                      "and Lowest latency shows only the newest of each. Use Smooth pacing (every frame once, in order)."
-                    : st.gpuLoad >= 0.0 && st.gpuLoad < 90.0
-                    ? "Game frames reach the strobe unevenly: motion may stutter. The GPU has room, so the game is\n"
-                      "finishing frames right at the refresh on its own clock -- try Smooth pacing or the Half refresh cap."
-                    : "Game frames reach the strobe unevenly: motion may stutter. If it persists, the GPU\n"
-                      "is probably finishing frames right at the refresh -- lower settings or try Smooth pacing.");
-        }
-    }
-        ImGui::EndChild();
-    }
-
-    // ================================================================ 1. strobe
-    if (ImGui::CollapsingHeader("Strobe", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        ImGui::Combo("Method (Ctrl+Shift+M)", &s.method, "BFI (black frames + highlight roll-off)\0Variable MPRT (brightness budget)\0");
-        ImGui::SliderInt("Frames per cycle", &s.frames, 2, 8);
-        ImGui::SliderFloat("Gain vs blur", &s.gain, 0.3f, 1.0f, "%.2f");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("0.5 = lit frame unchanged (half average brightness).\n1.0 = full brightness: BFI rolls off highlights, MPRT spills them into the dark frame.");
-        ImGui::SliderFloat("Dark frame floor", &s.dfloor, 0.0f, 0.5f, "%.2f");
-        if (s.method == 0)
-        {
-            bool ro = s.rolloff != 0;
-            if (ImGui::Checkbox("Highlight roll-off", &ro)) s.rolloff = ro ? 1 : 0;
-            if (s.rolloff) ImGui::SliderFloat("Roll-off knee", &s.knee, 0.5f, 0.95f, "%.2f");
-        }
-        bool sine = s.sine != 0, inv = s.invert != 0;
-        if (ImGui::Checkbox("Sine BFI", &sine)) s.sine = sine ? 1 : 0;
-        ImGui::SameLine();
-        if (ImGui::Checkbox("Invert cycle (frames > 2)", &inv)) s.invert = inv ? 1 : 0;
-        bool lcd = s.lcdSwap != 0;
-        if (ImGui::Checkbox("LCD: prevent image retention (phase swap)", &lcd)) s.lcdSwap = lcd ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("For LCD monitors (IPS, VA, TN) -- not needed on OLED.\n"
-                                                      "An LCD drives each refresh with the opposite voltage of the one before. With an even\n"
-                                                      "number of frames per cycle every lit refresh gets the same voltage, and the panel can\n"
-                                                      "keep a ghost of the image (temporary image retention). Every N seconds this fades the\n"
-                                                      "strobe to a steady picture for about half a second, shifts it by one refresh and fades\n"
-                                                      "it back, so the lit refreshes alternate between the two voltages. No flicker; motion is\n"
-                                                      "briefly a little softer.");
-        if (s.lcdSwap)
-        {
-            ImGui::Indent(16.0f);
-            const char *modes[] = { "Immediate: fade, shift, fade back", "Gradual: the lit window drifts slowly" };
-            int md = s.lcdGradual ? 1 : 0;
-            ImGui::SetNextItemWidth(OverlayTextWidth(modes[1]) + ImGui::GetFrameHeight() + ImGui::GetStyle().FramePadding.x * 2.0f);
-            if (ImGui::Combo("Mode", &md, modes, 2)) s.lcdGradual = md;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Immediate: every N seconds the strobe fades to a steady picture, shifts by one refresh and\n"
-                                                          "fades back. Best at 2 frames per cycle (e.g. 120 Hz).\n"
-                                                          "Gradual: the lit window drifts later by a tiny fraction of a refresh every refresh, so it\n"
-                                                          "visits every refresh of the cycle once per period, with no fade and no stutter. At 4 or\n"
-                                                          "more frames per cycle (e.g. 240 Hz and up) it drifts continuously. At 2 frames it holds\n"
-                                                          "sharp on one refresh, then drifts to the other over a few seconds and holds again, since\n"
-                                                          "mid-drift motion is softer. Plain strobe only: with Sine BFI, Invert cycle or Rolling scan,\n"
-                                                          "Immediate is used.\n"
-                                                          "Design after the Blur Busters CRT beam simulator's LCD Saver.");
-            if (s.lcdGradual)
-            {
-                if (s.frames == 2)
-                {
-                    ImGui::SliderInt("Hold seconds (0 = drift continuously)", &s.lcdHoldSec, 0, 600);
-                    if (s.lcdHoldSec > 0) ImGui::SliderInt("Drift seconds", &s.lcdDriftSec, 2, 60);
-                    else ImGui::SliderInt("Seconds per full drift", &s.lcdGradSec, 20, 1200);
-                    ImGui::TextDisabled("2 frames per cycle: holds sharp, drifts briefly to the other refresh, holds again.");
-                }
-                else ImGui::SliderInt("Seconds per full drift", &s.lcdGradSec, 20, 1200);
-                if (s.sine || s.invert || s.rolling) ImGui::TextDisabled("Sine BFI / Invert cycle / Rolling scan on: Immediate is used.");
-            }
-            else ImGui::SliderInt("Seconds between phase swaps", &s.lcdSwapSec, 1, 300);
-            if (s.frames % 2) ImGui::TextDisabled("Odd frames per cycle: the lit refresh already alternates, nothing to do.");
-            ImGui::Unindent(16.0f);
-        }
-
-        bool rsc = s.rolling != 0;
-        if (ImGui::Checkbox("Rolling scan (Ctrl+Shift+S)", &rsc)) s.rolling = rsc ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One horizontal band per sub-frame, lit in turn from the top down, like a CRT beam.\n"
-                                                      "The screen as a whole never goes dark: less visible flicker. Fast pans can show\n"
-                                                      "a step at the seam -- use phosphor decay to hide it.");
-        if (s.rolling)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::SliderFloat("Phosphor decay (sub-frames, 0 = off)", &s.rollDecay, 0.0f, 1.0f, "%.2f");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each row lights when the simulated beam passes it and fades out over this long,\n"
-                                                          "like CRT phosphor (Blur Busters CRT simulator style). No seam: the band edge\n"
-                                                          "moves with the beam and fades instead of switching. Longer = smoother and less\n"
-                                                          "flicker, but more blur. 0.2-0.4 is a good start; 0 = hard bands with a seam.");
-            if (s.rollDecay <= 0.0f)
-                ImGui::SliderFloat("Seam softness (share of screen height)", &s.rollSeam, 0.0f, 0.3f, "%.2f");
-            if (s.rollDecay <= 0.0f && ImGui::IsItemHovered()) ImGui::SetTooltip("Blended zone where two bands meet. Pixels in it share their light between both\n"
-                                                                  "sub-frames, so they are lit longer: visible blur along the seam in motion.\n"
-                                                                  "0 = hard edge, no blur. Phosphor decay (above) hides the edge without a seam.");
-            ImGui::Unindent(16.0f);
-        }
-        bool spc = s.split != 0;
-        if (ImGui::Checkbox("Split comparison (Ctrl+Shift+C)", &spc)) s.split = spc ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One side of the screen without BFI, the other with it, at the same brightness:\n"
-                                                      "shows what BFI does to motion in one picture (for videos and comparisons).\n"
-                                                      "Idea: unrefined803.");
-        if (s.split)
-        {
-            ImGui::Indent(16.0f);
-            int side = s.splitSide;
-            ImGui::Combo("Without BFI", &side, "Left side\0Right side\0");
-            s.splitSide = side ? 1 : 0;
-            ImGui::SliderInt("Seam position (% of width)", &s.splitPos, 5, 95);
-            ImGui::SliderInt("Seam softness (pixels, 0 = hard)", &s.splitSeam, 0, 400);
-            ImGui::Unindent(16.0f);
-        }
-        bool osd = s.osd != 0;
-        if (ImGui::Checkbox("On-screen display (Ctrl+Shift+F)", &osd)) s.osd = osd ? 1 : 0;
-        if (s.osd) { ImGui::SameLine(); if (ImGui::SmallButton("Reset totals (Ctrl+Shift+Z)")) Osd::ResetTotals(Now()); }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("A small panel over the game: its frame rate and frame time, the presenter's lost and repeated\n"
-                                                      "frames and missed refreshes, a frame-time graph and CPU / GPU load (GPU: NVIDIA).\n"
-                                                      "For changing the game's settings without RTSS or opening this menu.");
-        if (s.osd)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::Combo("Corner", &s.osdCorner, "Top left\0Top right\0Bottom left\0Bottom right\0");
-            bool og = s.osdGraph != 0, ol = s.osdLoads != 0;
-            if (ImGui::Checkbox("Frame-time graph", &og)) s.osdGraph = og ? 1 : 0;
-            ImGui::SameLine();
-            if (ImGui::Checkbox("CPU / GPU load", &ol)) s.osdLoads = ol ? 1 : 0;
-            ImGui::SliderFloat("Size", &s.osdScale, 0.75f, 2.5f, "%.2f");
-            ImGui::Unindent(16.0f);
-        }
-    }
-
-    // ================================================================ 2. brightness and output
-    if (ImGui::CollapsingHeader("Brightness and output", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        int out = s.output + 1;
-        if (ImGui::Combo("Output", &out, kOutputNames)) s.output = out - 1;
-        ImGui::SliderFloat("Display peak (nits)", &s.peakNits, 50.0f, 4000.0f, "%.0f");
-        if (s.peakNits < 100.0f)
-        {
-            // below 100 only on purpose: say what it does, in red
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
-            ImGui::TextWrapped("Below 100 nits: the lit refresh can't reach SDR white (80 nits or more), so the picture is darker "
-                               "than with BFI off and highlights are flattened to this ceiling. Only for a dim display or a "
-                               "deliberately dim picture.");
-            ImGui::PopStyleColor();
-        }
-        bool ag = s.ablGuard != 0;
-        if (ImGui::Checkbox("ABL guard (keep bright scenes within the panel's budget)", &ag)) s.ablGuard = ag ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("OLED panels dim the picture when a refresh puts out too much light overall (area x brightness).\nWith BFI the lit refresh carries the boost, so bright skies and white screens can trigger it.\nThe lit-refresh ceiling is lowered just enough to stay within the budget. HDR only.");
-        if (s.ablGuard)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::SliderInt("Panel budget (average nits of a lit refresh)", &s.ablBudget, 50, 1500);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Your panel's full-screen (100%% window) white brightness. Bright areas are held to what the\npanel sustains at their size: from Peak brightness at 10%% of the screen down to this budget at\n100%% (AblCurve in the ini takes your panel's measured curve). The ceiling is lowered just enough;\nsmall highlights keep the full one. Lower it if bright scenes still darken.");
-            if (s.ablBudget < 100)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.3f, 1.0f));
-                ImGui::TextWrapped("Below 100 nits: bright scenes are cut hard, so the brightness swings between dark and "
-                                   "bright scenes get larger. Only if your panel really holds this little on a full white screen.");
-                ImGui::PopStyleColor();
-            }
-            bool acol = s.ablColor != 0;
-            if (ImGui::Checkbox("Count colours by their brightest channel", &acol)) s.ablColor = acol ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("A saturated red or blue costs an OLED more power per nit than white, so a large coloured area\n"
-                                                          "can trigger the panel's dimming sooner than its brightness suggests. On: each area counts by its\n"
-                                                          "brightest colour channel (never less than its brightness) -- the ceiling is lowered sooner in such\n"
-                                                          "scenes, never later. Off: by brightness only (before 1.0.62).");
-            if (st.litAvg >= 0.0)
-                ImGui::Text("Scene asks for: %.0f nits average   After ceiling: %.0f   Ceiling in use: %.0f nits", st.rawAvg, st.litAvg, st.ceilInUse);
-            ImGui::Unindent(16.0f);
-        }
-        bool sh = s.sdrToHdr != 0;
-        if (ImGui::Checkbox("SDR games: present as HDR10 (applies when the swap chain is next created)", &sh)) s.sdrToHdr = sh ? 1 : 0;
-#ifdef _WIN32
-        if (GetModuleHandleA("AutoHDR.addon64") || GetModuleHandleA("AutoHDR.addon32") || GetModuleHandleA("AutoHDR.addon"))
-            ImGui::TextWrapped("AutoHDR add-on loaded: it upgrades the game's swap chain to HDR and its effect (e.g. "
-                               "AdvancedAutoHDR.fx) does the conversion; BFI Presenter's SDR to HDR then stays off. Use one or the other.");
-#endif
-        if (s.sdrToHdr)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::SliderFloat("SDR white (nits)", &s.sdrWhite, 80.0f, 600.0f, "%.0f");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Windows: 80 + 4 x the 'SDR content brightness' slider (40 -> 240).");
-            ImGui::SliderFloat("SDR highlights expand to (nits, 0 = off)", &s.sdrHiNits, 0.0f, 2000.0f, "%.0f");
-            if (s.sdrMethod != 2) ImGui::SliderFloat("Highlight expansion starts at (SDR signal)", &s.sdrKnee, 0.3f, 0.95f, "%.2f");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Below this level the image is unchanged; above it the brightest parts\nstretch toward the highlight value (an HDR look for SDR games).");
-            ImGui::Combo("Highlights stretched by", &s.sdrMethod, "Brightest channel\0Luminance (mostly near-white highlights)\0RenoFX HDR Boost (ShortFuse)\0");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Brightest channel also brightens bright saturated colours (reds, blues).\nLuminance stretches mostly near-white highlights; saturated colours stay closer to SDR.");
-            if (s.sdrMethod == 2)
-            {
-                ImGui::TextDisabled("RenoFX HDR Boost (ShortFuse, MIT): boost = highlights / SDR white (e.g. 2.5x).");
-                ImGui::SliderFloat("Boost start (linear, 1 = SDR white)", &s.sdrBoostStart, 0.001f, 0.99f, "%.3f");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the boost begins: lower affects more of the image, higher only the brightest parts.");
-                ImGui::SliderFloat("Ramp intensity", &s.sdrBoostRamp, 0.25f, 4.0f, "%.2f");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shape of the smooth rise from the start to the peak.");
-                ImGui::Combo("Boost working space", &s.sdrBoostSpace, "LMS (RenoFX default, hue restored)\0Brightness (Yf, colour balance kept)\0");
-                ImGui::SliderFloat("Boost colour (0-100)", &s.sdrBoostColor, 0.0f, 100.0f, "%.0f");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much colour expansion the boost adds while keeping its brightness:\n0 = the source colour balance, 100 = the full result of the working space.");
-                bool apl = s.sdrBoostApl != 0;
-                if (ImGui::Checkbox("APL limiter", &apl)) s.sdrBoostApl = apl ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("RenoFX's APL Limiter: lowers the boost in bright scenes. Above an average picture level of 30%%\nof SDR white it fades out smoothly, and an all-white screen gets no boost.");
-                if (s.sdrBoostApl && st.aplNow >= 0.0)
-                {
-                    ImGui::SameLine();
-                    ImGui::TextDisabled("scene average %.0f%%, boost %.0f%%", st.aplNow * 100.0, (1.0 - st.aplCut) * 100.0);
-                }
-            }
-            ImGui::Combo("SDR decoding", &s.sdrGamma, "sRGB curve (as Windows)\0Gamma 2.2 (deeper shadows)\0Gamma 2.4 (dark-room grading)\0");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("How the SDR picture is turned into light. Most SDR games were made on gamma 2.2 screens:\nthe sRGB curve (Windows' own SDR-in-HDR and Auto HDR) shows their shadows a little raised.");
-            ImGui::SliderFloat("Gamut expansion", &s.sdrGamut, 0.0f, 1.0f, "%.2f");
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves bright saturated colours past SDR's colour range, toward the wider colours of\nHDR games (after Pumbo's AdvancedAutoHDR / Unreal Engine). 0 = SDR's colours exactly.");
-            ImGui::Unindent(16.0f);
-        }
-    }
-
-    // ================================================================ 3. frame pacing and latency
-    // Grouped by the cap, as in the DX add-on: the cap first, then what applies at the Refresh rate cap, then below it,
-    // then every cap. Options that don't apply to the cap in use are greyed out with the reason.
-    if (ImGui::CollapsingHeader("Frame pacing and latency", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        const int per = CapPeriod(s.gameCap, s.frames, s.capDivisor);
-        {
-            static const char *kCapNames[] = { "no cap", "Refresh rate", "Half refresh", "Quarter refresh", "one game frame per strobe cycle", "Custom cap", "frame rate cap" };
-            char use[320];
-            int n = 0;
-            if (s.gameCap == 1 && s.autoCap)
-            {
-                if (st.fgActive)             n = snprintf(use, sizeof(use), "Refresh rate (frame generation)");
-                else if (st.autoCapProbe)    n = snprintf(use, sizeof(use), "automatic cap: trying Refresh rate");
-                else if (st.autoCapDown && st.rfxLimitUs > 0) n = snprintf(use, sizeof(use), "automatic cap: one presented frame per strobe cycle (Reflex frame limit)");
-                else if (st.autoCapDown && st.fsState == 3)   n = snprintf(use, sizeof(use), "automatic cap: one game frame per strobe cycle, released %.1f ms before the flash", st.fsLeadMs);
-                else if (st.autoCapDown)     n = snprintf(use, sizeof(use), "automatic cap: one game frame per strobe cycle");
-                else                         n = snprintf(use, sizeof(use), "Refresh rate (automatic cap ready)");
-            }
-            else if (s.gameCap == 6) n = snprintf(use, sizeof(use), "frame rate cap, %.0f fps%s, held after the game's present", st.autoFps > 0.0f ? (double)st.autoFps : (double)s.capFps, st.autoFps > 0.0f ? " (automatic)" : "");
-            else n = snprintf(use, sizeof(use), "%s", kCapNames[(s.gameCap >= 0 && s.gameCap <= 5) ? s.gameCap : 0]);
-            if (n > 0 && n < (int)sizeof(use))
-                snprintf(use + n, sizeof(use) - n, ", %s pacing, %d frame%s ahead", s.pacingMode == 1 ? "lowest latency" : "smooth",
-                         st.aheadInUse, st.aheadInUse == 1 ? "" : "s");
-            // The game stays below the cap in use for 5 s: something outside the presenter limits it.
-            double capFps = 0.0;
-            if (st.refreshHz > 1.0 && !st.fgActive && !st.hitchPaused && !st.autoCapProbe)
-            {
-                if (s.gameCap == 1 && s.autoCap && st.autoCapDown) capFps = st.refreshHz / std::max(1, s.frames);
-                else if (per >= 2) capFps = st.refreshHz / per;
-                else if (s.gameCap == 6 && st.autoFps > 0.0f) capFps = st.autoFps <= std::max(20.0, 0.5 * st.refreshHz / std::max(1, s.frames)) + 0.5 ? st.autoFps : 0.0;   // t16: Automatic: only at its lowest rate
-                else if (s.gameCap == 6) capFps = s.capFps;
-            }
-            static double belowT = -1.0;
-            const double tNow = Now();
-            const bool below = capFps > 0.0 && st.gameFps > 1.0 && st.gameFps < 0.9 * capFps;
-            if (!below) belowT = -1.0; else if (belowT < 0.0) belowT = tNow;
-            if (below && tNow - belowT >= 5.0)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, kAmber);
-                ImGui::TextWrapped("In use: %s", use);
-                ImGui::TextWrapped("The game runs at %.0f fps, below the %.0f fps cap: something outside BFI Presenter limits it "
-                                   "(its graphics settings, its own fps limit, video memory). Lower the game's settings, or choose "
-                                   "a lower cap (e.g. Quarter refresh for a steady 30 fps at 120 Hz).", st.gameFps, capFps);
-                ImGui::PopStyleColor(1);
-            }
-            else ImGui::TextWrapped("In use: %s", use);
-        }
-        ImGui::Combo("Game frame cap", &s.gameCap, "Off\0Refresh rate\0Half refresh (one game frame per lit + dark pair)\0Quarter refresh (one game frame per two lit + dark pairs)\0One game frame per strobe cycle (refresh / Frames)\0Custom (refresh / divisor)\0Frame rate (any fps, for frame warp's Even pacing)\0");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Refresh rate: lowest latency when the game holds it; with the automatic frame cap below it also\nsteps down to one game frame per strobe cycle when the game can't (the usual choice).\nHalf refresh = 60 fps at 120 Hz: every game frame is shown once lit, the smoothest motion\nwith 2-frame BFI. With frame generation use Refresh rate: Half throws away half the generated frames.\nOne game frame per strobe cycle: refresh / Frames per cycle -- 60 fps at 360 Hz with 6 frames,\n90 fps at 360 Hz with 4, 80 fps at 240 Hz with 3.\nCustom: the game gets a new frame every N refreshes.");
-        if (s.gameCap == 5)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::SliderInt("Refreshes per game frame", &s.capDivisor, 1, 8);
-            ImGui::Unindent(16.0f);
-        }
-        if (s.gameCap == 6)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::SliderFloat("Frame rate", &s.capFps, 20.0f, 240.0f, "%.0f fps");
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("The game held to this frame rate after each of its presents, like a frame limiter (e.g. 45 or\n"
-                                  "50 fps, between the 40 and 60 the other caps give at 120 Hz). It isn't in step with the flashes,\n"
-                                  "so a new frame comes on some flashes and not others: use frame warp with Even pacing, which\n"
-                                  "places every flash in time. No just-in-time release. CapFps.");
-            {
-                bool au = s.capFpsAuto != 0;
-                if (ImGui::Checkbox("Automatic: the highest rate the game holds now", &au)) s.capFpsAuto = au ? 1 : 0;
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("The rate is picked from simple fractions of the strobe rate (30, 40, 45, 48 or 60 fps at a 60 Hz\n"
-                                      "strobe), so the flashes keep a steady pattern. It steps down at once when the game falls short and\n"
-                                      "steps up only after 15 s with room for the next rate; a step up that fails isn't tried again for a\n"
-                                      "while. The rate above is the highest it goes, and where it starts (raise it to e.g. 60 for games that sometimes\n"
-                                      "hold the strobe rate). Use it with frame warp's Even pacing. For games whose frame rate varies by area;\n"
-                                      "a game that holds close to 60 is better at Refresh rate with frame warp filling. CapFpsAuto.");
-                if (s.capFpsAuto && st.autoFps > 0.0f) { ImGui::SameLine(); ImGui::TextDisabled("(now %.0f fps)", (double)st.autoFps); }
-                // t17: a rate set above the strobe rate -- Automatic never goes above it; a fixed rate above it makes frames
-                // that are never shown (e.g. 180 fps with a 120 Hz strobe at 240 Hz, 2 frames per cycle)
-                {
-                    const double strobeUi = st.refreshHz > 1.0 ? st.refreshHz / std::max(1, s.frames) : 0.0;
-                    if (strobeUi > 1.0 && s.capFps > strobeUi + 0.5)
-                    {
-                        if (s.capFpsAuto)
-                            ImGui::TextDisabled("The rate set (%.0f fps) is above the strobe rate (%.0f Hz): Automatic goes up to %.0f fps.",
-                                                (double)s.capFps, strobeUi, strobeUi);
-                        else
-                            ImGui::TextColored(kAmber, "The rate set (%.0f fps) is above the strobe rate (%.0f Hz): frames beyond %.0f a second are\n"
-                                               "never shown -- set %.0f fps or lower (or Refresh rate).", (double)s.capFps, strobeUi, strobeUi, strobeUi);
-                    }
-                }
-            }
-            if (!s.frameWarp || !s.warpEven)
-                ImGui::TextColored(kAmber, "Without frame warp's Even pacing the flashes with no new frame fall unevenly: motion stutters.");
-            ImGui::Unindent(16.0f);
-        }
-        if (per >= 1)
-        {
-            const double hz = st.refreshHz > 1.0 ? st.refreshHz : 0.0;
-            if (hz > 0.0) ImGui::TextDisabled("Cap: %.0f fps (a new game frame every %d refresh%s)", hz / per, per, per == 1 ? "" : "es");
-            if (per >= 2 && per % s.frames != 0)
-                ImGui::TextColored(kAmber, "%d refreshes per game frame doesn't fit %d frames per cycle: some game frames start\n"
-                                   "on a dark refresh and motion judders. Use a multiple of %d.", per, s.frames, s.frames);
-        }
-
-        // ---------------------------------------------------------- at the Refresh rate cap
-        ImGui::Spacing();
-        ImGui::SeparatorText("At the Refresh rate cap");
-        ImGui::BeginDisabled(s.gameCap != 1);
-        {
-            bool ac = s.autoCap != 0;
-            if (ImGui::Checkbox("Automatic frame cap", &ac)) s.autoCap = ac ? 1 : 0;
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("While the game can't hold the refresh rate, the cap drops to one game frame per strobe cycle\n"
-                                                          "(e.g. 60 fps at 120 Hz with 2 frames), so every flash shows the next frame instead of frames\n"
-                                                          "dropped unevenly (judder). Back to Refresh rate after a short try that holds the refresh rate.\n"
-                                                          "With frame generation only in games with NVIDIA Reflex, and only at 2x where it leaves about\n"
-                                                          "30 rendered fps (applied at the game's Reflex sleep); otherwise frame generation stays at Refresh.");
-            if (s.autoCap && s.gameCap == 1)
-            {
-                ImGui::SameLine();
-                if (st.rfxLimitUs > 0) ImGui::TextDisabled("(in use: one presented frame per strobe cycle, Reflex frame limit %.1f ms)", st.rfxLimitUs / 1000.0);
-                else ImGui::TextDisabled("%s", st.fgActive ? "(Refresh rate: frame generation)" : st.autoCapProbe ? "(trying Refresh rate)" :
-                                               st.autoCapDown ? "(in use: one game frame per strobe cycle)" : "(at Refresh rate)");
-            }
-            ImGui::Indent(16.0f);
-            ImGui::BeginDisabled(!s.autoCap);
-            bool fs = s.autoCapFrameStart != 0;
-            ImGui::BeginDisabled(st.fgActive);   // frame generation stays at Refresh or uses Reflex's frame limit
-            if (ImGui::Checkbox("Time the frame start", &fs)) s.autoCapFrameStart = fs ? 1 : 0;
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("While the automatic frame cap holds one game frame per strobe cycle: start times across the\n"
-                                                          "strobe cycle are tried (about 24 s) and the one with every frame shown and the shortest\n"
-                                                          "time from release to flash is kept, so finished frames don't wait for their flash. Not used\n"
-                                                          "where frames are already ready just before the flash, or in games that time their frames\n"
-                                                          "themselves (emulators). Needs Lowest latency pacing.");
-            if (s.autoCap && s.autoCapFrameStart && s.gameCap == 1 && st.autoCapDown && !st.autoCapProbe && !st.fgActive)
-            {
-                char fsTxt[96] = "";
-                if (st.fsState == 1) snprintf(fsTxt, sizeof(fsTxt), "(checking)");
-                else if (st.fsState == 2) snprintf(fsTxt, sizeof(fsTxt), "(trying start times)");
-                else if (st.fsState == 3) snprintf(fsTxt, sizeof(fsTxt), "(in use: released %.1f ms before the flash)", st.fsLeadMs);
-                else if (st.fsState == 4) snprintf(fsTxt, sizeof(fsTxt), "(not needed: left at the usual release -- the log says why)");
-                else if (st.fsState == 5) snprintf(fsTxt, sizeof(fsTxt), "(not used: the game runs a little slower than the strobe -- see the log)");
-                if (fsTxt[0]) { ImGui::SameLine(); ImGui::TextDisabled("%s", fsTxt); }
-            }
-            ImGui::EndDisabled();
-            if (st.fgActive) { ImGui::SameLine(); ImGui::TextDisabled(st.rfxLimitUs > 0 ? "(not used: Reflex's frame limit paces frame generation)" :
-                                                                      "(not used with frame generation)"); }
-            else if (s.autoCap && s.autoCapFrameStart && s.pacingMode != 1) { ImGui::SameLine(); ImGui::TextColored(kAmber, "needs Lowest latency pacing"); }
-            bool lp = s.learnPerGame != 0;
-            ImGui::BeginDisabled(st.fgActive);   // with frame generation the cap isn't learned (Refresh, or Reflex's frame limit)
-            if (ImGui::Checkbox("Remember per game", &lp)) s.learnPerGame = lp ? 1 : 0;
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("What the automatic frame cap finds for a game (one game frame per strobe cycle, the frame\n"
-                                                          "start time) is kept in BFIPresenter_learned.ini, and the next session starts from it instead\n"
-                                                          "of finding it again. Each game of an emulator is kept apart (by its window title). Still\n"
-                                                          "checked as usual: tries at Refresh rate, a new search after lost frames. Once you've settled\n"
-                                                          "on a game's settings, press Forget this game once.");
-            if (s.learnPerGame)
-            {
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Forget this game")) { g_learnForgetFile.store(true); g_learnForgetNow.store(true); }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Deletes what was remembered for this game and starts over now: the cap goes back to\n"
-                                                              "Refresh rate and steps down again if needed, and the frame start is searched for again.\n"
-                                                              "E.g. after changing the game's graphics settings or the display mode.");
-            }
-            ImGui::EndDisabled();
-            if (st.fgActive) { ImGui::SameLine(); ImGui::TextDisabled("(not used with frame generation)"); }
-            ImGui::EndDisabled();
-            ImGui::Unindent(16.0f);
-        }
-        ImGui::EndDisabled();
-        if (s.gameCap != 1) ImGui::TextDisabled("Only with the Refresh rate cap.");
-
-        // ---------------------------------------------------------- below the refresh rate
-        ImGui::Spacing();
-        ImGui::SeparatorText("At caps below the refresh rate");
-        ImGui::BeginDisabled(per < 2);
-        {
-            bool cj = s.capJit != 0;
-            if (ImGui::Checkbox("Just-in-time release", &cj)) s.capJit = cj ? 1 : 0;
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Releases the game for each frame at the lit refresh minus its measured frame time and a\n"
-                                                          "margin, so every frame lands on the same lit refresh: no repeat-then-skip at Half, no\n"
-                                                          "1-then-3 cycle frames at Quarter. Light games also get fresher frames. On by default.");
-            if (s.capJit && per >= 2)
-            {
-                static const char *kLrNames[] = { "off (needs Wait for vblank)", "measuring", "active", "at its limit (frames finish too close to the refresh)" };
-                ImGui::Indent(16.0f);
-                ImGui::TextDisabled("%s", kLrNames[st.lrState & 3]);
-                if (st.lrState >= 2)
-                    ImGui::TextDisabled("Frames take %.1f ms, margin %.1f ms: released %.1f ms before the refresh (misses last second: %d)",
-                                        st.lrEst, st.lrMargin, st.lrEst + st.lrMargin, st.lrMisses);
-                ImGui::Unindent(16.0f);
-            }
-        }
-        ImGui::EndDisabled();
-        if (per < 2) ImGui::TextDisabled("Only with Half, Quarter, one game frame per strobe cycle or Custom.");
-
-        // ---------------------------------------------------------- every cap
-        ImGui::Spacing();
-        ImGui::SeparatorText("Every cap");
-        bool fw = s.frameWarp != 0;
-        if (ImGui::Checkbox("Frame warp: fill missing frames (Ctrl+Shift+W)", &fw)) s.frameWarp = fw ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("For games just under the strobe rate (50-59 fps against a 60 Hz strobe), and with Even pacing\n"
-                                                      "for a steady lower rate held by the frame rate cap (e.g. 40 or 45 fps, or Automatic). A strobe\n"
-                                                      "cycle without a new game frame normally lights the last one again: the picture stands\n"
-                                                      "still for a flash, then jumps. Frame warp shows that frame moved part of the way along the\n"
-                                                      "camera's motion instead. Frames that arrive in time are shown exactly as rendered, and no\n"
-                                                      "frame is held back, so it adds no latency (unlike frame generation).\n"
-                                                      "\n"
-                                                      "Worth trying: a game that holds about 75-99%% of the strobe rate and misses a frame now and\n"
-                                                      "then, in camera pans and turns.\n"
-                                                      "Not useful: the game holds the strobe rate (nothing to fill); far below it (use the Half\n"
-                                                      "cap or frame generation); for hitches and loading stalls; for things that move on their own\n"
-                                                      "(a character, a car), which keep their stutter. With frame generation it works, with less to fill.\n"
-                                                      "A filled flash is a guess: edges of things moving against the background can smear for that\n"
-                                                      "flash, and a CRT shader's mask moves with the picture. Details: the settings guide.");
-        {
-            bool ch = s.crtHandoff != 0;
-            if (ImGui::Checkbox("Apply CRT-Standalone after frame warp", &ch)) s.crtHandoff = ch ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("CRT-Standalone's mask, scanlines, halation and glow -- and its passes after them: sharpen,\n"
-                                                          "scanline soften, grain, noise floor, gamut expand, corner round -- are drawn by the presenter\n"
-                                                          "after frame warp, so a moved frame doesn't move them with the picture (moire, mostly in the\n"
-                                                          "sky). Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions too: its\n"
-                                                          "settings stay in its own window. Not with its ENABLE_SCANLINE_SS=1, nor without the\n"
-                                                          "realtime compute queue (64-bit only) yet. HDR games: CRT-Standalone's PIPELINE 2 (HDR10) or 1 (scRGB) draws the pattern\n"
-                                                          "more accurately than PIPELINE 0, at the cost of some GPU time (lower fps). Turned on while the game runs, the swap\n"
-                                                          "chain is rebuilt once for it (a short pause). Costs GPU time (the CRT picture for every flash with a new picture) and about 230 MB\n"
-                                                          "of video memory at 4K: only turn it on in a game where the moire is visible.");
-            if (s.crtHandoff)
-            {
-                const int cs = crtvk::state.load();
-                ImGui::SameLine();
-                ImGui::TextDisabled(cs == 2 && g_crtReady.load() == 2 ? "(off: the presenter has no compute queue in this game -- see the log)" :
-                                    cs == 2 && !g_crtReady.load() ? "(the swap chain is rebuilt for it: Ctrl+Shift+O if the pattern doesn't show)" : cs == 2 ? "(in use)" : cs == 1 ? "(CRT-Standalone doesn't hand off)" : cs == -1 ? "(not with this CRT-Standalone setup)" : cs == -3 ? "(CRT-Standalone's PIPELINE doesn't match this game's frames: see the log)" :
-                                    cs == -2 ? "(off: see BFIPresenterVK.log)" : "(waiting)");
-            }
-        }
-        if (s.frameWarp)
-        {
-            ImGui::Indent(16.0f);
-            if (st.warpOn < 0) ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "Frame warp is not available (see BFIPresenterVK.log).");
-            else if (st.warpOn == 2) ImGui::Text("At work: game at %.0f%% of the strobe rate, %d cycles a second moved (%.2f frames ahead on average).",
-                                                 st.warpRate * 100.0, st.warpCycles, st.warpAvg);
-            else if (st.ipNow > 0) ImGui::Text("At work: frame interpolation, game at %.0f%% of the strobe rate, %d cycles a second drawn between frames.", st.warpRate * 100.0, st.ipBetween);
-            else if (st.ipCan && st.warpRate > 0.0) ImGui::Text("Ready: frame interpolation, game at %.0f%% of the strobe rate.", st.warpRate * 100.0);
-            else if (st.warpRate > 0.0) ImGui::Text("Waiting: game at %.0f%% of the strobe rate.", st.warpRate * 100.0);
-            else ImGui::Text("Waiting for the game's frame rate.");
-            bool gm = s.warpGame != 0;
-            if (ImGui::Checkbox("Use the game's own motion vectors and depth", &gm)) s.warpGame = gm ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where the game hands DLSS (Vulkan, 64-bit) its motion vectors and depth, frame warp\n"
-                                                          "moves each part of the picture by the game's own motion for it, and where things overlap\n"
-                                                          "the nearer one stays in front -- instead of the motion it measures from the picture,\n"
-                                                          "which can only follow the camera. The line below says which one is in use.");
-            {
-                const int src = st.warpCycles ? st.warpSrc : (s.warpGame ? st.warpGameState : 0);
-                ImGui::Text("Motion used: %s", src == 1 ? "the game's motion vectors and depth, from DLSS" : src == 2 ? "the game's motion vectors (no depth), from DLSS"
-                                                   : "measured from the picture");
-                if (s.warpGame && st.warpGameState == 0 && ImGui::IsItemHovered())
-                    ImGui::SetTooltip("This game hasn't handed DLSS (Vulkan) any motion data (no DLSS call seen).");
-            }
-            // 1.0.60: here, not under Moving the last frame (greyed out there while interpolation fills the frames, though
-            // both decide the motion for interpolation too)
-            if (s.warpGame)
-            {
-                ImGui::Indent(16.0f);
-                ImGui::SliderFloat("Motion vector scale", &s.warpGameScale, 0.25f, 2.0f, "%.3f");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Leave at 1.0 (the game's motion vectors as it hands them over) -- right for nearly every game.\n"
-                                                              "Change it only if moved or in-between frames visibly overshoot or fall short of the real\n"
-                                                              "frames: the picture shrinks and grows as you drive forward, or jumps ahead and back as you\n"
-                                                              "turn (too much motion: lower it), or still stutters the same way (too little: raise it).\n"
-                                                              "A game whose vectors are in another unit than it says needs it (DriveClub-PC: 0.667).\n"
-                                                              "A wrong value makes every moved frame wrong. Saved per game; Ctrl+click to type a value.");
-                // 1.0.60: back to 1.0 in one click, and a reminder while it isn't
-                ImGui::SameLine();
-                ImGui::BeginDisabled(s.warpGameScale == 1.0f);
-                if (ImGui::Button("Reset##mvscale")) s.warpGameScale = 1.0f;
-                ImGui::EndDisabled();
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Back to 1.0: the game's motion vectors as it hands them over.");
-                if (s.warpGameScale != 1.0f)
-                    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Motion vectors scaled by %.3f -- only for a game whose vectors are off (see the tooltip).", s.warpGameScale);
-                {
-                    bool sc = s.warpScaleChk != 0;
-                    if (ImGui::Checkbox("Check the motion vector scale (test)", &sc)) s.warpScaleChk = sc ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Measure only: every third game frame the game's vectors at 0.5, 0.667, 1, 1.5 and 2 times (in turn)\n"
-                                                                  "move the frame on to the next game frame and are compared with it wherever the picture moves.\n"
-                                                                  "Shown here and in the log every 5 s as each scale's error against 1.0 -- the lowest is the scale\n"
-                                                                  "this game needs. Nothing shown changes. Needs depth; not with frame generation.\n"
-                                                                  "FrameWarpGameMotionScaleCheck, 1.0.76 test.");
-                    if (s.warpScaleChk)
-                    {
-                        char tt[220];
-                        gvk::ScaleTextNow(tt, sizeof(tt));
-                        ImGui::TextDisabled("%s", tt[0] ? tt : "(measuring -- drive or turn the camera)");
-                    }
-                }
-                {
-                    bool ks = s.warpShade != 0;
-                    if (ImGui::Checkbox("Keep shadows with the object (test)", &ks)) s.warpShade = ks ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A shadow or a reflection stays with a car or a character while the ground under it moves away, but the\n"
-                                                                  "game's motion is the ground's: moved flashes carried the shadow off, the rendered ones had it back,\n"
-                                                                  "and it flickered behind the car. On: where the light and dark stayed in place between two frames,\n"
-                                                                  "a moved flash keeps it in place and moves only the ground's texture.\n"
-                                                                  "Costs GPU time. A HUD that isn't captured can leave a faint edge beside it on moving ground.\n"
-                                                                  "Needs the game's motion with its depth. FrameWarpKeepShadows, 1.0.77 test.");
-                }
-                {
-                    bool ce = s.warpContact != 0;
-                    if (ImGui::Checkbox("Keep contact edges with the object (test)", &ce)) s.warpContact = ce ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where a car or a foot meets the ground, the two are almost at the same depth: the ground's motion\n"
-                                                                  "was taken over the edge and the object's lower outline streamed off with the road (a moving\n"
-                                                                  "shadow), and ground coming out from under it was filled with copies of the object.\n"
-                                                                  "On: Edge dilation only takes the motion of something clearly in front, and such ground stays in\n"
-                                                                  "place. FrameWarpContactEdges, 1.0.76 test.");
-                    if (s.warpContact)
-                    {
-                        ImGui::SameLine();
-                        bool vd = s.warpVecDebug != 0;
-                        if (ImGui::Checkbox("Show it##contactdbg", &vd)) s.warpVecDebug = vd ? 1 : 0;
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes magenta where uncovered ground is kept in place. Only for looking.\n"
-                                                                      "(The same switch as 'Show where it is used': FrameWarpVectorsDebug.)");
-                    }
-                }
-                // 1.0.60 test: the HUD capture (vulkan/bfi_hudcap_vk.h)
-                bool hc = s.hudCapture != 0;
-                if (ImGui::Checkbox("Keep the HUD still (HUD capture)", &hc)) s.hudCapture = hc ? 1 : 0;
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("With the game's own motion: the game's frame is copied right before and after it\n"
-                                      "draws its HUD, and where the two differ frame warp holds the picture still -- the HUD isn't\n"
-                                      "moved with the scene. For games that draw the HUD over the finished picture in passes of their\n"
-                                      "own (Uncharted, DriveClub). It can be turned on and off while the game runs.");
-                ImGui::Unindent(16.0f);
-            }
-            // Frame interpolation (as DX 1.0.51): the one choice of how a missing frame is filled; the list shows Automatic second
-            {
-                static const int toIni[5] = { 0, 0, 3, 1, 2 }, toUi[4] = { 0, 3, 4, 2 };   // second: Halfway (1.0.80)
-                int ui = !s.warpInterp && s.warpHalf ? 1 : toUi[std::max(0, std::min(3, s.warpInterp))];
-                if (ImGui::Combo("Frame interpolation", &ui, "Off: move the last frame (no added latency)\0Halfway: half a frame later\0Automatic\0Only the missing frames\0Even pacing\0"))
-                { s.warpInterp = toIni[ui]; s.warpHalf = ui == 1; }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("How a strobe cycle without a new game frame is filled.\n"
-                                                              "Off: the last frame is moved along the motion (frame warp's fill). No added latency; a\n"
-                                                              "guess where something uncovers the background (ghost edges behind moving things).\n"
-                                                              "Halfway: every flash half a game frame later. Part of them are drawn between two finished\n"
-                                                              "frames, the others move the last one half a frame at most.\n"
-                                                              "On: at the first missing frame the presenter falls one game frame behind (about 17 ms more\n"
-                                                              "latency at 60 fps) and draws each gap between the two finished frames around it -- what one\n"
-                                                              "of them hides, the other shows, so nothing is made up. Back to the newest frame once the\n"
-                                                              "game has held the strobe rate for 10 s (longer if it is\n"
-                                                              "soon needed again). Needs the game's motion vectors and depth (DLSS,\n"
-                                                              "64-bit), and no frame generation; elsewhere the last frame is moved.\n"
-                                                              "Only the missing frames: frames as rendered, each missing one replaced by a picture between\n"
-                                                              "the two around it (best near the strobe rate). Even pacing: every strobe cycle at its point in\n"
-                                                              "time (smoothest well below it, a little softer). Automatic: the first near the strobe rate\n"
-                                                              "(the start), even pacing below about 88%%, back after 10 s at 95%% or more; from the third\n"
-                                                              "switch it stays on even pacing (remembered per game). Best from about 45-50 fps up: further\n"
-                                                              "below, errors of the game's motion at edges are moved far enough to show (outlines).");
-                if (s.warpInterp)
-                {
-                    const int ip = st.ipNow;
-                    ImGui::TextDisabled("%s", ip == -1 ? "Not with frame generation: the last frame is moved instead." :
-                                              ip == -2 ? "Needs the game's motion vectors and depth (above): the last frame is moved instead." :
-                                              ip == 1 ? "In use: one frame behind, only the missing frames drawn between two." :
-                                              ip == 2 ? "In use: one frame behind, even pacing." :
-                                              "Ready: frames as rendered until one is missing.");
-                }
-            }
-            // Moving the last frame: Off, and wherever interpolation can't run; greyed out while it fills the missing frames
-            ImGui::SeparatorText("Moving the last frame");
-            const bool moveIdle = s.warpInterp && st.ipNow >= 0;
-            {
-                if (moveIdle) ImGui::TextDisabled("Not used: frame interpolation fills the missing frames.");
-                else if (s.warpInterp) ImGui::TextDisabled("In use: frame interpolation can't run here (%s).", st.ipNow == -1 ? "frame generation" : "no game motion");
-                ImGui::BeginDisabled(moveIdle);
-                ImGui::Indent(16.0f);
-                ImGui::SliderFloat("Furthest ahead (game frames)", &s.warpMax, 0.25f, 1.5f, "%.2f");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("A frame is never shown further ahead than this. Lower = fewer errors, but a\n"
-                                                              "missing frame is only partly filled.");
-                ImGui::SliderInt("Only from (% of the strobe rate)", &s.warpMinRate, 30, 95);
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Frame warp works while the game makes at least this share of the strobe rate\n"
-                                                              "(75%% of a 60 Hz strobe = 45 fps). Below it frames repeat as without it: the\n"
-                                                              "further a frame has to be moved, the more errors show. Once on, it stays on down to 5 points\n"
-                                                              "below this, so a frame rate right at the limit doesn't switch it on and off. 30-95.\n"
-                                                              "With the frame rate cap a lower cap goes before it (e.g. 40 fps works at 75%%).");
-                if (s.warpGame)
-                {
-                    bool ev = s.warpEven != 0;
-                    if (ImGui::Checkbox("Even pacing", &ev)) s.warpEven = ev ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion only: every strobe cycle shows the picture where the game's motion\n"
-                                                                  "is at that moment, not just the cycles without a new frame, so every step on screen is the same.\n"
-                                                                  "Frames are moved a little all the time: any error shows on every flash, and the further the\n"
-                                                                  "game is from the strobe rate, the further frames are moved. Made for the frame rate cap (e.g. 40\n"
-                                                                  "or 45 fps, or Automatic), and good just under the strobe rate (55-59 fps on a 60 Hz strobe). Games\n"
-                                                              "without the game's motion fill missing frames as usual. Off by default.\n"
-                                                                  "Every flash is drawn moved: more GPU time than filling missing frames (see the settings guide).");
-                    bool en = s.warpEaseNoFg != 0;
-                    if (ImGui::Checkbox("Ease off as the motion slows", &en)) s.warpEaseNoFg = en ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion, without frame generation too: a filled flash is moved less as the\n"
-                                                                  "game's motion slows (each point's motion against the frame before), so a camera coming to a\n"
-                                                                  "stop isn't carried past it and snapped back. With frame generation it is always on.");
-                    ImGui::SliderFloat("Ease off strength", &s.warpEaseStr, 0.0f, 3.0f, "%.2f");
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much less a filled flash is moved as the motion slows. 0 = not at all, 1 = as before\n"
-                                                                  "1.0.49, 2-3 = much less as soon as the camera slows: less overshoot when it stops (worth it in\n"
-                                                                  "first-person games, where the whole picture moves with the camera, and with a CRT shader, whose\n"
-                                                                  "scanlines make an overshoot easy to see), but a slowing pan is filled less too.");
-                    bool gf = s.warpGameFg != 0;
-                    if (ImGui::Checkbox("Also with frame generation", &gf)) s.warpGameFg = gf ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's motion vectors are for the frames it renders, not the ones frame generation\n"
-                                                                  "adds in between, so on those the edges of moving things double up. Off by default: with\n"
-                                                                  "frame generation on, frame warp uses the motion measured from the picture.");
-                    if (s.warpGameFg)
-                    {
-                        ImGui::SliderFloat("Furthest ahead with frame generation", &s.warpMaxGameFg, 0.1f, 1.5f, "%.2f");
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's own motion and frame generation on, a frame is never shown\n"
-                                                                      "further ahead than this (shown frames). Further out it overshoots and snaps back.");
-                    }
-                }
-                {
-                    bool ie = s.warpInputEase != 0;
-                    if (ImGui::Checkbox("Ease off when the controller and mouse let go (test)", &ie)) s.warpInputEase = ie ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("As soon as both sticks are back in the middle and the mouse is still, a filled flash is\n"
-                                                                  "moved less and less, instead of waiting for the game's frames to show the camera slowing:\n"
-                                                                  "less overshoot and snap-back when you stop turning, most of all at lower frame rates.\n"
-                                                                  "The controller is read through XInput, and a DualSense (also Edge, DualShock 4) directly,\n"
-                                                                  "read only. Something moving on its own while you hold still is filled less too.\n"
-                                                                  "FrameWarpInputEase, 1.0.64 test. 64-bit games.");
-                    if (s.warpInputEase)
-                    {
-                        ImGui::Indent(16.0f);
-                        ImGui::SliderFloat("How quickly (ms)", &s.warpInputEaseMs, 20.0f, 300.0f, "%.0f");
-                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long the move takes to fall to about a third after you let go. Shorter stops sooner\n"
-                                                                      "(less overshoot, but a camera the game still slows on its own is filled less); longer is\n"
-                                                                      "closer to warp without it. FrameWarpInputEaseMs, default 60.");
-                        ImGui::Unindent(16.0f);
-                    }
-                    bool wp = s.warpWholePx != 0;
-                    if (ImGui::Checkbox("Whole pixels (test)", &wp)) s.warpWholePx = wp ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash takes each pixel whole from the game's frame instead of blending it from the\n"
-                                                                  "pixels around the spot it moved to. The moved picture stays exactly as sharp as one shown as\n"
-                                                                  "rendered, but fine detail steps by whole pixels. FrameWarpWholePixels, 1.0.64 test.");
-                }
-                ImGui::SliderFloat("Snap moves across (px)", &s.warpSnapX, 0.0f, 16.0f, s.warpSnapX > 0.0f ? "%.2f" : "off");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels sideways. With a CRT shader, set it\n"
-                                                              "to the mask's width so the mask stays in place. 0 = off. Ctrl+click to type a value.");
-                ImGui::SliderFloat("Snap moves up and down (px)", &s.warpSnapY, 0.0f, 16.0f, s.warpSnapY > 0.0f ? "%.2f" : "off");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves are rounded to whole steps of this many pixels up and down. With a CRT shader, set\n"
-                                                              "it to the scanline width. 0 = off. Ctrl+click to type a value.");
-                ImGui::Unindent(16.0f);
-                ImGui::EndDisabled();
-            }
-            ImGui::SeparatorText("Both ways");
-            {
-                // 1.0.60 test: the HUD probe (vulkan/bfi_hudprobe_vk.h)
-                if (vhp::Running()) ImGui::TextDisabled("Logging how the game draws its HUD ...");
-                else if (ImGui::Button("Log how the game draws its HUD (test)")) vhp::Start();
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("1.0.60 test. Writes to the log what the game's command buffers of 3 frames, a second\n"
-                                                              "apart, do with its swap chain images and images their size: rendering begun, draws,\n"
-                                                              "clears, copies and blits. For finding where the game draws its HUD over the finished\n"
-                                                              "scene. Press it in play, with the HUD on screen. Nothing on the screen changes.");
-                if (!vhp::Running() && vhp::Done() > 0) { ImGui::SameLine(); ImGui::TextDisabled("(logged)"); }
-            }
-            {
-                bool sp = s.warpStillPre != 0;
-                if (ImGui::Checkbox("Find the HUD before ReShade's effects", &sp)) s.warpStillPre = sp ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("What stands still on the screen (a HUD, text) is found in the game's frame from before\n"
-                                                              "ReShade's effects, so a CRT shader's blur and glow over the HUD don't make it look as if\n"
-                                                              "it moved (it broke up on filled flashes). Only while an effect is on. Switched on, it\n"
-                                                              "takes effect when the game next recreates its swap chain (a resolution or mode change).");
-            }
-            if (ImGui::SliderFloat("Edge dilation (depth texels)", &s.warpDilate, 0.0f, kDilMax, s.warpDilate > 0.0f ? "%.1f" : "off"))
-                s.warpDilate = std::round(s.warpDilate * 2.0f) * 0.5f;   // half steps
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: each point takes the motion of the nearest thing within this many of\n"
-                                                          "the game's depth texels, so the edges of what is in front move with it instead of staying\n"
-                                                          "behind with the background (outlines around characters). Higher reaches further, for\n"
-                                                          "things close to the camera; too high and the background next to an edge moves with it\n"
-                                                          "(a halo), so above 3 switch Automatic edge dilation on. Up to 10. 1 by default, 0 = off.");
-            {
-                bool mf = s.warpMeasFix != 0;
-                if (ImGui::Checkbox("Measured motion where the game's is wrong (test)", &mf)) s.warpMeasFix = mf ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion: the motion is also measured from the picture, and where the two\n"
-                                                              "disagree on the whole of something in front of what lies behind it (a character), the\n"
-                                                              "measured motion is used. Only for a game whose character stutters while the scene moves\n"
-                                                              "smoothly (his vectors don't fit his movement on screen); leave it off otherwise. Walls,\n"
-                                                              "ground and fog keep the game's vectors. Frame warp and frame interpolation; Edge dilation\n"
-                                                              "helps (e.g. 5). Costs the measuring. FrameWarpMeasuredWhereWrong, 1.0.75 test.");
-                if (s.warpMeasFix)
-                {
-                    bool vd = s.warpVecDebug != 0;
-                    if (ImGui::Checkbox("Show where it is used (test)", &vd)) s.warpVecDebug = vd ? 1 : 0;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Tints moved flashes: orange where the measured motion is used, yellow where the two motions\n"
-                                                                  "disagree but the game's is kept (nothing in front). Only for looking. FrameWarpVectorsDebug.");
-                }
-            }
-            {
-                bool da = s.warpDilAuto != 0;
-                if (ImGui::Checkbox("Automatic edge dilation", &da)) s.warpDilAuto = da ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The reach set above becomes the most: around each edge it is 1 depth texel plus how far\n"
-                                                              "the thing in front moves on the screen (or against what is behind it, if that is less),\n"
-                                                              "times how far frames are being moved. A character the camera follows: the edge stays close;\n"
-                                                              "one crossing the screen fast: it reaches further. The reach set above is the most it\n"
-                                                              "uses: 2-3 suits most games, 10 smears far too much (Oblivion Remastered).");
-                if (s.warpDilAuto) { ImGui::SameLine(); ImGui::TextDisabled("(frames moved up to %.2f lately)", g_dilAhead.load()); }
-                {
-                    static const char *const kTuneNames[] = { "Off", "Measure only", "Adjust Edge dilation" };
-                    int tm = s.warpTune;
-                    if (ImGui::Combo("Self-tune (test)", &tm, kTuneNames, 3)) s.warpTune = tm;
-                }
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("With the game's motion and depth: every third game frame, Edge dilation one texel less,\n"
-                                                              "as used and one more are each used to move the frame on to the next game frame, and compared\n"
-                                                              "with it where depth edges move (outlines, halos). The errors are shown here and in the log\n"
-                                                              "every 3 s -- lower is better. Costs three small extra passes then. Not with frame generation.\n"
-                                                              "Adjust: Edge dilation follows the scores half a texel at a time (the slider above is only\n"
-                                                              "where it starts), less the lean below, and is kept for the game. Once it has settled it stops measuring and\n"
-                                                              "only checks again every few minutes. FrameWarpSelfTune, 1.0.76 test.");
-                if (s.warpTune == 2)
-                {
-                    if (ImGui::SliderFloat("Prefer less dilation", &s.warpTuneLean, 0.0f, 2.0f, "%.1f texels"))
-                        s.warpTuneLean = std::round(s.warpTuneLean * 2.0f) * 0.5f;
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Edge dilation used this much lower than where the scores are best: the scores count every\n"
-                                                                  "misplaced pixel alike, while under BFI the strip dilation drags along shows more than a\n"
-                                                                  "thin outline. 0.5 by default. FrameWarpSelfTuneLean.");
-                }
-                if (s.warpTune)
-                {
-                    char tt[200];
-                    gvk::TuneTextNow(tt, sizeof(tt));
-                    ImGui::TextDisabled("%s", tt[0] ? tt : "(no moving depth edges measured yet)");
-                }
-            }
-            {
-                int em = s.warpEdge;
-                if (ImGui::Combo("Screen edges", &em, "Fade the move\0Mirror the picture\0Repeat the edge\0")) s.warpEdge = em;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("A moved flash needs picture from beyond the screen's edge on the side new picture comes in\n"
-                                                              "from. Fade (default): the move eases off toward that edge, so nothing has to be made up (the\n"
-                                                              "strip moves a little less than the rest). Mirror: the picture next to the edge is reflected\n"
-                                                              "into it. Repeat: the edge's last pixels are stretched over the strip, a smear as wide as the\n"
-                                                              "move (before 1.0.45).");
-                ImGui::SliderFloat("Zoom in (screen edges)", &s.warpZoom, 0.0f, 8.0f, s.warpZoom > 0.0f ? "%.1f %%" : "off");
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The picture is zoomed in by this much on every flash, so a margin around the screen is hidden\n"
-                                                              "and a moved flash takes what a pan brings in from there: real picture instead of the fade,\n"
-                                                              "mirror or repeat above (those still cover a pan wider than the margin). 2-3 %% to start;\n"
-                                                              "more costs a little sharpness. The whole picture is zoomed, HUD included, so HUD at the\n"
-                                                              "screen's corners is cut a little. With CRT-Standalone in ReShade, use its geometry zoom\n"
-                                                              "instead: zooming here would scale its mask and scanlines too (moire). With the CRT hand-off\n"
-                                                              "the mask is drawn after the zoom, so this one is fine. 0 = off. FrameWarpZoom.");
-            }
-            if (s.warpGame)
-            {
-                bool pl = s.warpPauseLb != 0;
-                if (ImGui::Checkbox("Pause in letterboxed cutscenes", &pl)) s.warpPauseLb = pl ? 1 : 0;
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("No frame warp while a cutscene is letterboxed through DLSS (its output smaller than the\n"
-                                                              "screen): its quick cuts between camera angles have no motion to follow. Only after\n"
-                                                              "full-screen play in the same session, and not once a letterbox has lasted 10 minutes\n"
-                                                              "(play, in a game letterboxed by design). Right after a camera cut the game flags,\n"
-                                                              "frames are never filled either way.");
-            }
-            ImGui::Unindent(16.0f);
-        }
-        ImGui::Combo("Frame pacing", &s.pacingMode, "Smooth (every game frame once, in order)\0Lowest latency (newest frame)\0");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Lowest latency shows the newest frame -- best at the Refresh cap, and needed to time the\nframe start. Smooth holds up to one finished frame in reserve (about one refresh more latency)\nso every frame is lit once and in order -- it only helps at the Half or Quarter cap.");
-        if (s.pacingMode == 0)
-        {
-            ImGui::Indent(16.0f);
-            bool cu = s.smoothCatchUp != 0;
-            if (ImGui::Checkbox("Catch up after a hitch", &cu)) s.smoothCatchUp = cu ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Off (default): after a game hitch the presenter stays one frame behind (about one cycle\n"
-                                                          "more latency) and shows every frame once, in order.\n"
-                                                          "On: when two finished frames keep waiting, one is skipped to get back to the lowest\n"
-                                                          "latency -- a second stutter shortly after the first.");
-            ImGui::Unindent(16.0f);
-        }
-        bool aa = s.autoAhead != 0;
-        if (ImGui::Checkbox("Automatic frames ahead (1, or 2 while the game misses cycles)", &aa)) s.autoAhead = aa ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How many frames the game may queue on the GPU ahead of the screen.\n1 = lowest input lag (like a low-latency mode); 2 if the frame rate drops.");
-        ImGui::Indent(16.0f);
-        if (!s.autoAhead) ImGui::SliderInt("Max frames ahead (0 = off)", &s.maxAhead, 0, 3);
-        else ImGui::TextDisabled("Frames ahead in use: %d", st.aheadInUse);
-        ImGui::Unindent(16.0f);
-        ImGui::TextDisabled("Fine-tuning (later release at Refresh rate, the just-in-time margin): Advanced.");
-    }
-
-    // ================================================================ 4. status
-    if (st.managed && ImGui::CollapsingHeader("Status", ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        ImGui::Text("Game: %.1f fps   Refreshes: %.1f/s   Frame age: %.1f ms", st.gameFps, st.refreshHz, st.frameAgeMs);
-
-        ImGui::Text("Uneven strobe cycles: %d/s (a frame repeated %d, frames skipped %d)",
-                    st.unevenRep + st.unevenSkip, st.unevenRep, st.unevenSkip);
-        ImGui::Text("Late refreshes: %d/s", st.late);
-        ImGui::Text("Presenter: %s   Output: %s   Format: %d   %ux%u, %u game images, %u real",
-                    st.running ? "running" : "stopped", OutName(st.outType), st.format, st.width, st.height, st.images, st.realImages);
-        ImGui::Text("Presenter queue: %s", st.queueInfo[0] ? st.queueInfo : st.sharedQueue ? "shared with the game (no spare queue)" : "its own");
-    }
-
-    // ================================================================ 5. advanced
-    if (ImGui::CollapsingHeader("Advanced"))
-    {
-        // ---------------------------------------------------------- latency fine-tuning (moved from Frame pacing)
-        ImGui::SeparatorText("Latency fine-tuning");
-        bool lr = s.laterRelease != 0;
-        const bool lrFg = s.gameCap == 1 && st.rfxLimitUs > 0;   // Reflex's frame limit holds the game: later release idles
-        ImGui::BeginDisabled(lrFg);
-        if (ImGui::Checkbox("Later release at the Refresh rate cap (Lowest latency, no frame generation)", &lr)) s.laterRelease = lr ? 1 : 0;
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Lets the game start each frame just in time for the refresh that shows it, instead of\na full refresh earlier, so its input is read later -- up to ~5 ms less latency in games\nthat render well within a refresh. Does nothing while frames take nearly a whole refresh. Off by default.");
-        ImGui::EndDisabled();
-        if (lrFg) { ImGui::SameLine(); ImGui::TextDisabled("(not used: Reflex's frame limit paces this game)"); }
-        else if (s.laterRelease && s.gameCap == 1)
-        {
-            static const char *kLrNames2[] = { "off (needs Wait for vblank and Lowest latency)", "measuring", "active", "at its limit (frames finish too close to the refresh)" };
-            ImGui::Indent(16.0f);
-            ImGui::TextDisabled("%s", kLrNames2[st.lrState & 3]);
-            ImGui::Unindent(16.0f);
-        }
-        ImGui::SliderFloat("Just-in-time safety margin (ms)", &s.laterReleaseMs, 0.5f, 5.0f, "%.1f");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long before its refresh a game frame is due when the game is released just in time\n(just-in-time release below the refresh rate, later release at it). Widened by itself when frames miss.");
-        bool rs = s.reflexAtSleep != 0, ra = s.reflexAlign != 0;
-        if (ImGui::Checkbox("Pace Reflex games at their Reflex sleep (without frame generation)", &rs)) s.reflexAtSleep = rs ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("When the automatic frame cap holds a game with Reflex to one frame per strobe cycle, the game\n"
-                                                      "waits in its Reflex sleep, before it reads input, instead of in its present with the finished\n"
-                                                      "frame waiting (as the DX add-on, ReflexLimitAtSleep). With frame generation that limit is always used.");
-        if (ImGui::Checkbox("Line Reflex's frame limit up with the flash", &ra)) s.reflexAlign = ra ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Without frame generation, at Lowest latency pacing: the moment the game starts each frame is\n"
-                                                      "moved so the frame is ready just before the lit refresh picks it, instead of waiting there for\n"
-                                                      "up to a whole strobe cycle (as the DX add-on, ReflexAlign). With it off, frames ready more than\n"
-                                                      "8 ms before the pick are still moved to 5 ms before it once (ReflexAlignCoarse=1 in the ini).");
-        {
-            bool fr = s.fgReflexFix != 0;
-            if (ImGui::Checkbox("Free frame generation when Reflex holds it back", &fr)) s.fgReflexFix = fr ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("With NVIDIA frame generation, the driver's Reflex counts the presenter's own presents too and can hold\n"
-                                                          "the game well below its frame rate with the GPU half idle. On: when that happens, the driver's low\n"
-                                                          "latency mode is switched off while frame generation runs, and on again if the frame rate doesn't\n"
-                                                          "rise. On by default. FrameGenReflexFix (2 = always, without trying).");
-            if (st.fgActive && s.fgReflexFix)
-            {
-                static const char *kFr[] = { "(not needed)", "(trying)", "(in use)", "(made no difference here)" };
-                ImGui::SameLine(); ImGui::TextDisabled("%s", kFr[std::max(0, std::min(3, fgr::state.load()))]);
-            }
-        }
-        ImGui::SeparatorText("Presenter");
-        bool vb = s.pacing != 0;
-        if (ImGui::Checkbox("Wait for vblank", &vb)) s.pacing = vb ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One present per refresh, nothing queued: lowest latency. Needed by just-in-time release.");
-        bool tb = s.threadBoost != 0;
-        if (ImGui::Checkbox("Multimedia scheduler for the presenter thread (applies at the next start)", &tb)) s.threadBoost = tb ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Registers the presenter thread with Windows' Multimedia Class Scheduler (the one audio and\n"
-                                                      "the desktop compositor use), which runs it ahead of every normal thread, the game's included.\n"
-                                                      "A late strobe flickers; a late game frame is only a stutter. On by default; the log says\n"
-                                                      "whether it took effect. Power throttling is turned off for the thread either way.");
-        ImGui::Combo("Presenter GPU priority (applies at the next game start)", &s.queuePriority, "Normal\0High\0Realtime (if allowed, else high)\0");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Runs the presenter's GPU work on a compute queue of its own at a raised global priority,\n"
-                                                      "so the strobe is drawn ahead of the game's GPU work. Needs a compute queue family the game\n"
-                                                      "doesn't use itself. Realtime needs the right from Manager > GPU priority (else high).\n"
-                                                      "The line above says what the presenter got.");
-        {
-            static const char *kQa[] = { "Off", "On", "Automatic" };
-            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 8.0f);
-            ImGui::Combo("Queue one refresh ahead (Wait for vblank on, 3 presenter buffers)", &s.queueAhead, kQa, 3);
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Keeps one extra finished refresh queued, so a draw delayed by the game's GPU work is\n"
-                                                          "covered instead of the display holding a lit or dark refresh (a flash). +1 refresh\n"
-                                                          "(~8 ms) of latency. For GPU-heavy games that flash.\n"
-                                                          "Automatic (1.0.57): on once refreshes are being missed (3 of 10 s), off again after 30 s without\n"
-                                                          "one once the GPU is below 90 %% (it stays on while the GPU is busier). Not while a frame\n"
-                                                          "limiter or VRR holds the presenter. Each switch is logged. Off by default.");
-            if (s.queueAhead == 2) { ImGui::SameLine(); ImGui::TextDisabled(st.qaAuto ? "(on now)" : "(off now)"); }
-        }
-        if ((s.queueAhead == 1 || (s.queueAhead == 2 && st.qaAuto)) && st.managed)
-            ImGui::Text("Queue ahead: %d re-primed, %d drained per second", st.qaPrimes, st.qaSkips);
-        bool qd = s.queueDark != 0;
-        if (ImGui::Checkbox("Queue the dark refresh with the lit one (Wait for vblank on, 3 presenter buffers)", &qd)) s.queueDark = qd ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The refresh after the lit one shows the same game frame, so it is drawn and queued right after\n"
-                                                      "the lit one: a stall while it is drawn has two refreshes of room instead of one. No added\n"
-                                                      "latency. Switches itself off if the queued present keeps waiting. Not with Queue one refresh ahead.");
-        ImGui::SliderInt("Presenter buffers (applies when the swap chain is next created)", &s.presBuffers, 2, 4);
-        {
-            bool fx = s.vkExclusive != 0;
-            if (ImGui::Checkbox("Exclusive fullscreen for the presenter (applies at the next game start)", &fx)) s.vkExclusive = fx ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The presenter's own swap chain in exclusive fullscreen (VK_EXT_full_screen_exclusive).\n"
-                                                          "Windows then flips its frames straight to the display: opening an overlay (RivaTuner's OSD,\n"
-                                                          "ReShade's menu) can't move presentation into the desktop compositor, where the strobe\n"
-                                                          "loses its timing and flashes until the game restarts. The game's own window mode is unchanged.\n"
-                                                          "Needs a window that covers the whole screen (borderless or fullscreen).");
-            int fs;
-            { std::lock_guard<std::mutex> l(g_cfgLock); fs = g_status.fseState; }
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", fs < 0 ? "(off)" : fs ? "(held)" : "(not held -- alt-tab or window not fullscreen)");
-            bool ar = s.vkAutoRecover != 0;
-            if (ImGui::Checkbox("Recover presentation automatically", &ar)) s.vkAutoRecover = ar ? 1 : 0;
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("After a window covered the game (a launcher's splash screen) or this menu was open, Windows can\n"
-                                                          "stop showing the presenter's frames straight on the display: the strobe loses its timing and\n"
-                                                          "flashes until the swap chain is made again. When that lasts 3 seconds the game is asked to\n"
-                                                          "rebuild its swap chain (a short pause; at most every 20 s). By hand: Ctrl+Shift+O.");
-        }
-        bool fh = s.flashHints != 0;
-        if (ImGui::Checkbox("Flash hints (suggest the next step when the strobe keeps flashing)", &fh)) s.flashHints = fh ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("When refreshes are missed in 3 of 10 seconds (loading doesn't count), the status box\n"
-                                                      "suggests one step at a time: 4 presenter buffers, Queue one refresh ahead, then\n"
-                                                      "lighter game settings.");
-        bool hg = s.hitchGuard != 0;
-        if (ImGui::Checkbox("Hitch guard (pause BFI during loading and missed refreshes)", &hg)) s.hitchGuard = hg ? 1 : 0;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("While the presenter misses refreshes or the game delivers no new frame for the loading\ntime, every refresh is shown at the strobe's average brightness instead of strobing.");
-        if (s.hitchGuard)
-        {
-            ImGui::Indent(16.0f);
-            ImGui::SliderInt("Loading: no new frame for (ms)", &s.hitchGapMs, 150, 5000);
-            ImGui::Unindent(16.0f);
-        }
-        ImGui::Text("Game frames that waited for the presenter: %d/s (should be 0)", st.slotWaits);
-        ImGui::Text("Refreshes reusing an already-drawn buffer: %d/s", st.reused);
-    }
-
-    // ================================================================ footer
-    ImGui::Separator();
-    bool lg = s.log != 0;
-    if (ImGui::Checkbox("Timing log (new BFIPresenterVK_log_<date>_<time>.csv each time it is switched on)", &lg)) s.log = lg ? 1 : 0;
-    if (memcmp(&s, &before, sizeof(Settings)) != 0)
-    {
-        std::lock_guard<std::mutex> l(g_cfgLock);
-        // the file was read meanwhile: its values stand, this frame's change in the window is dropped
-        if (cfgGen == g_cfgGen.load()) g_shared = s; else s = g_shared;
-    }
-    if (ImGui::Button("Save to BFIPresenter.ini")) SaveSettings(s);
-    ImGui::SameLine();
-    if (ImGui::Button("Reload ini")) LoadShared();
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything as BFIPresenter.ini has it: changes made here and not saved are dropped.");
-    bool ar = s.autoReload != 0;
-    if (ImGui::Checkbox("Pick up changes to the ini", &ar))
-    {
-        std::lock_guard<std::mutex> l(g_cfgLock);
-        g_shared.autoReload = ar ? 1 : 0;
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("BFIPresenter.ini saved in an editor while the game runs is picked up within a second or two.\n"
-                                                  "Only what you changed in the file is taken: changes made here and not saved stay.\n"
-                                                  "An editor left open from before a Save here still has the old values: saving there\n"
-                                                  "brings them back. AutoReloadIni.");
-    KofiButton();
-    ImGui::TextDisabled("Use ENABLE_DECAY=0 in CRT-Standalone. Fixed 120 Hz, VRR off.");
-}
+#include "../common/bfi_ui.h"
+#define BFI_VK 1
+#include "../common/bfi_window.h"     // the settings window (1.0.80: the same file as the DX add-on's)
 
 // Registration goes straight to ReShade's exports (not the reshade.hpp
 // helpers, which remember the first ReShade module for good): emulators

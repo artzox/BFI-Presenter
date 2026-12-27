@@ -1,6 +1,6 @@
 # Window test
 
-Draws the DX add-on's settings window (`dx/bfi_window.h`) without a game and clicks through it: the whole add-on is compiled
+Draws the settings window (`common/bfi_window.h`) of the DX add-on and of the Vulkan layer without a game and clicks through it: each is compiled whole
 into a test program with the real Dear ImGui behind ReShade's function table (functions that return `ImVec2` the way MSVC does).
 It checks the tabs, saving, undo, the caps, the shortcut keys, the log and the status box, and writes pictures.
 

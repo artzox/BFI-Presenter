@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t29"
+#define BFI_ADDON_VERSION "1.0.80-t30"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -8779,7 +8779,7 @@ static DWORD WINAPI PresenterThread(void *)
                             LOGI("BFI Presenter: frame warp stays off: it needs %.0f MB of video memory and %.0f MB are free (%.0f of %.0f MB in use). Lower the game's textures one step",
                                  lpause::missing.load(), std::max(0.0, vbud - vu), vu, vbud);
                         else LOGI("BFI Presenter: frame warp is back after %d s: %s (%.0f of %.0f MB, %.0f fps of %.0f)", lpause::len,
-                                  e == lpause::kBack ? "the game holds its rate" : "the game didn't reach its rate without it either", vu, vbud, g_status.gameFps, tgt);
+                                  e == lpause::kBack ? "the game runs steadily" : "the game didn't reach its rate without it either", vu, vbud, g_status.gameFps, tgt);
                     }
                 }
                 // 1.0.80 t3: for the log -- Control Resonant's frames took the GPU twice as long for 80 s, then half again at once
@@ -20116,7 +20116,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
     if (on) Osd::Draw(d, corner, graph != 0, loads != 0, scale);
 }
 
-#include "bfi_window.h"     // the settings window
+#include "../common/bfi_window.h"     // the settings window
 
 static void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
 {

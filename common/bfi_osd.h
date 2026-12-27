@@ -3,6 +3,7 @@
 // game's settings, without RTSS and without opening ReShade's menu. Drawn into the game's frame (it is strobed with
 // it). Include after <imgui.h> and <windows.h>.
 #pragma once
+#include "bfi_keys.h"
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -181,7 +182,8 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
     {
         const double since = g_totSince.load();
         const int el = since > 0.0 && d.now > since ? (int)(d.now - since) : 0;
-        ImGui::TextDisabled("(totals for %d:%02d:%02d, Ctrl+Shift+Z resets)", el / 3600, el / 60 % 60, el % 60);
+        const int z = keys::combo[keys::OsdReset].load();
+        ImGui::TextDisabled(z ? "(totals for %d:%02d:%02d, %s resets)" : "(totals for %d:%02d:%02d)", el / 3600, el / 60 % 60, el % 60, keys::Name(z).c_str());
     }
     // 1.0.57: Queue one refresh ahead named after it -- why release to flash goes up a refresh (automatic: when it came on)
     const char *qa = d.queueAhead == 2 ? ", queue one ahead (automatic)" : d.queueAhead == 1 ? ", queue one ahead" : "";

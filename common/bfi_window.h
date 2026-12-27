@@ -1,14 +1,27 @@
-// BFI Presenter -- the settings window (1.0.80; part of bfi_presenter.cpp). Its rows and sections: common/bfi_ui.h.
+// BFI Presenter -- the settings window (1.0.80), of the DX add-on (part of bfi_presenter.cpp) and the Vulkan layer (BFI_VK, part of
+// bfi_presenter_vk.cpp): one window, so the two can't drift apart. Its rows and sections: common/bfi_ui.h.
 //
 // Top to bottom: the version, Simple / Full and BFI on / off; a status box (how the motion is, what limits the game, warnings);
 // the tabs; the tab's settings; in Full, what the setting under the mouse does; unsaved changes, Undo and Save.
 // Simple or Full, the last tab and the shortcut keys are kept for all games (common/bfi_keys.h), the settings per game.
 namespace window
 {
+#ifndef BFI_VK
+namespace gm = gmo;
+#else
+namespace gm = gvk;
+#endif
 using ui::kFull; using ui::kMain;
 static const Settings kDef;                                  // the defaults, for "reset"
 enum Tab { Play, Picture, Pacing, Warp, Help, Tabs };
 static const char *kTabs[Tabs] = { "Play", "Picture", "Frame pacing", "Frame warp", "Help" };
+#ifndef BFI_VK
+#define kNextBuf "Applies at the game's next resize."
+#define kNextHow "at the game's next resize: change the resolution or display mode once (and back), or restart the game."
+#else
+#define kNextBuf "Applies when the swap chain is made again."
+#define kNextHow "when the swap chain is made again: press {vk}, or restart the game."
+#endif
 static int  tab = Play;
 static bool ready = false;                                   // Simple / Full and the tab read from the user's file
 static bool hudAdjust = false;                               // "Adjust the HUD" opened
@@ -29,6 +42,18 @@ static std::string Folder()
     const size_t k = p.rfind('\\');
     return k == std::string::npos ? std::string(".") : p.substr(0, k);
 }
+#ifndef BFI_VK
+static bool EvenPaused() { return evp::paused.load(); }
+static int CrtState() { return crt::StateNow(); }
+static int FgFactor() { return g_sleepFgFactor.load(); }
+static const char *const kLogFile = "ReShade.log";
+#else
+static bool EvenPaused() { return false; }
+static int CrtState() { return crtvk::state.load(); }
+static int FgFactor() { return g_vkFgFactor.load(); }
+static const char *const kLogFile = "BFIPresenterVK.log";
+static void IniWriteInt(const char *k, int v) { char b[16]; snprintf(b, sizeof(b), "%d", v); SaveKey(k, b); }
+#endif
 static double StrobeHz(const Status &st, const Settings &s) { return st.refreshHz > 1.0 ? st.refreshHz / std::max(1, s.frames) : 0.0; }
 
 // ---------------------------------------------------------------- undo
@@ -85,19 +110,33 @@ static double CapRate(const Status &st, const Settings &s)            // the fra
 static Head Headline(const Status &st, const Settings &s)
 {
     char b[160];
+#ifndef BFI_VK
     if (st.deviceLost) return { 2, "lost", "Stopped: the graphics device was lost" };
+#endif
     if (!st.managed) return { 3, "wait", "Not running in this game yet" };
+#ifndef BFI_VK
     if (g_deferPresenter.load() && !g_ownPresentQueue) return { 3, "defer", "Waiting for the game to resize" };
+#else
+    if (st.layerOrder == 2) return { 2, "order", "Wrong order: the layer is above ReShade" };
+#endif
     if (!s.enabled) return { 3, "off", "BFI is off" };
     if (st.hitchPaused) return { 1, "hitch", "Paused: loading, or missed refreshes" };
+#ifndef BFI_VK
     if (st.vrrSuspect) return { 2, "vrr", "Flicker: the display runs slower than it can" };
+#endif
     if (st.limitSuspect) return { 2, "limit", "Flicker: something limits the presenter" };
+#ifndef BFI_VK
     if (st.glPresentBlocked) return { 2, "gl", "Flicker: the presenter's frames are blocked" };
     if (st.vsyncOverridden) return { 2, "vsync", "Tearing: the driver ignores VSync" };
+#endif
+#ifndef BFI_VK
     if (lpause::hold.load() && lpause::noRoom.load()) return { 1, "noroom", "Frame warp is off: no room in the video memory" };
+#endif
     if (st.vramOver) return { 2, "vram", "Uneven: the video memory is full" };
     if (st.driftOn) return { 1, "drift", "Uneven: the game's clock drifts" };
+#ifndef BFI_VK
     if (evp::state.load() == 2 && s.warpEven && !s.warpHalf) return { 1, "evenpause", "Even pacing is paused: the graphics card is full" };
+#endif
     if (st.flashHint) return { 1, "flash", "Flicker: refreshes keep being missed" };
     const double cap = CapRate(st, s);
     // Automatic goes down by itself until its lowest rate: short of the rate only counts there
@@ -128,7 +167,7 @@ static std::string Limits(const Status &st, const Settings &s, const Head &h)
     const double cap = CapRate(st, s);
     if (st.gpuLoad >= 97.0)
     {
-        snprintf(b, sizeof(b), "the graphics card is full%s.", s.frameWarp && !s.warpInterp && !s.warpHalf && s.warpEven && !evp::paused.load() && st.warpOn == 2
+        snprintf(b, sizeof(b), "the graphics card is full%s.", s.frameWarp && !s.warpInterp && !s.warpHalf && s.warpEven && !EvenPaused() && st.warpOn == 2
                  ? ". Even pacing takes part of it (5-10 % at 4K in God of War, 2-3 % with only the missing flashes)" : "");
         return b;
     }
@@ -142,7 +181,11 @@ static std::string Limits(const Status &st, const Settings &s, const Head &h)
     if (st.gpuLoad < 0.0) return "unknown (the graphics card's load can't be read here).";
     if (st.gpuLoad < 90.0)
     {
+#ifndef BFI_VK
         const bool tried = s.rfxOwnPace == 2 && autop::state.load() == 3;
+#else
+        const bool tried = false;
+#endif
         snprintf(b, sizeof(b), "probably the game itself: its processor side or its own frame limit. The graphics card has room, so lower graphics "
                  "settings may not help.%s", tried ? " Reflex pacing was tried and made no difference." : "");
         return b;
@@ -207,6 +250,7 @@ static void StatusBox(const Status &st, Settings &s)
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "At this frame rate, frame warp with Even pacing makes the steps even. No added delay.");
             if (ImGui::SmallButton("Use Even pacing")) { s.frameWarp = 1; s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; }
         }
+#ifndef BFI_VK
         else if (!strcmp(cur.key, "noroom"))
         {
             char nb[240];
@@ -224,6 +268,7 @@ static void StatusBox(const Status &st, Settings &s)
             ImGui::SameLine();
             if (ImGui::SmallButton("Turn it off")) s.warpEven = 0;
         }
+#endif
         else if (!strcmp(cur.key, "short") && s.gameCap == 6 && !s.capFpsAuto)
         {
             if (ImGui::SmallButton("Let it choose: Automatic")) s.capFpsAuto = 1;
@@ -254,6 +299,7 @@ static void StatusBox(const Status &st, Settings &s)
     }
 
     // ---- what to do about it, and the warnings
+#ifndef BFI_VK
     if (st.deviceLost) Wrapped(ui::kRed, "Report written to BFIPresenter_dred.txt.");
     for (DefaultFix &f : g_fixes)                            // a fix that switched a value in an existing ini (MigrateDefaults)
     {
@@ -272,6 +318,14 @@ static void StatusBox(const Status &st, Settings &s)
         if (ImGui::SmallButton("OK")) f.note = false;
         ImGui::PopID();
     }
+#else
+    if (st.layerOrder == 2)
+    {
+        char b[240];
+        snprintf(b, sizeof(b), "Its frames come from %s. Run install_vulkan_layer.bat again, so the layer is registered after ReShade.", st.caller);
+        Wrapped(ui::kRed, b);
+    }
+#endif
     if (st.managed && st.gpuStalls > 0)
     {
         char b[200];
@@ -282,14 +336,18 @@ static void StatusBox(const Status &st, Settings &s)
         Wrapped(ui::kRed, "ReLimiter is loaded. Its frame limit stacks with the presenter's cap, its G-SYNC handling can switch frame generation's mode back "
                           "and forth (a ~30 fps lock), and its smoothness reading looks worse than the screen. Remove relimiter.addon64 from the game's "
                           "folder, or turn its limiter off, and use the presenter's frame cap.");
+#ifndef BFI_VK
     if (strstr(g_hooksSeen, "RTSS")) Wrapped(ui::kAmber, "RTSS is hooked: keep its frame limiter off and don't toggle its OSD while playing.");
+#endif
     if (!st.managed) return;
+#ifndef BFI_VK
     if (g_deferPresenter.load() && !g_ownPresentQueue)
         Wrapped(ui::kAmber, "BFI starts when the game resizes its swap chain. If it doesn't, change the resolution or display mode once (and back), or turn on "
                             "Frame pacing > Presenter > Resize the game to start BFI.");
     if (st.vrrSuspect)
         Wrapped(ui::kRed, "VRR (G-SYNC) or Windows' dynamic refresh rate is active. Turn G-SYNC off for this game in the NVIDIA profile, and Dynamic refresh rate "
                           "off in Windows' display settings (Advanced display), or turn on Queue one refresh ahead.");
+#endif
     if (st.limitSuspect)
         Wrapped(ui::kRed, "A frame limiter holds the presenter below the display's refresh rate. Set the RTSS frame limit to 0 for this game, and NVIDIA's Max "
                           "Frame Rate off (global and for this exe).");
@@ -299,15 +357,17 @@ static void StatusBox(const Status &st, Settings &s)
         snprintf(b, sizeof(b), "The game uses more video memory than Windows gives it (%.0f of %.0f MB): the graphics card stalls, refreshes are missed, frame "
                                "generation drops frames. Lower its texture or memory settings, and close other programs that use it (e.g. a browser).", st.vramUse, st.vramBudget);
         Wrapped(ui::kRed, b);
+#ifndef BFI_VK
         if (st.crtMB >= 64.0) { snprintf(b, sizeof(b), "Of that, %.0f MB are the CRT hand-off's: turning it off for this game frees them.", st.crtMB); Wrapped(ui::kRed, b); }
+#endif
         // 1.0.60: 4 presenter buffers while over the budget (Returnal): offer 3 back, one full-size image less.
         if (s.presBuffers == 4 && st.presBufs >= 4)
         {
-            Wrapped(ui::kRed, "The presenter runs 4 buffers: 3 free one full-size image (about 33 MB at 4K, 66 MB in HDR). Applies at the game's next resize.");
+            Wrapped(ui::kRed, "The presenter runs 4 buffers: 3 free one full-size image (about 33 MB at 4K, 66 MB in HDR). " kNextBuf);
             Pick("Use 3 presenter buffers", s, 3);
         }
         else if (s.presBuffers == 3 && st.presBufs >= 4)
-            Wrapped(ui::kRed, "3 presenter buffers apply at the game's next resize: change the resolution or display mode once (and back), or restart the game.");
+            Wrapped(ui::kRed, ui::Expand("3 presenter buffers apply " kNextHow).c_str());
     }
     {
         // System check: power plan, GPUs, displays (the displays note only while refreshes are missed).
@@ -316,11 +376,13 @@ static void StatusBox(const Status &st, Settings &s)
         if (!always.empty()) Wrapped(ui::kAmber, always.c_str());
         if (!withFlashes.empty() && st.flashHint && s.enabled) Wrapped(ui::kAmber, withFlashes.c_str());
     }
+#ifndef BFI_VK
     if (st.glPresentBlocked)
         Wrapped(ui::kRed, "The presenter's presents are blocked (OpenGL). In this game's NVIDIA profile set Vulkan/OpenGL present method = Prefer layered on DXGI "
                           "swapchain (BFI Presenter Manager does it).");
     if (st.vsyncOverridden)
         Wrapped(ui::kRed, "The driver is ignoring VSync (NVIDIA profile: Force off / Fast Sync?). Pacing to vblank instead; tearing is likely. Set Vertical Sync to Force on.");
+#endif
     if (st.driftOn)
     {
         char b[320];
@@ -330,14 +392,23 @@ static void StatusBox(const Status &st, Settings &s)
     }
     // Flash hint: when missed refreshes keep coming back, the first step that isn't done yet (the red warnings above come first:
     // nothing below helps while one of them applies).
+#ifndef BFI_VK
     const bool redWarn = st.vrrSuspect || st.limitSuspect || st.glPresentBlocked || st.vsyncOverridden;
+#else
+    const bool redWarn = st.limitSuspect || st.layerOrder == 2;
+#endif
     // Not 4 presenter buffers when video memory is tight: each is a full-size image (about 33 MB at 4K).
     const bool vramTight = st.vramOver || (st.vramBudget > 0.0 && st.vramUse > st.vramBudget - 256.0);
     if (st.flashHint && s.flashHints && s.enabled && !redWarn && !st.driftOn)
     {
         const bool gpuBound = st.gpuStalls > 0 || st.gpuLoad >= 97.0;
         const bool qaNow = s.queueAhead == 1 || (s.queueAhead == 2 && st.qaAuto);
-        const bool fewer = s.reuseBuffers && (s.frames == 2 || s.frames == 4) && st.presBufs > 0 && st.presBufs < 4;
+#ifndef BFI_VK
+        const bool reuse = s.reuseBuffers != 0;
+#else
+        const bool reuse = true;
+#endif
+        const bool fewer = reuse && (s.frames == 2 || s.frames == 4) && st.presBufs > 0 && st.presBufs < 4;
         char b[420];
         auto queue = [&]
         {
@@ -345,11 +416,16 @@ static void StatusBox(const Status &st, Settings &s)
             if (ImGui::SmallButton("Queue ahead: On")) { s.queueAhead = 1; IniWriteInt("QueueAhead", 1); }
             ImGui::SameLine();
         };
-        if (s.queuePriority >= 2 && g_queuePriority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+#ifndef BFI_VK
+        const bool lowPrio = s.queuePriority >= 2 && g_queuePriority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+#else
+        const bool lowPrio = s.queuePriority >= 2 && strstr(st.queueInfo, "high") != nullptr;
+#endif
+        if (lowPrio)
             Wrapped(ui::kAmber, "Give the presenter's GPU queue realtime priority, so the game's work can't hold up the flashes: BFI Presenter Manager > GPU priority > "
                                 "Allow for my account (then sign out of Windows and back in), or start Steam (or the game's launcher) as administrator.");
         else if (fewer && s.presBuffers == 4)
-            Wrapped(ui::kAmber, "4 presenter buffers apply at the game's next resize: change the resolution or display mode once (and back), or restart the game.");
+            Wrapped(ui::kAmber, ui::Expand("4 presenter buffers apply " kNextHow).c_str());
         else if (fewer && !vramTight)
         {
             Wrapped(ui::kAmber, "Try 4 presenter buffers: more slack for the strobe, and refreshes that show the same picture again need no drawing. No extra delay.");
@@ -373,7 +449,7 @@ static void StatusBox(const Status &st, Settings &s)
     }
     if (st.fgActive)
     {
-        const int f = g_sleepFgFactor.load();
+        const int f = FgFactor();
         char b[64];
         if (f >= 2) snprintf(b, sizeof(b), "Frame generation is on (%dx).", f); else snprintf(b, sizeof(b), "Frame generation is on.");
         Wrapped(kGrey, b);
@@ -429,7 +505,9 @@ static void CapRows(const Status &st, Settings &s)
     if (per >= 2 && per % s.frames != 0)
         ui::Warn("%d refreshes per game frame doesn't fit %d frames per cycle: some frames start on a dark refresh and motion judders. Use a multiple of %d.", per, s.frames, s.frames);
 }
+#ifndef BFI_VK
 static void MemoryRow(Settings &s);
+#endif
 static void FillRows(const Status &st, Settings &s)
 {
     int v = !s.frameWarp ? 0 : s.warpInterp ? 3 : s.warpHalf ? 2 : 1;
@@ -453,7 +531,9 @@ static void FillRows(const Status &st, Settings &s)
         ui::Choice("Which flashes##ip", w, 0, kMain, { "Automatic", "Only missing", "Even pacing" }, kW[w]);
         if (w != w0) s.warpInterp = toIni[w];
         ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "Checks every place in both frames: cleaner gaps between arms and body, and shadows that stay put. A little more graphics card time.");
+#ifndef BFI_VK
         if (ipbrake::on.load()) ui::Warn("Drawing from both frames cost too much graphics card time, so the simple way is used now. Switch this off and on to try again.");
+#endif
         const int ip = st.ipNow;
         ui::Note("%s", ip == -1 ? "Not with frame generation: the last frame is moved instead." :
                        ip == -2 ? "Needs the game's motion vectors: the last frame is moved instead." :
@@ -474,25 +554,30 @@ static void FillRows(const Status &st, Settings &s)
             "Only flashes without a new frame. Lowest cost. Best close to the strobe rate.",
             "Every flash, so all steps are the same size. Best at 40-48 fps on a 60 Hz strobe. More graphics card time." };
         ui::Choice("Which flashes", s.warpEven, kDef.warpEven, kMain, { "Only missing", "Even pacing" }, kW[s.warpEven ? 1 : 0]);
+#ifndef BFI_VK
         if (s.warpEven && s.gameCap != 6)
             ui::Toggle("Pause it when the card is full", s.warpEvenPause, kDef.warpEvenPause, kFull, "While the graphics card is full and the game falls short, only the missing flashes are filled, "
                        "if that brings frames back. Not with the frame rate cap.");
         if (s.warpEven && evp::state.load() == 2) ui::Warn("Paused now: the graphics card is full. Lower the game's settings to get it back.");
         else if (s.warpEven && evp::state.load() == 3) ui::Warn("The graphics card is full, and pausing Even pacing didn't help. Lower the game's settings.");
+#endif
         if (s.warpEven && st.fgActive && !s.warpGameFg)
             ui::Note("With frame generation only the missing flashes are moved now: Even pacing needs Game's motion vectors on Always.");
         else if (st.fgActive && s.warpGameFg && s.warpMaxGameFg < 0.5f)
             ui::Note("Moved by %.2f of a frame at most, so gaps are hardly filled: Furthest ahead with FG sets it.", s.warpMaxGameFg);
     }
+#ifndef BFI_VK
     MemoryRow(s);
+#endif
 }
+#ifndef BFI_VK
 // 1.0.80 t16: FrameWarpLoadPause the other way round -- the switch says what it lets you do.
 static void MemoryRow(Settings &s)
 {
     if (!s.frameWarp || !s.warpGame || g_dx11.load()) return;
     if (lpause::hold.load() && lpause::noRoom.load())
         ui::Warn("Off for now: it needs %.0f MB of video memory and %.0f MB are free. Lower the game's textures one step.", lpause::missing.load(), lpause::spare.load());
-    else if (lpause::hold.load()) ui::Warn("Waiting while a level loads, to leave the game its video memory (%.0f MB free now). Back 4 seconds after the game holds its rate.", lpause::spare.load());
+    else if (lpause::hold.load()) ui::Warn("Waiting while a level loads, to leave the game its video memory (%.0f MB free now). Back once the game runs steadily for 4 seconds.", lpause::spare.load());
     int any = s.warpLoadPause ? 0 : 1;
     const bool held = lpause::hold.load();
     if (ui::Toggle("Ignore low video memory", any, 0, held ? kMain : kFull, "Frame warp and interpolation then never wait for video memory. For testing, or a game that copes with it. "
@@ -500,6 +585,7 @@ static void MemoryRow(Settings &s)
         s.warpLoadPause = any ? 0 : 1;
     if (any) ui::Warn("Not waiting for video memory%s", g_status.vramOver ? ": it is full now. If the game runs far slower than usual, this is why." : ". If the game gets far slower, turn this off.");
 }
+#endif
 static void PacingRow(Settings &s)
 {
     static const char *const kHelp[] = {
@@ -560,7 +646,12 @@ static void TabPicture(const Status &st, Settings &s)
             if (s.ablBudget < 100) ui::Warn("Below 100 nits bright scenes are cut hard. Only if your panel really holds this little on a full white screen.");
             ui::Toggle("Count by brightest channel", s.ablColor, kDef.ablColor, kFull,
                        "A large red or blue area costs an OLED more than its brightness suggests. On: the ceiling is lowered sooner in such scenes.");
-            if (st.hotArea >= 0.0) ui::Line(kFull, "The scene asks for %.0f nits on average, %.0f after the ceiling. Ceiling now: %.0f nits.", st.rawAvg, st.hotArea, st.ceilInUse);
+            #ifndef BFI_VK
+            const double after = st.hotArea;
+#else
+            const double after = st.litAvg;
+#endif
+            if (after >= 0.0) ui::Line(kFull, "The scene asks for %.0f nits on average, %.0f after the ceiling. Ceiling now: %.0f nits.", st.rawAvg, after, st.ceilInUse);
         }
         int out = s.output + 1;
         const int was = out;
@@ -574,10 +665,14 @@ static void TabPicture(const Status &st, Settings &s)
     if (s.output >= 0) ui::Line(kMain, "Only with Output: Auto.");
     else
     {
-        const bool dx12Game = st.managed && !g_dx11.load();
+#ifndef BFI_VK
+        const bool dx12Game = st.managed && !g_dx11.load(), up = g_hdrUp.load();
+#else
+        const bool dx12Game = false, up = st.outType >= 4;
+#endif
         ui::Toggle("Present as HDR10", s.sdrToHdr, kDef.sdrToHdr, kMain, dx12Game
                    ? "Gives SDR games the brightness BFI needs. Applies when the game resizes: change its resolution or display mode once, or restart it. 8-bit games only."
-                   : "Gives SDR games the brightness BFI needs. Applies when the game next creates its window.", g_hdrUp.load() ? "in use" : nullptr);
+                   : "Gives SDR games the brightness BFI needs. Applies when the game next creates its window.", up ? "in use" : nullptr);
         if (GetModuleHandleA("AutoHDR.addon64") || GetModuleHandleA("AutoHDR.addon32") || GetModuleHandleA("AutoHDR.addon"))
             ui::Warn("The AutoHDR add-on is loaded: it turns the game into HDR and its effect converts the picture. This one then stays off. Use one or the other.");
         if (s.sdrToHdr)
@@ -645,26 +740,49 @@ static void TabPacing(const Status &st, Settings &s)
 {
     const int per = CapPeriod(s.gameCap, s.frames, s.capDivisor);
     static const char *const kTry[] = { "not needed", "trying", "in use", "made no difference here" };
+#ifndef BFI_VK
     static const char *kNoRfx = "not in use: no Reflex reports from the game, its Reflex may be off";
+#endif
     ui::Section("Frame rate");
     CapRows(st, s);
+#ifndef BFI_VK
     if (s.gameCap == 6)
         ui::Toggle("Hold with Reflex's limit", s.capFpsReflex, kDef.capFpsReflex, kFull, "Games with Reflex are held by Reflex's own limit, usually much quicker to respond. Turn it off if motion stutters.",
                    !s.capFpsReflex ? nullptr : st.rfxLimitUs > 0 ? "in use" : st.rfxGameUses ? "not in use" : kNoRfx);
+#endif
     if (s.gameCap == 1)
     {
+#ifndef BFI_VK
         const char *ac = !s.autoCap ? nullptr : st.rfxLimitUs > 0 ? "in use: Reflex's limit" : st.fgLimitUs > 0 ? "the limit for frame generation holds the game" :
                          st.feLimitUs > 0 ? "in use: held at the frame start" : st.fgActive && !st.rfxGameUses ? "frame generation without Reflex: at Refresh rate" :
                          st.autoCapProbe ? "trying Refresh rate" : st.autoCapDown ? "in use" : "at Refresh rate";
+#else
+        const char *ac = !s.autoCap ? nullptr : st.rfxLimitUs > 0 ? "in use: Reflex's limit" : st.fgActive ? "frame generation: at Refresh rate" :
+                         st.autoCapProbe ? "trying Refresh rate" : st.autoCapDown ? "in use" : "at Refresh rate";
+#endif
         ui::Toggle("Automatic frame cap", s.autoCap, kDef.autoCap, kFull, "When the game can't hold the refresh rate, the cap drops to one game frame per flash, and goes back up when there is room.", ac);
         if (s.autoCap)
         {
+#ifndef BFI_VK
             const bool rfxPaces = st.rfxGameUses && (!s.autoCapOwn || st.fgActive);
             ui::Toggle("Own cap without FG", s.autoCapOwn, kDef.autoCapOwn, kFull, "Games with Reflex: the presenter's own cap while frame generation is off, and Reflex's limit while it is on.",
                        st.rfxGameUses ? nullptr : "no Reflex here: used anyway", !st.rfxGameUses);
             ui::Toggle("Hold at the frame start", s.autoCapFrameStart, kDef.autoCapFrameStart, kFull,
                        "The game waits before it starts a frame, not after it finished one. It reads your input later, so there is less delay.",
                        rfxPaces ? "not used: Reflex's limit paces this game" : s.autoCapFrameStart && s.pacingMode != 1 ? "needs Lowest latency" : nullptr, rfxPaces);
+#else
+            char fs[80] = "";
+            if (st.fgActive) snprintf(fs, sizeof(fs), "not used with frame generation");
+            else if (s.autoCapFrameStart && s.pacingMode != 1) snprintf(fs, sizeof(fs), "needs Lowest latency");
+            else if (s.autoCapFrameStart && st.autoCapDown && !st.autoCapProbe)
+            {
+                if (st.fsState == 3) snprintf(fs, sizeof(fs), "in use: %.1f ms before the flash", st.fsLeadMs);
+                else snprintf(fs, sizeof(fs), "%s", st.fsState == 1 ? "checking" : st.fsState == 2 ? "trying start times" : st.fsState == 4 ? "not needed: the log says why" :
+                              st.fsState == 5 ? "not used: the game is slower than the strobe" : "");
+            }
+            ui::Toggle("Hold at the frame start", s.autoCapFrameStart, kDef.autoCapFrameStart, kFull,
+                       "Tries start times across the strobe cycle and keeps the one with the least delay, so finished frames don't wait for their flash.", fs, st.fgActive != 0);
+#endif
             ui::Toggle("Remember per game", s.learnPerGame, kDef.learnPerGame, kFull, "Starts the next session with the cap and frame start found for this game. Help > Settings file forgets it.");
         }
     }
@@ -674,8 +792,10 @@ static void TabPacing(const Status &st, Settings &s)
         ui::Toggle("Just-in-time release", s.capJit, kDef.capJit, kFull, "Lets each game frame start just in time for its flash. No repeats at Half, and fresher frames.", s.capJit ? kLr[st.lrState & 3] : nullptr);
         if (s.capJit && st.lrState >= 2)
             ui::Note("Frames take %.1f ms, margin %.1f ms: released %.1f ms before the refresh (misses last second: %d).", st.lrEst, st.lrMargin, st.lrEst + st.lrMargin, st.lrMisses);
+#ifndef BFI_VK
         ui::Toggle("Apply with Reflex's limit", s.capReflex, kDef.capReflex, kFull, "Only for games with Reflex whose frames still arrive unevenly at Half or Quarter. Adds delay.",
                    !s.capReflex ? nullptr : st.rfxLimitUs > 0 ? "in use" : st.rfxGameUses ? "not in use" : kNoRfx);
+#endif
     }
     ui::EndSection();
 
@@ -703,8 +823,9 @@ static void TabPacing(const Status &st, Settings &s)
     ui::Section("Reflex and frame generation");
     {
         char fg[48];
-        const int f = g_sleepFgFactor.load();
+        const int f = FgFactor();
         if (st.fgActive && f >= 2) snprintf(fg, sizeof(fg), "on, %dx", f); else snprintf(fg, sizeof(fg), "%s", st.fgActive ? "on" : "off");
+#ifndef BFI_VK
         ui::Line(kMain, "Reflex: %s. Frame generation: %s.", st.rfxGameUses ? "used by the game" : "not used by the game", fg);
         // With every cap: it works at all of them (until 1.0.79 it showed at the frame rate cap only)
         const char *apWhy = g_dx11.load() ? "not in DirectX 11" : autop::why.load();
@@ -727,9 +848,16 @@ static void TabPacing(const Status &st, Settings &s)
         else if (s.reflexAlign && st.alignSlackMs >= 0.0) snprintf(al, sizeof(al), "ready %.1f ms before the flash, moved %+.1f ms", st.alignSlackMs, st.alignShiftMs);
         else if (s.reflexAlign) snprintf(al, sizeof(al), "%s", s.pacingMode == 0 ? "not in use: needs Lowest latency" : "not in use");
         ui::Toggle("Line Reflex up with flashes", s.reflexAlign, kDef.reflexAlign, kFull, "Times the start of each frame so it is ready just before its flash. Needs Lowest latency.", al, !st.rfxGameUses);
+#else
+        ui::Line(kMain, "Reflex: %s. Frame generation: %s.", g_vkSleepSeen.load() ? "used by the game" : "not used by the game", fg);
+        ui::Toggle("Pace Reflex games at their sleep", s.reflexAtSleep, kDef.reflexAtSleep, kFull, "The game waits before it reads your input, not with a finished frame in hand. Used by the automatic caps.",
+                   st.rfxLimitUs > 0 ? "in use" : nullptr);
+        ui::Toggle("Line Reflex up with flashes", s.reflexAlign, kDef.reflexAlign, kFull, "Times the start of each frame so it is ready just before its flash. Needs Lowest latency.");
+#endif
         ui::Toggle("Free FG when Reflex holds it", s.fgReflexFix, kDef.fgReflexFix, kFull,
                    "When Reflex holds frame generation back, the driver's low latency mode is switched off while it runs, and on again if that doesn't help.",
                    !s.fgReflexFix ? nullptr : st.fgActive ? kTry[std::max(0, std::min(3, fgr::state.load()))] : "no frame generation now");
+#ifndef BFI_VK
         if (s.gameCap == 1)
         {
             const bool idle = st.rfxGameUses || (!st.fgActive && g_fgFactNoRfx.load() <= 1 && st.fgLimitUs <= 0);
@@ -740,6 +868,7 @@ static void TabPacing(const Status &st, Settings &s)
             ui::Toggle("Limit FG without Reflex", s.fgLimitNoReflex, kDef.fgLimitNoReflex, kFull,
                        "For frame generation without Reflex, e.g. XeSS through OptiScaler: holds the game so every flash shows the next frame.", fl, idle);
         }
+#endif
     }
     ui::EndSection();
 
@@ -751,16 +880,21 @@ static void TabPacing(const Status &st, Settings &s)
     ui::Section("Presenter");
     {
         ui::SliderI("Presenter buffers", s.presBuffers, 2, 4, kDef.presBuffers, "%d", kFull, "3 suits most games. 4 gives the strobe more slack against flashes, for one more full-size image of video memory. "
-                                                                                               "Applies when the game next resizes.");
-        if (st.presBufs > 0 && st.presBufs != s.presBuffers) ui::Note("%d now: the change applies at the game's next resize.", st.presBufs);
+                                                                                               "" kNextBuf);
+        if (st.presBufs > 0 && st.presBufs != s.presBuffers) ui::Note("%d now.", st.presBufs);
         ui::Choice("Queue one refresh ahead", s.queueAhead, kDef.queueAhead, kFull, { "Off", "On", "Automatic" },
                    "Keeps one extra refresh ready, so a late one doesn't flash. One refresh more delay (8 ms at 120 Hz). Automatic: only while refreshes keep being missed.");
         if (s.queueAhead == 2) ui::Note(st.qaAuto ? "Now: on." : "Now: off.");
         const bool qaOn = s.queueAhead == 1 || (s.queueAhead == 2 && st.qaAuto);
-        const int bufs = st.presBufs > 0 ? st.presBufs : s.presBuffers, dk = g_darkState.load();
+        const int bufs = st.presBufs > 0 ? st.presBufs : s.presBuffers;
+#ifndef BFI_VK
+        const int dk = g_darkState.load();
+#else
+        const int dk = 0;
+#endif
         // Why it isn't running: the settings that rule it out, then what the presenter found.
         const char *why = !s.queueDark || !s.enabled ? nullptr : !s.pacing ? "Needs Wait for vblank on." : qaOn ? "Not used while Queue one refresh ahead is on." :
-            bufs < 3 ? (s.presBuffers >= 3 ? "Not in use yet: 3 presenter buffers apply at the game's next resize." : "Needs 3 presenter buffers.") :
+            bufs < 3 ? (s.presBuffers >= 3 ? "Not in use yet: 3 presenter buffers aren't there yet." : "Needs 3 presenter buffers.") :
             GradualSaverOn(s) ? "Not used while the LCD saver drifts." :
             dk == 2 ? "Off for now: the queued refreshes kept waiting (see the log; it tries again later)." :
             dk == 3 ? "Off for now: Show overlays holds the queued refresh up. Turn that off to use this." :
@@ -769,8 +903,11 @@ static void TabPacing(const Status &st, Settings &s)
                    s.queueDark && !why && dk == 1 ? "in use" : nullptr);
         if (why) ui::Warn("%s", why);
         ui::Toggle("Wait for vblank", s.pacing, kDef.pacing, kFull, "One present per refresh, nothing waiting: the lowest delay. Just-in-time release needs it.");
+#ifndef BFI_VK
         ui::Toggle("Present on own queue", s.ownQueue, kDef.ownQueue, kFull, "The presenter uses its own queue on the graphics card. Applies when the game next creates its window.");
+#endif
         ui::Toggle("Multimedia scheduler", s.threadBoost, kDef.threadBoost, kFull, "Windows runs the presenter ahead of normal programs. A late flash flickers; a late game frame only stutters. Applies at the next start.");
+#ifndef BFI_VK
         const bool wait = g_deferPresenter.load() && !g_ownPresentQueue && !g_dx11.load() && s.selfResize;
         ui::Toggle("Resize the game to start BFI", s.selfResize, kDef.selfResize, kFull, "For games where BFI waits until you change the resolution. The presenter then resizes the game itself.",
                    wait ? (g_wrapperVtbl.load() ? "BFI starts in a few seconds" : "not available here") : nullptr);
@@ -780,6 +917,14 @@ static void TabPacing(const Status &st, Settings &s)
         if (s.showOverlays) ui::Warn("Not supported in 32-bit games.");
 #endif
         if (s.showOverlays && g_glActive.load()) ui::Warn("Not supported in OpenGL games.");
+#else
+        ui::Choice("Graphics card priority", s.queuePriority, kDef.queuePriority, kFull, { "Normal", "High", "Realtime" },
+                   "Draws the flashes ahead of the game's work. Realtime needs the right from Manager > GPU priority, else High is used. Applies at the next start.");
+        if (st.queueInfo[0]) ui::Note("Now: %s.", st.queueInfo);
+        ui::Toggle("Exclusive fullscreen", s.vkExclusive, kDef.vkExclusive, kFull, "Keeps overlays and menus from disturbing the flashes. Needs a window that covers the screen. Applies at the next start.",
+                   st.fseState < 0 ? nullptr : st.fseState ? "in use" : "not now: another window, or not full screen");
+        ui::Toggle("Recover by itself", s.vkAutoRecover, kDef.vkAutoRecover, kFull, "When a window over the game has upset the flashes for 3 seconds, the presenter starts again. A short pause. By hand: {vk}.");
+#endif
     }
     ui::EndSection();
 }
@@ -790,22 +935,33 @@ static void TabWarp(const Status &st, Settings &s)
     const bool moving = on && !(s.warpInterp && st.ipNow >= 0);          // the last frame is moved (interpolation off, or can't run)
     ui::Section("Flashes without a new frame");
     if (!on) ui::Line(kMain, "Choose Frame warp, Halfway or Interpolation to see its settings.");
-    else if (st.warpOn < 0) { ui::Shown(kMain, false); ui::Wrapped(ui::kRed, "Frame warp isn't available here (see ReShade.log)."); }
+    else if (st.warpOn < 0) { ui::Shown(kMain, false); ui::Wrapped(ui::kRed, "Frame warp isn't available here (see its log)."); }
     else
     {
         const bool fgOff = st.fgActive && !s.warpGameFg;                  // the game's motion isn't used with frame generation
+#ifndef BFI_VK
         const int src = st.warpCycles ? st.warpSrc : (s.warpGame && !fgOff && st.warpGameState > 0 ? st.warpGameState : 0);
         char m[260], w[160];
         snprintf(m, sizeof(m), "Motion %s%s%s", src == 1 ? "from the game" : src == 2 ? "from the game, without depth" : "measured from the picture",
                  src <= 0 ? "" : st.warpGameVia == 1 ? " (DLSS)" : " (Streamline)",
                  s.warpGame && fgOff && st.warpGameState > 0 ? ": the game's is off with frame generation" : "");
+#else
+        const int src = st.warpCycles ? st.warpSrc : (s.warpGame && !fgOff && st.warpGameState > 0 ? st.warpGameState : 0);
+        char m[260], w[160];
+        snprintf(m, sizeof(m), "Motion %s%s", src == 1 ? "from the game (DLSS)" : src == 2 ? "from the game (DLSS), without depth" : "measured from the picture",
+                 s.warpGame && fgOff && st.warpGameState > 0 ? ": the game's is off with frame generation" : "");
+#endif
         if (st.warpOn == 2)      snprintf(w, sizeof(w), "%d flashes a second moved, %.2f frames ahead on average.", st.warpCycles, st.warpAvg);
         else if (st.ipNow > 0)   snprintf(w, sizeof(w), "%d flashes a second drawn between frames.", st.ipBetween);
         else if (st.warpRate > 0.0) snprintf(w, sizeof(w), "%s: the game makes %.0f %% of the strobe rate.", st.ipCan ? "Ready" : "Waiting", st.warpRate * 100.0);
         else                     snprintf(w, sizeof(w), "Waiting for the game's frame rate.");
         ui::Line(kMain, "%s. %s", m, w);
+#ifndef BFI_VK
         if (s.warpGame && src <= 0 && !fgOff && st.warpGameWhy[0]) ui::Note("The game's motion isn't used: %s.", st.warpGameWhy);
         else if (s.warpGame && st.warpGameState == 0) ui::Note("The game hands over no motion vectors (it needs DLSS or Streamline, DirectX 12, 64-bit).");
+#else
+        if (s.warpGame && st.warpGameState == 0) ui::Note("The game hands over no motion vectors (it needs DLSS, 64-bit).");
+#endif
     }
     FillRows(st, s);
     if (on)
@@ -853,6 +1009,7 @@ static void TabWarp(const Status &st, Settings &s)
     ui::Section("HUD");
     if (game)
     {
+#ifndef BFI_VK
         const int lk = gmo::LayerNow();
         ui::Toggle("Keep the HUD still", s.warpGameHud, kDef.warpGameHud, kMain, "What belongs to the HUD is never moved.");
         if (s.warpGameHud)
@@ -912,12 +1069,27 @@ static void TabWarp(const Status &st, Settings &s)
             }
 #endif
         }
+#else
+        ui::Toggle("Keep the HUD still", s.hudCapture, kDef.hudCapture, kMain, "Finds the HUD in the game's own drawing, so it isn't moved with the scene. Turn it on if the HUD shakes with frame warp.");
+        if (s.hudCapture)
+        {
+            const int was = s.warpLayerDebug;
+            ui::Toggle("Show what is held still", s.warpLayerDebug, 0, kMain, "Tints green what is held. The rest moves with the scene. Off again at the next start.");
+            if (was && !s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);      // off is saved at once
+            if (st.fgActive && !s.warpGameFg) ui::Note("Frame generation is on: set Game's motion vectors to Always.");
+        }
+#endif
     }
     else ui::Line(kFull, "The HUD options need the game's motion vectors.");
     ui::Toggle("Find it before effects", s.warpStillPre, kDef.warpStillPre, kFull, "Looks for the HUD before ReShade's effects, so a CRT shader's glow doesn't break it up.");
 #ifdef _WIN64
-    if (hp::Running()) ui::Line(kFull, "Logging how the game draws its HUD ...");
-    else if (ui::Buttons(kFull, { hp::Done() > 0 ? "Log how the game draws its HUD (logged)" : "Log how the game draws its HUD" }) == 0) hp::Start();
+#ifndef BFI_VK
+    namespace probe = hp;
+#else
+    namespace probe = vhp;
+#endif
+    if (probe::Running()) ui::Line(kFull, "Logging how the game draws its HUD ...");
+    else if (ui::Buttons(kFull, { probe::Done() > 0 ? "Log how the game draws its HUD (logged)" : "Log how the game draws its HUD" }) == 0) probe::Start();
 #endif
     ui::EndSection();
 
@@ -938,7 +1110,7 @@ static void TabWarp(const Status &st, Settings &s)
             if (s.warpTune)
             {
                 char tt[200];
-                gmo::TuneTextNow(tt, sizeof(tt));
+                gm::TuneTextNow(tt, sizeof(tt));
                 ui::Note("%s", tt[0] ? tt : "No moving edges measured yet.");
             }
             if (s.warpTune == 2)
@@ -946,7 +1118,9 @@ static void TabWarp(const Status &st, Settings &s)
             ui::Toggle("Keep shadows with the object", s.warpShade, kDef.warpShade, kMain, "Only where a shadow flickers behind a car or a character. Costs graphics card time.");
             ui::Toggle("Keep contact edges", s.warpContact, kDef.warpContact, kFull, "Where a car or a foot meets the ground, the ground no longer drags the lower outline along.");
             if (s.warpContact) ui::Toggle("Show contact edges", s.warpVecDebug, 0, kFull, "Tints ground that is kept in place in magenta. Only for looking.");
+#ifndef BFI_VK
             ui::Toggle("Smooth moved edges", s.warpSmooth, kDef.warpSmooth, kFull, "Softens the hard, stepped outline around things on moved flashes.");
+#endif
         }
     }
     ui::EndSection();
@@ -959,7 +1133,7 @@ static void TabWarp(const Status &st, Settings &s)
         if (s.warpScaleChk)
         {
             char tt[220];
-            gmo::ScaleTextNow(tt, sizeof(tt));
+            gm::ScaleTextNow(tt, sizeof(tt));
             ui::Note("%s", tt[0] ? tt : "Measuring: move or turn the camera.");
         }
         ui::Toggle("Measured where it's wrong", s.warpMeasFix, kDef.warpMeasFix, kFull, "Only for games where the character stutters while the scene moves smoothly. Uses the measured motion there.");
@@ -970,7 +1144,7 @@ static void TabWarp(const Status &st, Settings &s)
         ui::Toggle("Whole pixels", s.warpWholePx, kDef.warpWholePx, kFull, "Moved flashes stay as sharp as the original, but fine detail steps by whole pixels.");
         ui::Slider("Snap moves across", s.warpSnapX, 0.0f, 16.0f, kDef.warpSnapX, s.warpSnapX > 0.0f ? "%.2f px" : "off", kFull, "With a CRT shader: set it to the width of the mask, so the mask stays in place. 0: off.");
         ui::Slider("Snap moves up and down", s.warpSnapY, 0.0f, 16.0f, kDef.warpSnapY, s.warpSnapY > 0.0f ? "%.2f px" : "off", kFull, "With a CRT shader: set it to the scanline width, so the scanlines don't break up. 0: off.");
-        if ((s.warpSnapX > 0.0f || s.warpSnapY > 0.0f) && s.crtHandoff && crt::StateNow() == 2) ui::Note("Not used while CRT-Standalone is applied after frame warp: its scanlines no longer move.");
+        if ((s.warpSnapX > 0.0f || s.warpSnapY > 0.0f) && s.crtHandoff && CrtState() == 2) ui::Note("Not used while CRT-Standalone is applied after frame warp: its scanlines no longer move.");
     }
     ui::EndSection();
 
@@ -984,11 +1158,20 @@ static void TabWarp(const Status &st, Settings &s)
 
     ui::Section("CRT-Standalone");
     {
+#ifndef BFI_VK
         const int cs = s.crtHandoff ? crt::StateNow() : 0;
         ui::Toggle("Apply it after frame warp", s.crtHandoff, kDef.crtHandoff, kFull,
                    "Draws the mask and scanlines after the move, so they don't shimmer. Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions.",
                    !s.crtHandoff ? nullptr : cs == 2 ? "in use" : cs == 1 ? "CRT-Standalone doesn't hand off" : cs == -3 ? "its PIPELINE doesn't match this game: see the log" :
                    cs < 0 ? "not with this CRT-Standalone setup" : "waiting");
+#else
+        const int cs = s.crtHandoff ? CrtState() : 0, rdy = g_crtReady.load();
+        ui::Toggle("Apply it after frame warp", s.crtHandoff, kDef.crtHandoff, kFull,
+                   "Draws the mask and scanlines after the move, so they don't shimmer. Needs BFI_PRESENTER_HANDOFF=1 in CRT-Standalone's preprocessor definitions.",
+                   !s.crtHandoff ? nullptr : cs == 2 && rdy == 2 ? "not here: no compute queue (see the log)" : cs == 2 && !rdy ? "starts again for it" : cs == 2 ? "in use" :
+                   cs == 1 ? "CRT-Standalone doesn't hand off" : cs == -3 ? "its PIPELINE doesn't match this game: see the log" : cs == -1 ? "not with this CRT-Standalone setup" :
+                   cs == -2 ? "off: see the log" : "waiting");
+#endif
     }
     ui::EndSection();
 }
@@ -1065,6 +1248,11 @@ static void ListenTick()
 static void KeyRow(int i, bool full)
 {
     const char *label = keys::kDef[i].label;
+#ifndef BFI_VK
+    if (i == keys::Rebuild) return;                          // the other version's own
+#else
+    if (i == keys::Capture) return;
+#endif
     const int c = keys::combo[i].load(), src = keys::from[i].load();
     const bool ch = c != keys::Default(i) && src != 2, wait = keys::listening.load() == i;
     if (!ui::RowBegin(label, full, c != keys::Default(i))) return;
@@ -1111,7 +1299,11 @@ static void TabHelp(const Status &st, Settings &s)
     {
     case 0: g_markAsk.store(true); break;
     case 1: s.log = s.log ? 0 : 1; break;
+#ifndef BFI_VK
     case 2: cost::Ask(); break;
+#else
+    case 2: cost::asked = true; break;
+#endif
     case 3: folderFail = !Open(Folder().c_str()); break;
     }
     if (folderFail) ui::Warn("The folder couldn't be opened: %s", Folder().c_str());
@@ -1134,6 +1326,7 @@ static void TabHelp(const Status &st, Settings &s)
 
     ui::Section("Details");
     {
+#ifndef BFI_VK
         static const char *outs[] = { "SDR", "scRGB", "HDR10", "-", "SDR shown as HDR10" };
         const char *out = st.outType >= 0 && st.outType <= 4 ? outs[st.outType] : "-";
         if (st.managed)
@@ -1150,10 +1343,25 @@ static void TabHelp(const Status &st, Settings &s)
             ui::Line(kFull, "Game frames that waited for the presenter %d a second (should be 0), refreshes drawn once and reused %d.", st.slotWaits, st.reused);
             if (st.queued >= 0) ui::Line(kFull, "Presents queued %d, last present %.0f ms ago.", st.queued, g_lastPresentT.load() > 0.0 ? (Now() - g_lastPresentT.load()) * 1000.0 : -1.0);
         }
+#else
+        if (st.managed)
+        {
+            ui::Line(kMain, "Display %.1f Hz, %s, %ux%u, %u game images, %u buffers.", st.refreshHz, OutName(st.outType), st.width, st.height, st.images, st.realImages);
+            ui::Line(kFull, "Game %.1f fps, frame age %.1f ms. Refreshes %.1f a second, late %d.", st.gameFps, st.frameAgeMs, st.refreshHz, st.late);
+            ui::Line(kFull, "Uneven strobe cycles %d a second (a frame repeated %d, skipped %d).", st.unevenRep + st.unevenSkip, st.unevenRep, st.unevenSkip);
+            ui::Line(kFull, "Presenter %s, format %d, queue: %s.", st.running ? "running" : "stopped", st.format, st.queueInfo[0] ? st.queueInfo : st.sharedQueue ? "shared with the game" : "its own");
+            if (st.gpuLoad >= 0.0)
+                ui::Line(kFull, st.gpuGame >= 0.0 ? "Graphics card %.0f %%, the game %.0f %%." : "Graphics card %.0f %%.", st.gpuLoad, st.gpuGame);
+            if (st.vramBudget > 0.0) ui::Line(kFull, "Video memory %.1f of %.1f GB.", st.vramUse / 1024.0, st.vramBudget / 1024.0);
+            ui::Line(kFull, "Game frames that waited for the presenter %d a second (should be 0), refreshes drawn once and reused %d.", st.slotWaits, st.reused);
+        }
+#endif
         else ui::Line(kMain, "%s", st.reason);
+#ifndef BFI_VK
         if (g_fgSeen[0]) ui::Line(kFull, "Frame generation %s (loaded: %s).", st.fgActive ? "on" : "off", g_fgSeen);
         if (g_hooksSeen[0]) ui::Line(kFull, "Other programs hooked into the game: %s.", g_hooksSeen);
         if (g_scOwner[0]) ui::Line(kFull, "Swap chain by %s.", g_scOwner);
+#endif
     }
     ui::EndSection();
 
@@ -1174,11 +1382,16 @@ static void Draw()
 {
     Status st;
     Settings s;
+#ifndef BFI_VK
     EnterCriticalSection(&g_cfgLock);
     st = g_status;
     s = g_shared;
     const UINT cfgGen = g_cfgGen.load();
     LeaveCriticalSection(&g_cfgLock);
+#else
+    uint32_t cfgGen;
+    { std::lock_guard<std::mutex> l(g_cfgLock); st = g_status; s = g_shared; cfgGen = g_cfgGen.load(); }
+#endif
     const Settings before = s;
     if (!ready)
     {
@@ -1200,7 +1413,11 @@ static void Draw()
         const char *bfi = s.enabled ? "BFI on" : "BFI off";
         const float w = ui::TextW("Simple") + ui::TextW("Full") + ui::TextW("BFI off") + pad * 3.0f + em;
         ImGui::AlignTextToFramePadding();
+        #ifndef BFI_VK
         ImGui::TextUnformatted("BFI Presenter " BFI_ADDON_VERSION);
+#else
+        ImGui::TextUnformatted("BFI Presenter " BFI_VERSION " Vulkan");
+#endif
         ImGui::SameLine();
         if (right - w > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(right - w); else ImGui::NewLine();
         for (int f = 0; f < 2; f++)
@@ -1314,6 +1531,7 @@ static void Draw()
     if (memcmp(&s, &before, sizeof(Settings)) != 0)
     {
         if (!undoNow) Changed(s);
+#ifndef BFI_VK
         EnterCriticalSection(&g_cfgLock);
         // the file was read meanwhile: its values stand, this frame's change in the window is dropped
         if (cfgGen == g_cfgGen.load()) g_shared = s; else s = g_shared;
@@ -1322,6 +1540,11 @@ static void Draw()
         g_capPer.store(CapPeriod(s.gameCap, s.frames, s.capDivisor));
         if (!s.autoAhead) g_maxAhead.store(s.maxAhead);
         g_virtualStats.store(s.virtualStats);
+#else
+        std::lock_guard<std::mutex> l(g_cfgLock);
+        // the file was read meanwhile: its values stand, this frame's change in the window is dropped
+        if (cfgGen == g_cfgGen.load()) g_shared = s; else s = g_shared;
+#endif
     }
     if (save) SaveSettings(s);
 }

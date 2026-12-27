@@ -32,5 +32,10 @@ int main()
     { int back = 0; for (int i = 0; i < 6; i++) Tick(true, 10000, 12902, 40, 40, 70, 0); Check(Tick(true, 11802, 12902, 7, 40, 5, 0) == kLoad, "the load");
       for (int i = 1; i <= 12 && !back; i++) if (Tick(true, i < 5 ? 11900 : 11400, 12902, 40, 40, 70, 656) == kBack) back = i; printf("back after %d s\n", back); Check(back == 4, "back 4 s after it holds its rate, with room"); Stop(); }
     { int e = 0; T(3, 9000, 60, 0); T(1, 13500, 40, 600); for (int i = 0; i < 8; i++) if (Tick(true, 13200, 13956, 60, 60, 95, 600) == kBack) e = i + 1; Check(e == 0, "with only just room it waits for its own memory to be free"); Stop(); }
+    // t30: Oblivion, 27 December, evening: 45-57 fps of the 60 the cap still asked for, 1.6 GB free
+    { int back = 0; const double f[] = {41,45,46,46,46,46,45,45,45,55,55,57}; for (int i = 0; i < 6; i++) Tick(true, 8670, 15209, 60, 60, 70, 0); Check(Tick(true, 10982, 12068, 39, 60, 17, 0) == kLoad, "the load");
+      for (int i = 0; i < 12 && !back; i++) if (Tick(true, 11300, 13552, f[i], 60, 80, 673) == kBack) back = i + 1; printf("back after %d s, below the target but steady\n", back); Check(back > 3 && back < 8, "back once steady"); Stop(); }
+    { int back = 0; const double f[] = {40,22,48,31,55,18,45,29,50,20}; for (int i = 0; i < 6; i++) Tick(true, 8670, 15209, 60, 60, 70, 0); Tick(true, 10982, 12068, 39, 60, 17, 0);
+      for (int i = 0; i < 10; i++) back |= Tick(true, 11300, 13552, f[i], 60, 80, 673) == kBack; Check(!back, "not while it still jumps about"); Stop(); }
     printf("%d checks, %d failed\n", checks, bad); return bad;
 }
