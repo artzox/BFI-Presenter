@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t25"
+#define BFI_ADDON_VERSION "1.0.80-t26"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2678,6 +2678,33 @@ bool RsWindow(float2 p, float reach)
     }
     return false;
 }
+// 1.0.80 t26: a menu. The game's picture from before its HUD can end anywhere in a menu, at another place each frame (Hellraiser: the mask
+// held 30 % of it, then 69 %), and what the mask left out was moved with the scene behind the menu: text and save pictures flickered.
+// The frames themselves show it: both the same here and all around. 0 no, 1 the same but nothing to see there, 2 the same.
+int SameAt(float2 p, float2 size)
+{
+    const int2 q = int2(p), top = int2(size) - 1;
+    const float k = size.y / 1080.0;
+    float3 lo = float3(1e9, 1e9, 1e9), hi = -lo;
+    [loop] for (int i = 0; i < 17; i++)
+    {
+        const int s = i <= 8 ? (int)(3.0 * k + 0.5) : (int)(10.0 * k + 0.5), j = (i - 1) & 7;
+        const int2 o = i == 0 ? int2(0, 0) : int2(j == 0 || j == 1 || j == 7 ? s : j >= 3 && j <= 5 ? -s : 0, j >= 1 && j <= 3 ? s : j >= 5 ? -s : 0);
+        const int3 t = int3(clamp(q + o, int2(0, 0), top), 0);
+        const float3 a = src.Load(t).rgb, b = srcPrev.Load(t).rgb, d = abs(a - b);
+        if (max(max(d.r, d.g), d.b) > ((flags & 1024) != 0 ? 0.012 * (0.05 + max(max(a.r, a.g), a.b)) : 0.0025)) return 0;
+        lo = min(lo, a); hi = max(hi, a);
+    }
+    hi -= lo;
+    return max(max(hi.r, hi.g), hi.b) > ((flags & 1024) != 0 ? 0.03 * (0.05 + max(max(lo.r, lo.g), lo.b)) : 0.02) ? 2 : 1;
+}
+// (nothing to see here, but something else that stands still would be drawn: the edge of a panel)
+bool MenuFrom(float2 cp, float2 p, float2 size)
+{
+    const float3 a = src.Load(int3(int2(cp), 0)).rgb, b = src.SampleLevel(linClamp, clamp(p / size, 0.0, 1.0), 0).rgb, d = abs(a - b);
+    return max(max(d.r, d.g), d.b) > ((flags & 1024) != 0 ? 0.03 * (0.05 + max(max(a.r, a.g), a.b)) : 0.008) && SameAt(p, size) > 0;
+}
+bool MenuHere(float2 cp, float2 p, float2 size) { const int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
 bool InOsd(float2 p) { return osdX1 > osdX0 && p.x >= osdX0 && p.x < osdX1 && p.y >= osdY0 && p.y < osdY1; }
 
 // The game's frame moved ahead: each output pixel is taken from where its part of the picture is in the frame.
@@ -2799,6 +2826,7 @@ bool FetchWarped(float2 pos, out float3 c)
     if ((flags & 4096) != 0) p = EdgeMirror(p, size);
     p = clamp(p, float2(0.5, 0.5), size - 0.5);
     if (InOsd(p)) return false;                           // and nothing moved is taken from it
+    if (MenuHere(cp, p, size)) return false;
     // the game's HUD mask (w = -1): a HUD pixel is never moved, and no moved pixel is taken from the HUD (the HUD layer
     // instead takes the HUD out of the place the scene comes from and lays this place's back on top)
     float4 lThere = float4(0.0, 0.0, 0.0, 0.0);
@@ -3093,7 +3121,14 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
             {
                 // (a shadow or a reflection moves over it: the search below looks into that)
                 const float3 df = abs(IpTone(src.SampleLevel(linClamp, qn, 0).rgb) - IpTone(srcPrev.SampleLevel(linClamp, qo, 0).rgb));
-                [branch] if (max(max(df.r, df.g), df.b) < 0.04 || IpDiff(uv, v, f, g, size) <= 0.03) return float4(v, 0.0, 1.0);
+                const float dm = max(max(df.r, df.g), df.b);
+                // (t26: and the soft edge of what is in front, in one of them)
+                [branch] if (dm > 0.01 && length(v * size) > 8.0)
+                {
+                    const bool rn = IpRim(true, qn, size), rb = IpRim(false, qo, size);
+                    if (rn != rb) return float4(v, rn ? 2.0 : 1.0, 0.5);
+                }
+                [branch] if (dm < 0.04 || IpDiff(uv, v, f, g, size) <= 0.03) return float4(v, 0.0, 1.0);
             }
         }
     }
@@ -3237,6 +3272,85 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
     }
     }
 }
+// 1.0.80 t26: where only one frame has the place (the screen's edge, beside something nearer) it is as bright as it was in that frame. A game
+// that darkens the corners of its picture gives it another shade there than next to it, where both are mixed, and that line jumped from
+// flash to flash along two sides of the screen and beside the sword (Oblivion). How much the two frames differ along this motion is
+// measured nearby, where both show the scene: the newer less the one before (HDR10), or how many times as bright less one.
+bool IpBeside(float2 uv, float2 v0, float w0, float f, float g, float2 size, bool layer, out float d)
+{
+    d = 0.0;
+    // (the motion there: a camera that turns and tilts moves the corner another way than the middle)
+    const float4 l = GameFlow(uv);
+    const float2 v = l.xy;
+    if (l.z < 0.5 || l.w < -0.5 || l.w > w0 * 1.5 || length((v - v0) * size) > 4.0 + 0.4 * length(v0 * size)) return false;
+    const float2 qn = uv + v * g, qo = uv - v * f;
+    if (!InPic(qn) || !InPic(qo)) return false;
+    const float4 a = GameFlow(qn), b = OldFlow(qo);
+    if (a.z < 0.5 || a.w < -0.5 || b.z < 0.5 || b.w < -0.5 || abs(a.w - b.w) > 0.12 * max(a.w, b.w) || length((a.xy - v) * size) > 2.0 + 0.12 * length(v * size)) return false;
+    if (HudAt(layer, qn, size) || HudAt(layer, qo, size)) return false;
+    // (nor beside something nearer: its soft edge would be measured with it)
+    const float2 far = 8.0 * size.y / 1080.0 / size;
+    [loop] for (int i = 0; i < 4; i++)
+    {
+        const float2 o = float2((i & 1) != 0 ? far.x : -far.x, (i & 2) != 0 ? far.y : -far.y);
+        if (GameFlow(qn + o).w > a.w * 1.25 || OldFlow(qo + o).w > b.w * 1.25) return false;
+    }
+    const float3 k = float3(0.25, 0.65, 0.1);
+    const float x = dot(IpMean(true, qn, size), k), y = dot(IpMean(false, qo, size), k);
+    d = outType == 2 ? x - y : x / max(y, 1e-4) - 1.0;
+    return abs(d) < 0.15;
+}
+float IpShade(float2 uv, float2 v, bool newer, float2 size, bool layer)
+{
+    const float f = 1.0 + warp, g = -warp;
+    const float2 q = newer ? uv - v * f : uv + v * g, d = clamp(q, 0.012, 0.988) - q;
+    const bool edge = any(d != 0.0);
+    const float px = max(length(v * size), 1.0);
+    // at the screen's edge just inside it, and along it; elsewhere (or if that is covered) to both sides along the motion, out past what is in front
+    const float2 along = v * size / px / size * size.y, t = abs(d.x * size.x) > abs(d.y * size.y) ? float2(0.0, 1.0) : float2(size.y / size.x, 0.0);
+    static const float step_[5] = { 0.03, 0.06, 0.1, 0.16, 0.25 };
+    float4 o0; if (newer) o0 = GameFlow(uv + v * g); else o0 = OldFlow(uv - v * f);
+    float r[5]; int n = 0;
+    r[0] = r[1] = r[2] = r[3] = r[4] = 0.0;
+    [loop] for (int i = edge ? -1 : 9; i < 19 && n < 5; i++)
+    {
+        const bool e = i < 9;
+        const int k = e ? i : i - 9;
+        const float2 o = k < 0 ? float2(0.0, 0.0) : (e ? t : along) * step_[k / 2] * ((k & 1) != 0 ? 1.0 : -1.0);
+        float x;
+        if (IpBeside(uv + (e ? d : float2(0.0, 0.0)) + o, v, o0.w, f, g, size, layer, x)) r[n++] = x;
+    }
+    if (n < 1) return 0.0;
+    // the one in the middle of them, with those near it (one may have met something else passing)
+    float best = 1e9, mid = 0.0, sum = 0.0, m = 0.0;
+    [loop] for (int a = 0; a < n; a++) { float l = 0.0; [loop] for (int b = 0; b < n; b++) l += abs(r[a] - r[b]); if (l < best) { best = l; mid = r[a]; } }
+    [loop] for (int c = 0; c < n; c++) { const float w = saturate(2.0 - abs(r[c] - mid) / 0.006) / (1.0 + (float)c); sum += r[c] * w; m += w; }
+    return sum / max(m, 1e-3);
+}
+// t26: and a place right beside something nearer is read a few pixels further from it (see IpRim): its soft edge was left behind as a thin
+// line beside a sword, out where it had been.
+float2 IpOff(bool newer, float2 q, float2 size)
+{
+    const float2 r = 3.0 * size.y / 1080.0 / size;
+    float4 o; if (newer) o = GameFlow(q); else o = OldFlow(q);
+    if (o.z < 0.5 || o.w < -0.5) return float2(0.0, 0.0);
+    float2 s = float2(0.0, 0.0);
+    [loop] for (int i = 0; i < 16; i++)
+    {
+        const float an = (float)(i & 7) * 0.7853982; const float2 u = float2(cos(an), sin(an));
+        float4 a; if (newer) a = GameFlow(q + u * r * (i < 8 ? 1.0 : 2.0)); else a = OldFlow(q + u * r * (i < 8 ? 1.0 : 2.0));
+        if (a.z > 0.5 && a.w > o.w * 1.25 && length((a.xy - o.xy) * size) > 8.0) s -= u;
+    }
+    if (dot(s, s) < 0.25) return float2(0.0, 0.0);
+    const float2 to = q + normalize(s) * r * 2.0;
+    float4 b; if (newer) b = GameFlow(to); else b = OldFlow(to);
+    return InPic(to) && b.z > 0.5 && b.w > -0.5 && abs(b.w - o.w) <= 0.1 * o.w && !IpRim(newer, to + normalize(s) * r * 2.0, size) ? to - q : float2(0.0, 0.0);   // (not in a narrow gap)
+}
+float3 IpShaded(float3 c, bool newer, float f, float v)
+{
+    if (outType == 2) return max(c + (newer ? -(1.0 - f) : f) * v, 0.0);
+    return c * (newer ? (1.0 + f * v) / (1.0 + v) : 1.0 + f * v);
+}
 bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
 {
     c = float3(0.0, 0.0, 0.0); at = cp;
@@ -3245,7 +3359,14 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
     ipFlow.GetDimensions(w, h);
     const float4 p = ipFlow.Load(int3(clamp(int2(cp / size * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
     if (p.z > 2.5) return false;
+    // t26: HUD that lets a little through, where nothing moves (a menu): as rendered. Taken off and laid on again it came out a shade different
+    // -- flickering text and save pictures (Oblivion), as other flashes show the frame itself.
+    if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0)) && length(p.xy * size) < 0.3) return false;
     const float2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
+    {
+        const int a = SameAt(cp, size);
+        if (a == 2 || (a == 1 && ((p.z < 1.5 && MenuFrom(cp, pn, size)) || ((p.z < 0.5 || p.z > 1.5) && MenuFrom(cp, po, size))))) return false;
+    }
     at = p.z > 1.5 ? po : pn;
     [branch] if (p.z > 1.5) c = IpPic(false, po, size, layer);
     else
@@ -3253,7 +3374,8 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         c = IpPic(true, pn, size, layer);
         [branch] if (p.z < 0.5 && ((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, po, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
     }
-    gFromPrev = p.z > 1.5; gFillSeen = p.w < 0.1 ? 2 : 0;   // FrameWarpInterpolateDebug
+    if (p.z > 0.5) c = IpShaded(c, p.z < 1.5, f, p.w);
+    gFromPrev = p.z > 1.5; gFillSeen = p.z > 0.5 && frac(p.z) > 0.1 ? 2 : 0;   // FrameWarpInterpolateDebug
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
     return true;
 }
@@ -3833,7 +3955,19 @@ float4 PSIpPick(float4 pos : SV_Position) : SV_Target
         if (l.a <= 0.0 && l.r >= 0.0) return float4(0.0, 0.0, 3.0, 0.0);
     }
     WarpShiftGame(uv);                                    // gIpBest, gIpBack, gIpFront: where the search starts
-    return IpChoose(uv, size, layer);
+    float4 p = IpChoose(uv, size, layer);
+    // t26: one frame alone: z = 1.25 or 2.25 for a guess (FrameWarpInterpolateDebug), and w = how much its shade is off there
+    [branch] if (p.z > 0.5 && p.z < 2.5) { if (p.w < 0.1) p.z += 0.25; 
+        p.w = IpShade(uv, p.xy, p.z < 1.5, size, layer);
+        const float f = 1.0 + warp, g = -warp;
+        [branch] if (length(p.xy * size) > 8.0 && frac(p.z) < 0.1)
+        {
+            const bool nw = p.z < 1.5;
+            const float2 o = IpOff(nw, nw ? uv + p.xy * g : uv - p.xy * f, size);
+            if ((nw ? g : f) > 0.02) p.xy += nw ? o / g : -o / f;
+        }
+    }
+    return p;
 }
 float4 PSMain(float4 pos : SV_Position) : SV_Target
 {
