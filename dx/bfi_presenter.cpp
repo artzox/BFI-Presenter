@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t22"
+#define BFI_ADDON_VERSION "1.0.80-t23"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -14093,6 +14093,7 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
             fgs::Waiting(pendN); fgs::tookN = 0;
             if (pendN == 0) return false;                       // no upscaler call since the last Present (a menu, DLSS off)
             if (fgs::dropOne) { fgs::dropOne = false; if (pendN >= 2) { pend[0] = pend[1]; pendN = 1; } }   // t20: the one left over
+            if (fgs::putBack) { fgs::putBack = false; if (pendN == 1) { pend[1] = pend[0]; pend[0] = (pend[0] + kRing - 1) % kRing; pendN = 2; } }   // t23: the pictures say it was wrong
             k = pend[0];
             fgs::tookN = seq > (uint64_t)kRing ? seq - (uint64_t)((((int)((seq - 1) % kRing) - k) + kRing) % kRing) : 0;   // which call that was
             for (int i = 1; i < pendN; i++) pend[i - 1] = pend[i];
@@ -14105,10 +14106,12 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
 }
 
 #include "bfi_capture.h"
+#include "bfi_motionlog.h"
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
     fcap::Watch(list, s);                                        // frame capture (test, Ctrl+Shift+G): asked for but can't be made here
+    mlog::Harvest(s);                                     // 1.0.80 t23: the camera's step each frame, while logging
     TuneHarvest(s);                                       // 1.0.76 test: the self-tune's scores from this slot's last use
     tuneSeq++;
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
@@ -14509,6 +14512,14 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         }
     }
     nb = 0;
+    if (mlog::Want())
+    {
+        D3D12_RESOURCE_BARRIER lb[2] = { Transition(flow[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE), Transition(e.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE) };
+        list->ResourceBarrier(2, lb);
+        mlog::Record(list, s, e, flow[s], scale, prevOk);
+        for (D3D12_RESOURCE_BARRIER &x : lb) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+        list->ResourceBarrier(2, lb);
+    }
     b[nb++] = Transition(flow[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     b[nb++] = Transition(e.mv, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     if (e.hasDepth) b[nb++] = Transition(e.depth, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -14737,7 +14748,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 static void Published(UINT s, UINT64 id)
 {
     if (s >= kStage || !slotPend[s]) return;
-    slotId[s] = id;
+    slotId[s] = id; mlog::Id(s, id);
     if (slotCut[s] && cutId.load() + 1 < id) { cutId = id; cutsSec++; }   // a run of reset frames counts once
     else if (slotCut[s]) cutId = id;
 }
@@ -15393,7 +15404,7 @@ static void Release()
     }
     SafeRelease(psoLayer); SafeRelease(psoLayerOld); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
     fgs::Release();
-    TuneRelease(); SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = false;
+    mlog::Release(); TuneRelease(); SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
     for (UINT i = 0; i < kStage; i++) { SafeRelease(flowRtv11[i]); SafeRelease(flow11[i]); }
     for (int i = 0; i < kLayerN; i++) { SafeRelease(layerRtv11[i]); SafeRelease(layer11[i]); }

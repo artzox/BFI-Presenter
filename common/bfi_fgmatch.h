@@ -115,6 +115,24 @@ struct Late
         return b > a + m ? 2 : a > b + m ? 1 : 0;
     }
 };
+// 1.0.80 t23: a rendered frame the game never shows (one every second or so in Hellraiser with a full graphics card) leaves its upscaler call in
+// the queue at once: one call waiting at every Present until then, two from there on. The pictures (Late) took a second or more to see it. So:
+// two in a row with two waiting, after at least four with one -- the older one is dropped, and the pictures check it (against the call dropped).
+// A Present that is only late is followed by one with a single call waiting again.
+struct Left
+{
+    int ones = 0, twos = 0;
+    void Reset() { ones = twos = 0; }
+    bool Add(int waiting)                                // at each Present, before it takes its call: true = drop the older one
+    {
+        if (waiting <= 0) { Reset(); return false; }
+        if (waiting == 1) { ones = std::min(ones + 1, 1000); twos = 0; return false; }
+        if (++twos < 2) return false;
+        const bool drop = twos == 2 && ones >= 4;
+        ones = 0;
+        return drop;
+    }
+};
 // The count: shown frame k + c counts K to each rendered frame.
 struct Count
 {

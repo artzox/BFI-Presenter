@@ -39,17 +39,28 @@ static fgm::Kind KindOf(DXGI_FORMAT x, int &bpp)
 static fgm::Late late;
 static bool two = false, dropOne = false; static double twoT = 0.0, lateRestT = 0.0; static int nTwo = 0, nAll = 0;
 static UINT64 k1 = 0, tookN = 0, ownN[kF] = {};
+static fgm::Left left; static bool putBack = false, restBad = false; static double checkT = -1.0; static int nLeft = 0, waitN = 0;   // t23: dropped at once; being checked by the pictures since; undo it
 static const UINT64 kOne = 1ull << 40;                    // ids of shown frames without frame generation: apart from the others
 static void Waiting(int n)                                // at each Present: how many calls are waiting
 {
     nAll++; if (n >= 2) nTwo++;
+    waitN = n;
     const double t = Now();
+    if (left.Add(n) && g_shared.warpFgPic && !restBad && !dropOne)
+    {
+        dropOne = true; nLeft++; nAll = nTwo = 0; two = false; twoT = t;
+        if (checkT < 0.0) { checkT = t; late.Reset(); }
+        for (Slot &z : f) z.pend = false;
+        static int said = 0;
+        if (said++ < 40) LOGI("BFI Presenter: frame warp, the game's own motion: a frame the game made was never shown -- its upscaler call left out (%d so far)", nLeft);
+    }
+    if (checkT >= 0.0 && t - checkT > 20.0) checkT = -1.0;   // (no movement to tell by)
     if (t - twoT < 0.5) return;
     const bool was = two;
     two = nAll >= 8 && nTwo * 10 >= nAll * 9; nTwo = nAll = 0; twoT = t;
     if (two && !was) late.Reset();
 }
-static bool WantOne() { return two && g_shared.warpFgPic && !g_status.fgActive && !g_dx11.load() && Now() >= lateRestT; }
+static bool WantOne() { return (two || checkT >= 0.0) && g_shared.warpFgPic && !g_status.fgActive && !g_dx11.load() && (checkT >= 0.0 || Now() >= lateRestT); }
 static bool Want() { return g_shared.warpFgPic && g_shared.warpGameFg && g_status.fgActive && !g_dx11.load(); }
 // The strip of r (in state st) into a slot: a third of the width, above the middle, where the HUD and a character seldom are.
 static bool Copy(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_STATES st, Slot &s)
@@ -230,13 +241,26 @@ static void ShownOne(ID3D12GraphicsCommandList *list, ID3D12Resource *fr, UINT64
     {
         Slot &q = f[i];
         if (!q.pend || q.id < kOne || q.id + 1 >= kOne + k1 || q.fence > fd) continue;   // (not this one, nor the one before: the output after may still be on its way)
-        const fgm::Strip &x = out[ownN[i] % kO], &y = out[(ownN[i] + 1) % kO];
+        const bool chk = checkT >= 0.0;                  // t23: after a call dropped at once: is it that one the frame is of?
+        const UINT64 oth = chk ? ownN[i] - 1 : ownN[i] + 1;
+        const fgm::Strip &x = out[ownN[i] % kO], &y = out[oth % kO];
         q.pend = false;
-        if (!x.ok || x.id != ownN[i] || !y.ok || y.id != ownN[i] + 1) continue;
+        if (!x.ok || x.id != ownN[i] || !y.ok || y.id != oth) continue;
         fgm::Make(shown, q.map, q.pitch, (int)q.w, (int)q.h, q.bpp, q.kind);
         if (!shown.ok) continue;
         const int r = late.Add(fgm::Alike(shown, x), fgm::Alike(shown, y));
         if (!r) continue;
+        if (chk)
+        {
+            checkT = -1.0;
+            static int saidC = 0;
+            if (r == 2 || saidC++ < 10)
+                LOGI("BFI Presenter: frame warp, the game's own motion: the call left out %s (alike %.1f, the one before %.1f, over %d frames)", r == 2 ? "was the frame's after all -- put back, not done again" : "was right by the pictures", late.a, late.b, late.n);
+            if (r == 2) { putBack = true; restBad = true; }
+            late.Reset();
+            for (Slot &z : f) z.pend = false;
+            return;
+        }
         static int said = 0;
         if (said++ < 20)
             LOGI("BFI Presenter: frame warp, the game's own motion: two upscaler calls wait at each Present; by the pictures the frames shown are %s (alike %.1f, the next %.1f, over %d frames)",
@@ -280,6 +304,6 @@ static void Release()
     finT = 0.0;
     SafeRelease(at);
     count.Reset(); outW = outH = 0;
-    late.Reset(); two = dropOne = false; lateRestT = 0.0;
+    late.Reset(); two = dropOne = false; lateRestT = 0.0; left.Reset(); putBack = restBad = false; checkT = -1.0;
 }
 }

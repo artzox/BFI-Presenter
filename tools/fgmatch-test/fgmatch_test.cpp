@@ -12,6 +12,13 @@ int main(int argc, char **argv)
       Check(c.Of(2, 10, N, lag) && N == 7 && lag == 0, "a matched frame is the rendered one"); Check(c.Of(2, 11, N, lag) && N == 8 && lag == 1, "the next is generated, before the next rendered one");
       c.Vote(2, 14, 10); c.Of(2, 14, N, lag); Check(N == 9, "one odd match changes nothing"); c.Vote(2, 16, 11); c.Of(2, 16, N, lag); Check(N == 11 && lag == 0 && c.moved == 1, "two alike do"); }
     { Count c; uint64_t N; int lag; c.Vote(3, 30, 5); c.Vote(3, 33, 6); Check(c.Of(3, 31, N, lag) && N == 6 && lag == 2 && c.Of(3, 32, N, lag) && N == 6 && lag == 1, "3x: two generated ones"); }
+    // which call each Present takes: calls c, Presents p; X a frame never shown, L a Present that comes only after the next call
+    { auto run = [](const char *ev, bool on, int &wrong, int &frames) { Left l; int q[2], n = 0, call = 0; wrong = frames = 0; auto add = [&] { if (n >= 2) { q[0] = q[1]; n = 1; } q[n++] = ++call; };
+          auto present = [&](int own) { if (l.Add(n) && on && n >= 2) { q[0] = q[1]; n = 1; } if (!n) return; const int t = q[0]; q[0] = q[1]; n--; frames++; wrong += t != own; };
+          for (const char *e = ev; *e; e++) { add(); if (*e == 'X') continue; if (*e == 'L') { const int own = call; add(); present(own); present(call); if (e[1]) e++; continue; } present(call); } };
+      std::string a; for (int i = 0; i < 200; i++) a += i % 27 == 26 ? 'X' : '.'; int w0, w1, f; run(a.c_str(), false, w0, f); run(a.c_str(), true, w1, f);
+      printf("a frame in 27 never shown: %d of %d with another's motion, %d without the rule\n", w1, f, w0); Check(w1 <= 7 && w0 > 100, "a frame never shown costs one frame's motion, not all after it");
+      std::string b; for (int i = 0; i < 200; i++) b += i % 9 == 8 ? 'L' : '.'; run(b.c_str(), true, w1, f); printf("Presents that are only late: %d of %d wrong\n", w1, f); Check(w1 == 0, "a late Present changes nothing"); }
     { Late l; int r = 0; for (int i = 0; i < 40 && !r; i++) r = l.Add(0.70, 0.93); Check(r == 2, "without frame generation: the shown frame is the one after its vectors"); }
     { Late l; int r = 0; for (int i = 0; i < 40 && !r; i++) r = l.Add(0.93, 0.70); Check(r == 1, "or its own"); }
     { Late l; int r = 0; for (int i = 0; i < 200 && !r; i++) r = l.Add(0.930, 0.925); Check(r == 0, "a still picture decides nothing"); }

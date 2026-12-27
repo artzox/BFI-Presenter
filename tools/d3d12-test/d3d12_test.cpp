@@ -126,6 +126,15 @@ static void Pairs()
     gmo::capOther = false; { std::lock_guard<std::mutex> k(gmo::lk); gmo::CapPairsGo(false); } gmo::hudCopyT = -10.0; g_device->CreateRenderTargetView(hudTex, nullptr, Rtv(6));
 }
 static void Play(double secs, bool hud = true, bool dlss = true) { const double t = Now(); while (Now() - t < secs) { OneFrame(hud, dlss); Sleep(8); } }
+// 1.0.80 t23: the camera's step written for each frame while the timing log runs (7 pixels to the left here), and nothing left when it stops.
+static void MotionLog()
+{
+    strcpy(g_logPath, "BFIPresenter_log.csv"); g_logOn = true; Play(9.0); g_logOn = false; Play(6.0);
+    WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA("BFIPresenter_motion_*.csv", &fd); CHECK(h != INVALID_HANDLE_VALUE); if (h == INVALID_HANDLE_VALUE) return; FindClose(h);
+    FILE *f = fopen(fd.cFileName, "r"); char l[256]; int n = 0, wrong = 0, noId = 0; if (fgets(l, sizeof l, f)) {} while (fgets(l, sizeof l, f)) { double t, x, y, ex, ey; unsigned long long id; if (sscanf(l, "%lf,%llu,%lf,%lf,%lf,%lf", &t, &id, &x, &y, &ex, &ey) != 6) { wrong++; continue; }
+        n++; if (!id) noId++; if (fabs(x + 7) > .05 || fabs(y) > .05 || fabs(ex + 7) > .05 || fabs(ey) > .05) { if (!wrong++) printf("  %s", l); } } fclose(f); DeleteFileA(fd.cFileName);
+    printf("motion log: %d frames, %d with another step, %d without a number\n", n, wrong, noId); CHECK(n > 20); CHECK(wrong == 0); CHECK(noId == 0); int left = 0; for (auto &q : gmo::mlog::sl) left += q.rb != nullptr; CHECK(left == 0); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
+}
 static double MB() { return (double)gmo::Bytes() / 1048576.0; }
 static int Pre() { int n = 0; for (auto p : g_pre) n += p != nullptr; return n; }
 static void Alive(const char *w) { const HRESULT h = g_device->GetDeviceRemovedReason(); CHECK(h == S_OK); printf("%-52s %6.1f MB, %d slots with textures, layer %.0f %.0f %.0f, device %s\n", w, MB(), Pre(), layerAt[0], layerAt[1], layerAt[2], h == S_OK ? "fine" : "LOST"); fflush(stdout); }
@@ -195,6 +204,7 @@ int main()
     g_shared.enabled = 1; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
     gmo::state = 1;
 
+    if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
     CHECK(gmo::LayerSmall()); CHECK(layerAt[0] == 1 && layerAt[1] == 0 && layerAt[2] == 1); CHECK(flowMiss < 5); const double full = MB(); CHECK(full > 5);
@@ -213,6 +223,7 @@ int main()
     ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 4.0, 60) && ipbrake::on.load()); ipbrake::on = false;
     ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::Second(true, 4.0, 60));
     if (getenv("PAIRS_FIRST") == nullptr) Pairs();
+    MotionLog();
     ReleaseFrameResources(); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); return 0;
 }
