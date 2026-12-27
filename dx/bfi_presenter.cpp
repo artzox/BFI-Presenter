@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t27"
+#define BFI_ADDON_VERSION "1.0.80-t29"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -6087,6 +6087,7 @@ static DWORD WINAPI PresenterThread(void *)
     double capSwitchT = -100.0, capUpT = -100.0, probeWait = 30.0, stayMin = 10.0;
     bool   fgWas = false;
     int    fgPlain = 0;            // seconds in a row without extra frames (FgMaybe)
+    int    fgExtra = 0;            // and with them
     g_fgSettled.store(false);
     bool   capByReflex = false;
     bool   fgSkipLogged = false;  // the frame-generation try at Refresh rate skipped (logged once)
@@ -6840,14 +6841,14 @@ static DWORD WINAPI PresenterThread(void *)
                                         halfOn ? 1.0 : s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
-                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), 0.9 * (s.capFpsAuto ? (s.enabled ? 0.5 : 0.25) : s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0)))
+                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), s.capFpsAuto ? WarpAutoFloor(halfOn) * (s.enabled ? 1.0 : 0.5) : 0.9 * s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))
                                                        // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
                                                        : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
             if (halfOn || half.back > 0.0)
             {
-                warpAhead = half.At(halfOn && warpClock.engaged, warpClock.rate, warpAhead);
+                warpAhead = half.At(halfOn, warpClock.engaged, warpClock.rate, warpAhead);
                 if (warpAhead < 0.0 && !ipOn)
                 {
                     // before the newest frame: drawn between it and the one before it, which may never have been shown
@@ -9301,14 +9302,17 @@ static DWORD WINAPI PresenterThread(void *)
                         fgBack = g_fgSigOk.load() && g_fgSig.load() == 2 && Now() - st < 2.0;
                     }
                 }
-                if (Now() - g_fgPresentT.load() > 3.0) { g_fgSettled.store(false); fgPlain = 0; }   // DLSS-G not presenting: open again when it does
+                if (Now() - g_fgPresentT.load() > 3.0 && g_status.gameFps > 10.0) { g_fgSettled.store(false); fgPlain = 0; }   // DLSS-G not presenting while the game does (t29: not in a stall): open again when it does
                 if (Now() - g_rfxRenderedT.load() < 3.0 && g_rfxRenderedFps.load() > 1.0)
                 {
                     if (fpsPrevSec > 0.0 && !hitchPaused)
                     {
                         const double ratio = fpsPrevSec / g_rfxRenderedFps.load();
                         fgPlain = ratio <= 1.25 ? fgPlain + 1 : 0;
-                        if (fgPlain >= 3) g_fgSettled.store(true); else if (ratio > 1.5) g_fgSettled.store(false);
+                        // t29: two seconds in a row -- the second after a hitch holds presents of frames counted before it (Oblivion, no frame
+                        // generation: own pacing went off for 3 s, the game fell to 28 fps and the automatic cap from 36 to 30)
+                        fgExtra = ratio > 1.5 ? fgExtra + 1 : 0;
+                        if (fgPlain >= 3) g_fgSettled.store(true); else if (fgExtra >= 2) g_fgSettled.store(false);
                         const bool says = fgWas ? ratio > 1.25 : ratio > 1.5;
                         fgVotes = says != fgWas ? fgVotes + 1 : 0;
                         if (fgWas && says && ratio > 1.5 && g_fgSig.load() == 2 && Now() - g_fgSigT.load() > 2.0 && !g_fgSigOk.exchange(true))

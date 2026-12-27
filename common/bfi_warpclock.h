@@ -146,14 +146,34 @@ struct WarpClock
 // frames that comes out before the newest one is then drawn between the two (nothing guessed), and past it the newest is moved half a frame
 // at most instead of a whole one. On recorded camera movement (Hellraiser, Oblivion, 36-48 fps) that left a quarter of frame warp's misses
 // for 11-14 ms. Near the strobe rate there is nothing to gain, so it goes back to the frames as rendered, slowly, without a jump.
+// t29: at half the strobe rate (30 fps at a 60 Hz strobe) every other flash fell on the frame as rendered and the ones between half way to
+// it: whatever wasn't perfect half way came and went 30 times a second (Oblivion: flicker at 30, none at 36). There it is 3/4 of a frame
+// later: both flashes are drawn between two frames, at 1/4 and 3/4, equally far from a rendered one. And when the clock stops for a moment
+// (a hitch, the rate too low) the place is kept for 3 s: sliding out and in again was a jolt of its own.
 struct HalfLater
 {
     double back = 0.0;                                       // how much later, in game frames
-    double At(bool on, double rate, double ahead)            // once per strobe cycle: the place shown, from the newest frame (below 0: before it)
+    double to = 0.0;
+    int    atHalf = 0, off = 0;                              // cycles in a row at half the strobe rate; with the clock stopped
+    double At(bool on, bool engaged, double rate, double ahead)   // once per strobe cycle: the place shown, from the newest frame (below 0: before it)
     {
-        const double to = on && rate > 0.0 && rate < (back > 0.25 ? 0.985 : 0.95) ? 0.5 : 0.0;
+        const bool q = to > 0.6;
+        if (!on) { to = 0.0; atHalf = off = 0; }
+        else if (engaged)
+        {
+            off = 0;
+            atHalf = std::fabs(rate - 0.5) < (q ? 0.03 : 0.015) ? (atHalf < 60 ? atHalf + 1 : 60) : atHalf > 0 ? atHalf - (q ? 1 : 2) : 0;
+            const bool half = q ? atHalf > 0 : atHalf >= 60;
+            to = rate > 0.0 && rate < (back > 0.25 ? 0.985 : 0.95) ? (half ? 0.75 : 0.5) : 0.0;
+        }
+        else if (++off > 180) { to = 0.0; atHalf = 0; }
         back = back < to ? std::fmin(to, back + 0.01) : std::fmax(to, back - 0.01);
         const double a = std::fmax(ahead - back, -1.0 + 1.0 / 64.0);
         return std::fabs(a) < 1.0 / 64.0 ? 0.0 : a;
     }
 };
+
+// t29: how low the game may go at the automatic cap (game frames per strobe cycle; the clock stops 0.05 below). It was 0.45 with the lowest
+// step at 0.5: Oblivion at 19-26 fps went in and out of frame warp for 30 s. Halfway moves nothing further than half a frame, so it goes on
+// down to 15 fps of 60; frame warp alone to 20.
+static inline double WarpAutoFloor(bool halfway) { return halfway ? 0.30 : 0.38; }
