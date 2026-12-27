@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t31"
+#define BFI_ADDON_VERSION "1.0.80-t32"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -18727,12 +18727,20 @@ struct Dx9State
     reshade::api::swapchain *rsc = nullptr;
     IDirect3DDevice9    *dev = nullptr;           // the game's native device (9Ex)
     IDirect3DSwapChain9 *sc9 = nullptr;           // its implicit swap chain (native)
-    IDirect3DTexture9   *tex = nullptr;           // shared render target on the game's device
-    IDirect3DSurface9   *surf = nullptr;
-    IDirect3DQuery9     *query = nullptr;
+    // One frame each, in turn (1.0.80 t32; one until then): a render target on the game's device, shared, and its Direct3D 11 twin.
+    struct Slot
+    {
+        IDirect3DTexture9 *tex = nullptr;
+        IDirect3DSurface9 *surf = nullptr;
+        IDirect3DQuery9   *query = nullptr;       // the game's device has drawn it
+        ID3D11Texture2D   *t11 = nullptr;
+        UINT64 fence = 0;                         // g_gameFence: copied on from it
+        bool   ask = false;                       // still to be checked: drawn before it was copied?
+    } slot[3];
+    int  next = 0, early = 0;
+    bool wait = false;                            // the game's thread waits for the card at every frame (as until t31; DX9Wait=1)
     ID3D11Device        *d11 = nullptr;           // the add-on's own D3D11 device
     ID3D11DeviceContext *c11 = nullptr;
-    ID3D11Texture2D     *t11 = nullptr;           // the shared texture, opened there
     UINT w = 0, h = 0;
     bool ready = false;
 };
@@ -18752,8 +18760,9 @@ static void ReleaseDx9()
             return;
         }
     }
-    SafeRelease(g_t9.t11); SafeRelease(g_t9.c11); SafeRelease(g_t9.d11);
-    SafeRelease(g_t9.query); SafeRelease(g_t9.surf); SafeRelease(g_t9.tex);
+    for (auto &x : g_t9.slot) SafeRelease(x.t11);
+    SafeRelease(g_t9.c11); SafeRelease(g_t9.d11);
+    for (auto &x : g_t9.slot) { SafeRelease(x.query); SafeRelease(x.surf); SafeRelease(x.tex); x = Dx9State::Slot(); }
     g_t9.dev = nullptr; g_t9.sc9 = nullptr; g_t9.rsc = nullptr;
 }
 // ---- DX9 test diagnostics: which call inside the game's texture loading fails.
@@ -19076,31 +19085,50 @@ static HRESULT SubmitGameFrame9Core(ShowOwn showOwn)
     struct Depth { Depth() { t_in9Present++; } ~Depth() { t_in9Present--; } } depth;
     return SubmitFrame11Core(
         [&]() -> ID3D11Texture2D * {
-            // The previous frame's D3D11 copy must be done reading the shared
-            // texture before the game's device writes it again.
-            if (g_gameFenceVal && g_gameFence->GetCompletedValue() < g_gameFenceVal)
-                WaitFence(g_gameFence, g_gameFenceVal, g_gameFenceEvent);
+            // 1.0.80 t32: the game's thread used to wait here until the card had drawn the whole frame, so card and processor worked one
+            // after the other. Now the commands are sent off and the copy on the add-on's device follows them: Windows keeps the order
+            // of what draws on a shared texture and what reads it. That order is checked at every frame; if it is broken, waited again.
+            for (auto &o : g_t9.slot)
+            {
+                if (!o.ask || !o.query || g_gameFence->GetCompletedValue() < o.fence) continue;
+                o.ask = false;
+                const double t0 = Now();
+                HRESULT q;
+                while ((q = o.query->GetData(nullptr, 0, 0)) == S_FALSE && Now() - t0 < 0.0005) YieldProcessor();
+                if (q == S_FALSE && !g_t9.wait && ++g_t9.early >= 2)
+                {
+                    g_t9.wait = true;
+                    LOGW("BFI Presenter: DX9: a frame was copied before the game's device had drawn it -- the game's thread waits for the card again (DX9Wait)");
+                }
+            }
+            Dx9State::Slot &x = g_t9.slot[g_t9.next];
+            g_t9.next = (g_t9.next + 1) % 3;
+            // This texture's last copy must be done before the game's device writes it again.
+            const UINT64 last = std::min(x.fence, g_gameFenceVal);
+            if (last && g_gameFence->GetCompletedValue() < last) WaitFence(g_gameFence, last, g_gameFenceEvent);
+            x.ask = false;
             IDirect3DSurface9 *bb = nullptr;
             if (FAILED(g_t9.dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return nullptr;
-            const HRESULT hr = g_t9.dev->StretchRect(bb, nullptr, g_t9.surf, nullptr, D3DTEXF_NONE);
+            const HRESULT hr = g_t9.dev->StretchRect(bb, nullptr, x.surf, nullptr, D3DTEXF_NONE);
             bb->Release();
             if (FAILED(hr)) return nullptr;
-            // Direct3D 9 has no shared fences: wait on the CPU for the copy.
-            if (g_t9.query)
+            x.fence = g_gameFenceVal + 1;                       // signalled after the copy (SubmitFrame11Core)
+            if (x.query)
             {
-                g_t9.query->Issue(D3DISSUE_END);
+                x.query->Issue(D3DISSUE_END);
                 const double t0 = Now();
                 int spins = 0;
-                while (g_t9.query->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE)
+                while (x.query->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE && g_t9.wait)
                 {
                     const double el = Now() - t0;
                     if (el > 0.25) { LOGW("BFI Presenter: DX9: the game's frame took over 250 ms on the GPU -- not waited for"); break; }
                     if (el < 0.002 || (++spins & 15)) YieldProcessor(); else SwitchToThread();
                 }
+                x.ask = !g_t9.wait;
             }
             if (!g_9firstLogged.exchange(true)) LOGI("BFI Presenter: DX9: first game frame copied");
-            g_t9.t11->AddRef();
-            return g_t9.t11;
+            x.t11->AddRef();
+            return x.t11;
         },
         showOwn);
 }
@@ -19255,19 +19283,26 @@ static void InitDx9(reshade::api::swapchain *swapchain)
     HWND hwnd = (HWND)swapchain->get_hwnd();
     if (!hwnd) hwnd = pp.hDeviceWindow;
     if (!hwnd) { SetReason(0, "Not managed (DX9): the swap chain has no window."); return; }
-    // Shared render target on the game's device.
-    HANDLE share = nullptr;
-    HRESULT hr = dev->CreateTexture(pp.BackBufferWidth, pp.BackBufferHeight, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8,
-                                    D3DPOOL_DEFAULT, &g_t9.tex, &share);
-    if (FAILED(hr) || !share)
+    // Shared render targets on the game's device.
+    HANDLE share[3] = {};
+    HRESULT hr = S_OK;
+    for (int i = 0; i < 3 && SUCCEEDED(hr); i++)
     {
-        LOGW("BFI Presenter: DX9: shared texture not created (0x%08lX)", (unsigned long)hr);
+        Dx9State::Slot &x = g_t9.slot[i];
+        hr = dev->CreateTexture(pp.BackBufferWidth, pp.BackBufferHeight, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &x.tex, &share[i]);
+        if (SUCCEEDED(hr) && !share[i]) hr = E_FAIL;
+        if (SUCCEEDED(hr)) hr = x.tex->GetSurfaceLevel(0, &x.surf);
+        if (SUCCEEDED(hr)) dev->CreateQuery(D3DQUERYTYPE_EVENT, &x.query);
+    }
+    if (FAILED(hr))
+    {
+        LOGW("BFI Presenter: DX9: shared textures not created (0x%08lX)", (unsigned long)hr);
         SetReason(0, "Not managed (DX9): the shared texture could not be created (see ReShade.log).");
         ReleaseDx9();
         return;
     }
-    g_t9.tex->GetSurfaceLevel(0, &g_t9.surf);
-    dev->CreateQuery(D3DQUERYTYPE_EVENT, &g_t9.query);
+    g_t9.next = g_t9.early = 0;
+    g_t9.wait = GetPrivateProfileIntA("BFI", "DX9Wait", 0, g_iniPath) != 0 || !g_t9.slot[0].query;
     // The add-on's own D3D11 device on the same adapter, past ReShade's hooks.
     LUID luid = {};
     {
@@ -19319,8 +19354,12 @@ static void InitDx9(reshade::api::swapchain *swapchain)
         ReleaseDx9();
         return;
     }
-    hr = g_t9.d11->OpenSharedResource(share, __uuidof(ID3D11Texture2D), (void **)&g_t9.t11);
-    if (FAILED(hr) || !g_t9.t11)
+    for (int i = 0; i < 3 && SUCCEEDED(hr); i++)
+    {
+        hr = g_t9.d11->OpenSharedResource(share[i], __uuidof(ID3D11Texture2D), (void **)&g_t9.slot[i].t11);
+        if (SUCCEEDED(hr) && !g_t9.slot[i].t11) hr = E_FAIL;
+    }
+    if (FAILED(hr))
     {
         LOGW("BFI Presenter: DX9: D3D11 could not open the shared texture (0x%08lX)", (unsigned long)hr);
         SetReason(0, "Not managed (DX9): the game's frames could not be shared (see ReShade.log).");
@@ -19328,9 +19367,9 @@ static void InitDx9(reshade::api::swapchain *swapchain)
         return;
     }
     D3D11_TEXTURE2D_DESC td = {};
-    g_t9.t11->GetDesc(&td);
-    LOGI("BFI Presenter: DX9 init 2/5 -- game frames shared with the add-on's D3D11 device (%ux%u, DXGI format %u)",
-         td.Width, td.Height, (unsigned)td.Format);
+    g_t9.slot[0].t11->GetDesc(&td);
+    LOGI("BFI Presenter: DX9 init 2/5 -- game frames shared with the add-on's D3D11 device (%ux%u, DXGI format %u), %s",
+         td.Width, td.Height, (unsigned)td.Format, g_t9.wait ? "the game's thread waits for the card at every frame" : "without waiting for the card");
     // The presenter, as for DX11 games, fed from the add-on's D3D11 device.
     ID3D11Device3 *dev3 = nullptr;
     ID3D11DeviceContext3 *ctx3 = nullptr;
