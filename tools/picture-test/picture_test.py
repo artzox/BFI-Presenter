@@ -212,6 +212,9 @@ def main():
                             for KEEP[0] in (False, True) if s.shade and contact else (False,):
                                 todo.append(('%s/%s/%s%s' % (v.name, s.name, what, ' (shadows kept)' if KEEP[0] else '' if contact else ' (contact off)'), pic[k], regions(k), v.show(f, fl, w, ip, contact), pic[0.0]))
                             KEEP[0] = False
+                    if v is DX and 'back' in args:   # 1.0.80 t22: the newest frame moved back a little by the warp clock, with the motion made for warp
+                        fl, _ = v.flow(f, True)
+                        for nm, ip in (('as warp', False), ('as interpolation', True)): todo.append(('%s/%s/back, %s' % (v.name, s.name, nm), pic[back], regions(back), v.show(f, fl, back, ip, True), pic[0.0]))
                     if v is DX and s.name in ('turn', 'orbit', 'walker', 'swing'):   # 2x frame generation: the frame halfway to the next rendered one, and that one, both moved with that one's vectors
                         fl, _ = v.flow(f, scale=0.5, per=2.0); half = s.frame(round(t - 0.5, 2)); keepc = f.cur, f.prev
                         for what, c, lag in (('generated', -0.5, 1.0), ('rendered', 0.0, 0.0)):
