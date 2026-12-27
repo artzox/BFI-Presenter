@@ -20,7 +20,7 @@ static double askedT = 0.0;
 static void Ask()                                        // the hotkey (presenter thread)
 {
     if (busy.load() || dueT.load() > 0.0) return;
-    dueT = Now() + 3.0;
+    dueT = Now() + 3.0; g_capBusyT = Now() + 12.0;
     movedT = g_status.fgActive ? dueT.load() : 0.0;
     MessageBeep(MB_OK);
     LOGI("BFI Presenter: frame capture: starts in 3 s (Ctrl+Shift+G)");
@@ -142,6 +142,7 @@ static DWORD WINAPI Write(void *arg)
             if (fclose(fp) != 0 || !w) break;
             ok++; mb += o.size() / 1048576.0;
         }
+    g_capBusyT = Now();
     if (ok == j->n) { LOGI("BFI Presenter: frame capture: %d frames written, %.0f MB, %.1f s (%s_1.bfc ...)", ok, mb, Now() - t0, j->base); MessageBeep(MB_ICONASTERISK); }
     else { LOGW("BFI Presenter: frame capture: only %d of %d frames could be written (%s)", ok, j->n, j->base); MessageBeep(MB_ICONHAND); }
     const bool own = !j->moved;

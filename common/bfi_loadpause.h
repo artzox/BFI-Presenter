@@ -15,10 +15,10 @@ enum Event { kNothing, kLoad, kSlow, kBack, kGaveUp, kNoRoom };
 static std::atomic<bool> hold{false}, noRoom{false}, force{false};
 static std::atomic<double> missing{0.0}, full{0.0}, spare{0.0};   // MB: what its textures need beyond what it has now, in all; free
 static double hist[6] = {}; static int hn = 0;
-static int held = 0, good = 0, slow = 0, since = 1 << 20, vain = 0, len = 0, roomy = 0;
+static int held = 0, good = 0, slow = 0, since = 1 << 20, vain = 0, len = 0, roomy = 0, ample = 0;
 static bool was = false;
 constexpr int kMin = 4, kGood = 4, kMost = 60, kSlowS = 3, kVain = 2, kFreed = 9, kRoomS = 3;
-static void Stop() { hold = noRoom = was = false; hn = held = good = slow = vain = len = roomy = 0; since = 1 << 20; }
+static void Stop() { hold = noRoom = was = false; hn = held = good = slow = vain = len = roomy = ample = 0; since = 1 << 20; }
 // Once a second. on: frame warp chosen, and the game's memory known. Values in MB.
 static Event Tick(bool on, double use, double budget, double fps, double target, double gpu, double need = 0.0)
 {
@@ -39,6 +39,10 @@ static Event Tick(bool on, double use, double budget, double fps, double target,
     {
         held++;
         good = ok ? good + 1 : 0;
+        // 1.0.80 t24: back as soon as the game has held its rate for 4 s and there is clearly room (300 MB beyond what it needs): it waited 11 s after
+        // every load, though more than 1 GB was free all along (Oblivion). What it let go of may still count as used: on the safe side.
+        ample = force.load() || need <= 0.0 || use + need + 300.0 <= budget ? ample + 1 : 0;
+        if (need > 0.0 && good >= kGood && ample >= kRoomS && !noRoom.load()) { len = held; hold = false; since = 0; slow = 0; hn = 0; roomy = ample = 0; return kBack; }
         if (held < kMin || (good < kGood && held < kMost && !force.load())) return kNothing;
         roomy = room && (held >= kFreed || need <= 0.0 || force.load()) ? roomy + 1 : 0;   // (what it let go of is free after 5 s or so)
         if (roomy < (need > 0.0 && !force.load() ? kRoomS : 1))
@@ -58,7 +62,7 @@ static Event Tick(bool on, double use, double budget, double fps, double target,
     const bool stuck = slow >= kSlowS && vain < kVain && !force.load();
     if (!load && !stuck) return kNothing;
     if (!load && since < 30) vain++;                         // slow again right after its return: not the load's doing
-    hold = true; held = good = slow = roomy = 0;
+    hold = true; held = good = slow = roomy = ample = 0;
     return load ? kLoad : kSlow;
 }
 }

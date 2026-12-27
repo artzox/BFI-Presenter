@@ -483,7 +483,7 @@ static void MemoryRow(Settings &s)
     if (!s.frameWarp || !s.warpGame || g_dx11.load()) return;
     if (lpause::hold.load() && lpause::noRoom.load())
         ui::Warn("Off for now: it needs %.0f MB of video memory and %.0f MB are free. Lower the game's textures one step.", lpause::missing.load(), lpause::spare.load());
-    else if (lpause::hold.load()) ui::Warn("Waiting: a level is loading and the video memory is full. Back once the game holds its rate.");
+    else if (lpause::hold.load()) ui::Warn("Waiting while a level loads, to leave the game its video memory (%.0f MB free now). Back 4 seconds after the game holds its rate.", lpause::spare.load());
     int any = s.warpLoadPause ? 0 : 1;
     const bool held = lpause::hold.load();
     if (ui::Toggle("Ignore low video memory", any, 0, held ? kMain : kFull, "Frame warp and interpolation then never wait for video memory. For testing, or a game that copes with it. "

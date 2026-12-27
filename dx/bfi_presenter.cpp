@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t23"
+#define BFI_ADDON_VERSION "1.0.80-t24"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1497,6 +1497,7 @@ static double                 g_gtEnter = 0, g_gtSerial = 0, g_gtSlot = 0, g_gtL
                               g_gtAhead = 0, g_gtExit = 0, g_gtPrevExit = 0;
 static int                    g_gtFallback = 0;
 static FILE                  *g_gameLog = nullptr;
+static std::atomic<double>    g_capBusyT{-100.0};   // a frame capture is being made (until then), or ended then
 static UINT                   g_stageNext = 0;
 static UINT64                 g_frameId = 0;
 static UINT64                 g_recentFence[8] = {};      // copy fence of the last 8 game frames
@@ -2991,6 +2992,15 @@ float IpDiff(float2 uv, float2 m, float f, float g, float2 size)
     s = abs(s) / 5.0;
     return max(max(s.r, s.g), s.b);
 }
+// 1.0.80 t24: and around it? Water and hills look alike in a small spot along any motion now and then: it takes a surface's worth.
+bool IpAlike(float2 uv, float2 m, float f, float g, float2 size, float lim)
+{
+    const float2 r = 9.0 * size.y / 1080.0 / size;
+    int ok = 0;
+    [loop] for (int i = 0; i < 8; i++)
+        ok += IpDiff(uv + (i < 4 ? float2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y) : 2.0 * float2(i == 4 ? r.x : i == 5 ? -r.x : 0.0, i == 6 ? r.y : i == 7 ? -r.y : 0.0)), m, f, g, size) < lim ? 1 : 0;
+    return ok >= 6;
+}
 float3 IpMean(bool newer, float2 uv, float2 size)
 {
     const float2 r = 4.0 * size.y / 1080.0 / size;
@@ -3028,6 +3038,20 @@ float3 IpPic(bool newer, float2 p, float2 size, bool layer)
     }
     if (newer) return PicCR(src, p, inv);
     return PicCR(srcPrev, p, inv);
+}
+// 1.0.80 t24: is something clearly nearer beside this place? The soft edge of hair and a face reaches some pixels past where the game's depth
+// says they end: taken for background it came out as a second, faint outline out in the scene (Oblivion).
+bool IpRim(bool newer, float2 q, float2 size)
+{
+    const float2 r = 3.0 * size.y / 1080.0 / size;
+    float4 o; if (newer) o = GameFlow(q); else o = OldFlow(q);
+    [loop] for (int i = 0; i < 8; i++)
+    {
+        const float2 u = q + (i < 4 ? 1.0 : 2.0) * float2((i & 3) == 0 ? r.x : (i & 3) == 1 ? -r.x : 0.0, (i & 3) == 2 ? r.y : (i & 3) == 3 ? -r.y : 0.0);
+        float4 a; if (newer) a = GameFlow(u); else a = OldFlow(u);
+        if (a.z > 0.5 && a.w > o.w * 1.25 && length((a.xy - o.xy) * size) > 8.0) return true;
+    }
+    return false;
 }
 // 1.0.80 t18: a pass of its own (PSIpPick), at the motion's size and once per moment shown: x, y = the motion, z = 0 both frames, 1 the
 // newer, 2 the one before, 3 as rendered. In the picture's own shader (t15 to t17) it ran for every pixel of every refresh, and the shader
@@ -3135,7 +3159,7 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
             {
                 if (eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
                 const float e = IpDiff(uv, v, f, g, size);
-                if (a.w > nb * 1.03 ? e < 2.0 * eb + 0.02 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.02 < eb) { nb = a.w; eb = e; mb = v; }
+                if (a.w > nb * 1.03 ? e < 2.0 * eb + 0.06 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.06 < eb) { nb = a.w; eb = e; mb = v; }
             }
         }
         // in one only: something nearer covers its place in the other one, or it is outside the picture there
@@ -3159,6 +3183,12 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
             float eb2 = 0.5 * e;
             [unroll] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb2 && !HudOn(layer, uv, alt[k2], f, g, size)) { eb2 = e2; mb = alt[k2]; } }
         }
+        // t24: they still differ, and one of them is beside something nearer, the other clear of it: that one alone
+        [branch] if (e > 0.03 && length(mb * size) > 8.0)
+        {
+            const bool rn = IpRim(true, uv + mb * g, size), rb = IpRim(false, uv - mb * f, size);
+            if (rn != rb) return float4(mb, rn ? 2.0 : 1.0, 0.5);
+        }
         return float4(mb, 0.0, 0.5);
     }
     else if (one)
@@ -3168,7 +3198,7 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
         // still, and this is something else, it isn't what belongs here (the lit road shown in the shadow right under a car)
         const float2 alt1[3] = { m[2], m[4], float2(0.0, 0.0) };
         float e1 = 0.02; int k1 = -1;
-        [unroll] for (int k3 = 0; k3 < 3; k3++) { const float e2 = IpDiff(uv, alt1[k3], f, g, size); if (e2 < e1 && !HudOn(layer, uv, alt1[k3], f, g, size)) { e1 = e2; k1 = k3; } }
+        [unroll] for (int k3 = 0; k3 < 3; k3++) { const float e2 = IpDiff(uv, alt1[k3], f, g, size); if (e2 < e1 && !HudOn(layer, uv, alt1[k3], f, g, size) && IpAlike(uv, alt1[k3], f, g, size, 0.02)) { e1 = e2; k1 = k3; } }
         [branch] if (k1 >= 0)
         {
             const float2 ma = alt1[k1];
@@ -8872,6 +8902,8 @@ static DWORD WINAPI PresenterThread(void *)
                             // t4: not in the 5 s after a load or a hitch either (Oblivion: 28.8 fps of 40 just after one dropped it to 30)
                             static double unsettledT = -100.0;
                             if (fps < 0.5 * r) unsettledT = t;
+                            const bool capturing = t < g_capBusyT.load() + 3.0;   // 1.0.80 t24: a frame capture holds the game up: not its rate (Oblivion: 36 -> 30 for a minute)
+                            if (capturing) unsettledT = t;
                             // t6: also a small shortfall held for 3 s (the mean of 3 s under 97.5%): at 45 fps Oblivion read 42-47 for 15 s, mostly
                             // 43-44, never under 95% two seconds in a row -- uneven until "no time to spare" took it down. 3 s after a load (t4-t5: 5)
                             // t7: judged on the last 5 s, so one stutter isn't a shortfall (Riven: 40 held 12 s, then one second at 34 and
@@ -8879,7 +8911,7 @@ static DWORD WINAPI PresenterThread(void *)
                             //  - well short: 3 of the last 4 s under 95% of the rate
                             //  - a little short: the median of the last 5 s under 97.5% (at 45 fps: 43-44 for 15 s in t5)
                             static double f5[5] = {}, f5T = -100.0; static int f5n = 0;
-                            if (t - f5T > 1.5) f5n = 0;   // seconds not judged in between (a switch, a hitch): start again
+                            if (t - f5T > 1.5 || capturing) f5n = 0;   // seconds not judged in between (a switch, a hitch): start again
                             f5T = t;
                             f5[f5n % 5] = fps; f5n++;
                             const int have = std::min(f5n, 5);

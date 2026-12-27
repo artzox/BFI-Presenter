@@ -28,5 +28,9 @@ int main()
     Tick(false, 1, 1, 1, 1, 1); Check(T(1, 13630, 60, 600) == kNoRoom && hold, "switched on into full memory"); Check(T(8, 12900, 60, 600) == kBack, "back once there is room");
     Tick(false, 1, 1, 1, 1, 1); Check(T(5, 12000, 60, 600) == 0 && !hold, "switched on with room"); Stop();
     T(3, 9000, 60, 0); T(3, 13900, 40, 600); Check(T(70, 13000, 30, 600) == kGaveUp, "a game that is always slow, with room: back after a minute"); Stop();
+    // t24: Oblivion, 27 December: a level at 40 fps a second later, over 1 GB free all along
+    { int back = 0; for (int i = 0; i < 6; i++) Tick(true, 10000, 12902, 40, 40, 70, 0); Check(Tick(true, 11802, 12902, 7, 40, 5, 0) == kLoad, "the load");
+      for (int i = 1; i <= 12 && !back; i++) if (Tick(true, i < 5 ? 11900 : 11400, 12902, 40, 40, 70, 656) == kBack) back = i; printf("back after %d s\n", back); Check(back == 4, "back 4 s after it holds its rate, with room"); Stop(); }
+    { int e = 0; T(3, 9000, 60, 0); T(1, 13500, 40, 600); for (int i = 0; i < 8; i++) if (Tick(true, 13200, 13956, 60, 60, 95, 600) == kBack) e = i + 1; Check(e == 0, "with only just room it waits for its own memory to be free"); Stop(); }
     printf("%d checks, %d failed\n", checks, bad); return bad;
 }
