@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t30"
+#define BFI_ADDON_VERSION "1.0.80-t31"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2702,9 +2702,17 @@ int SameAt(float2 p, float2 size)
 bool MenuFrom(float2 cp, float2 p, float2 size)
 {
     const float3 a = src.Load(int3(int2(cp), 0)).rgb, b = src.SampleLevel(linClamp, clamp(p / size, 0.0, 1.0), 0).rgb, d = abs(a - b);
-    return max(max(d.r, d.g), d.b) > ((flags & 1024) != 0 ? 0.03 * (0.05 + max(max(a.r, a.g), a.b)) : 0.008) && SameAt(p, size) > 0;
+    bool r = false;                                       // (t31: a branch, not &&: that works out both its sides in HLSL)
+    [branch] if (max(max(d.r, d.g), d.b) > ((flags & 1024) != 0 ? 0.03 * (0.05 + max(max(a.r, a.g), a.b)) : 0.008)) r = SameAt(p, size) > 0;
+    return r;
 }
-bool MenuHere(float2 cp, float2 p, float2 size) { const int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
+bool MenuHere(float2 cp, float2 p, float2 size)
+{
+    const int a = SameAt(cp, size);
+    bool r = a == 2;
+    [branch] if (a == 1) r = MenuFrom(cp, p, size);
+    return r;
+}
 bool InOsd(float2 p) { return osdX1 > osdX0 && p.x >= osdX0 && p.x < osdX1 && p.y >= osdY0 && p.y < osdY1; }
 
 // The game's frame moved ahead: each output pixel is taken from where its part of the picture is in the frame.
@@ -3344,7 +3352,9 @@ float2 IpOff(bool newer, float2 q, float2 size)
     if (dot(s, s) < 0.25) return float2(0.0, 0.0);
     const float2 to = q + normalize(s) * r * 2.0;
     float4 b; if (newer) b = GameFlow(to); else b = OldFlow(to);
-    return InPic(to) && b.z > 0.5 && b.w > -0.5 && abs(b.w - o.w) <= 0.1 * o.w && !IpRim(newer, to + normalize(s) * r * 2.0, size) ? to - q : float2(0.0, 0.0);   // (not in a narrow gap)
+    float2 off = float2(0.0, 0.0);
+    [branch] if (InPic(to) && b.z > 0.5 && b.w > -0.5 && abs(b.w - o.w) <= 0.1 * o.w) { if (!IpRim(newer, to + normalize(s) * r * 2.0, size)) off = to - q; }   // (not in a narrow gap)
+    return off;
 }
 float3 IpShaded(float3 c, bool newer, float f, float v)
 {
@@ -3365,7 +3375,13 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
     const float2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
     {
         const int a = SameAt(cp, size);
-        if (a == 2 || (a == 1 && ((p.z < 1.5 && MenuFrom(cp, pn, size)) || ((p.z < 0.5 || p.z > 1.5) && MenuFrom(cp, po, size))))) return false;
+        bool menu = a == 2;
+        [branch] if (a == 1)
+        {
+            [branch] if (p.z < 1.5) menu = MenuFrom(cp, pn, size);
+            [branch] if (!menu && (p.z < 0.5 || p.z > 1.5)) menu = MenuFrom(cp, po, size);
+        }
+        if (menu) return false;
     }
     at = p.z > 1.5 ? po : pn;
     [branch] if (p.z > 1.5) c = IpPic(false, po, size, layer);

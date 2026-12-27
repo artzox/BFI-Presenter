@@ -601,7 +601,8 @@ HudOut PSWarpHud(float4 pos : SV_Position)
             }
         HudOut o4;
         o4.raw = d4 > gHudThr * 0.5 ? 1.0 : 0.0;
-        [branch] if (o4.raw > 0.5 && RimLight(uv, 0.4) >= 0.0) o4.raw = 0.0;
+        // t31: && works out both its sides in HLSL, so the rim was measured at every texel: 0.53 of the pass's 0.54 ms (RTX 5080, 4K)
+        [branch] if (o4.raw > 0.5) { if (RimLight(uv, 0.4) >= 0.0) o4.raw = 0.0; }
         o4.hud = (o4.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
         return o4;
     }
@@ -637,7 +638,7 @@ HudOut PSWarpHud(float4 pos : SV_Position)
     }
     HudOut o;
     o.raw = d > gHudThr ? 1.0 : 0.0;
-    [branch] if (o.raw > 0.5 && gHudMode == 0 && RimLight(uv, 0.4) >= 0.0) o.raw = 0.0;
+    [branch] if (o.raw > 0.5 && gHudMode == 0) { if (RimLight(uv, 0.4) >= 0.0) o.raw = 0.0; }
     o.hud = (o.raw > 0.5 && hPrev.Load(int3(int2(pos.xy), 0)) > 0.5) ? 1.0 : 0.0;
     return o;
 }
