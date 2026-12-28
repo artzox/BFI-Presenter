@@ -65,7 +65,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t49"
+#define BFI_VERSION "1.0.80-t50"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -901,6 +901,7 @@ static DeviceData *GetDev(void *key)
 static std::atomic<long> g_vkSleepSec{0};       // the game's Reflex sleep calls this second (rendered frames)
 static std::atomic<double> g_vkSleepLastT{0.0};  // last Reflex sleep call
 static std::atomic<int>  g_vkSleepLimitUs{0};    // Reflex frame limit applied in the game's sleep call, per rendered frame (0 = off)
+static std::atomic<long> g_dlssSec{0};          // DLSS calls of the main view since last read: one per rendered frame (1.0.80 t50)
 static std::atomic<int>  g_vkFgFactor{1};        // presents per rendered frame, from Reflex sleep calls
 static std::atomic<int>  g_vkOwnLimit{0};        // ReflexOwnLimit (copied from the settings)
 static std::atomic<int>  g_vkSleepGrid{1};       // SleepLimitGrid (copied from the settings)
@@ -4826,8 +4827,13 @@ static void PresenterThread(Swapchain *sc)
                     static bool fgIrregular = false;
                     // 1.0.79 t27: a clear whole ratio counts after that, too: set at 45 fps by hand before frame generation was found, the
                     // limit let 81 presents through (41 sleeps), was given up, and frame generation stayed unknown for the session (Indiana Jones).
-                    const bool fgClear = sleeping && rend >= 15 && fgDll && fgWhole && fgRatio >= 1.8 && !fgIrregular;
-                    if (sleeping && fpsA > 1.5 * rend && fgDll && fgWhole && (!g_vkAtSleepBad.load() || fgClear) && !fgIrregular)
+                    // 1.0.80 t50: DLSS called for about every presented frame: all of them rendered, whatever the sleeps say (a Vulkan test game's
+                    // came every second frame for some seconds at a time: read as frame generation five times in 8 minutes, and each time the
+                    // game was held to 30 fps and the automatic frame rate cap started again at 60).
+                    const long upscaled = g_dlssSec.exchange(0);
+                    const bool allRendered = fpsA >= 20.0 && upscaled >= 0.8 * fpsA;
+                    const bool fgClear = sleeping && rend >= 15 && fgDll && fgWhole && fgRatio >= 1.8 && !fgIrregular && !allRendered;
+                    if (!allRendered && sleeping && fpsA > 1.5 * rend && fgDll && fgWhole && (!g_vkAtSleepBad.load() || fgClear) && !fgIrregular)
                         cand = std::max(2, std::min(4, (int)(fpsA / rend + 0.5)));
                     {
                         const bool d = sleeping && rend > 0 && fpsA > 1.7 * rend && fpsA < 2.3 * rend && !fgDll;
@@ -4880,6 +4886,19 @@ static void PresenterThread(Swapchain *sc)
                         static double fgOnT[3] = { -1e9, -1e9, -1e9 }; static int fgOnN = 0;
                         // Not when presents and rendered frames then match (t28): that is the game switching it off, in its menu for one.
                         const bool fgSwitchedOff = rend > 0 && fgRatio > 0.9 && fgRatio < 1.1;
+                        // t50: and found, then gone again within 10 s, twice (the limit for it makes presents and sleeps match: that looked like
+                        // switching it off). Real frame generation stays on longer than that.
+                        static double fgSince = 0.0; static int fgBrief = 0;
+                        if (fgRun >= 3 && g_vkFgFactor.load() <= 1 && cand > 1) fgSince = Now();
+                        if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgIrregular)
+                        {
+                            fgBrief = Now() - fgSince < 10.0 ? fgBrief + 1 : 0;
+                            if (fgBrief >= 2)
+                            {
+                                fgIrregular = true;
+                                LOGI("BFI Presenter: frame generation found and gone within 10 s twice -- the game's Reflex sleeps don't come once per rendered frame; not looked for again this session");
+                            }
+                        }
                         if (fgRun >= 3 && g_vkFgFactor.load() > 1 && cand == 1 && !fgSwitchedOff && !fgIrregular)
                         {
                             fgOnT[fgOnN++ % 3] = Now();
@@ -6446,7 +6465,7 @@ static void OnEval(VkCommandBuffer cmd, const void *h, const void *params)
     pend[pendN++] = k;
     latest = k;
     seq++;
-    nUsed++;
+    nUsed++; g_dlssSec++;
     const int st = e.hasDepth ? 1 : 2;
     if (state.exchange(st) != st)
         LOGI("BFI Presenter: frame warp, the game's own motion: the game's motion vectors (%ux%u)%s from DLSS (Vulkan) are used", mv->w, mv->h,
