@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t43"
+#define BFI_ADDON_VERSION "1.0.80-t44"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3399,18 +3399,42 @@ float3 IpShaded(float3 c, bool newer, float f, float v)
 // block. Where the ones around it differ, each is replaced by the one of its neighbours that agrees best with them all (PSIpClean, once
 // after the search -- t43: t42 did it for every pixel of the screen, 5 ms a refresh at 4K), and the picture is mixed between the four nearest.
 bool IpSame(float4 a, float4 b, float2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
-float3 IpTake(float4 p, float2 cp, float2 size, bool layer)
+// 1.0.80 t44: is what stands there the HUD? Under solid HUD, or something that stands still on the screen while the scene moves (HUD the
+// layer leaves out: God of War 2018's thin lower lines). The search asks for one place in four and the answers beside it are shared, so the
+// picture asks again for each pixel, as a warped flash does (FetchWarped) -- without it those lines were drawn a second time, moved.
+bool IpHud(float2 p, float2 size, bool layer)
+{
+    const float2 q = clamp(p, 0.5, size - 0.5);
+    if (layer)
+    {
+        const float4 l = LayerAt(q, size);
+        if (l.r >= 0.0 && l.a > 0.85) return true;
+        if (l.r < 0.0 || l.a > 0.0 || any(l.rgb > 0.0)) return false;   // see-through HUD is taken out (IpPic)
+    }
+    bool r = false;
+    gStillPre = (flags & 32768) != 0;                     // (nearly every pixel of a moving scene ends here, after two reads)
+    [branch] if (Unchanged(int2(q)) || (flags & 131072) != 0) r = Still(int2(q), size);
+    gStillPre = false;
+    return r;
+}
+// false: the HUD covers it in what it would be taken from
+bool IpTake(float4 p, float2 cp, float2 size, bool layer, out float3 c)
 {
     const float f = 1.0 + warp, g = -warp;
-    float3 c;
-    [branch] if (p.z > 1.5) c = IpPic(false, cp - p.xy * f * size, size, layer);
+    const float2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
+    c = float3(0.0, 0.0, 0.0);
+    const bool moves = length(p.xy * size) > 1.5;
+    const bool hn = p.z < 1.5 && moves && IpHud(pn, size, layer), ho = (p.z < 0.5 || p.z > 1.5) && moves && IpHud(po, size, layer);
+    [branch] if (p.z > 1.5) { if (ho) return false; c = IpPic(false, po, size, layer); }
+    else if (p.z > 0.5) { if (hn) return false; c = IpPic(true, pn, size, layer); }
     else
     {
-        c = IpPic(true, cp + p.xy * g * size, size, layer);
-        [branch] if (p.z < 0.5 && ((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, cp - p.xy * f * size, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
+        if (hn && ho) return false;
+        [branch] if (!hn) c = IpPic(true, pn, size, layer);
+        [branch] if (hn || (!ho && ((uint)warpFixMode & 16u) == 0)) { const float3 o = IpPic(false, po, size, layer); c = hn ? o : lerp(o, c, f); }   // (Keep shadows with the object goes by the newer frame)
     }
     if (p.z > 0.5) c = IpShaded(c, p.z < 1.5, f, p.w);
-    return c;
+    return true;
 }
 bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
 {
@@ -3446,9 +3470,11 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         const float wt = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
         const float4 e = ipFlow.Load(int3(clamp(q0 + o, int2(0, 0), hi), 0));
         [branch] if (IpSame(e, p, size)) own += wt;
-        else if (e.z < 2.5 && wt > 0.02) { c += IpTake(e, cp, size, layer) * wt; sum += wt; }
+        else if (e.z < 2.5 && wt > 0.02) { float3 t; if (IpTake(e, cp, size, layer, t)) { c += t * wt; sum += wt; } }
     }
-    c = (c + IpTake(p, cp, size, layer) * own) / (own + sum);
+    { float3 t; if (IpTake(p, cp, size, layer, t)) { c += t * own; sum += own; } }
+    if (sum < 0.02) return false;                         // t44: the scene here is under the HUD wherever it could come from: as rendered
+    c /= sum;
     gFromPrev = p.z > 1.5; gFillSeen = p.z > 0.5 && frac(p.z) > 0.1 ? 2 : 0;   // FrameWarpInterpolateDebug
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
     return true;

@@ -293,21 +293,26 @@ bool MenuFrom(vec2 cp, vec2 p, vec2 size)                  // nothing to see her
 bool MenuHere(vec2 cp, vec2 p, vec2 size) { int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
 // t42 (as DX): one decision at odds with all those around it was drawn as a speck, and each of them as a hard block
 bool IpSame(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
-vec3 IpTake(vec4 p, vec2 cp, vec2 size)
+// t44 (as DX): false where what it would be taken from is HUD -- something that stands still on the screen while the scene moves
+bool IpHud(vec2 p, vec2 size) { return Still(ivec2(clamp(p, vec2(0.5), size - 0.5)), size); }
+bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
 {
     float f = 1.0 + pc.warp, g = -pc.warp;
     vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size, inv = 1.0 / size;
-    bool older = p.z > 1.5;
-    vec3 c;
-    if (older) c = PicCR(srcPrev, po, inv);
+    bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
+    c = vec3(0.0);
+    bool hn = p.z < 1.5 && moves && IpHud(pn, size), ho = (p.z < 0.5 || older) && moves && IpHud(po, size);
+    if (older) { if (ho) return false; c = PicCR(srcPrev, po, inv); }
+    else if (p.z > 0.5) { if (hn) return false; c = PicCR(srcLin, pn, inv); }
     else
     {
-        c = PicCR(srcLin, pn, inv);
-        if (p.z < 0.5 && (pc.warpSrc & 8192u) == 0u) c = mix(PicCR(srcPrev, po, inv), c, f);   // (Keep shadows with the object goes by the newer frame)
+        if (hn && ho) return false;
+        if (!hn) c = PicCR(srcLin, pn, inv);
+        if (hn || (!ho && (pc.warpSrc & 8192u) == 0u)) { vec3 o = PicCR(srcPrev, po, inv); c = hn ? o : mix(o, c, f); }   // (Keep shadows with the object goes by the newer frame)
     }
     if (p.z > 0.5)                                         // one frame alone: as bright as the mix beside it
         c = pc.outType == 2u ? max(c + (older ? f : -(1.0 - f)) * p.w, 0.0) : c * (older ? 1.0 + f * p.w : (1.0 + f * p.w) / (1.0 + p.w));
-    return c;
+    return true;
 }
 bool IpBoth(vec2 cp, vec2 size, out vec3 c)
 {
@@ -334,9 +339,11 @@ bool IpBoth(vec2 cp, vec2 size, out vec3 c)
         float wt = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
         vec4 e = texelFetch(ipFlow, clamp(q0 + o, ivec2(0), hi), 0);
         if (IpSame(e, p, size)) own += wt;
-        else if (e.z < 2.5 && wt > 0.02) { c += IpTake(e, cp, size) * wt; sum += wt; }
+        else if (e.z < 2.5 && wt > 0.02) { vec3 t; if (IpTake(e, cp, size, t)) { c += t * wt; sum += wt; } }
     }
-    c = (c + IpTake(p, cp, size) * own) / (own + sum);
+    { vec3 t; if (IpTake(p, cp, size, t)) { c += t * own; sum += own; } }
+    if (sum < 0.02) return false;                         // the scene here is under the HUD wherever it could come from: as rendered
+    c /= sum;
     gFromPrev = older;
     if ((pc.flags & 262144u) != 0u && p.z > 0.5) c = mix(c, fract(p.z) > 0.1 ? vec3(1.0, 1.0, 0.0) : older ? vec3(1.0, 0.0, 1.0) : vec3(0.0, 1.0, 1.0), 0.5);
     return true;
