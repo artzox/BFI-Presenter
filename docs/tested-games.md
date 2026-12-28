@@ -101,7 +101,7 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Game | Notes |
 | --- | --- |
 | Ashen | Standard setup |
-| Assassin's Creed Unity | Standard setup |
+| Assassin's Creed Unity | Standard setup. With RenoDX DLSS (`renodx-dlss.addon64`) it can freeze on a black screen while starting: end it in Task Manager and start it again (see the [settings guide](settings-guide.md#compatibility-switches)) |
 | Blade of Darkness (2021 remaster) | Standard setup |
 | Blair Witch | Standard setup |
 | Castlevania: Belmont's Curse (demo) | Standard setup |
