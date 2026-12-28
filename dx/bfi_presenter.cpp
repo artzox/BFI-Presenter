@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t35"
+#define BFI_ADDON_VERSION "1.0.80-t36"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4607,9 +4607,10 @@ static bool ShaderGet(ID3DBlob **out, bool *stopped)
             }
 #ifdef _WIN64
             // 1.0.80 t6: the hooks for the game's vectors go in meanwhile (25 s here), not after it: which DLSS feature is which is
-            // only seen as the game creates them
+            // only seen as the game creates them. Not in DX11 games (t36): there it isn't needed, and hooked before the game had made its
+            // DLSS feature, God of War 2018 with a DLSS bridge add-on crashed in the driver's DLSS library on the first start
             static double hookT = 0.0;
-            if (Now() - hookT >= 1.0) { hookT = Now(); slp::Tick(hookT); ngx::Tick(hookT); }
+            if (!g_dx11.load() && Now() - hookT >= 1.0) { hookT = Now(); slp::Tick(hookT); ngx::Tick(hookT); }
 #endif
             if (!told && Now() - t0 > 2.0)
             {
