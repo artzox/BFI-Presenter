@@ -56,6 +56,7 @@ if command -v glslangValidator >/dev/null 2>&1; then
     done
     # frame interpolation: the newer frame's motion pushed forward to the moment shown (clear, land, write, fill)
     for n in 0 1 2 3 4; do glslangValidator -V -DPASS=$n shaders/ipsplat.comp -o "$tmp/ipsplat$n.comp.spv" >/dev/null; done
+    for n in 0 1; do glslangValidator -V -DPASS=$n shaders/stillhud.comp -o "$tmp/stillhud$n.comp.spv" >/dev/null; done   # 1.0.80 t49
     python3 tools/genspv.py "$tmp" shaders_spv.h
     rm -rf "$tmp"
     echo "shaders recompiled into shaders_spv.h"

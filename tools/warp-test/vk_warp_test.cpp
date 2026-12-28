@@ -77,12 +77,15 @@ static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShad
     return p;
 }
 #include "../../vulkan/bfi_warp_vk.h"
+#include "../../vulkan/bfi_stillhud_vk.h"
 #include "gen_constants_vk.h"   // struct Constants, extracted from vulkan/bfi_presenter_vk.cpp by run_vk.sh
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { printf("FAILED %s: %d (line %d)\n", #x, (int)r_, __LINE__); return 1; } } while (0)
 
-int main()
+int main(int argc, char **argv)
 {
+    const bool hud = argc > 1 && !strcmp(argv[1], "hud");   // the frames with a see-through HUD (make_hud.py)
+    const bool find = argc > 2 && !strcmp(argv[2], "find"), plain = argc > 1 && !strcmp(argv[1], "plain");   // ... not in the mask: found from the picture (stillhud.comp); plain: the frames as they are, what is found there
     const uint32_t W = 1920, H = 1080;
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) { printf("no libvulkan\n"); return 1; }
@@ -154,7 +157,7 @@ int main()
         vi.image = stage[i]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
         vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         CHECK(D.CreateImageView(dev, &vi, nullptr, &sv[i]));
-        FILE *f = fopen(i == 0 ? "f0.rgba" : "f1.rgba", "rb");
+        FILE *f = fopen(hud ? (i == 0 ? "h0.rgba" : "h1.rgba") : i == 0 ? "f0.rgba" : "f1.rgba", "rb");
         if (!f || fread(hp, 1, (size_t)W * H * 4, f) != (size_t)W * H * 4) { printf("frames missing: run make_frames.py\n"); return 1; }
         fclose(f);
         Begin();
@@ -242,12 +245,19 @@ int main()
     const uint32_t GW = W / 2, GH = H / 2;
     auto half = [](float f) -> uint16_t { if (f == 0.0f) return 0; int e; const float m = frexpf(fabsf(f), &e); return (uint16_t)((f < 0 ? 0x8000 : 0) | (e + 14) << 10 | ((int)(m * 2048.0f + 0.5f) & 1023)); };
     { uint16_t *o = (uint16_t *)hp; const uint16_t px[4] = { half(22.0f / W), half(-7.0f / H), half(2.0f), half(0.5f) }; for (uint32_t i = 0; i < GW * GH; i++) memcpy(o + 4 * i, px, 8); }
+    if (hud && !find)                                    // the HUD capture's mask, as gameflow.comp writes it
+    {
+        std::vector<uint8_t> k(GW * GH); FILE *f = fopen("hud.mask", "rb");
+        if (!f || fread(k.data(), 1, k.size(), f) != k.size()) { printf("hud.mask missing: run make_hud.py\n"); return 1; }
+        fclose(f);
+        const uint16_t no[4] = { 0, 0, 0, half(-1.0f) }; for (uint32_t i = 0; i < GW * GH; i++) if (k[i]) memcpy((uint16_t *)hp + 4 * i, no, 8);
+    }
     for (uint32_t i = 0; i < kStage; i++)
     {
         VkImageCreateInfo ii = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
         ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R16G16B16A16_SFLOAT; ii.extent = { GW, GH, 1 };
         ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         if (!CreateImageMem(d, ii, &gf[i], &gm[i])) { printf("motion image failed\n"); return 1; }
         VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
         vi.image = gf[i]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = ii.format; vi.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
@@ -283,6 +293,13 @@ int main()
         FILE *o = fopen(name, "wb"); fwrite(hp, 1, (size_t)w * h * bpp, o); fclose(o);
     };
 
+    if (find || plain)
+    {
+        StillHudVk sh; if (!sh.Ensure(d, GW, GH)) { printf("stillhud FAILED\n"); return 1; }
+        for (int i = 0; i < 3; i++) { Begin(); sh.Record(d, cb, 1, sv[1], sv[0], gv[1], W, H, false); Run(); }   // (a place counts as HUD from the third frame on)
+        Download(gf[1], VK_IMAGE_LAYOUT_GENERAL, GW, GH, 8, "found.f16");
+        if (plain) return 0;
+    }
     // the presenter's sequence: frame 1 shown, frame 2 shown, then frame 2 shown half a frame and a frame ahead
     const float shares[] = { 0.0f, 0.5f, 1.0f };
     for (int pass = 0; pass < 4; pass++)
@@ -334,7 +351,7 @@ int main()
         D.CmdPushConstants(cb, plC, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c), &c);
         D.CmdDispatch(cb, (W + 7) / 8, (H + 7) / 8, 1);
         Run();
-        Download(out, VK_IMAGE_LAYOUT_GENERAL, W, H, 4, "out_between.rgba");
+        Download(out, VK_IMAGE_LAYOUT_GENERAL, W, H, 4, hud ? "out_hud.rgba" : "out_between.rgba");
     }
     return 0;
 }

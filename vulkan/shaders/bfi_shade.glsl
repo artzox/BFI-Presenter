@@ -298,6 +298,7 @@ bool IpSame(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && leng
 bool IpHud(vec2 p, vec2 m, vec2 size)
 {
     vec2 q = clamp(p, vec2(0.5), size - 0.5);
+    if (GameFlowRaw(q / size).w < -0.5) return true;       // t49: the HUD capture's (it stands where it stood: for the frame before too)
     ivec2 i = ivec2(q);
     gStillPre = (pc.flags & 16384u) != 0u;
     vec3 a = StillCur(i);
@@ -377,7 +378,9 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if (RsWindow(fc, 0.0)) return false;                  // ReShade's window: as rendered
     if ((pc.flags & 65536u) != 0u && (pc.warpSrc & 16384u) != 0u)
     {
-        if (InOsd(fc) || Still(ivec2(fc), size)) return false;
+        // t49: the HUD capture's HUD as rendered, as in a moved flash below -- a see-through one is never the same in two frames, so only
+        // the capture knows it (it was drawn from both frames, moved with the scene behind it)
+        if (InOsd(fc) || GameFlowRaw(fc * inv).w < -0.5 || Still(ivec2(fc), size)) return false;
         return IpBoth(fc, size, c);
     }
     vec2 d = WarpShift(fc * inv) * size;

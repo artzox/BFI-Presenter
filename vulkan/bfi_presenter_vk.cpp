@@ -65,7 +65,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t48"
+#define BFI_VERSION "1.0.80-t49"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -331,6 +331,7 @@ struct Settings
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
     int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
+    int   hudFind = 1;          // FrameWarpHudFromPicture (1.0.80 t49, ini only): a HUD the capture doesn't find is found from the picture
     int   hudLens = 1;          // FrameWarpHudLens (1.0.80 t47, as DX, ini only): what is from before a lens among ReShade's effects follows it
     int   warpHalfTurn = 1;     // FrameWarpHalfwayTurn (1.0.80 t35, as DX, ini only): later still while the camera turns fast
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
@@ -508,7 +509,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
-    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0;
+    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0; s.hudFind = KvInt(kv, "FrameWarpHudFromPicture", 1) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
@@ -1484,6 +1485,7 @@ static VkShaderModule MakeShader(DeviceData *d, const uint32_t *code, size_t byt
 static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShaderModule cs);
 #include "../common/bfi_lens_watch.h"   // a lens in the finished picture (1.0.80 t47)
 #include "bfi_warp_vk.h"   // frame warp: the motion passes and the BFI shader's set 2
+#include "bfi_stillhud_vk.h"   // a HUD found from the picture (1.0.80 t49)
 #include "bfi_reflex_vk.h" // the driver's Reflex behind the presenter: FrameGenReflexFix, the cost test
 #include "bfi_crt_vk.h"    // CRT hand-off: CRT-Standalone's pattern after frame warp
 
@@ -6824,7 +6826,36 @@ static void TuneTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneL
 // After the motion pass on this slot's command buffer: the candidates and the kept frame (every third game frame), and the
 // scores of the last ones against this frame (the next game frame).
 #include "bfi_lens_vk.h"   // a lens in the finished picture (1.0.80 t47)
-static void LensDrop(DeviceData *d, Swapchain *sc) { lensvk::Drop(d, sc); }
+static StillHudVk stillHud;                                                 // 1.0.80 t49
+static Swapchain *stillOf = nullptr, *lastSc = nullptr; static int lastSlot = -1;   // the slot of the present before
+static void LensDrop(DeviceData *d, Swapchain *sc)
+{
+    lensvk::Drop(d, sc);
+    if (lastSc == sc) { lastSc = nullptr; lastSlot = -1; }
+    if (stillOf == sc) { stillHud.Drop(d); stillOf = nullptr; }
+}
+// 1.0.80 t49: the HUD capture found nothing for this frame (Uncharted in some scenes: its see-through HUD moved with the scene and showed twice):
+// what stands still over the moving scene is looked for in the picture, this frame against the one before, and marked in the motion as the
+// capture's is (bfi_stillhud_vk.h)
+static void FindHud(DeviceData *d, Swapchain *sc, uint32_t slot, int before, VkCommandBuffer cb, bool captured)
+{
+    static uint32_t frames = 0, cap = 0, looked = 0; static double t0 = 0.0; static int said = 0;
+    const double t = Now();
+    if (t0 == 0.0) t0 = t;
+    frames++; if (captured) cap++;
+    if (t - t0 >= 10.0)
+    {
+        if (said < 40) { said++; LOGI("BFI Presenter: HUD: last %.0f s: captured in %u of %u frames, looked for in the picture in %u", t - t0, cap, frames, looked); }
+        frames = cap = looked = 0; t0 = t;
+    }
+    if (captured || !g_shared.hudFind || before < 0 || before == (int)slot || stillHud.failed || (stillOf && stillOf != sc)) return;
+    const bool pre = sc->preOk[slot] && sc->preOk[before] && sc->preView[slot] && sc->preView[before];
+    if (!pre && (!sc->stageView[slot] || !sc->stageView[before])) return;
+    if (!stillHud.Ensure(d, sc->gW, sc->gH)) { if (stillHud.failed) LOGW("BFI Presenter: HUD: not looked for in the picture: its passes could not be made (Vulkan)"); return; }
+    stillOf = sc; looked++;
+    stillHud.Record(d, cb, slot, pre ? sc->preView[slot] : sc->stageView[slot], pre ? sc->preView[before] : sc->stageView[before], sc->gFlowView[slot],
+                    sc->extent.width, sc->extent.height, sc->format == VK_FORMAT_R16G16B16A16_SFLOAT);
+}
 static void LensLook(DeviceData *d, Swapchain *sc, VkCommandBuffer cb, uint32_t s) { lensvk::Look(d, sc, cb, s); }
 static bool LensBend(DeviceData *d, Swapchain *sc, VkCommandBuffer cb, uint32_t s) { return lensvk::Bend(d, sc, cb, s); }
 static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuffer cb, const GPush &gp, bool cut, const VkDescriptorImageInfo *in6)
@@ -7039,6 +7070,8 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     if (slot >= kStage) return;
     sc->gPend[slot] = false;
     std::lock_guard<std::mutex> l(lk);
+    const int slotBefore = lastSc == sc ? lastSlot : -1;
+    lastSc = sc; lastSlot = (int)slot;
     const double tn = Now();
     for (size_t i = 0; i < retired.size();)
     {
@@ -7132,6 +7165,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &sets[k][slot], 0, nullptr);
     d->CmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gp), &gp);
     d->CmdDispatch(cb, (sc->gW + 7) / 8, (sc->gH + 7) / 8, 1);
+    if (f == 1 && !e.reset) FindHud(d, sc, slot, slotBefore, cb, hud);
     b = ImgBarrier(sc->gFlow[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     sc->gFlowInit[slot] = true;
