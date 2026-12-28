@@ -353,6 +353,14 @@ static bool Views(VkImageView *after, VkImageView *before, bool *layer)
     }
     return false;
 }
+// The images of those two copies (the frame capture), when Views gave them
+static bool Imgs(const gvk::Img **after, const gvk::Img **before)
+{
+    std::lock_guard<std::mutex> l(lk);
+    if (lastPair < 0 || !pairs[lastPair].a.img || !pairs[lastPair].b.img) return false;
+    *after = &pairs[lastPair].a; *before = &pairs[lastPair].b;
+    return true;
+}
 // At the game's present: a new frame; once in 10 s, how often the HUD was found.
 static void AtPresent(VkExtent2D ext)
 {
@@ -386,6 +394,7 @@ static void RpBegin(VkCommandBuffer, const VkRenderPassBeginInfo *) {}
 static void RBegin(VkCommandBuffer, const VkRenderingInfo *) {}
 static void Draw(VkCommandBuffer, uint32_t, bool) {}
 static bool Views(VkImageView *, VkImageView *, bool *) { return false; }
+static bool Imgs(const gvk::Img **, const gvk::Img **) { return false; }
 static void AtPresent(VkExtent2D) {}
 static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out)
 { return GetDev(Key(d))->CreateRenderPass(d, ci, a, out); }

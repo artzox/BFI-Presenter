@@ -26,7 +26,7 @@ static const Def kDef[Count] = {
     { "KeyRollingScan", "Rolling scan",            "{roll}",   'S' },
     { "KeyOsdReset",    "Reset display totals",    "{zero}",   'Z' },
     { "KeyCostTest",    "Cost test",               "{cost}",   'T' },
-    { "KeyCapture",     "Frame capture (DX only)", "{cap}",    'G' },
+    { "KeyCapture",     "Frame capture", "{cap}",    'G' },
     { "KeyReloadIni",   "Reload the ini",          "{ini}",    'R' },
     { "KeyRebuild",     "Rebuild (Vulkan only)",   "{vk}",     'O' },
 };

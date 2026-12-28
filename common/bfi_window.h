@@ -1250,8 +1250,6 @@ static void KeyRow(int i, bool full)
     const char *label = keys::kDef[i].label;
 #ifndef BFI_VK
     if (i == keys::Rebuild) return;                          // the other version's own
-#else
-    if (i == keys::Capture) return;
 #endif
     const int c = keys::combo[i].load(), src = keys::from[i].load();
     const bool ch = c != keys::Default(i) && src != 2, wait = keys::listening.load() == i;

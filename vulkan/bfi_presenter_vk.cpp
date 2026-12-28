@@ -63,9 +63,10 @@
 struct Swapchain; struct DeviceData;
 namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_t id); static void Tick(double t); static int State(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); static void ScaleTextNow(char *w, size_t n); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
-namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
+namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
+namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t50"
+#define BFI_VERSION "1.0.80-t51"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -332,6 +333,7 @@ struct Settings
     int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
     int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
     int   hudFind = 1;          // FrameWarpHudFromPicture (1.0.80 t49, ini only): a HUD the capture doesn't find is found from the picture
+    int   capArea = 0;          // FrameCaptureArea (1.0.80 t51, as DX, ini only): the part a frame capture keeps -- 0 the middle, 1 lower right, 2 lower left (HUD)
     int   hudLens = 1;          // FrameWarpHudLens (1.0.80 t47, as DX, ini only): what is from before a lens among ReShade's effects follows it
     int   warpHalfTurn = 1;     // FrameWarpHalfwayTurn (1.0.80 t35, as DX, ini only): later still while the camera turns fast
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
@@ -509,7 +511,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
-    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0; s.hudFind = KvInt(kv, "FrameWarpHudFromPicture", 1) ? 1 : 0;
+    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0; s.hudFind = KvInt(kv, "FrameWarpHudFromPicture", 1) ? 1 : 0; s.capArea = Clamp(KvInt(kv, "FrameCaptureArea", 0), 0, 2);
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
@@ -901,6 +903,7 @@ static DeviceData *GetDev(void *key)
 static std::atomic<long> g_vkSleepSec{0};       // the game's Reflex sleep calls this second (rendered frames)
 static std::atomic<double> g_vkSleepLastT{0.0};  // last Reflex sleep call
 static std::atomic<int>  g_vkSleepLimitUs{0};    // Reflex frame limit applied in the game's sleep call, per rendered frame (0 = off)
+static std::atomic<double> g_capBusyT{-100.0};   // a frame capture is being made (until then), or ended then (1.0.80 t51)
 static std::atomic<long> g_dlssSec{0};          // DLSS calls of the main view since last read: one per rendered frame (1.0.80 t50)
 static std::atomic<int>  g_vkFgFactor{1};        // presents per rendered frame, from Reflex sleep calls
 static std::atomic<int>  g_vkOwnLimit{0};        // ReflexOwnLimit (copied from the settings)
@@ -1484,6 +1487,7 @@ static bool KeyCombo(int k)
 // ---------------------------------------------------------------- presenter resources
 static VkShaderModule MakeShader(DeviceData *d, const uint32_t *code, size_t bytes);
 static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShaderModule cs);
+#include "../common/bfi_pack.h"        // packing for the frame capture
 #include "../common/bfi_lens_watch.h"   // a lens in the finished picture (1.0.80 t47)
 #include "bfi_warp_vk.h"   // frame warp: the motion passes and the BFI shader's set 2
 #include "bfi_stillhud_vk.h"   // a HUD found from the picture (1.0.80 t49)
@@ -4194,6 +4198,10 @@ static void PresenterThread(Swapchain *sc)
             // a moment the player noticed (a stutter, a lost frame limit) in a long session.
             if (mNow && !kMark) { LOGI("BFI Presenter: ---- marker ----"); markReq = true; }
             kMark = mNow;
+            static bool kCap = false;
+            const bool cNow = KeyCombo('G');
+            if (cNow && !kCap) gvk::fcap::Ask();                 // frame capture (1.0.80 t51)
+            kCap = cNow;
             const bool kNow = KeyCombo('O');
             // (held keys aren't taken again by the new swap chain's presenter right after a rebuild)
             if (kNow && !kRebuild && t - g_lastRebuildT > 1.0) { rebuildReq = true; LOGI("BFI Presenter: rebuilding the swap chain (asked for)"); }
@@ -4602,9 +4610,10 @@ static void PresenterThread(Swapchain *sc)
                         if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
                         static double unsettledT = -100.0;
-                        if (fps < 0.5 * r) unsettledT = t;
+                        const bool capturing = t < g_capBusyT.load() + 3.0;   // a frame capture holds the game up: not its rate (as DX)
+                        if (fps < 0.5 * r || capturing) unsettledT = t;
                         static double f5[5] = {}, f5T = -100.0; static int f5n = 0;
-                        if (t - f5T > 1.5) f5n = 0;
+                        if (t - f5T > 1.5 || capturing) f5n = 0;
                         f5T = t;
                         f5[f5n % 5] = fps; f5n++;
                         const int have = std::min(f5n, 5);
@@ -6314,7 +6323,7 @@ static void FreeImg(DeviceData *d, Img &i)
     i = Img();
 }
 static bool MakeImg(DeviceData *d, Img &i, VkFormat fmt, uint32_t w, uint32_t h,
-                    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)   // (read by the frame capture)
 {
     VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
     ici.imageType = VK_IMAGE_TYPE_2D;
@@ -6845,11 +6854,13 @@ static void TuneTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneL
 // After the motion pass on this slot's command buffer: the candidates and the kept frame (every third game frame), and the
 // scores of the last ones against this frame (the next game frame).
 #include "bfi_lens_vk.h"   // a lens in the finished picture (1.0.80 t47)
+#include "bfi_capture_vk.h"   // frame capture (1.0.80 t51)
 static StillHudVk stillHud;                                                 // 1.0.80 t49
 static Swapchain *stillOf = nullptr, *lastSc = nullptr; static int lastSlot = -1;   // the slot of the present before
 static void LensDrop(DeviceData *d, Swapchain *sc)
 {
     lensvk::Drop(d, sc);
+    fcap::Drop(sc);
     if (lastSc == sc) { lastSc = nullptr; lastSlot = -1; }
     if (stillOf == sc) { stillHud.Drop(d); stillOf = nullptr; }
 }
@@ -7091,6 +7102,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     std::lock_guard<std::mutex> l(lk);
     const int slotBefore = lastSc == sc ? lastSlot : -1;
     lastSc = sc; lastSlot = (int)slot;
+    fcap::Watch(d, sc, slot, cb);
     const double tn = Now();
     for (size_t i = 0; i < retired.size();)
     {
@@ -7186,8 +7198,13 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     d->CmdDispatch(cb, (sc->gW + 7) / 8, (sc->gH + 7) / 8, 1);
     if (f == 1 && !e.reset) FindHud(d, sc, slot, slotBefore, cb, hud);
     b = ImgBarrier(sc->gFlow[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     sc->gFlowInit[slot] = true;
+    {
+        const Img *ia = nullptr, *ib = nullptr;
+        const bool two = hud && !hudLayer && hcv::Imgs(&ia, &ib);
+        fcap::Record(d, sc, slot, cb, e, gp, two ? ib : nullptr, two ? ia : nullptr);
+    }
     if (!e.reset) CamRecord(d, sc, slot, cb);
     // 1.0.76 test, FrameWarpSelfTune: not with frame generation (a shown frame isn't a whole game frame on)
     if (TuneResting() && !g_shared.warpScaleChk) tuneSeq += 2;                       // a frame kept before the rest is never scored against one after it
@@ -7466,6 +7483,7 @@ static bool Letterboxed()
 #else
 static void AtPresent(DeviceData *, Swapchain *, uint32_t, VkCommandBuffer) {}
 static void LensDrop(DeviceData *, Swapchain *) {}
+namespace fcap { static void Ask() { LOGW("BFI Presenter: frame capture: not in 32-bit games (they give no motion)"); } static void End() {} }
 static void LensLook(DeviceData *, Swapchain *, VkCommandBuffer, uint32_t) {}
 static bool LensBend(DeviceData *, Swapchain *, VkCommandBuffer, uint32_t) { return false; }
 static void TuneTextNow(char *w, size_t n) { if (n) w[0] = 0; }
@@ -9076,6 +9094,7 @@ static VKAPI_ATTR void VKAPI_CALL Bfi_DestroyDevice(VkDevice device, const VkAll
         d->DestroySwapchainKHR(device, sc->real, nullptr);
         delete sc;
     }
+    gvk::fcap::End();
     d->DestroyDevice(device, a);
     delete d;
 }
