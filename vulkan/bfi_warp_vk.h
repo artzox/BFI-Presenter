@@ -35,12 +35,13 @@ struct WarpVk
     // passes
     VkDescriptorSetLayout dslP = VK_NULL_HANDLE;
     VkPipelineLayout      plP = VK_NULL_HANDLE;
-    VkShaderModule        cs[4] = {};
-    VkPipeline            pso[4] = {};                // luma, down, flow, smooth
+    VkShaderModule        cs[5] = {};
+    VkPipeline            pso[5] = {};                // luma, down, flow, smooth, the camera's turn (1.0.80 t40)
     VkDescriptorPool      dpP = VK_NULL_HANDLE;
     VkDescriptorSet       setLuma[2][kStage] = {};    // ta = the game frame in slot s, dst = luma[p][0]
     VkDescriptorSet       setDown[2][kLevels] = {};   // l >= 1: ta = luma[p][l-1], dst = luma[p][l]
     VkDescriptorSet       setFlow[2][kLevels] = {};   // newer pyramid p: ta = luma[p][l], tb = luma[1-p][l], tc = flow[l+1], dst = flow[l]
+    VkDescriptorSet       setCam[2][4] = {};          // the camera's turn (as DX RecordFlow): its tries in corners of flow[1], flow[2]; the best in flow[3]
     VkDescriptorSet       setSmooth = VK_NULL_HANDLE; // ta = flow[kLast], dst = out
     // the BFI shader's set 2: flow (out), the frame shown before (prev slot), this frame with the linear sampler (pick slot)
     VkDescriptorSetLayout dslW = VK_NULL_HANDLE;
@@ -373,16 +374,16 @@ struct WarpVk
         for (int l = 0; p && l < kLevels; l++) p = MakeImage(d, Flow(l), w[l], h[l]);
         if (p)
         {
-            VkDescriptorSetLayoutBinding b[4] = {};
-            for (int i = 0; i < 4; i++)
+            VkDescriptorSetLayoutBinding b[5] = {};
+            for (int i = 0; i < 5; i++)
             {
                 b[i].binding = (uint32_t)i;
-                b[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                b[i].descriptorType = i != 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 b[i].descriptorCount = 1;
                 b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
             }
             VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-            dli.bindingCount = 4;
+            dli.bindingCount = 5;
             dli.pBindings = b;
             p = d->CreateDescriptorSetLayout(dev, &dli, nullptr, &dslP) == VK_SUCCESS;
             VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(WarpPush) };
@@ -395,9 +396,9 @@ struct WarpVk
         }
         if (p)
         {
-            const uint32_t *code[4] = { kWarpLumaSpv, kWarpDownSpv, kWarpFlowSpv, kWarpSmoothSpv };
-            const size_t bytes[4] = { sizeof(kWarpLumaSpv), sizeof(kWarpDownSpv), sizeof(kWarpFlowSpv), sizeof(kWarpSmoothSpv) };
-            for (int i = 0; p && i < 4; i++)
+            const uint32_t *code[5] = { kWarpLumaSpv, kWarpDownSpv, kWarpFlowSpv, kWarpSmoothSpv, kWarpCamSpv };
+            const size_t bytes[5] = { sizeof(kWarpLumaSpv), sizeof(kWarpDownSpv), sizeof(kWarpFlowSpv), sizeof(kWarpSmoothSpv), sizeof(kWarpCamSpv) };
+            for (int i = 0; p && i < 5; i++)
             {
                 cs[i] = MakeShader(d, code[i], bytes[i]);
                 pso[i] = cs[i] ? MakeComputePipeline(d, plP, cs[i]) : VK_NULL_HANDLE;
@@ -416,8 +417,8 @@ struct WarpVk
         }
         if (p)
         {
-            const uint32_t nSets = 2 * kStage + 2 * kLevels + 2 * kLevels + 1 + kStage + kStage * kStage;   // + kStage: FrameWarpMeasuredWhereWrong (1.0.75); + kStage^2: FrameWarpKeepShadows (1.0.77)
-            VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * nSets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nSets } };
+            const uint32_t nSets = 2 * kStage + 2 * kLevels + 2 * kLevels + 8 + 1 + kStage + kStage * kStage;   // + kStage: FrameWarpMeasuredWhereWrong (1.0.75); + kStage^2: FrameWarpKeepShadows (1.0.77)
+            VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * nSets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nSets } };
             VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
             dpi.maxSets = nSets;
             dpi.poolSizeCount = 2;
@@ -451,9 +452,22 @@ struct WarpVk
                     for (int lv = 0; lv < kLevels; lv++)
                     {
                         setFlow[pp][lv] = sets[k++];
-                        // the top level: the pair before's evened-out motion (1.0.62, mode +4) in place of a coarser level
-                        const VkImageView coarser = lv + 1 < kLevels ? view[Flow(lv + 1)] : view[Out()];
+                        // the top level: the camera's turn (1.0.80 t40, mode +16) in place of a coarser level
+                        const VkImageView coarser = view[Flow(lv + 1 < kLevels ? lv + 1 : 3)];
                         WriteSet(d, setFlow[pp][lv], view[Luma(pp, lv)], G, view[Luma(1 - pp, lv)], G, coarser, G, view[Flow(lv)]);
+                        // the pair before's evened-out motion (1.0.62, mode +4; every level since 1.0.80 t40, as DX)
+                        VkDescriptorImageInfo oi = { lin, view[Out()], G };
+                        VkWriteDescriptorSet ow = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+                        ow.dstSet = setFlow[pp][lv]; ow.dstBinding = 4; ow.descriptorCount = 1;
+                        ow.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; ow.pImageInfo = &oi;
+                        d->UpdateDescriptorSets(dev, 1, &ow, 0, nullptr);
+                    }
+                for (int pp = 0; pp < 2; pp++)
+                    for (int c = 0; c < 4; c++)
+                    {
+                        static const int lv[4] = { 4, 2, 1, 1 }, to[4] = { 1, 2, 1, 3 }, from[4] = { 2, 1, 2, 1 };
+                        setCam[pp][c] = sets[k++];
+                        WriteSet(d, setCam[pp][c], view[Luma(pp, lv[c])], G, view[Luma(1 - pp, lv[c])], G, view[Flow(from[c])], G, view[Flow(to[c])]);
                     }
                 setSmooth = sets[k++];
                 WriteSet(d, setSmooth, view[Flow(kLast)], G, view[Flow(kLast)], G, view[Flow(kLast)], G, view[Out()]);
@@ -489,7 +503,7 @@ struct WarpVk
     void Release(DeviceData *d)
     {
         VkDevice dev = d->device;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 5; i++)
         {
             if (pso[i]) d->DestroyPipeline(dev, pso[i], nullptr);
             if (cs[i]) d->DestroyShaderModule(dev, cs[i], nullptr);
@@ -619,17 +633,25 @@ struct WarpVk
 
     // The motion from the frame before to the newest, coarse to fine, then evened out. Once per pair of frames.
     // match (1.0.62, FrameWarpPictureMatch): patches compared without their own brightness (mode +8), and the pair
-    // before's motion tried at the top level (mode +4) where that pair ended at this one's older frame
+    // before's motion tried (mode +4) where that pair ended at this one's older frame
     void RecordFlow(DeviceData *d, VkCommandBuffer cb, bool match)
     {
         ToGeneral(d, cb);
         const int top = kLevels - 1;
         const bool prior = match && outNew != 0 && outNew == id[1 - cur];
+        const bool cam = match && w[1] >= 64 && h[1] >= 64 && w[2] >= 32;   // t40: the camera's turn first
+        for (int c = 0; cam && c < 4; c++)
+        {
+            static const uint32_t tw[4] = { 49, 27, 27, 1 }, th[4] = { 51, 9, 9, 1 };
+            WarpPush wp = {};
+            wp.texelX = 1.0f / (float)w[0]; wp.texelY = 1.0f / (float)h[0]; wp.mode = (uint32_t)c;
+            Pass(d, cb, 4, setCam[cur][c], wp, tw[c], th[c]);
+        }
         for (int l = top; l >= kLast; l--)
         {
             WarpPush wp = {};
             wp.texelX = 1.0f / (float)w[l]; wp.texelY = 1.0f / (float)h[l];
-            wp.mode = (l < top ? 1u : 0u) | (l == kLast ? 2u : 0u) | (prior && l == top ? 4u : 0u) | (match ? 8u : 0u);
+            wp.mode = (l < top ? 1u : 0u) | (l == kLast ? 2u : 0u) | (prior ? 4u : 0u) | (match ? 8u : 0u) | (!cam ? 0u : l == top ? 16u : 32u);
             if (l < top) { wp.texel2X = 1.0f / (float)w[l + 1]; wp.texel2Y = 1.0f / (float)h[l + 1]; }
             Pass(d, cb, 2, setFlow[cur][l], wp, w[l], h[l]);
         }

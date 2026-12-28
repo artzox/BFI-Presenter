@@ -37,7 +37,7 @@ cbuffer W : register(b0)
                      // evening-out pass for whole-picture motion: 1 / size of the level the vectors come from
     uint   wmode;    // brightness pass: 1 = the frame is linear (scRGB); motion pass: 1 = start from the coarser level,
                      // +2 = the last level, +4 = t3 holds the motion of the pair before (it ended at this pair's older
-                     // frame), +8 = patches compared without their own brightness (1.0.62). Evening-out pass: 1 = whole-picture motion
+                     // frame), +8 = patches compared without their own brightness (1.0.62), +16 = the smallest level: tc holds the camera's turn (1.0.80), +32 = the others then. Evening-out pass: 1 = whole-picture motion
 };
 Texture2D<float4> ta : register(t0);   // brightness: the game frame / the finer level. Motion: this level, newer frame
 Texture2D<float4> tb : register(t1);   // motion: this level, older frame
@@ -96,6 +96,58 @@ float PatchCost(float2 uv, float2 f, float cur[9], float curMean)
     return c + 2.25 * abs(curMean - m);
 }
 
+// 1.0.80 t40: one turn of the camera for the whole picture. Each patch looks for itself, and in tiles, bricks or a fence many places match equally
+// well: every part of the wall chose another one, and the pattern swam when the camera turned (tiled rooms: 78 pixels off on average, 14 with
+// this; Control, a fast turn: 275 and 40). One turn has to fit everywhere at once, and with perspective a wrong one doesn't: the whole picture
+// decides it, and the patches start from it. Little pictures of tries, one try a pixel: x, y = the motion in the middle (uv), z = the
+// picture's height to the eye's distance (field of view), w = how badly it fits.
+// wmode 0: 49 x 17 turns for three fields of view, on the smallest level; 1 and 2: 9 x 9 around the best of those, finer, twice; 3: the best.
+float2 CamMove(float2 uv, float4 m, float ar)
+{
+    const float2 p = (uv - 0.5) * float2(ar, 1.0) / m.z;
+    return float2(m.x * (1.0 + p.x * p.x) + m.y / ar * p.x * p.y, m.y * (1.0 + p.y * p.y) + m.x * ar * p.x * p.y);
+}
+float CamCost(float4 m, float ar, int2 n)
+{
+    float s = 0.0, k = 0.0;
+    [loop] for (int j = 0; j < n.y; j++)
+        [loop] for (int i = 0; i < n.x; i++)
+        {
+            const float2 uv = (float2(float(i), float(j)) + 0.5) / float2(n), o = uv - CamMove(uv, m, ar);
+            if (o.x < 0.0 || o.y < 0.0 || o.x > 1.0 || o.y > 1.0) continue;
+            s += min(abs(ta.SampleLevel(linClamp, uv, 0).r - tb.SampleLevel(linClamp, o, 0).r), 0.12);   // (at most this: someone walking, a HUD)
+            k += 1.0;
+        }
+    return k > 0.35 * float(n.x * n.y) ? s / k : 9.0;
+}
+float4 CamBest(int2 n)
+{
+    float4 b = float4(0.0, 0.0, 1.0, 100.0);
+    [loop] for (int j = 0; j < n.y; j++) [loop] for (int i = 0; i < n.x; i++) { const float4 c = tc.Load(int3(i, j, 0)); if (c.w < b.w) b = c; }
+    return b;
+}
+float4 Cam(int2 q)
+{
+    const float ar = texel.y / texel.x;
+    if (wmode == 3u) return CamBest(int2(27, 9));
+    if (wmode == 0u)
+    {
+        const int k = q.y / 17;
+        const int2 o = int2(q.x - 24, q.y - 17 * k - 8);
+        float4 m = float4(float2(o) / 90.0 / float2(ar, 1.0), k == 0 ? 0.7 : k == 1 ? 1.0 : 1.6, 0.0);
+        m.w = CamCost(m, ar, int2(24, 14)) + 0.0002 * length(float2(o));
+        return m;
+    }
+    const bool fine = wmode == 2u;
+    float4 m; if (fine) m = CamBest(int2(27, 9)); else m = CamBest(int2(49, 51));
+    const int k = q.x / 9;
+    m.xy += float2(int2(q.x - 9 * k, q.y) - 4) * (fine ? 1.0 / 1440.0 : 1.0 / 360.0) / float2(ar, 1.0);
+    m.z *= 1.0 + float(k - 1) * (fine ? 0.08 : 0.2);
+    m.w = CamCost(m, ar, int2(32, 18));
+    return m;
+}
+float4 PSWarpCam(float4 pos : SV_Position) : SV_Target { return Cam(int2(pos.xy)); }
+
 // Motion: xy = how far the picture at this point moved from the older frame to the newer one (uv), z = confidence.
 float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
 {
@@ -133,6 +185,12 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
             float c = PatchCost(uv, pf, cur, curMean) + 0.005;
             if (c < bestC) { bestC = c; best = pf; }
         }
+        if ((wmode & 16) != 0)                           // t40: the camera's turn, unless something else matches far better
+        {
+            const float2 f = CamMove(uv, tc.Load(int3(0, 0, 0)), texel.y / texel.x);
+            float c = PatchCost(uv, f, cur, curMean);
+            if (c < bestC + 0.3) { bestC = c; best = f; }
+        }
         lead = best;                                     // refined around what was found
     }
     else
@@ -140,7 +198,9 @@ float4 PSWarpFlow(float4 pos : SV_Position) : SV_Target
         static const float2 kN[5] = { float2(0.0, 0.0), float2(1.0, 0.0), float2(-1.0, 0.0), float2(0.0, 1.0), float2(0.0, -1.0) };
         // The level above already found this area's motion: it is kept unless standing still or a neighbour's
         // motion matches clearly better. (Preferring "still" here left low-contrast areas behind in a pan.)
-        bestC += 0.01;
+        // t40 (wmode +32, with the camera's turn found): standing still has to match far better. On plain tiles or a flat wall it matches
+        // about as well as anything, and held patches of a moving wall in place; what is the same in both frames is held further up.
+        bestC += (wmode & 32) != 0 ? 0.15 : 0.01;
         for (int k = 0; k < 5; k++)
         {
             float2 f = tc.SampleLevel(linClamp, uv + kN[k] * texel2, 0).xy;
@@ -1215,7 +1275,7 @@ struct WarpGpu
     ID3D12Resource       *flow[kLevels] = {};           // motion, per level
     ID3D12Resource       *flowOut[kLevels] = {};        // the last level's motion evened out, one for each level that can
                                                         // be the last: what the per-refresh shader reads
-    ID3D12PipelineState  *psoLuma = nullptr, *psoDown = nullptr, *psoFlow = nullptr, *psoSmooth = nullptr;
+    ID3D12PipelineState  *psoLuma = nullptr, *psoDown = nullptr, *psoFlow = nullptr, *psoSmooth = nullptr, *psoCam = nullptr;
     // 1.0.75 test (FrameWarpMeasuredWhereWrong, PSWarpFix): where the measured motion replaces the game's, at 1/8, two in
     // turn (each pass reads the one before); the per-refresh shader reads fix[fixCur] as t15
     ID3D12Resource       *fix[2] = {};
@@ -1277,7 +1337,7 @@ struct WarpGpu
 
     // psBlobs: PSWarpLuma, PSWarpDown, PSWarpFlow, PSWarpSmooth. heap/base: kSrvCount free descriptors in the presenter's SRV heap.
     bool Init(ID3D12Device *dev, ID3D12RootSignature *rootSig, ID3DBlob *vs, ID3DBlob *const *psBlobs,
-              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr, ID3DBlob *psShadeBlob = nullptr)
+              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr, ID3DBlob *psShadeBlob = nullptr, ID3DBlob *psCamBlob = nullptr)
     {
         ok = false;
         if (!dev || !rootSig || !vs || !psBlobs[0] || !psBlobs[1] || !psBlobs[2] || !psBlobs[3] || !heap || frameW < 64 || frameH < 64) return false;
@@ -1314,6 +1374,11 @@ struct WarpGpu
         {
             pd.PS = { psFixBlob->GetBufferPointer(), psFixBlob->GetBufferSize() };
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoFix)))) psoFix = nullptr;
+        }
+        if (m && psCamBlob)     // optional (1.0.80 t40): the camera's turn first
+        {
+            pd.PS = { psCamBlob->GetBufferPointer(), psCamBlob->GetBufferSize() };
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoCam)))) psoCam = nullptr;
         }
         if (m && psShadeBlob)   // optional (1.0.77 test)
         {
@@ -1450,6 +1515,7 @@ struct WarpGpu
         if (psoShade) { psoShade->Release(); psoShade = nullptr; }
         for (int i = 0; i < kLevels; i++) if (flowOut[i]) { flowOut[i]->Release(); flowOut[i] = nullptr; }
         if (psoSmooth) { psoSmooth->Release(); psoSmooth = nullptr; }
+        if (psoCam) { psoCam->Release(); psoCam = nullptr; }
         for (int p = 0; p < 2; p++)
             for (int l = 0; l < kLevels; l++) if (luma[p][l]) { luma[p][l]->Release(); luma[p][l] = nullptr; }
         for (int l = 0; l < kLevels; l++) if (flow[l]) { flow[l]->Release(); flow[l] = nullptr; }
@@ -1523,15 +1589,30 @@ struct WarpGpu
         const int stop = Last();
         const bool prior = match && outNew != 0 && outNew == id[1 - cur];
         if (prior) list->SetGraphicsRootDescriptorTable(4, FlowSrv());
+        // t40: the camera's turn first, in corners of the motion textures drawn over further on (their parts used: 49 x 51, 27 x 9, 1 x 1)
+        const bool cam = match && psoCam && w[1] >= 64 && h[1] >= 64 && w[2] >= 32;
+        if (cam)
+        {
+            static const int lv[4] = { 4, 2, 1, 1 }, to[4] = { 1, 2, 1, 3 }, from[4] = { -1, 1, 2, 1 }, tw[4] = { 49, 27, 27, 1 }, th[4] = { 51, 9, 9, 1 };
+            for (int i = 0; i < 4; i++)
+            {
+                WarpConstants wc = {};
+                wc.texelX = 1.0f / (float)w[0]; wc.texelY = 1.0f / (float)h[0]; wc.mode = (uint32_t)i;
+                list->SetGraphicsRootDescriptorTable(1, LumaSrv(cur, lv[i]));
+                list->SetGraphicsRootDescriptorTable(2, LumaSrv(1 - cur, lv[i]));
+                list->SetGraphicsRootDescriptorTable(3, from[i] < 0 ? LumaSrv(cur, lv[i]) : FlowSrvAt(from[i]));
+                Pass(list, psoCam, flow[to[i]], (UINT)(2 * kLevels + to[i]), (UINT)tw[i], (UINT)th[i], wc);
+            }
+        }
         for (int l = top; l >= stop; l--)
         {
             WarpConstants wc = {};
             wc.texelX = 1.0f / (float)w[l]; wc.texelY = 1.0f / (float)h[l];
-            wc.mode = (l < top ? 1u : 0u) | (l == stop ? 2u : 0u) | (prior ? 4u : 0u) | (match ? 8u : 0u);
+            wc.mode = (l < top ? 1u : 0u) | (l == stop ? 2u : 0u) | (prior ? 4u : 0u) | (match ? 8u : 0u) | (!cam ? 0u : l == top ? 16u : 32u);
             if (l < top) { wc.texel2X = 1.0f / (float)w[l + 1]; wc.texel2Y = 1.0f / (float)h[l + 1]; }
             list->SetGraphicsRootDescriptorTable(1, LumaSrv(cur, l));
             list->SetGraphicsRootDescriptorTable(2, LumaSrv(1 - cur, l));
-            list->SetGraphicsRootDescriptorTable(3, l < top ? FlowSrvAt(l + 1) : LumaSrv(cur, l));   // unused at the top level
+            list->SetGraphicsRootDescriptorTable(3, l < top ? FlowSrvAt(l + 1) : cam ? FlowSrvAt(3) : LumaSrv(cur, l));   // the top level: the camera's turn, or unused
             Pass(list, psoFlow, flow[l], (UINT)(2 * kLevels + l), w[l], h[l], wc);
         }
         {

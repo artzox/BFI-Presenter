@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t39"
+#define BFI_ADDON_VERSION "1.0.80-t40"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4468,10 +4468,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpFix",                                             // where the measured motion replaces the game's (kWarpShader, 1.0.75 test)
                                          "PSWarpScore",                                           // self-tune: Edge dilation reaches scored (kWarpShader, 1.0.76 test)
                                          "PSWarpShade",                                           // the light on moving ground (kWarpShader, 1.0.77 test)
-                                         "PSIpPick" };                                         // the light on moving ground (kWarpShader, 1.0.77 test)
+                                         "PSIpPick",                                              // interpolation from both frames, the search (kShader, 1.0.80 t18)
+                                         "PSWarpCam" };                                           // motion from the picture: the camera's turn (kWarpShader, 1.0.80 t40)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 20;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 21;
+static const int kShWarpCam = 20;                // motion from the picture: the camera's turn (1.0.80 t40)
 static const int kShIpPick = 19;                 // interpolation from both frames: which motion, from which frame (1.0.80 t18)
 static const int kShWarpShade = 18;              // FrameWarpKeepShadows (1.0.77 test)
 static const int kShWarpScore = 17;              // FrameWarpSelfTuneMeasure (1.0.76 test)
@@ -6039,7 +6041,7 @@ static DWORD WINAPI PresenterThread(void *)
     {
         // Frame warp's textures, sized from the game's frames (the staging ring)
         const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
-        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpShade]))
+        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpShade], g_shBlob[kShWarpCam]))
             LOGW("BFI Presenter: frame warp unavailable (its shaders or textures could not be created)");
         UINT64 freq = 0;
         if (queue && SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq)

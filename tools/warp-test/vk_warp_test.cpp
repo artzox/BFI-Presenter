@@ -324,7 +324,7 @@ int main()
         c.warp = -0.5f; c.warpPrevN = 1.0f; c.warpSrc = 1u; c.flags = 65536u | 8192u;
         bool made = false, again = true;
         Begin();
-        if (!warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, &made) || !made || !warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, &again) || again) { printf("RecordPick FAILED\n"); return 1; }
+        if (!warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &made) || !made || !warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &again) || again) { printf("RecordPick FAILED\n"); return 1; }
         c.warpSrc |= 16384u; warp.ToShade(d, cb);
         VkDescriptorSet ws = warp.dsW[1][0];
         D.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso);

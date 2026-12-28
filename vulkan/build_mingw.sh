@@ -16,7 +16,7 @@ if command -v glslangValidator >/dev/null 2>&1; then
     glslangValidator -V -DOUT_FMT=rgb10_a2 shaders/bfi.comp -o "$tmp/bfi10.comp.spv" >/dev/null
     glslangValidator -V -DOUT_FMT=rgba16f shaders/bfi.comp -o "$tmp/bfi16.comp.spv" >/dev/null
     # frame warp's passes (brightness, pyramid level, motion, evening out)
-    for n in 0 1 2 3; do glslangValidator -V -DPASS=$n shaders/warp.comp -o "$tmp/warp$n.comp.spv" >/dev/null; done
+    for n in 0 1 2 3 4; do glslangValidator -V -DPASS=$n shaders/warp.comp -o "$tmp/warp$n.comp.spv" >/dev/null; done
     glslangValidator -V shaders/measfix.comp -o "$tmp/measfix.comp.spv" >/dev/null   # 1.0.75 test: FrameWarpMeasuredWhereWrong
     glslangValidator -V shaders/shademap.comp -o "$tmp/shademap.comp.spv" >/dev/null   # 1.0.77 test: FrameWarpKeepShadows
     # CRT hand-off (CrtStandaloneHandoff): the warp into a texture, then CRT-Standalone's own code (HLSL) as compute passes
@@ -55,7 +55,7 @@ if command -v glslangValidator >/dev/null 2>&1; then
         done
     done
     # frame interpolation: the newer frame's motion pushed forward to the moment shown (clear, land, write, fill)
-    for n in 0 1 2 3; do glslangValidator -V -DPASS=$n shaders/ipsplat.comp -o "$tmp/ipsplat$n.comp.spv" >/dev/null; done
+    for n in 0 1 2 3 4; do glslangValidator -V -DPASS=$n shaders/ipsplat.comp -o "$tmp/ipsplat$n.comp.spv" >/dev/null; done
     python3 tools/genspv.py "$tmp" shaders_spv.h
     rm -rf "$tmp"
     echo "shaders recompiled into shaders_spv.h"
