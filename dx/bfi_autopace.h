@@ -12,6 +12,9 @@ static std::atomic<const char *> why{nullptr};           // for the window: why 
 static int secs = 0, wait = 0, fails = 0, dry = 0, idle = 0;
 static double before = 0.0, sum = 0.0, aim = 0.0;
 static int full = 0, unfair = 0; static bool sooner = false;    // 1.0.80 t27, see Tick
+// 1.0.80 t37: what the last try that showed nothing ran at, and how long it is still compared with what comes after it (Oblivion: 40 fps with
+// the GPU at 93% against 44 before, called "no difference" -- and with the driver's Reflex back 31, 28, 24 fps at 77-63% for two minutes)
+static double lastTry = 0.0; static int watch = 0, worse = 0, again = 0;
 constexpr int kHeld = 5, kTry = 11, kSettle = 6, kMaxFails = 3;
 static bool cand = false;                                // it could be tried now, by what the last second showed
 static int held = 0;
@@ -24,6 +27,11 @@ static bool HoldsCap(bool wants, double gpuLoad)
     if (cand && gpuLoad > 0.0 && gpuLoad < 88.0 && held < 12) { held++; return true; }
     held = 0;
     return false;
+}
+static void Start(double was, double target)
+{
+    before = was; aim = target;
+    slow = 0; secs = full = 0; sum = 0.0; watch = worse = 0; cand = false; state = 1; on = true;
 }
 static void Stop() { on = false; state = 0; slow = 0; secs = dry = idle = 0; sum = 0.0; cand = false; }
 static void Fail(const char *why, double fps)
@@ -42,7 +50,7 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
     // 1.0.80 t27: it failed at another rate than the game is held to now (Oblivion: tried at 48 with the GPU full, then two minutes at 26 of 30
     // with the GPU at 65%, waiting for the next try): that says little about this one. Once for each failure.
     if (state != 1 && state != 2 && wait > 15 && !sooner && usable && fails < kMaxFails && target > 0.0 && std::fabs(target - aim) > 1.0) { wait = 15; sooner = true; }
-    if (mode != 2) { if (on || state) Stop(); fails = unfair = 0; wait = 0; return; }
+    if (mode != 2) { if (on || state) Stop(); fails = unfair = 0; wait = watch = again = 0; return; }
     if (!usable)                                         // a load, a menu without Reflex, frame generation
     {
         slow = 0; sum = 0.0; cand = false;
@@ -56,6 +64,7 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
         if (++secs > kSettle) { sum += fps; if (gpuLoad >= 95.0) full++; }
         if (secs < kTry) return;
         const double after = sum / (kTry - kSettle);
+        lastTry = after; watch = 40; worse = 0;
         if (after >= 1.08 * before || (after >= 0.97 * aim && after >= 1.03 * before))
         {
             state = 2; dry = 0;
@@ -76,6 +85,19 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
         if (dry >= 5) { sooner = true; Fail("the GPU runs dry with it", fps); }
         return;
     }
+    // t37: clearly slower again without it, and the GPU idle again: the try had helped after all (the scene had only got heavier meanwhile)
+    if (watch > 0)
+    {
+        watch--;
+        worse = free && shortOf && fps < 0.88 * lastTry ? worse + 1 : 0;
+        if (worse >= 4 && again < 3)
+        {
+            again++; wait = 0; if (state == 3 && fails > 0) fails--;
+            LOGI("BFI Presenter: frame start paced by the presenter (automatic): %.0f frames a second without it, %.0f during the try, the GPU at %.0f%% -- tried again now", fps, lastTry, gpuLoad);
+            Start(fps, target);
+            return;
+        }
+    }
     // t32: a second near the rate takes one off instead of starting again, and short counts from 3% (43-46 of 48 fps)
     cand = wait == 0 && fails < kMaxFails;
     if (!cand || !free) { slow = 0; sum = 0.0; return; }
@@ -89,9 +111,8 @@ static void Tick(int mode, bool usable, double fps, double target, double gpuLoa
     if (++slow < kHeld) return;
     before = sum / slow;
     if (before > 0.95 * target) { slow = 0; sum = 0.0; return; }      // hardly short: nothing a try could show
-    aim = target;
     LOGI("BFI Presenter: the driver's Reflex may hold the game back: %.0f frames a second of %.0f with the GPU at %.0f%% -- trying the presenter's own pacing (ReflexOwnPacing=2)",
          before, target, gpuLoad);
-    slow = 0; secs = full = 0; sum = 0.0; state = 1; on = true;
+    Start(before, target);
 }
 }
