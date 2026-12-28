@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t40"
+#define BFI_ADDON_VERSION "1.0.80-t41"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3022,11 +3022,12 @@ float4 OldFlow(float2 uv)
 }
 bool InPic(float2 uv) { return all(uv >= 0.0) && all(uv <= 1.0); }
 float3 IpTone(float3 c) { return (flags & 1024) != 0 ? max(c, 0.0) / (1.0 + max(c, 0.0)) : c; }
+// (t41: t5 and t6 hold the finished frames where none were kept -- asking for each read which it is cost a third of the pass)
 // 1.0.80 t39: compared on the frames from before ReShade's effects where they are kept. A CRT shader's scanlines or grain stand still on the
 // screen while the picture moves: the same thing never matched itself, and the search took one motion here and another a line on -- shiny
 // floors torn into strips (Control), and ground beside whatever moves (God of War 2018).
-float3 IpNew(float2 uv) { return IpTone((flags & 32768) != 0 ? preCur.SampleLevel(linClamp, uv, 0).rgb : src.SampleLevel(linClamp, uv, 0).rgb); }
-float3 IpOld(float2 uv) { return IpTone((flags & 32768) != 0 ? prePrev.SampleLevel(linClamp, uv, 0).rgb : srcPrev.SampleLevel(linClamp, uv, 0).rgb); }
+float3 IpNew(float2 uv) { return IpTone(preCur.SampleLevel(linClamp, uv, 0).rgb); }
+float3 IpOld(float2 uv) { return IpTone(prePrev.SampleLevel(linClamp, uv, 0).rgb); }
 // How much the two frames differ along a motion, over a small area (the parts of the picture smaller than it cancel out).
 float IpDiff(float2 uv, float2 m, float f, float g, float2 size)
 {
@@ -3245,8 +3246,17 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
         [branch] if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
         {
             float2 alt[3] = { m[2], m[4], float2(0.0, 0.0) };
-            float eb2 = 0.6 * IpArea(uv, mb, f, g, size);
-            [loop] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpArea(uv, alt[k2], f, g, size); if (e2 < eb2 && !HudOn(layer, uv, alt[k2], f, g, size)) { eb2 = e2; mb = alt[k2]; } }
+            // (t41: not the same one twice, and only one that is no worse right here -- in a fast turn over a shiny floor this was over a third of the pass)
+            const float2 mb0 = mb;
+            float eb2 = -1.0;
+            [loop] for (int k2 = 0; k2 < 3; k2++)
+            {
+                const float2 v = alt[k2];
+                if (length((v - mb0) * size) < same || (k2 == 1 && length((v - alt[0]) * size) < same) || IpDiff(uv, v, f, g, size) > e) continue;
+                if (eb2 < 0.0) eb2 = 0.6 * IpArea(uv, mb0, f, g, size);
+                const float e2 = IpArea(uv, v, f, g, size);
+                if (e2 < eb2 && !HudOn(layer, uv, v, f, g, size)) { eb2 = e2; mb = v; }
+            }
         }
         // t24: they still differ, and one of them is beside something nearer, the other clear of it: that one alone
         [branch] if (e > 0.03 && length(mb * size) > 8.0)
@@ -4503,10 +4513,41 @@ static uint64_t ShaderKey()
 }
 
 // File: "BFISH001", key (8 bytes), then per shader a 4-byte size (0 = failed to compile) and its bytes.
-static bool ShaderCacheLoad(HMODULE dc, uint64_t key)
+static bool ShaderCacheUse(HMODULE dc, uint64_t key, const uint8_t *d, size_t size)
 {
     PFN_D3DCreateBlob mk = dc ? (PFN_D3DCreateBlob)(void *)GetProcAddress(dc, "D3DCreateBlob") : nullptr;
-    if (!mk) return false;
+    uint64_t k = 0;
+    if (!mk || size < 16 || memcmp(d, "BFISH001", 8) != 0) return false;
+    memcpy(&k, d + 8, 8);
+    bool ok = k == key;
+    size_t at = 16;
+    ID3DBlob *b[kShN] = {};
+    for (int i = 0; ok && i < kShN; i++)
+    {
+        uint32_t n = 0;
+        if (at + 4 > size) { ok = false; break; }
+        memcpy(&n, d + at, 4); at += 4;
+        if (n > size - at) { ok = false; break; }
+        if (n && SUCCEEDED(mk(n, &b[i])) && b[i]) memcpy(b[i]->GetBufferPointer(), d + at, n);
+        at += n;
+    }
+    ok = ok && b[0] && b[1];
+    for (int i = 0; i < kShN; i++) { if (ok) g_shBlob[i] = b[i]; else SafeRelease(b[i]); }
+    return ok;
+}
+// 1.0.80 t41: prepared when the add-on was built (tools/shader-build, resource BFISHADERS): no first start with a black screen. Only for the
+// very source in this add-on; one built without them, or with others, compiles them as before.
+static bool ShaderBuiltIn(HMODULE dc, uint64_t key)
+{
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&ShaderBuiltIn, &self)) return false;
+    const HRSRC r = FindResourceA(self, "BFISHADERS", (LPCSTR)RT_RCDATA);
+    const HGLOBAL g = r ? LoadResource(self, r) : nullptr;
+    const void *d = g ? LockResource(g) : nullptr;
+    return d && ShaderCacheUse(dc, key, (const uint8_t *)d, SizeofResource(self, r));
+}
+static bool ShaderCacheLoad(HMODULE dc, uint64_t key)
+{
     HANDLE f = CreateFileA(g_shPath, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     std::vector<uint8_t> d;
@@ -4515,23 +4556,7 @@ static bool ShaderCacheLoad(HMODULE dc, uint64_t key)
     DWORD got = 0;
     if (ok) { d.resize((size_t)sz.QuadPart); ok = ReadFile(f, d.data(), (DWORD)d.size(), &got, nullptr) && got == d.size(); }
     CloseHandle(f);
-    uint64_t k = 0;
-    if (ok) memcpy(&k, d.data() + 8, 8);
-    ok = ok && memcmp(d.data(), "BFISH001", 8) == 0 && k == key;
-    size_t at = 16;
-    ID3DBlob *b[kShN] = {};
-    for (int i = 0; ok && i < kShN; i++)
-    {
-        uint32_t n = 0;
-        if (at + 4 > d.size()) { ok = false; break; }
-        memcpy(&n, d.data() + at, 4); at += 4;
-        if (at + n > d.size()) { ok = false; break; }
-        if (n && SUCCEEDED(mk(n, &b[i])) && b[i]) memcpy(b[i]->GetBufferPointer(), d.data() + at, n);
-        at += n;
-    }
-    ok = ok && b[0] && b[1];
-    for (int i = 0; i < kShN; i++) { if (ok) g_shBlob[i] = b[i]; else SafeRelease(b[i]); }
-    return ok;
+    return ok && ShaderCacheUse(dc, key, d.data(), d.size());
 }
 
 static void ShaderCacheSave(uint64_t key)
@@ -4577,7 +4602,9 @@ static DWORD WINAPI ShaderThread(void *self)
     const double t0 = Now();
     HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
     const uint64_t key = ShaderKey();
-    if (ShaderCacheLoad(dc, key))
+    if (ShaderBuiltIn(dc, key))
+        LOGI("BFI Presenter: shaders ready, from the add-on itself (%.0f ms)", (Now() - t0) * 1000.0);
+    else if (ShaderCacheLoad(dc, key))
         LOGI("BFI Presenter: shaders loaded from BFIPresenter_shaders.bin (%.0f ms)", (Now() - t0) * 1000.0);
     else
     {
@@ -7697,7 +7724,7 @@ static DWORD WINAPI PresenterThread(void *)
             list->SetGraphicsRootDescriptorTable(5, psrv);                         // t4: the frame shown before (likewise)
         }
         {
-            // t5, t6: the frames from before ReShade's effects (read only with flags & 32768); otherwise the stage frames
+            // t5, t6: the frames from before ReShade's effects (flags & 32768); otherwise the stage frames (the search in both frames reads either)
             if (preGenSeen != g_preGen.load())
             {
                 preGenSeen = g_preGen.load();

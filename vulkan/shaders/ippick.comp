@@ -242,8 +242,17 @@ vec4 IpChoose(vec2 uv, vec2 size)
         if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
         {
             vec2 alt[3] = vec2[3](m[2], m[4], vec2(0.0, 0.0));
-            float eb2 = 0.6 * IpArea(uv, mb, f, g, size);
-            for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpArea(uv, alt[k2], f, g, size); if (e2 < eb2) { eb2 = e2; mb = alt[k2]; } }
+            // (t41: not the same one twice, and only one that is no worse right here)
+            const vec2 mb0 = mb;
+            float eb2 = -1.0;
+            for (int k2 = 0; k2 < 3; k2++)
+            {
+                const vec2 v = alt[k2];
+                if (length((v - mb0) * size) < same || (k2 == 1 && length((v - alt[0]) * size) < same) || IpDiff(uv, v, f, g, size) > e) continue;
+                if (eb2 < 0.0) eb2 = 0.6 * IpArea(uv, mb0, f, g, size);
+                const float e2 = IpArea(uv, v, f, g, size);
+                if (e2 < eb2) { eb2 = e2; mb = v; }
+            }
         }
         // t24: they still differ, and one of them is beside something nearer, the other clear of it: that one alone
         if (e > 0.03 && length(mb * size) > 8.0)

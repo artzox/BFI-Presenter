@@ -41,7 +41,7 @@ struct WarpVk
     VkDescriptorSet       setLuma[2][kStage] = {};    // ta = the game frame in slot s, dst = luma[p][0]
     VkDescriptorSet       setDown[2][kLevels] = {};   // l >= 1: ta = luma[p][l-1], dst = luma[p][l]
     VkDescriptorSet       setFlow[2][kLevels] = {};   // newer pyramid p: ta = luma[p][l], tb = luma[1-p][l], tc = flow[l+1], dst = flow[l]
-    VkDescriptorSet       setCam[2][4] = {};          // the camera's turn (as DX RecordFlow): its tries in corners of flow[1], flow[2]; the best in flow[3]
+    VkDescriptorSet       setCam[2][5] = {};          // the camera's turn (as DX RecordFlow): its tries in corners of flow[1], flow[2]; the best in flow[3]
     VkDescriptorSet       setSmooth = VK_NULL_HANDLE; // ta = flow[kLast], dst = out
     // the BFI shader's set 2: flow (out), the frame shown before (prev slot), this frame with the linear sampler (pick slot)
     VkDescriptorSetLayout dslW = VK_NULL_HANDLE;
@@ -417,7 +417,7 @@ struct WarpVk
         }
         if (p)
         {
-            const uint32_t nSets = 2 * kStage + 2 * kLevels + 2 * kLevels + 8 + 1 + kStage + kStage * kStage;   // + kStage: FrameWarpMeasuredWhereWrong (1.0.75); + kStage^2: FrameWarpKeepShadows (1.0.77)
+            const uint32_t nSets = 2 * kStage + 2 * kLevels + 2 * kLevels + 10 + 1 + kStage + kStage * kStage;   // + kStage: FrameWarpMeasuredWhereWrong (1.0.75); + kStage^2: FrameWarpKeepShadows (1.0.77)
             VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * nSets }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nSets } };
             VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
             dpi.maxSets = nSets;
@@ -463,9 +463,9 @@ struct WarpVk
                         d->UpdateDescriptorSets(dev, 1, &ow, 0, nullptr);
                     }
                 for (int pp = 0; pp < 2; pp++)
-                    for (int c = 0; c < 4; c++)
+                    for (int c = 0; c < 5; c++)
                     {
-                        static const int lv[4] = { 4, 2, 1, 1 }, to[4] = { 1, 2, 1, 3 }, from[4] = { 2, 1, 2, 1 };
+                        static const int lv[5] = { 4, 4, 2, 1, 1 }, to[5] = { 1, 3, 2, 1, 3 }, from[5] = { 2, 1, 3, 2, 1 };
                         setCam[pp][c] = sets[k++];
                         WriteSet(d, setCam[pp][c], view[Luma(pp, lv[c])], G, view[Luma(1 - pp, lv[c])], G, view[Flow(from[c])], G, view[Flow(to[c])]);
                     }
@@ -640,11 +640,11 @@ struct WarpVk
         const int top = kLevels - 1;
         const bool prior = match && outNew != 0 && outNew == id[1 - cur];
         const bool cam = match && w[1] >= 64 && h[1] >= 64 && w[2] >= 32;   // t40: the camera's turn first
-        for (int c = 0; cam && c < 4; c++)
+        for (int c = 0; cam && c < 5; c++)
         {
-            static const uint32_t tw[4] = { 49, 27, 27, 1 }, th[4] = { 51, 9, 9, 1 };
+            static const uint32_t tw[5] = { 49, 7, 27, 27, 1 }, th[5] = { 51, 8, 9, 9, 1 }, md[5] = { 0, 4, 1, 2, 3 };
             WarpPush wp = {};
-            wp.texelX = 1.0f / (float)w[0]; wp.texelY = 1.0f / (float)h[0]; wp.mode = (uint32_t)c;
+            wp.texelX = 1.0f / (float)w[0]; wp.texelY = 1.0f / (float)h[0]; wp.mode = md[c];
             Pass(d, cb, 4, setCam[cur][c], wp, tw[c], th[c]);
         }
         for (int l = top; l >= kLast; l--)

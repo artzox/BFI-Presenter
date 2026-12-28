@@ -35,7 +35,8 @@ float WLuma(vec3 c)
 // this; Control, a fast turn: 275 and 40). One turn has to fit everywhere at once, and with perspective a wrong one doesn't: the whole picture
 // decides it, and the patches start from it. Little pictures of tries, one try a pixel: x, y = the motion in the middle (uv), z = the
 // picture's height to the eye's distance (field of view), w = how badly it fits.
-// wmode 0: 49 x 17 turns for three fields of view, on the smallest level; 1 and 2: 9 x 9 around the best of those, finer, twice; 3: the best.
+// wmode 0: 49 x 17 turns for three fields of view, on the smallest level; 1 and 2: 9 x 9 around the best of those, finer, twice; 3: the best;
+// 4 (after 0): the best of each 7 x 7.
 vec2 CamMove(vec2 uv, vec4 m, float ar)
 {
     const vec2 p = (uv - 0.5) * vec2(ar, 1.0) / m.z;
@@ -54,16 +55,17 @@ float CamCost(vec4 m, float ar, ivec2 n)
         }
     return k > 0.35 * float(n.x * n.y) ? s / k : 9.0;
 }
-vec4 CamBest(ivec2 n)
+vec4 CamBest(ivec2 at, ivec2 n)
 {
     vec4 b = vec4(0.0, 0.0, 1.0, 100.0);
-    for (int j = 0; j < n.y; j++) for (int i = 0; i < n.x; i++) { const vec4 c = texelFetch(tc, ivec2(i, j), 0); if (c.w < b.w) b = c; }
+    for (int j = 0; j < n.y; j++) for (int i = 0; i < n.x; i++) { const vec4 c = texelFetch(tc, at + ivec2(i, j), 0); if (c.w < b.w) b = c; }
     return b;
 }
 vec4 Cam(ivec2 q)
 {
     const float ar = wc.texel.y / wc.texel.x;
-    if (wc.wmode == 3u) return CamBest(ivec2(27, 9));
+    if (wc.wmode == 3u) return CamBest(ivec2(0, 0), ivec2(27, 9));
+    if (wc.wmode == 4u) return CamBest(q * 7, ivec2(7, q.y > 6 ? 2 : 7));   // (t41: the best of each 7 x 7 first: every one of the next step's 243 went through all 2499)
     if (wc.wmode == 0u)
     {
         const int k = q.y / 17;
@@ -73,7 +75,7 @@ vec4 Cam(ivec2 q)
         return m;
     }
     const bool fine = wc.wmode == 2u;
-    vec4 m; if (fine) m = CamBest(ivec2(27, 9)); else m = CamBest(ivec2(49, 51));
+    vec4 m; if (fine) m = CamBest(ivec2(0, 0), ivec2(27, 9)); else m = CamBest(ivec2(0, 0), ivec2(7, 8));
     const int k = q.x / 9;
     m.xy += vec2(ivec2(q.x - 9 * k, q.y) - 4) * (fine ? 1.0 / 1440.0 : 1.0 / 360.0) / vec2(ar, 1.0);
     m.z *= 1.0 + float(k - 1) * (fine ? 0.08 : 0.2);

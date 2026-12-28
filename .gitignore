@@ -10,6 +10,8 @@
 *.lib
 *.pdb
 *.exe
+*.res
+dx/bfi_shaders.bin
 manager/tested_games.inc
 dist/
 

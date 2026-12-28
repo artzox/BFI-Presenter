@@ -101,7 +101,8 @@ float PatchCost(float2 uv, float2 f, float cur[9], float curMean)
 // this; Control, a fast turn: 275 and 40). One turn has to fit everywhere at once, and with perspective a wrong one doesn't: the whole picture
 // decides it, and the patches start from it. Little pictures of tries, one try a pixel: x, y = the motion in the middle (uv), z = the
 // picture's height to the eye's distance (field of view), w = how badly it fits.
-// wmode 0: 49 x 17 turns for three fields of view, on the smallest level; 1 and 2: 9 x 9 around the best of those, finer, twice; 3: the best.
+// wmode 0: 49 x 17 turns for three fields of view, on the smallest level; 1 and 2: 9 x 9 around the best of those, finer, twice; 3: the best;
+// 4 (after 0): the best of each 7 x 7.
 float2 CamMove(float2 uv, float4 m, float ar)
 {
     const float2 p = (uv - 0.5) * float2(ar, 1.0) / m.z;
@@ -120,16 +121,17 @@ float CamCost(float4 m, float ar, int2 n)
         }
     return k > 0.35 * float(n.x * n.y) ? s / k : 9.0;
 }
-float4 CamBest(int2 n)
+float4 CamBest(int2 at, int2 n)
 {
     float4 b = float4(0.0, 0.0, 1.0, 100.0);
-    [loop] for (int j = 0; j < n.y; j++) [loop] for (int i = 0; i < n.x; i++) { const float4 c = tc.Load(int3(i, j, 0)); if (c.w < b.w) b = c; }
+    [loop] for (int j = 0; j < n.y; j++) [loop] for (int i = 0; i < n.x; i++) { const float4 c = tc.Load(int3(at + int2(i, j), 0)); if (c.w < b.w) b = c; }
     return b;
 }
 float4 Cam(int2 q)
 {
     const float ar = texel.y / texel.x;
-    if (wmode == 3u) return CamBest(int2(27, 9));
+    if (wmode == 3u) return CamBest(int2(0, 0), int2(27, 9));
+    if (wmode == 4u) return CamBest(q * 7, int2(7, q.y > 6 ? 2 : 7));   // (t41: the best of each 7 x 7 first: every one of the next step's 243 went through all 2499)
     if (wmode == 0u)
     {
         const int k = q.y / 17;
@@ -139,7 +141,7 @@ float4 Cam(int2 q)
         return m;
     }
     const bool fine = wmode == 2u;
-    float4 m; if (fine) m = CamBest(int2(27, 9)); else m = CamBest(int2(49, 51));
+    float4 m; if (fine) m = CamBest(int2(0, 0), int2(27, 9)); else m = CamBest(int2(0, 0), int2(7, 8));
     const int k = q.x / 9;
     m.xy += float2(int2(q.x - 9 * k, q.y) - 4) * (fine ? 1.0 / 1440.0 : 1.0 / 360.0) / float2(ar, 1.0);
     m.z *= 1.0 + float(k - 1) * (fine ? 0.08 : 0.2);
@@ -1589,15 +1591,15 @@ struct WarpGpu
         const int stop = Last();
         const bool prior = match && outNew != 0 && outNew == id[1 - cur];
         if (prior) list->SetGraphicsRootDescriptorTable(4, FlowSrv());
-        // t40: the camera's turn first, in corners of the motion textures drawn over further on (their parts used: 49 x 51, 27 x 9, 1 x 1)
+        // t40: the camera's turn first, in corners of the motion textures drawn over further on (their parts used: 49 x 51, 7 x 8, 27 x 9, 1 x 1)
         const bool cam = match && psoCam && w[1] >= 64 && h[1] >= 64 && w[2] >= 32;
         if (cam)
         {
-            static const int lv[4] = { 4, 2, 1, 1 }, to[4] = { 1, 2, 1, 3 }, from[4] = { -1, 1, 2, 1 }, tw[4] = { 49, 27, 27, 1 }, th[4] = { 51, 9, 9, 1 };
-            for (int i = 0; i < 4; i++)
+            static const int lv[5] = { 4, 4, 2, 1, 1 }, to[5] = { 1, 3, 2, 1, 3 }, from[5] = { -1, 1, 3, 2, 1 }, tw[5] = { 49, 7, 27, 27, 1 }, th[5] = { 51, 8, 9, 9, 1 }, md[5] = { 0, 4, 1, 2, 3 };
+            for (int i = 0; i < 5; i++)
             {
                 WarpConstants wc = {};
-                wc.texelX = 1.0f / (float)w[0]; wc.texelY = 1.0f / (float)h[0]; wc.mode = (uint32_t)i;
+                wc.texelX = 1.0f / (float)w[0]; wc.texelY = 1.0f / (float)h[0]; wc.mode = (uint32_t)md[i];
                 list->SetGraphicsRootDescriptorTable(1, LumaSrv(cur, lv[i]));
                 list->SetGraphicsRootDescriptorTable(2, LumaSrv(1 - cur, lv[i]));
                 list->SetGraphicsRootDescriptorTable(3, from[i] < 0 ? LumaSrv(cur, lv[i]) : FlowSrvAt(from[i]));
