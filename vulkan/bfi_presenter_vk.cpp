@@ -65,7 +65,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t47"
+#define BFI_VERSION "1.0.80-t48"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -5417,7 +5417,7 @@ static void PresenterThread(Swapchain *sc)
                     double p10 = -1.0;
                     if (secReadyN >= 10) { std::sort(secReady, secReady + secReadyN); p10 = secReady[secReadyN / 10] * 0.001; }
                     const double relMs = secRelN ? secRelSum / secRelN : 0.0;
-                    { std::lock_guard<std::mutex> l(g_cfgLock); g_status.relFlashMs = secRelN ? relMs : -1.0; }
+                    g_status.relFlashMs = secRelN ? relMs : -1.0;            // (g_cfgLock is held for this whole block: taken again here, t30-t47 stopped the game)
                     const bool ok = !hitchPaused && fpsA >= 0.98 * capFps && fpsA < 1.05 * capFps;
                     // A game a little slower than the strobe (PCSX2: PS2 NTSC games at 59.94 fps against 60): its frames slide
                     // through the strobe cycle, a repeated flash every ~17 s, and the frame age swings 3-14 ms in between.
