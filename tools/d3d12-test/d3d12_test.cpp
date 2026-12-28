@@ -20,6 +20,7 @@ static void Send(Player &p, ID3D12CommandQueue *q, ID3D12Fence *f, UINT64 v) { C
 static ID3D12Resource *hudTex, *mv, *dep, *rb; static ID3D12DescriptorHeap *rtvs; static UINT rstep;
 static D3D12_CPU_DESCRIPTOR_HANDLE Rtv(int i) { auto h = rtvs->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * rstep; return h; }
 static UINT64 shownId = 0; static float layerAt[3] = { -9, -9, -9 }; static int flowMiss = 0, layerMiss = 0, frames = 0; static UINT64 slotsSeen = 0;
+static ID3D12Resource *lensPre = nullptr, *lensFin = nullptr; static int layerRun[2] = { -1, -1 };   // a lens among the effects: the frame before and after it; the HUD layer in row 60
 static bool lag = false;                                                       // the presenter's reads finish a frame late
 static void OneFrame(bool hud, bool dlss = true, bool effects = true)
 {
@@ -46,12 +47,19 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     }
     if (hud) gmo::CaptureUi(l, hudTex, 0);
     D3D12_RESOURCE_BARRIER h = Transition(hudTex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON); l->ResourceBarrier(1, &h);
+    auto whole = [&](ID3D12Resource *from)
+    {
+        D3D12_RESOURCE_BARRIER p[2] = { Transition(from, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), Transition(g_virt[g_cur], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
+        l->ResourceBarrier(2, p); l->CopyResource(g_virt[g_cur], from); for (auto &t : p) std::swap(t.Transition.StateBefore, t.Transition.StateAfter); l->ResourceBarrier(2, p);
+    };
+    if (lensPre) whole(lensPre);
     if (effects && pfx::Wanted())                                              // ReShade's effects begin: the frame from before them (pfx::Copy, without a runtime)
     {
         if (!pfx::clean12) pfx::clean12 = Tex(W, H, StageFormat(), false);
         D3D12_RESOURCE_BARRIER p[2] = { Transition(g_virt[g_cur], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), Transition(pfx::clean12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
         l->ResourceBarrier(2, p); l->CopyResource(pfx::clean12, g_virt[g_cur]); for (auto &t : p) std::swap(t.Transition.StateBefore, t.Transition.StateAfter); l->ResourceBarrier(2, p); pfx::captured = true;
     }
+    if (lensPre) whole(lensFin);
     Send(game, g_gameQueue, g_gameFence, ++g_gameFenceVal);
     SubmitGameFrameLocked();                                                   // the add-on's side of the game's Present
     // the presenter: the newest frame, with the one before kept, its motion and HUD layer read on its own queue
@@ -81,7 +89,7 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     {
         WaitFence(g_presFence, v, g_gameFenceEvent); uint8_t *p = nullptr; D3D12_RANGE none0 = { 0, 0 }; rb->Map(0, nullptr, (void **)&p); const UINT bpp = la->GetDesc().Format == DXGI_FORMAT_R16_FLOAT ? 2 : 8, pitch = (W * bpp + 255) & ~255u;
         auto at = [&](int X, int Y) { uint16_t hv = *(uint16_t *)(p + Y * pitch + X * bpp + (bpp == 8 ? 6 : 0)); return hv == 0x3C00 ? 1.0f : hv == 0 ? 0.0f : -5.0f; };
-        layerAt[0] = at(140, 60); layerAt[1] = at(600, 60); layerAt[2] = at(243, 60); rb->Unmap(0, &none0);
+        layerAt[0] = at(140, 60); layerAt[1] = at(600, 60); layerAt[2] = at(243, 60); layerRun[0] = layerRun[1] = -1; for (int X = 0; X < (int)W; X++) if (at(X, 60) == 1.0f) { if (layerRun[0] < 0) layerRun[0] = X; layerRun[1] = X; } rb->Unmap(0, &none0);
     }
 }
 // 1.0.80 t20: the HUD capture where the next frame is drawn before this one's copies are read (frame generation's plugin presents): both copies read
@@ -126,6 +134,49 @@ static void Pairs()
     gmo::capOther = false; { std::lock_guard<std::mutex> k(gmo::lk); gmo::CapPairsGo(false); } gmo::hudCopyT = -10.0; g_device->CreateRenderTargetView(hudTex, nullptr, Rtv(6));
 }
 static void Play(double secs, bool hud = true, bool dlss = true) { const double t = Now(); while (Now() - t < secs) { OneFrame(hud, dlss); Sleep(8); } }
+// 1.0.80 t47: a lens among ReShade's effects: found, and the HUD layer and the slot's frame from before the effects bent as the finished picture is
+static void Lens()
+{
+    const bool ten = g_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM; std::vector<uint32_t> a(W * H), z(W * H);
+    auto col = [&](uint32_t r, uint32_t g, uint32_t b) { return ten ? (r << 2) | (g << 12) | (b << 22) | (3u << 30) : r | (g << 8) | (b << 16) | 0xFF000000u; };
+    uint32_t q = 7; auto rnd = [&](uint32_t n) { q = q * 1664525u + 1013904223u; return (q >> 8) % n; };
+    for (auto &v : a) v = col(60, 80, 100);
+    for (int n = 0; n < 2500; n++) { const uint32_t x = rnd(W), y = rnd(H), w = 3 + rnd(40), h = 3 + rnd(40), v = rnd(200), c = col(v, 200 - v, rnd(200)); for (uint32_t j = y; j < std::min(H, y + h); j++) for (uint32_t i = x; i < std::min(W, x + w); i++) a[j * W + i] = c; }
+    const uint32_t bar = col(26, 230, 26); for (UINT j = 40; j < 80; j++) for (UINT i = 40; i < 240; i++) a[j * W + i] = bar;
+    int l0 = -1, l1 = -1;
+    for (UINT j = 0; j < H; j++) for (UINT i = 0; i < W; i++)
+    {
+        const double x = (i + .5) / W * 2 - 1, y = (j + .5) / H * 2 - 1, k = -0.03 * (x * x * 3.16 + y * y) / 4.16;
+        const int X = std::min((int)W - 1, std::max(0, (int)std::floor(i + .5 + 480 * x * k))), Y = std::min((int)H - 1, std::max(0, (int)std::floor(j + .5 + 270 * y * k)));
+        z[j * W + i] = a[Y * W + X]; if (j == 60 && z[j * W + i] == bar) { if (l0 < 0) l0 = (int)i; l1 = (int)i; }
+    }
+    auto put = [&](const std::vector<uint32_t> &v)
+    {
+        ID3D12Resource *t = Tex(W, H, g_desc.Format, false), *u = gmo::lens12::Buf(D3D12_HEAP_TYPE_UPLOAD, 3840 * H); uint8_t *p = nullptr; u->Map(0, nullptr, (void **)&p); for (UINT y = 0; y < H; y++) memcpy(p + y * 3840, &v[y * W], W * 4); u->Unmap(0, nullptr);
+        ID3D12GraphicsCommandList *l = Open(game, g_gameFence); D3D12_RESOURCE_BARRIER b = Transition(t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST); l->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION d = {}, s = {}; d.pResource = t; d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; s.pResource = u; s.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; s.PlacedFootprint.Footprint = { g_desc.Format, W, H, 1, 3840 }; l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter); l->ResourceBarrier(1, &b); Send(game, g_gameQueue, g_gameFence, ++g_gameFenceVal); WaitFence(g_gameFence, g_gameFenceVal, g_gameFenceEvent); u->Release(); return t;
+    };
+    g_shared.hudLens = 1; lensPre = put(a); lensFin = put(z); const double t0 = Now();
+    while (Now() - t0 < 60 && !(gmo::lens12::Tex() && gmo::lens12::w.looks >= 6)) Play(0.3);   // (six frames compared: the map settles)
+    const bool found = gmo::lens12::Tex() != nullptr; layerRun[0] = layerRun[1] = -1; gmo::uiSparse = true;   // (software drawing: a frame takes longer than a HUD texture counts as new)
+    const int m0 = layerMiss, f0 = frames; Play(3.0); printf("  %d frames, %d without a layer\n", frames - f0, layerMiss - m0);
+    printf("a lens: %s after %.1f s, up to %.1f px; the HUD at %d-%d, its layer at %d-%d (before the lens 40-239)\n", found ? "found" : "not found", Now() - t0 - 3, gmo::lens12::w.one[0].map.most, l0, l1, layerRun[0], layerRun[1]);
+    CHECK(found); CHECK(std::abs(layerRun[0] - l0) <= 5 && layerRun[0] <= l0 + 1 && std::abs(layerRun[1] - l1) <= 5 && layerRun[1] >= l1 - 1);   // (up to 4 px around the HUD are held with it)
+    // the frame before the effects in the newest slot against the finished picture
+    WaitFence(g_gameFence, g_gameFenceVal, g_gameFenceEvent); int sl = -1; UINT64 id = 0; for (UINT i = 0; i < kStage; i++) if (g_stageId[i] > id && g_preOk[i]) { sl = (int)i; id = g_stageId[i]; }
+    CHECK(sl >= 0);
+    if (sl >= 0)
+    {
+        ID3D12Resource *k = gmo::lens12::Buf(D3D12_HEAP_TYPE_READBACK, 3840 * H); ID3D12GraphicsCommandList *l = Open(game, g_gameFence); D3D12_RESOURCE_BARRIER b = Transition(g_pre[sl], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE); l->ResourceBarrier(1, &b);
+        D3D12_TEXTURE_COPY_LOCATION d = {}, s = {}; s.pResource = g_pre[sl]; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; d.pResource = k; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d.PlacedFootprint.Footprint = { StageFormat(), W, H, 1, 3840 }; l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr);
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter); l->ResourceBarrier(1, &b); Send(game, g_gameQueue, g_gameFence, ++g_gameFenceVal); WaitFence(g_gameFence, g_gameFenceVal, g_gameFenceEvent);
+        uint8_t *p = nullptr; k->Map(0, nullptr, (void **)&p); const int sh = ten ? 10 : 8, mk = ten ? 1023 : 255; double e0 = 0, e1 = 0;
+        for (UINT y = 0; y < H; y++) for (UINT x = 0; x < W; x++) { const uint32_t v = ((uint32_t *)(p + y * 3840))[x]; const int f = (z[y * W + x] >> sh) & mk; e1 += std::abs((int)((v >> sh) & mk) - f); e0 += std::abs((int)((a[y * W + x] >> sh) & mk) - f); }
+        printf("  the frame from before the effects against the finished one: %.2f of 255, not bent %.2f\n", e1 / (W * H) * 255 / mk, e0 / (W * H) * 255 / mk); CHECK(e1 < e0 * 0.25); k->Release();
+    }
+    lensPre->Release(); lensFin->Release(); lensPre = lensFin = nullptr; gmo::uiSparse = false; CHECK(g_device->GetDeviceRemovedReason() == S_OK);
+}
 // 1.0.80 t23: the camera's step written for each frame while the timing log runs (7 pixels to the left here), and nothing left when it stops.
 static void MotionLog()
 {
@@ -203,10 +254,11 @@ int main()
 #ifdef SHADERS_IN
     { ID3DBlob *was[kShN]; HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); const uint64_t k = ShaderKey(); CHECK(!ShaderBuiltIn(dc, k + 1)); CHECK(ShaderBuiltIn(dc, k)); bool all = true; for (int i = 0; i < kShN; i++) { all = all && g_shBlob[i]; was[i] = g_shBlob[i]; g_shBlob[i] = nullptr; } CHECK(all); for (auto *b : was) if (b) b->Release(); }
 #endif
-    { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
+    { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer, kShLensLook, kShLensBend }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
     g_shared.enabled = 1; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
     gmo::state = 1;
 
+    if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
@@ -227,6 +279,7 @@ int main()
     ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::Second(true, 6.0, 60));
     if (getenv("PAIRS_FIRST") == nullptr) Pairs();
     MotionLog();
+    Lens();
     ReleaseFrameResources(); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); return 0;
 }

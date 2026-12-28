@@ -1,4 +1,4 @@
-// dx/bfi_lens.h -- where a pixel of the finished frame comes from in the frame the game drew (1.0.80 t46).
+// common/bfi_lens.h -- where a pixel of the finished frame comes from in the frame the game drew (1.0.80 t46).
 //
 // A lens or a curved screen in ReShade's effects (or in the game's last pass) bends the picture. The HUD layer's mask is made from the
 // game's own frames, from before that: in God of War 2018 with a lens effect it lay up to 18 pixels beside the HUD that is shown, near

@@ -65,7 +65,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t45"
+#define BFI_VERSION "1.0.80-t47"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -331,6 +331,7 @@ struct Settings
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
     int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
+    int   hudLens = 1;          // FrameWarpHudLens (1.0.80 t47, as DX, ini only): what is from before a lens among ReShade's effects follows it
     int   warpHalfTurn = 1;     // FrameWarpHalfwayTurn (1.0.80 t35, as DX, ini only): later still while the camera turns fast
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
@@ -507,7 +508,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
-    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0;
+    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
@@ -842,7 +843,7 @@ struct InstanceData
     X(QueueSubmit2) X(QueueSubmit2KHR) X(QueueBindSparse) X(AcquireNextImage2KHR) X(WaitForPresentKHR) \
     X(GetSwapchainStatusKHR) X(ReleaseSwapchainImagesEXT) X(GetDeviceQueue2) \
     X(AcquireFullScreenExclusiveModeEXT) X(ReleaseFullScreenExclusiveModeEXT) \
-    X(SetLatencySleepModeNV) X(LatencySleepNV) X(CreateComputePipelines) X(CmdDispatch) \
+    X(SetLatencySleepModeNV) X(LatencySleepNV) X(CreateComputePipelines) X(CmdDispatch) X(CmdCopyBufferToImage) \
  X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdWriteTimestamp) X(GetQueryPoolResults) \
     X(CmdBeginRenderPass2) X(CmdBeginRenderPass2KHR) X(CmdBeginRendering) X(CmdBeginRenderingKHR) X(CmdDrawIndexed) \
     X(CmdDrawIndirect) X(CmdDrawIndexedIndirect) X(CmdCopyImage2) X(CmdCopyImage2KHR) X(CmdBlitImage) X(CmdBlitImage2) \
@@ -1481,6 +1482,7 @@ static bool KeyCombo(int k)
 // ---------------------------------------------------------------- presenter resources
 static VkShaderModule MakeShader(DeviceData *d, const uint32_t *code, size_t bytes);
 static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShaderModule cs);
+#include "../common/bfi_lens_watch.h"   // a lens in the finished picture (1.0.80 t47)
 #include "bfi_warp_vk.h"   // frame warp: the motion passes and the BFI shader's set 2
 #include "bfi_reflex_vk.h" // the driver's Reflex behind the presenter: FrameGenReflexFix, the cost test
 #include "bfi_crt_vk.h"    // CRT hand-off: CRT-Standalone's pattern after frame warp
@@ -6260,6 +6262,7 @@ static bool gpuFailed = false;
 static std::atomic<int> state{0};                      // 0 none seen, 1 vectors and depth, 2 vectors only (the panel)
 struct GPush { float outTexel[2], mvScale[2], mvMap[4], dMap[4]; uint32_t flags; float mvInvalid, perRendered, prevOk, dilAhead, pad0; };
 static VkImageView setPv[kRing][kStage] = {};
+static VkBuffer setLz[kRing][kStage] = {};                                 // 1.0.80 t47: the lens (binding 6)
 static VkImageView setHa[kRing][kStage] = {}, setHb[kRing][kStage] = {};   // 1.0.60: the HUD capture's copies (bindings 4, 5)
 // Letterboxed cutscenes (as DX, ep3): DLSS's output smaller than the screen, wider than tall against it. Only a letterbox
 // that follows full-screen output in this session counts, and one that lasts over 10 minutes is play.
@@ -6481,16 +6484,16 @@ static bool EnsureGpu(DeviceData *d)
     smi.magFilter = smi.minFilter = VK_FILTER_NEAREST;
     smi.addressModeU = smi.addressModeV = smi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     bool ok = d->CreateSampler(dv, &smi, nullptr, &nearest) == VK_SUCCESS;
-    VkDescriptorSetLayoutBinding b[6] = {};
-    for (int i = 0; i < 6; i++)
+    VkDescriptorSetLayoutBinding b[7] = {};
+    for (int i = 0; i < 7; i++)
     {
         b[i].binding = (uint32_t)i;
-        b[i].descriptorType = i != 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        b[i].descriptorType = i == 6 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : i != 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         b[i].descriptorCount = 1;
         b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dli.bindingCount = 6; dli.pBindings = b;   // 4, 5 (1.0.60): the HUD capture's copies after and before the HUD
+    dli.bindingCount = 7; dli.pBindings = b;   // 4, 5 (1.0.60): the HUD capture's copies after and before the HUD; 6 (1.0.80 t47): the lens
     ok = ok && d->CreateDescriptorSetLayout(dv, &dli, nullptr, &dsl) == VK_SUCCESS;
     VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(GPush) };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -6501,9 +6504,9 @@ static bool EnsureGpu(DeviceData *d)
     ok = p != VK_NULL_HANDLE;
     if (ok)
     {
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRing * kStage } };
+        VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 5 * kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kRing * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kRing * kStage } };
         VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dpi.maxSets = kRing * kStage; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
+        dpi.maxSets = kRing * kStage; dpi.poolSizeCount = 3; dpi.pPoolSizes = ps;
         ok = d->CreateDescriptorPool(dv, &dpi, nullptr, &pool) == VK_SUCCESS;
         VkDescriptorSetLayout l[kRing * kStage];
         for (uint32_t i = 0; i < kRing * kStage; i++) l[i] = dsl;
@@ -6616,9 +6619,9 @@ static bool TuneEnsure(DeviceData *d, Swapchain *sc)
         if (ok)
         {
             // per slot: three sets of the motion pass's layout (a candidate each) and the score pass's
-            VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (5 * 3 + 5) * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * kStage } };
+            VkDescriptorPoolSize ps[3] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (5 * 3 + 5) * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * kStage }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * kStage } };
             VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-            dpi.maxSets = 4 * kStage; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
+            dpi.maxSets = 4 * kStage; dpi.poolSizeCount = 3; dpi.pPoolSizes = ps;
             ok = d->CreateDescriptorPool(dv, &dpi, nullptr, &tpool) == VK_SUCCESS;
             VkDescriptorSetLayout l[3 * kStage];
             for (uint32_t i = 0; i < 3 * kStage; i++) l[i] = dsl;
@@ -6820,6 +6823,10 @@ static void TuneHarvest(uint32_t s)
 static void TuneTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneLk); snprintf(w, n, "%s", tuneText); }
 // After the motion pass on this slot's command buffer: the candidates and the kept frame (every third game frame), and the
 // scores of the last ones against this frame (the next game frame).
+#include "bfi_lens_vk.h"   // a lens in the finished picture (1.0.80 t47)
+static void LensDrop(DeviceData *d, Swapchain *sc) { lensvk::Drop(d, sc); }
+static void LensLook(DeviceData *d, Swapchain *sc, VkCommandBuffer cb, uint32_t s) { lensvk::Look(d, sc, cb, s); }
+static bool LensBend(DeviceData *d, Swapchain *sc, VkCommandBuffer cb, uint32_t s) { return lensvk::Bend(d, sc, cb, s); }
 static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuffer cb, const GPush &gp, bool cut, const VkDescriptorImageInfo *in6)
 {
     if (!TuneEnsure(d, sc)) return;
@@ -6905,7 +6912,8 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
                 wr[i].pImageInfo = &ii[i];
             }
             d->UpdateDescriptorSets(d->device, 6, wr, 0, nullptr);
-            GPush gk = gp;
+            lensvk::Write(d, tCandSet[slot][k], 6, VK_NULL_HANDLE, lensvk::MapBuf(d, sc));
+            GPush gk = gp; gk.flags &= ~65536u;             // (scored on frames from before a lens)
             if (kind == 0) gk.flags = (gp.flags & ~((15u << 4) | 4096u)) | DilBits(cd[k]);
             else
             {   // the vectors as handed over times this scale (instead of the scale set); the reach as used
@@ -7082,6 +7090,9 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     bool hudLayer = false;
     const bool hud = hcv::Views(&ha, &hb, &hudLayer);
     if (!hud) { ha = e.mv.view; hb = e.mv.view; }
+    const VkBuffer lz = lensvk::MapBuf(d, sc);
+    if (!lz) return;
+    if (setLz[k][slot] != lz) { lensvk::Write(d, sets[k][slot], 6, VK_NULL_HANDLE, lz); setLz[k][slot] = lz; }
     if (setMv[k][slot] != e.mv.view || setDp[k][slot] != dv || setOut[k][slot] != sc->gFlowView[slot] || setPv[k][slot] != pv ||
         setHa[k][slot] != ha || setHb[k][slot] != hb)
     {
@@ -7112,6 +7123,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
     gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? std::min(kDilBetween, DilateUsed()) : DilateUsed())
              | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? 0u : 8192u);
+    if (lensvk::On(sc)) gp.flags |= 65536u;
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
     gp.perRendered = scale > 0.0f ? 1.0f / scale : 1.0f;            // shown frames per rendered one: back to a whole rendered frame's motion
@@ -7400,6 +7412,9 @@ static bool Letterboxed()
 }
 #else
 static void AtPresent(DeviceData *, Swapchain *, uint32_t, VkCommandBuffer) {}
+static void LensDrop(DeviceData *, Swapchain *) {}
+static void LensLook(DeviceData *, Swapchain *, VkCommandBuffer, uint32_t) {}
+static bool LensBend(DeviceData *, Swapchain *, VkCommandBuffer, uint32_t) { return false; }
 static void TuneTextNow(char *w, size_t n) { if (n) w[0] = 0; }
 static void ScaleTextNow(char *w, size_t n) { if (n) w[0] = 0; }
 static void Tick(double) {}
@@ -7493,7 +7508,10 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
     {
         const bool pc = sc->preCaptured.exchange(false), pw = sc->preCapturedWin.exchange(false);
         bool preOk = false;
-        if (pc && sc->pre[slot] && sc->clean && g_shared.warpStillPre)
+        const bool pk = pc && sc->pre[slot] && sc->clean && g_shared.warpStillPre;
+        if (pk && !pw) gvk::LensLook(d, sc, cb, (uint32_t)slot);
+        if (pk && !pw && gvk::LensBend(d, sc, cb, (uint32_t)slot)) preOk = true;
+        else if (pk)
         {
             VkImageMemoryBarrier pb = ImgBarrier(sc->pre[slot], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
             d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &pb);
@@ -7679,6 +7697,7 @@ static void DestroySCResources(Swapchain *sc)
     }
     for (auto &kv : sc->copyCmds) d->DestroyCommandPool(dev, kv.second.pool, nullptr);
     sc->copyCmds.clear();
+    gvk::LensDrop(d, sc);
     if (sc->clean) d->DestroyImage(dev, sc->clean, nullptr);
     if (sc->cleanMem) d->FreeMemory(dev, sc->cleanMem, nullptr);
     sc->clean = VK_NULL_HANDLE; sc->cleanMem = VK_NULL_HANDLE; sc->preCaptured = false;

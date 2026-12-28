@@ -1,0 +1,36 @@
+#version 450
+// The frame from before ReShade's effects bent as the finished picture is (a lens among the effects; vulkan/bfi_lens_vk.h, 1.0.80 t47): written as
+// the image's own bytes into a buffer, which is then copied into the slot's image (most swap chain formats can't be written by a shader)
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, std430) readonly buffer L { float lens[]; };   // 33 x 19 x steps, then the y steps, in uv
+layout(set = 0, binding = 2, std430) writeonly buffer O { uint o[]; };
+layout(push_constant) uniform P { uvec2 size; uint fmt; uint pad0; } p;     // fmt: 0 rgba8, 1 bgra8, 2 rgb10a2 (red low), 3 (blue low), 4 rgba16f; + 8 sRGB
+vec2 LensAt(vec2 uv)
+{
+    vec2 t = clamp(uv * vec2(33.0, 19.0) - 0.5, vec2(0.0), vec2(32.0, 18.0));
+    ivec2 i = min(ivec2(t), ivec2(31, 17));
+    vec2 f = t - vec2(i), r;
+    for (int c = 0; c < 2; c++)
+    {
+        int a = (i.y + c * 19) * 33 + i.x;
+        r[c] = mix(mix(lens[a], lens[a + 1], f.x), mix(lens[a + 33], lens[a + 34], f.x), f.y);
+    }
+    return r;
+}
+void main()
+{
+    uvec2 q = gl_GlobalInvocationID.xy;
+    if (q.x >= p.size.x || q.y >= p.size.y) return;
+    vec2 size = vec2(p.size), at = vec2(q) + 0.5, t = clamp(at + LensAt(at / size) * size - 0.5, vec2(0.0), size - 1.001);
+    ivec2 i = ivec2(t);
+    vec2 f = t - vec2(i);
+    vec4 c = mix(mix(texelFetch(src, i, 0), texelFetch(src, i + ivec2(1, 0), 0), f.x), mix(texelFetch(src, i + ivec2(0, 1), 0), texelFetch(src, i + ivec2(1, 1), 0), f.x), f.y);
+    uint k = p.fmt & 7u, n = q.y * p.size.x + q.x;
+    if ((p.fmt & 8u) != 0u) c.rgb = mix(c.rgb * 12.92, 1.055 * pow(max(c.rgb, 0.0), vec3(1.0 / 2.4)) - 0.055, greaterThan(c.rgb, vec3(0.0031308)));
+    if (k == 4u) { o[n * 2u] = packHalf2x16(c.rg); o[n * 2u + 1u] = packHalf2x16(c.ba); return; }
+    if (k == 1u || k == 3u) c = c.bgra;
+    if (k < 2u) { o[n] = packUnorm4x8(c); return; }
+    uvec4 v = uvec4(round(clamp(c, 0.0, 1.0) * vec4(1023.0, 1023.0, 1023.0, 3.0)));
+    o[n] = v.r | (v.g << 10) | (v.b << 20) | (v.a << 30);
+}

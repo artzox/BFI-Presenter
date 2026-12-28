@@ -1,6 +1,6 @@
-// The lens measured by dx/bfi_lens.h, against ones known: a drawn picture bent by a lens, with scanlines, grain and other brightness on it.
+// The lens measured by common/bfi_lens.h, against ones known: a drawn picture bent by a lens, with scanlines, grain and other brightness on it.
 //   g++ -O2 -o lens_test tools/lens-test/lens_test.cpp && ./lens_test
-#include "../../dx/bfi_lens.h"
+#include "../../common/bfi_lens.h"
 #include <cstdio>
 #include <chrono>
 #include <random>

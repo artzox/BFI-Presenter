@@ -14,6 +14,9 @@ layout(set = 0, binding = 3) uniform sampler2D gMvPrev;   // the vectors of the 
 // neither moves it nor takes a moved pixel from it (as DX's HUD mask)
 layout(set = 0, binding = 4) uniform sampler2D hudAfter;
 layout(set = 0, binding = 5) uniform sampler2D hudBefore;
+// 1.0.80 t47 (flags & 65536; common/bfi_lens.h): how far from a place in the finished picture its place in the frame before a lens (a ReShade
+// effect) lies, in uv: 33 x 19 x steps, then the y steps
+layout(set = 0, binding = 6, std430) readonly buffer L { float lens[]; };
 layout(push_constant) uniform G
 {
     vec2  outTexel;   // 1 / size of the motion texture written
@@ -28,6 +31,18 @@ layout(push_constant) uniform G
     float dilAhead;   // automatic dilation (flags & 256, 1.0.58): the most a frame was moved lately, in rendered frames' motion
     float pad0;
 } g;
+vec2 LensAt(vec2 uv)
+{
+    vec2 t = clamp(uv * vec2(33.0, 19.0) - 0.5, vec2(0.0), vec2(32.0, 18.0));
+    ivec2 i = min(ivec2(t), ivec2(31, 17));
+    vec2 f = t - vec2(i), r;
+    for (int c = 0; c < 2; c++)
+    {
+        int a = (i.y + c * 19) * 33 + i.x;
+        r[c] = mix(mix(lens[a], lens[a + 1], f.x), mix(lens[a + 33], lens[a + 34], f.x), f.y);
+    }
+    return r;
+}
 float GNear(vec2 uv)                                 // how near the point at uv is (0 far .. 1 near)
 {
     float d = texelFetch(gDepth, clamp(ivec2(uv * g.dMap.xy + g.dMap.zw), ivec2(0), textureSize(gDepth, 0) - 1), 0).r;
@@ -38,7 +53,9 @@ void main()
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 osz = imageSize(outImg);
     if (p.x >= osz.x || p.y >= osz.y) return;
-    vec2 uv = (vec2(p) + 0.5) * g.outTexel;
+    vec2 uv = (vec2(p) + 0.5) * g.outTexel, bend = vec2(0.0);
+    bool bent = (g.flags & 65536u) != 0u;                    // everything of the game's is where this place was before the lens
+    if (bent) { bend = LensAt(uv); uv = clamp(uv + bend, 0.0, 1.0); }
     if ((g.flags & 512u) != 0u)
     {
         // this texel's footprint in the copies, and one copy texel around it (the HUD's faint fringe)
@@ -187,5 +204,7 @@ void main()
         }
     }
     // The pixel was at uv + m * scale in the frame before, so it moved by the opposite.
-    imageStore(outImg, p, vec4(-m * g.mvScale, 1.0 + k, clamp(nearv, 0.0, 1.0)));
+    vec2 stp = m * g.mvScale;
+    if (bent) stp += bend - LensAt(uv - bend + stp);         // and the step as it shows after the lens
+    imageStore(outImg, p, vec4(-stp, 1.0 + k, clamp(nearv, 0.0, 1.0)));
 }

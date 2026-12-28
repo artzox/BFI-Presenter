@@ -119,6 +119,8 @@ static UINT64 Bytes();                           // and how much it has now
 static bool LayerSmall();                        // the HUD layer is the one-channel one (1.0.80 t14)
 static void Release();
 static void CapOtherQueue(const char *why);
+static void LensLook(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *pre);                              // a lens in the finished picture (1.0.80 t47, dx/bfi_lens12.h)
+static bool LensBend(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *pre, ID3D12Resource *to);
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
 static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
@@ -167,6 +169,8 @@ static inline bool CapPaused() { return false; }
 static inline bool SceneBad() { return true; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
+static inline void LensLook(ID3D12GraphicsCommandList *, UINT, ID3D12Resource *) {}
+static inline bool LensBend(ID3D12GraphicsCommandList *, UINT, ID3D12Resource *, ID3D12Resource *) { return false; }
 static inline bool BendPre11(ID3D11Texture2D *, ID3D11Texture2D *) { return false; }
 namespace lens11 { static ID3D11Texture2D *pre = nullptr; }
 static inline bool CaptureHudLess11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
@@ -293,7 +297,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t46"
+#define BFI_ADDON_VERSION "1.0.80-t47"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4215,7 +4219,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
 )HLSL";
 
 #include "bfi_warp.h"   // frame warp: motion between the last two frames (its shaders and passes)
-#include "bfi_lens.h"   // where a pixel of the finished frame comes from (a lens in ReShade's effects)
+#include "../common/bfi_lens_watch.h"   // where a pixel of the finished frame comes from (a lens in ReShade's effects)
 
 struct Constants;
 struct Constants
@@ -11205,12 +11209,14 @@ static HRESULT SubmitGameFrameLocked()
         if (pre && !g_pre[s])
         {
             D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC rd = g_stage[s]->GetDesc();
+            D3D12_RESOURCE_DESC rd = g_stage[s]->GetDesc(); rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;   // (drawn where a lens is followed)
             if (SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&g_pre[s]))))
             { g_pre[s]->SetName(L"BFI frame before ReShade's effects (slot)"); g_preGen++; }
             else g_pre[s] = nullptr;
         }
-        if (pre && g_pre[s])
+        if (pre && !preWin) gmo::LensLook(g_copyList, s, pre);
+        if (pre && g_pre[s] && !preWin && gmo::LensBend(g_copyList, s, pre, g_pre[s])) preOk = true;
+        else if (pre && g_pre[s])
         {
             D3D12_RESOURCE_BARRIER pb[2] = { Transition(pre, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
                                              Transition(g_pre[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
@@ -13882,6 +13888,9 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
         SetState(2, "the game's motion vectors (%ux%u) from %s are used, without depth", e.mvW, e.mvH, srcName);
 }
 
+#include "bfi_lens12.h"    // a lens in the finished picture (1.0.80 t47)
+static void LensLook(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *pre) { lens12::Look(l, s, pre); }
+static bool LensBend(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *pre, ID3D12Resource *to) { return lens12::Bend(l, s, pre, to); }
 static bool EnsureGpu()
 {
     if (pso) return true;
@@ -13938,9 +13947,9 @@ static bool EnsureGpu()
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         // one block of 6 views per staging slot, written at that slot's Present (its previous use is finished then:
         // the game's side waits for the slot's last copy list before reusing it)
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 24 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;   // + 8 per slot: the self-tune's (1.0.76)   // + the HUD layer pass's own (t18)
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 40 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;   // + 8 per slot: the self-tune's (1.0.76)   // + the HUD layer pass's own (t18)
         ok = SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN + 7; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the self-tune's (1.0.76)   // + the HUD layers (1.0.59)
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN + 7 + 1 + kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the self-tune's (1.0.76)   // + the HUD layers (1.0.59)
         ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
         srvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         rtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -14643,8 +14652,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         g_device->CreateShaderResourceView(hl, &sv, at(4));
         sv.Format = DXGI_FORMAT_R8_UNORM;
         g_device->CreateShaderResourceView(hudRaw[1 - hudCur], &sv, at(5));
-        sv.Format = ul ? ColorView(ulFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
-        g_device->CreateShaderResourceView(ul, &sv, at(7));
+        sv.Format = DXGI_FORMAT_R32_FLOAT;
+        g_device->CreateShaderResourceView(lens12::Tex(), &sv, at(7));      // t12: the lens (1.0.80 t47); the HUD layer's pass has views of its own
     }
     D3D12_GPU_DESCRIPTOR_HANDLE gh = srvHeap->GetGPUDescriptorHandleForHeapStart();
     gh.ptr += (UINT64)(8 * s) * srvStride;
@@ -14666,6 +14675,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpInterp || HalfOn() ? std::min(kDilBetween, DilateUsed()) : DilateUsed())
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp || HalfOn() ? 0u : 8388608u);
+    if (lens12::Tex()) gc.flags |= 536870912u;
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
     if (hl && !hudModesSet)
@@ -14822,7 +14832,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             const float cd[3] = { std::max(0.0f, d - 1.0f), d, std::min(kDilMax + 1.0f, d + 1.0f) };
             for (int k = 0; k < 3; k++)
             {
-                GConsts gk = gc;
+                GConsts gk = gc; gk.flags &= ~536870912u;   // (scored on frames from before a lens)
                 if (tk == 0) gk.flags = (gc.flags & ~((15u << 16) | 4194304u)) | DilBits(cd[k]);
                 else
                 {   // the vectors as handed over times this scale (instead of the scale set); the reach as used
@@ -15062,6 +15072,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
         }
         memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
+        if (kind < 3 && hFrame != pfx::Peek12()) lc.flags &= ~536870912u;   // (compared with the finished frame)
         // t18: the layer pass's own views (a block after the slots'): the mask's and the motion's passes recorded above read
         // theirs when the list runs, so rewriting those here changed their inputs too
         {
@@ -15072,7 +15083,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             sv.Texture2D.MipLevels = 1;
             auto at = [&](int k) { D3D12_CPU_DESCRIPTOR_HANDLE h = lb0; h.ptr += (SIZE_T)k * srvStride; return h; };
             sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            for (int k : { 0, 1, 2, 5, 6 }) g_device->CreateShaderResourceView(nullptr, &sv, at(k));
+            for (int k : { 0, 1, 5, 6 }) g_device->CreateShaderResourceView(nullptr, &sv, at(k));
+            sv.Format = DXGI_FORMAT_R32_FLOAT; g_device->CreateShaderResourceView(lens12::Tex(), &sv, at(2)); sv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;   // t7: the lens
             if (kind == 6 && preCmp)
             {
                 // 1.0.71: the frame before ReShade's effects as t5 (its red and green) and t6 (its blue)
@@ -15603,7 +15615,7 @@ static bool BendPre11(ID3D11Texture2D *from, ID3D11Texture2D *to)
     {
         ID3DDeviceContextState *prev = nullptr;
         c1->SwapDeviceContextState(st11, &prev);
-        lens11::Draw(c1, lens11::psBend, rt, d.Width, d.Height, sv, nullptr, lens11::Srv(1), nullptr, 0);
+        lens11::Draw(c1, lens11::psBend, rt, d.Width, d.Height, lens11::Srv(1), sv, nullptr, nullptr, 0);
         c1->SwapDeviceContextState(prev, nullptr);
         SafeRelease(prev);
     }
@@ -15643,14 +15655,15 @@ static void AtPresent11(UINT s)
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;
     ID3DDeviceContextState *prev = nullptr;
     c1->SwapDeviceContextState(st11, &prev);                // the game's pipeline state set aside
+    if (lens11::Any()) gc.flags |= 536870912u;              // t12: the lens (t47)
     c1->UpdateSubresource(cb11, 0, nullptr, &gc, 0, 0);
     c1->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     c1->IASetInputLayout(nullptr);
     c1->VSSetShader(vs11, nullptr, 0);
     c1->PSSetShader(ps11, nullptr, 0);
     c1->PSSetConstantBuffers(1, 1, &cb11);
-    ID3D11ShaderResourceView *sv[7] = { e.mvSrv11, e.hasDepth ? e.dpSrv11 : nullptr, nullptr, nullptr, nullptr, nullptr, prevOk ? ep.mvSrv11 : nullptr };
-    c1->PSSetShaderResources(5, 7, sv);                     // t5 vectors, t6 depth, t11 the vectors of the rendered frame before
+    ID3D11ShaderResourceView *sv[8] = { e.mvSrv11, e.hasDepth ? e.dpSrv11 : nullptr, nullptr, nullptr, nullptr, nullptr, prevOk ? ep.mvSrv11 : nullptr, lens11::Any() };
+    c1->PSSetShaderResources(5, 8, sv);                     // t5 vectors, t6 depth, t11 the vectors of the rendered frame before
     c1->RSSetState(rs11);
     D3D11_VIEWPORT vp = { 0.0f, 0.0f, (float)flowW, (float)flowH, 0.0f, 1.0f };
     c1->RSSetViewports(1, &vp);
@@ -15658,8 +15671,8 @@ static void AtPresent11(UINT s)
     c1->OMSetDepthStencilState(nullptr, 0);
     c1->OMSetRenderTargets(1, &flowRtv11[s], nullptr);
     c1->Draw(3, 0);
-    ID3D11ShaderResourceView *none[7] = {};
-    c1->PSSetShaderResources(5, 7, none);
+    ID3D11ShaderResourceView *none[8] = {};
+    c1->PSSetShaderResources(5, 8, none);
     // 1.0.60: the HUD layer from the HUD capture (the frame before and after its HUD, this frame's) -- as kind 3 on DX12
     int layerR = -1;
     {
@@ -15688,17 +15701,19 @@ static void AtPresent11(UINT s)
                 // t43: lower than on DX12 -- the two copies are of one frame, equal to the bit outside the HUD, and DX11 has
                 // no HUD mask to hold the faint parts the layer leaves out (God of War 2018: less steady than Ragnarok)
                 lc.hudThr = lin ? 0.02f : 0.01f;
-                lc.bend[2] = lens11::Srv(0) ? 2.0f : 0.0f;
+                ID3D11ShaderResourceView *lz = lens11::Srv(0), *l0 = nullptr;    // t7: the lens (t46)
+                lc.flags = lz ? lc.flags | 536870912u : lc.flags & ~536870912u;
+                c1->PSSetShaderResources(7, 1, &lz);
                 c1->UpdateSubresource(cb11, 0, nullptr, &lc, 0, 0);
                 c1->PSSetShader(psLayer11, nullptr, 0);
-                ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, lens11::Srv(0), stageSrv11 };   // t8 after, t9 before, t11 the lens (t46), t12 the frame
+                ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, nullptr, stageSrv11 };   // t8 after, t9 before, t12 the frame
                 c1->PSSetShaderResources(8, 5, lv);
                 D3D11_VIEWPORT lvp = { 0.0f, 0.0f, (float)layerW, (float)layerH, 0.0f, 1.0f };
                 c1->RSSetViewports(1, &lvp);
                 c1->OMSetRenderTargets(1, &layerRtv11[r], nullptr);
                 c1->Draw(3, 0);
                 ID3D11ShaderResourceView *ln[5] = {};
-                c1->PSSetShaderResources(8, 5, ln);
+                c1->PSSetShaderResources(8, 5, ln); c1->PSSetShaderResources(7, 1, &l0);
                 layerR = r;
                 lens11::Tick(c1, stageSrv11, hfSrv11, lin);
             }
@@ -15850,6 +15865,7 @@ static void Release()
         layerW = layerH = 0; layerFmt = DXGI_FORMAT_UNKNOWN; layerViews++;
     }
     SafeRelease(psoLayer); SafeRelease(psoLayerOld); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
+    lens12::Release();
     fgs::Release();
     mlog::Release(); TuneRelease(); SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);

@@ -328,6 +328,20 @@ Texture2D<float>  hPrev  : register(t10);  // and the raw difference found at th
 Texture2D<float2> gMvPrev : register(t11); // the vectors of the rendered frame before (same size and format)
 Texture2D<float4> hUi    : register(t12);  // the HUD layer pass (1.0.59): the game's HUD colour and transparency, or its transparency alone (r)
 
+// 1.0.80 t46: how far from a place in the finished picture its place in the frame before a lens lies, in uv (common/bfi_lens.h: 33 x 19, the x
+// steps above the y steps; gFlags & 536870912). In t7 for the HUD layer's pass and the bend, in t12 for the motion's.
+#define LENS(name, tex) float2 name(float2 uv) \
+{ \
+    const float2 t = clamp(uv * float2(33.0, 19.0) - 0.5, 0.0, float2(32.0, 18.0)); \
+    const int2 i = min(int2(t), int2(31, 17)); \
+    const float2 f = t - float2(i); \
+    float2 r; \
+    r.x = lerp(lerp(tex.Load(int3(i, 0)).x, tex.Load(int3(i + int2(1, 0), 0)).x, f.x), lerp(tex.Load(int3(i + int2(0, 1), 0)).x, tex.Load(int3(i + int2(1, 1), 0)).x, f.x), f.y); \
+    r.y = lerp(lerp(tex.Load(int3(i + int2(0, 19), 0)).x, tex.Load(int3(i + int2(1, 19), 0)).x, f.x), lerp(tex.Load(int3(i + int2(0, 20), 0)).x, tex.Load(int3(i + int2(1, 20), 0)).x, f.x), f.y); \
+    return r; \
+}
+LENS(LensAt, gHud)
+LENS(LensMv, hUi)
 float GNear(float2 uv)                               // how near the point at uv is (0 far .. 1 near)
 {
     uint w, h;
@@ -340,8 +354,12 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     // One vector per texel, from the game's vector at its centre (the texture is the size of the game's vectors, or
     // half the frame: no spreading of one vector over its neighbours, which bent thin things).
     float2 uv = pos.xy * gOutTexel;
+    // 1.0.80 t47: with a lens in the finished picture, everything of the game's (vectors, depth, HUD mask) is where this place was before it
+    const bool lens = (gFlags & 536870912u) != 0;
+    float2 bend = float2(0.0, 0.0);
+    [branch] if (lens) { bend = LensMv(uv); uv = saturate(uv + bend); }
     // HUD: no motion, and marked (w = -1) so the presenter neither moves it nor takes a moved pixel from it
-    if ((gFlags & 4) != 0 && gHud.Load(int3(int2(pos.xy), 0)) > 0.5) return float4(0.0, 0.0, 0.0, -1.0);
+    if ((gFlags & 4) != 0 && gHud.Load(int3(int2(lens ? uv / gOutTexel : pos.xy), 0)) > 0.5) return float4(0.0, 0.0, 0.0, -1.0);
     uint mw, mh, dw, dh;
     gMv.GetDimensions(mw, mh);
     gDepth.GetDimensions(dw, dh);
@@ -531,7 +549,9 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
     }
     m += more;
     // Streamline: the pixel was at uv + m * mvecScale in the frame before, so it moved by the opposite.
-    return float4(-m * gMvScale, 1.0 + k + (atEdge ? 4.0 : 0.0), saturate(nearv));
+    float2 stp = m * gMvScale;
+    [branch] if (lens) stp += bend - LensMv(uv - bend + stp);         // and the step as it shows after the lens
+    return float4(-stp, 1.0 + k + (atEdge ? 4.0 : 0.0), saturate(nearv));
 }
 
 // HUD mask (where the game hands its upscaler a HUD-less picture of the frame, e.g. 007 First Light): what differs
@@ -738,7 +758,7 @@ float WashAlpha(float2 uv, float2 off, int kind)
 // 1 where nothing is taken from the light, 0 all of it; below 0: no such rim here. The scene moves under it, and is made as dark
 // as this place is (t8: in linear light, as strong as the game made it -- its scene copy against its frame, kind 6; t7 divided
 // the coded values, which is right for SDR only: in HDR10 the moved flashes had another brightness toward the edges).
-float HudWash(float2 uv, float a, int kind)
+float HudWash(float2 uv, float a, int kind, float2 us)       // us: the same place in the frame shown (after a lens)
 {
     float cmin = 1.0, cmax = 0.0;
     [unroll] for (int i = 0; i < 4; i++)
@@ -766,7 +786,7 @@ float HudWash(float2 uv, float a, int kind)
     {
         const float2 d = o[n] * (n < 4 ? 2.0 : 5.0);
         const float3 h = hLess.Load(int3(clamp(int2(su * float2(lw, lh) + d), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
-        const int3 uq = int3(clamp(int2(su * float2(uw, uh) + d), int2(0, 0), int2(uw, uh) - 1), 0);
+        const int3 uq = int3(clamp(int2((pre ? su : us) * float2(uw, uh) + d), int2(0, 0), int2(uw, uh) - 1), 0);
         float3 v;
         if (pre) v = float3(gMv.Load(uq), gDepth.Load(uq)); else v = hUi.Load(uq).rgb;
         x[n] = WLin(h); y[n] = WLin(v);
@@ -789,15 +809,6 @@ float4 WashLayer(float k) { return float4(-1.0, 0.0, 0.0, 1.0 - k); }
 // transparency as they are (1); from its transparency alone and the HUD-less picture (2): HUD = frame - (1 - a) x HUD-less;
 // from the HUD-less picture alone (0): the transparency estimated from how much the frame differs from it -- a small
 // difference is scene (nothing kept), a large one solid HUD.
-// 1.0.80 t46: how far from a pixel of the finished picture its place in the frame before a lens lies (dx/bfi_lens.h: 33 x 19, t11)
-float2 LensAt(float2 uv)
-{
-    const float2 t = clamp(uv * float2(33.0, 19.0) - 0.5, 0.0, float2(32.0, 18.0));
-    const int2 i = min(int2(t), int2(31, 17));
-    const float2 f = t - float2(i);
-    return lerp(lerp(gMvPrev.Load(int3(i, 0)), gMvPrev.Load(int3(i + int2(1, 0), 0)), f.x),
-                lerp(gMvPrev.Load(int3(i + int2(0, 1), 0)), gMvPrev.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
-}
 // the finished picture (t8), the game's frame with its HUD (t9) and the one from before ReShade's effects (t12) at half size, brightness only
 float4 PSWarpLensLook(float4 pos : SV_Position) : SV_Target
 {
@@ -817,7 +828,7 @@ float4 PSWarpLensBend(float4 pos : SV_Position) : SV_Target
 {
     uint w, h;
     hFinal.GetDimensions(w, h);
-    const float2 size = float2(w, h), t = clamp(pos.xy + LensAt(pos.xy / size) - 0.5, 0.0, size - 1.001);
+    const float2 size = float2(w, h), t = clamp(pos.xy + LensAt(pos.xy / size) * size - 0.5, 0.0, size - 1.001);
     const int2 i = int2(t);
     const float2 f = t - float2(i);
     return lerp(lerp(hFinal.Load(int3(i, 0)), hFinal.Load(int3(i + int2(1, 0), 0)), f.x), lerp(hFinal.Load(int3(i + int2(0, 1), 0)), hFinal.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
@@ -827,9 +838,11 @@ float4 HudLayerOf(float4 pos, int kind)
     uint fw, fh;
     hFinal.GetDimensions(fw, fh);
     int2 q = int2(pos.xy);
-    // (the finished picture is bent by a lens after the copies t8, t9 were made: their place there)
-    [branch] if (kind == 3 && gBend.z > 1.5) q = clamp(int2(floor(pos.xy + LensAt(pos.xy / float2(fw, fh)))), int2(0, 0), int2(fw, fh) - 1);
-    const float2 uv = pos.xy / float2(fw, fh);
+    // (t46: the finished picture is bent by a lens after the game's HUD was drawn: ug this place before it, for all but the frame shown)
+    const float2 us = pos.xy / float2(fw, fh);
+    float2 ug = us;
+    [branch] if ((gFlags & 536870912u) != 0) { ug = saturate(us + LensAt(us)); q = clamp(int2(ug * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1); }
+    const float2 uv = kind >= 3 ? us : ug;                   // (0 to 2: the frame, too, is the one from before the lens)
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
     if (kind == 6)
     {
@@ -842,12 +855,12 @@ float4 HudLayerOf(float4 pos, int kind)
         hPrev.GetDimensions(pw, ph);
         // 1.0.66 t10: the HUD textures where the game bends them onto the screen (FrameWarpHudCurve, scale, move) -- the scene
         // copy and the frame shown are the screen's own
-        const float2 ub = HudBend(uv);
+        const float2 ub = HudBend(ug);
         const int2 qb = clamp(int2(ub * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1);
         float ua = hFinal.Load(int3(qb, 0)).a;
         ua = saturate(max(ua, hPrev.Load(int3(clamp(int2(ub * float2(pw, ph)), int2(0, 0), int2(pw, ph) - 1), 0))));
         const float3 shown = hUi.Load(int3(clamp(int2(uv * float2(uw, uh)), int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
-        const float3 h = hLess.Load(int3(clamp(int2(uv * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
+        const float3 h = hLess.Load(int3(clamp(int2(ug * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0)).rgb;
         const float3 hud = max(shown - (1.0 - ua) * h, 0.0);
         // t23: HUD drawn added on with no alpha of its own (Directive 8020's glowing frame lines around its prompts) -- the
         // frame brighter than the scene under it: kept as HUD laid over the moved scene (a = 0), not moved with it
@@ -869,7 +882,7 @@ float4 HudLayerOf(float4 pos, int kind)
                 }
             if (an > 0.02) return float4(max(shown, 0.0), 1.0);
         }
-        [branch] if (ua > 0.004) { const float wk = HudWash(ub, ua, kind); if (wk >= 0.0) return WashLayer(wk); }
+        [branch] if (ua > 0.004) { const float wk = HudWash(ub, ua, kind, us); if (wk >= 0.0) return WashLayer(wk); }
         if (ua > 0.004 && (gFlags & 16777216u) != 0) return float4(max(shown, 0.0), 1.0);   // t7: all or nothing
         // 1.0.66 t11, HudCaptureAfterHud: what the game drew onto the frame after its HUD textures (the copy is from just before
         // those last draws) -- held as shown where the frame differs from it, wherever the (bent) HUD textures are; t9 held
@@ -883,7 +896,7 @@ float4 HudLayerOf(float4 pos, int kind)
             {
                 uint aw, ah;
                 gMv.GetDimensions(aw, ah);
-                const int3 aq = int3(clamp(int2(uv * float2(aw, ah)), int2(0, 0), int2(aw, ah) - 1), 0);
+                const int3 aq = int3(clamp(int2(ug * float2(aw, ah)), int2(0, 0), int2(aw, ah) - 1), 0);
                 cmp = float3(gMv.Load(aq), gDepth.Load(aq));
             }
             const float3 e = abs(cmp - h);
@@ -907,7 +920,7 @@ float4 HudLayerOf(float4 pos, int kind)
         uint lw, lh, uw, uh;
         hLess.GetDimensions(lw, lh);
         hUi.GetDimensions(uw, uh);
-        const float2 ub = HudBend(uv);                       // 1.0.66: the HUD texture where the game bends it onto the screen
+        const float2 ub = HudBend(ug);                       // 1.0.66: the HUD texture where the game bends it onto the screen
         const float4 u0 = hLess.Load(int3(clamp(int2(ub * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0));
         float ua = u0.a;
         // t32: HUD drawn into the texture with colour but (almost) no alpha -- added light (Mortal Shell's stamina bar under its
@@ -938,7 +951,7 @@ float4 HudLayerOf(float4 pos, int kind)
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
-        else { const float wk = HudWash(ub, ua, kind); [branch] if (wk >= 0.0) return WashLayer(wk); }
+        else { const float wk = HudWash(ub, ua, kind, us); [branch] if (wk >= 0.0) return WashLayer(wk); }
         return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)
