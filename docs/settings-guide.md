@@ -584,6 +584,9 @@ A fix for a few DX11 games that slow down over time while BFI runs (Wreckfest). 
 **OpenGL: don't wait for vblank** · `OpenGLSwapInterval0` · default: on\
 OpenGL games are told not to wait for the screen themselves, since BFI Presenter does the waiting.
 
+**Halfway: later in fast turns** · `FrameWarpHalfwayTurn` · default: on (v1.0.80) · ini only\
+Halfway shows the picture a little later (up to 0.4 of a game frame, e.g. 10 ms at 40 fps) while the camera turns fast, so that it doesn't snap back when the camera stops. Off: always half a game frame.
+
 **DX9: wait for each frame** · `DX9Wait` · default: off (v1.0.80; before, always on) · ini only\
 On: the game waits until the graphics card has drawn each frame, as before 1.0.80. That costs fps when the card is busy. A few games still wait with it off, because only one thread may use their graphics device; ReShade.log says so.
 

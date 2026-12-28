@@ -7,7 +7,17 @@ static const UINT kRows = 8;
 struct Slot { ID3D12Resource *rb = nullptr; UINT64 size = 0, id = 0; bool pend = false, cut = false, prev = false, two = false; int kind = 0, wait = 0, left = 0; UINT64 call = 0; UINT W = 0, H = 0, w = 0, fw = 0, pitch = 0, fpitch = 0; float sx = 0, sy = 0, inv = 0; double t = 0; };
 static Slot sl[kStage];
 static FILE *file = nullptr;
-static bool Want() { return g_logOn.load(); }
+static bool Want() { return g_logOn.load() || (HalfOn() && g_shared.warpHalfTurn); }
+// 1.0.80 t34: the camera's step of the last frames (the middle of all vectors looked at), in pixels of a 4K picture, for Halfway.
+static std::atomic<UINT64> camId[8] = {};
+static std::atomic<float> camV[8] = {};
+static void CamSet(UINT64 id, float v) { camV[id % 8] = v; camId[id % 8] = id; }
+static float CamSpeed(UINT64 id)                         // the faster of this frame's and the one's before (or two, where it comes later)
+{
+    float v = 0.0f;
+    for (UINT64 i = id > 2 ? id - 2 : 1; i <= id; i++) if (camId[i % 8].load() == i) v = std::max(v, camV[i % 8].load());
+    return v;
+}
 static void Copy(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, UINT64 at, UINT pitch, ID3D12Resource *src, DXGI_FORMAT f, UINT y, UINT w)
 {
     D3D12_TEXTURE_COPY_LOCATION d = {}, q = {};
@@ -61,6 +71,7 @@ static void Harvest(UINT s)
     if (!Want() && q.rb) { SafeRelease(q.rb); q = Slot(); }
     if (!q.pend) return;
     q.pend = false;
+    if (!g_logOn.load()) { if (file) { fclose(file); file = nullptr; } return; }
     const uint8_t *p = nullptr; D3D12_RANGE rr = { 0, (SIZE_T)q.size }, none = { 0, 0 };
     if (FAILED(q.rb->Map(0, &rr, (void **)&p)) || !p) return;
     static std::vector<float> a, b, c, d; a.clear(); b.clear(); c.clear(); d.clear();
@@ -97,6 +108,73 @@ static void Harvest(UINT s)
     fprintf(file, "%.3f,%llu,%.2f,%.2f,%.2f,%.2f,%d,%d,%d,%d,%d,%llu,%d\n", q.t * 1000.0, (unsigned long long)q.id, Mid(a), Mid(b), Mid(c), Mid(d), n, q.cut, q.prev, q.two, q.wait, (unsigned long long)q.call, q.left);
     static int k = 0; if (++k % 60 == 0) fflush(file);
 }
+// The presenter's thread, when it picks this frame for the first time (drawn by then, and the slot not written again while it is shown).
+static void Cam(UINT s, UINT64 id)
+{
+    if (s >= kStage) return;
+    const Slot &q = sl[s];
+    if (!q.pend || q.id != id || !q.rb || q.cut || camId[id % 8].load() == id) return;
+    const uint8_t *p = nullptr; D3D12_RANGE rr = { 0, (SIZE_T)q.pitch * kRows }, none = { 0, 0 };
+    if (FAILED(q.rb->Map(0, &rr, (void **)&p)) || !p) return;
+    static std::vector<float> a, b; a.clear(); b.clear();
+    const UINT step = std::max(16u, q.w / 80u);
+    for (UINT i = 0; i < kRows; i++)
+    {
+        const uint8_t *r = p + (size_t)i * q.pitch;
+        for (UINT x = 4; x < q.w; x += step)
+        {
+            float u, v;
+            if (q.kind == 9) { u = ((const float *)r)[2 * x]; v = ((const float *)r)[2 * x + 1]; }
+            else { const uint16_t *t = (const uint16_t *)(r + (size_t)x * q.kind); u = Half(t[0]); v = Half(t[1]); }
+            if (!(fabsf(u) < 1e5f) || !(fabsf(v) < 1e5f) || u == q.inv || v == q.inv) continue;
+            a.push_back(u * q.sx); b.push_back(v * q.sy);
+        }
+    }
+    q.rb->Unmap(0, &none);
+    if (a.size() < 64 || !q.W || !q.H) return;
+    CamSet(id, hypotf(Mid(a) * 3840.0f / (float)q.W, Mid(b) * 2160.0f / (float)q.H));
+}
+// DX11: from the motion texture, copied on the game's context and read one or two frames later without waiting.
+static ID3D11Texture2D *st11[3] = {};
+static UINT st11W = 0; static UINT64 st11Id[3] = {}; static bool st11Pend[3] = {};
+static void Cam11(ID3D11DeviceContext *ctx, ID3D11Texture2D *fl, UINT64 id, bool cut)
+{
+    if (!HalfOn() || !g_shared.warpHalfTurn || !fl) return;
+    if (st11W != flowW) { for (int i = 0; i < 3; i++) { SafeRelease(st11[i]); st11Pend[i] = false; } st11W = flowW; }
+    for (int i = 0; i < 3; i++)
+    {
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (!st11Pend[i] || FAILED(ctx->Map(st11[i], 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) continue;
+        static std::vector<float> a, b; a.clear(); b.clear();
+        for (UINT y = 0; y < kRows; y++)
+            for (UINT x = 4; x < st11W; x += std::max(8u, st11W / 80u))
+            {
+                const uint16_t *t = (const uint16_t *)((const uint8_t *)m.pData + (size_t)y * m.RowPitch + (size_t)x * 8);
+                if (!(Half(t[2]) >= 0.5f) || Half(t[3]) < -0.5f) continue;      // no vector, or the HUD
+                a.push_back(Half(t[0])); b.push_back(Half(t[1]));
+            }
+        ctx->Unmap(st11[i], 0);
+        st11Pend[i] = false;
+        if (a.size() >= 64) CamSet(st11Id[i], hypotf(Mid(a) * 3840.0f, Mid(b) * 2160.0f));
+    }
+    int k = -1;
+    for (int i = 0; i < 3 && k < 0; i++) if (!st11Pend[i]) k = i;
+    if (k < 0 || cut) return;
+    if (!st11[k])
+    {
+        D3D11_TEXTURE2D_DESC d = {};
+        d.Width = flowW; d.Height = kRows; d.MipLevels = d.ArraySize = 1; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(g_dev11->CreateTexture2D(&d, nullptr, &st11[k]))) { st11[k] = nullptr; return; }
+    }
+    for (UINT i = 0; i < kRows; i++)
+    {
+        const UINT y = (UINT)((0.08f + 0.52f * (float)i / (float)(kRows - 1)) * (float)flowH);
+        const D3D11_BOX b = { 0, y, 0, flowW, y + 1, 1 };
+        ctx->CopySubresourceRegion(st11[k], 0, 0, i, 0, fl, 0, &b);
+    }
+    st11Id[k] = id; st11Pend[k] = true;
+}
 static void Id(UINT s, UINT64 id) { if (s < kStage) sl[s].id = id; }
-static void Release() { for (Slot &q : sl) { SafeRelease(q.rb); q = Slot(); } if (file) { fclose(file); file = nullptr; } }
+static void Release() { for (int i = 0; i < 3; i++) { SafeRelease(st11[i]); st11Pend[i] = false; } st11W = 0; for (Slot &q : sl) { SafeRelease(q.rb); q = Slot(); } if (file) { fclose(file); file = nullptr; } }
 }

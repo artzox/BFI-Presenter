@@ -150,12 +150,19 @@ struct WarpClock
 // it: whatever wasn't perfect half way came and went 30 times a second (Oblivion: flicker at 30, none at 36). There it is 3/4 of a frame
 // later: both flashes are drawn between two frames, at 1/4 and 3/4, equally far from a rendered one. And when the clock stops for a moment
 // (a hitch, the rate too low) the place is kept for 3 s: sliding out and in again was a jolt of its own.
+// t34: past the newest frame the move goes on at the speed of the last one, and nothing in it tells of a stop: a camera that stops from one
+// frame to the next was shown up to half a step too far and came back (Exodus at 40 fps: 195 pixels; 12 times a minute). The faster it
+// turns, the further. So while it turns fast every flash is up to 0.4 of a frame later still, nearly all of them between two frames, and it goes back
+// slowly afterwards. On six recorded sessions: 4-13 such steps back a minute became 0-2, for 4 ms more on average (up to 10 in a turn).
+static inline double HalfTurn(double px)                     // px: the camera's step per game frame, in pixels of a 4K picture
+{ return px <= 20.0 ? 0.0 : px >= 50.0 ? 1.0 : (px - 20.0) / 30.0; }
 struct HalfLater
 {
     double back = 0.0;                                       // how much later, in game frames
     double to = 0.0;
+    double turn = 0.0;                                       // of it, for a fast camera (t34)
     int    atHalf = 0, off = 0;                              // cycles in a row at half the strobe rate; with the clock stopped
-    double At(bool on, bool engaged, double rate, double ahead)   // once per strobe cycle: the place shown, from the newest frame (below 0: before it)
+    double At(bool on, bool engaged, double rate, double ahead, double fast = 0.0)   // once per strobe cycle: the place shown, from the newest frame (below 0: before it)
     {
         const bool q = to > 0.6;
         if (!on) { to = 0.0; atHalf = off = 0; }
@@ -168,7 +175,9 @@ struct HalfLater
         }
         else if (++off > 180) { to = 0.0; atHalf = 0; }
         back = back < to ? std::fmin(to, back + 0.01) : std::fmax(to, back - 0.01);
-        const double a = std::fmax(ahead - back, -1.0 + 1.0 / 64.0);
+        const double tt = to > 0.4 && to < 0.6 && engaged ? 0.4 * fast : 0.0;   // (at half the strobe rate every flash is between two frames already)
+        turn = turn < tt ? std::fmin(tt, turn + 0.1) : std::fmax(tt, turn - 0.01);
+        const double a = std::fmax(ahead - back - turn, -1.0 + 1.0 / 64.0);
         return std::fabs(a) < 1.0 / 64.0 ? 0.0 : a;
     }
 };

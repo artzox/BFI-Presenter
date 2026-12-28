@@ -87,6 +87,7 @@ static void SetUiSparse();   // 1.0.73: the game redraws its HUD texture only wh
 static void Published(UINT s, UINT64 id);
 static int  SlotFor(int s, UINT64 id);
 static float SlotLag(int s);
+static float CamSpeed(int s, UINT64 id);         // how far the camera moves a game frame, in pixels of a 4K picture (1.0.80 t34)
 // For the timing log and the captures: what each stored frame was taken for. by: 0 not with frame generation, 1 time, 2 the pictures.
 struct FgSlot { UINT64 N = 0, newest = 0, Nt = 0; int sh = 0, sht = 0, by = 0, moved = 0; };
 static FgSlot FgSlotOf(int s);
@@ -138,6 +139,7 @@ static inline void SetUiSparse() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
 static inline float SlotLag(int) { return 0.0f; }
+static inline float CamSpeed(int, UINT64) { return 0.0f; }
 struct FgSlot { UINT64 N = 0, newest = 0, Nt = 0; int sh = 0, sht = 0, by = 0, moved = 0; };
 static inline FgSlot FgSlotOf(int) { return FgSlot(); }
 static inline void CaptureMoved(ID3D12GraphicsCommandList *, ID3D12Resource *, UINT64, int, UINT64, float, float) {}
@@ -289,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t33"
+#define BFI_ADDON_VERSION "1.0.80-t34"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -324,6 +326,7 @@ struct Settings
                                    // 1 only the missing frames drawn between two (the rest as rendered), 2 even pacing (every cycle at its time),
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpHalf = 0;            // FrameWarpHalfway (1.0.80 t25): between frame warp and interpolation -- half a frame later than Even pacing
+    int   warpHalfTurn = 1;        // FrameWarpHalfwayTurn (1.0.80 t34, ini only): later still while the camera turns fast
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpBoth = 1;      // FrameWarpInterpolateBoth (1.0.80 t15): each place checked in both frames, and mixed from both where both show it (IpBoth)
     int   warpInterpSplat = 0;     // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
@@ -674,6 +677,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpSplat = IniInt("FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = IniInt("FrameWarpInterpolateBoth", 1) ? 1 : 0;
     s.warpHalf = IniInt("FrameWarpHalfway", 0) ? 1 : 0;
+    s.warpHalfTurn = IniInt("FrameWarpHalfwayTurn", 1) ? 1 : 0;
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
@@ -6864,7 +6868,14 @@ static DWORD WINAPI PresenterThread(void *)
                                                        : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
             if (halfOn || half.back > 0.0)
             {
-                warpAhead = half.At(halfOn, warpClock.engaged, warpClock.rate, warpAhead);
+                double fast = 0.0;
+                if (halfOn && s.warpHalfTurn)
+                {
+                    fast = HalfTurn(gmo::CamSpeed(pick, pickId));
+                    static bool saidTurn = false;
+                    if (!saidTurn && fast >= 1.0) { saidTurn = true; LOGI("BFI Presenter: frame warp, Halfway: a fast turn (%.0f pixels a frame) -- shown up to 0.4 of a game frame later while it lasts", gmo::CamSpeed(pick, pickId)); }
+                }
+                warpAhead = half.At(halfOn, warpClock.engaged, warpClock.rate, warpAhead, fast);
                 if (warpAhead < 0.0 && !ipOn)
                 {
                     // before the newest frame: drawn between it and the one before it, which may never have been shown
@@ -14318,6 +14329,7 @@ static bool Take(Entry &e, Entry &ep, float &scale, float &lag)
 
 #include "bfi_capture.h"
 #include "bfi_motionlog.h"
+static float CamSpeed(int s, UINT64 id) { if (!g_dx11.load() && s >= 0) mlog::Cam((UINT)s, id); return mlog::CamSpeed(id); }
 static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
 {
     if (s >= kStage) return;
@@ -15472,6 +15484,7 @@ static void AtPresent11(UINT s)
         if (layerR < 0 && g_shared.hudLayer && g_shared.hudCapture) secLay11Skip++;
     }
     c1->OMSetRenderTargets(0, nullptr, nullptr);
+    mlog::Cam11(g_ctx11, flow11[s], g_frameId + 1, e.reset);   // (this frame's number: SubmitFrame11Core)
     c1->SwapDeviceContextState(prev, nullptr);               // and given back
     SafeRelease(prev);
     c1->Release();
