@@ -13,8 +13,8 @@ namespace gm = gvk;
 #endif
 using ui::kFull; using ui::kMain;
 static const Settings kDef;                                  // the defaults, for "reset"
-enum Tab { Play, Picture, Pacing, Warp, Help, Tabs };
-static const char *kTabs[Tabs] = { "Play", "Picture", "Frame pacing", "Frame warp", "Help" };
+enum Tab { Picture, Pacing, Warp, Help, Tabs };
+static const char *kTabs[Tabs] = { "Picture", "Frame pacing", "Frame warp", "Help" };
 #ifndef BFI_VK
 #define kNextBuf "Applies at the game's next resize."
 #define kNextHow "at the game's next resize: change the resolution or display mode once (and back), or restart the game."
@@ -22,7 +22,7 @@ static const char *kTabs[Tabs] = { "Play", "Picture", "Frame pacing", "Frame war
 #define kNextBuf "Applies when the swap chain is made again."
 #define kNextHow "when the swap chain is made again: press {vk}, or restart the game."
 #endif
-static int  tab = Play;
+static int  tab = Picture;
 static bool ready = false;                                   // Simple / Full and the tab read from the user's file
 static bool hudAdjust = false;                               // "Adjust the HUD" opened
 static std::string keyMsg;                                   // under the shortcut being set
@@ -193,6 +193,40 @@ static std::string Limits(const Status &st, const Settings &s, const Head &h)
     return "the graphics card is nearly full.";
 }
 static void Pick(const char *label, Settings &s, int buffers) { if (ImGui::SmallButton(label)) { s.presBuffers = buffers; IniWriteInt("PresenterBuffers", buffers); } }
+static void Listen(int i);
+static void Open(int t)                                      // a tab
+{
+    if (tab == t) return;
+    tab = t; ui::g.at.clear(); ui::g.helpHead.clear(); ui::g.helpText.clear(); Listen(-1); keys::UserWriteInt("Window", "Page", t);
+}
+// A line of the status box that opens the tab it is about (1.0.80 t52: in place of the Play tab, whose settings were copies of theirs)
+static void Link(const char *text, int t, const char *id)
+{
+    const std::string l = std::string(text) + "  >###" + id;
+    if (ui::TextW((std::string(text) + "  >").c_str()) > ui::Avail().x) { ui::Wrapped(ui::Soft(), text); return; }   // (a narrow window: it wraps, and opens nothing)
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyle().Colors[ImGuiCol_FrameBgHovered]);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyle().Colors[ImGuiCol_FrameBgActive]);
+    ImGui::PushStyleColor(ImGuiCol_Text, ui::Soft());
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0.0f, 0.0f));
+    if (ImGui::SmallButton(l.c_str())) Open(t);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(4);
+}
+// How flashes without a new frame are filled now
+static std::string FillLine(const Status &st, const Settings &s)
+{
+    if (!s.frameWarp) return "Missing flashes: the last frame again";
+    std::string n = s.warpInterp ? "Interpolation" : s.warpHalf ? "Halfway" : s.warpEven && s.warpGame ? "Frame warp, Even pacing" : "Frame warp";
+    char b[80] = ": ready";
+    if (st.warpOn < 0) snprintf(b, sizeof(b), ": not available here");
+#ifndef BFI_VK
+    else if (lpause::hold.load()) snprintf(b, sizeof(b), lpause::noRoom.load() ? ": off, no room in the video memory" : ": waiting for the level to load");
+#endif
+    else if (st.warpCycles + (s.warpInterp ? st.ipBetween : 0) > 0 && (st.warpOn == 2 || st.ipNow > 0)) snprintf(b, sizeof(b), ": %d flashes a second", s.warpInterp && st.ipNow > 0 ? st.ipBetween : st.warpCycles);
+    else if (st.warpOn == 1 && st.warpRate > 0.0 && st.warpRate < 0.9 && !st.ipCan) snprintf(b, sizeof(b), ": waiting, the frame rate is too low for it");
+    return n + b;
+}
 static void StatusBox(const Status &st, Settings &s)
 {
     using ui::Wrapped;
@@ -234,7 +268,8 @@ static void StatusBox(const Status &st, Settings &s)
         }
         if (st.managed && st.gpuLoad >= 0.0) { snprintf(b, sizeof(b), "Graphics card %.0f %%", st.gpuLoad); add(b); }
         if (st.managed && st.relFlashMs >= 0.0) { snprintf(b, sizeof(b), "Delay %.0f ms", st.relFlashMs); add(b); }
-        if (!n.empty()) Wrapped(kGrey, n.c_str());
+        if (!n.empty()) Link(n.c_str(), Pacing, "topacing");
+        if (st.managed && s.enabled) Link(FillLine(st, s).c_str(), Warp, "towarp");
     }
     if (cur.level == 3 && strcmp(cur.key, "off") && st.reason[0]) Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], st.reason);
     const std::string lim = Limits(st, s, cur);
@@ -456,7 +491,7 @@ static void StatusBox(const Status &st, Settings &s)
     }
 }
 
-// ================================================================ rows used on more than one tab
+// ================================================================ the frame cap, the fill and the pacing
 static void CapRows(const Status &st, Settings &s)
 {
     // Automatic and Fixed are both the frame rate cap (6)
@@ -598,13 +633,6 @@ static void PacingRow(Settings &s)
 }
 
 // ================================================================ the tabs
-static void TabPlay(const Status &st, Settings &s)
-{
-    ui::Section("Frame rate"); CapRows(st, s); ui::EndSection();
-    ui::Section("Flashes without a new frame"); FillRows(st, s); ui::EndSection();
-    ui::Section("Response"); PacingRow(s); ui::EndSection();
-}
-
 static void TabPicture(const Status &st, Settings &s)
 {
     ui::Section("Strobe");
@@ -1397,7 +1425,7 @@ static void Draw()
         ready = true;
         const int f = keys::UserInt("Window", "Full", -1);
         ui::g.full = f >= 0 ? f != 0 : HasFile("BFIPresenter_learned.ini");
-        tab = std::max(0, std::min((int)Tabs - 1, keys::UserInt("Window", "Tab", Play)));
+        tab = std::max(0, std::min((int)Tabs - 1, keys::UserInt("Window", "Page", Picture)));
         ui::g.expand = keys::Expand;
     }
     if (ImGui::IsWindowAppearing()) { if (keys::listening.load() >= 0) Listen(-1); }
@@ -1432,7 +1460,7 @@ static void Draw()
     // ---------------------------------------------------------------- status: a fixed height, so the settings don't move
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImGui::GetStyle().Colors[ImGuiCol_FrameBg]);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 0.7f, em * 0.5f));
-    ImGui::BeginChild("##status", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 7.7f + em), ImGuiChildFlags_AlwaysUseWindowPadding, 0);
+    ImGui::BeginChild("##status", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 8.7f + em), ImGuiChildFlags_AlwaysUseWindowPadding, 0);
     StatusBox(st, s);
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -1460,7 +1488,7 @@ static void Draw()
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? ui::kTabOn : ui::kOnHover);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ui::kTabOn);
             ImGui::PushStyleColor(ImGuiCol_Text, on ? ui::kTabText : ui::kWhite);
-            if (ImGui::Button(kTabs[i], ImVec2(t, 0.0f)) && tab != i) { tab = i; ui::g.at.clear(); ui::g.helpHead.clear(); ui::g.helpText.clear(); Listen(-1); keys::UserWriteInt("Window", "Tab", i); }
+            if (ImGui::Button(kTabs[i], ImVec2(t, 0.0f))) Open(i);
             ui::PopOn();
         }
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::kTabOn);
@@ -1479,7 +1507,6 @@ static void Draw()
     ImGui::BeginChild("##tab", ImVec2(0.0f, std::max(room, em * 10.0f)), 0, 0);
     switch (tab)
     {
-    case Play:    TabPlay(st, s); break;
     case Picture: TabPicture(st, s); break;
     case Pacing:  TabPacing(st, s); break;
     case Warp:    TabWarp(st, s); break;

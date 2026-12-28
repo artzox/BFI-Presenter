@@ -64,24 +64,28 @@ int main(int argc, char **argv)
     Good();
     g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpHalf = 1; g_shared.hudCapture = 1; g_shared.sdrToHdr = 1;
     Sleep(1600); Run(3);
-    const char *tabs[] = { "Play", "Picture", "Frame pacing", "Frame warp", "Help" };
+    const char *tabs[] = { "Picture", "Frame pacing", "Frame warp", "Help" };
     for (int full = 0; full < 2; full++)
     {
         Click(full ? "|Full" : "|Simple"); CHECK(ui::g.full == (full != 0));
         H = (int)((full ? 1500 : 1350) * px / 14);
-        for (int i = 0; i < 5; i++) { Click(std::string("|") + tabs[i]); CHECK(window::tab == i); MX = MY = -10; char n[32]; snprintf(n, sizeof(n), "vk_%d%d_%s", full, i, tabs[i]); Shot(n); }
+        for (int i = 0; i < 4; i++) { Click(std::string("|") + tabs[i]); CHECK(window::tab == i); MX = MY = -10; char n[32]; snprintf(n, sizeof(n), "vk_%d%d_%s", full, i, tabs[i]); Shot(n); }
     }
-    CHECK(keys::UserInt("Window", "Full", -1) == 1 && keys::UserInt("Window", "Tab", -1) == 4);
+    CHECK(keys::UserInt("Window", "Full", -1) == 1 && keys::UserInt("Window", "Page", -1) == 3);
     // ---- saving, undo
     Click("|Save"); Sleep(600); Run(3); CHECK(Shows("text|All saved for this game")); CHECK(Ini("FrameWarpHalfway", 0) == 1 && Ini("CapGameToRefresh", 0) == 6);
-    Click("|Play");
+    Click("|Frame pacing");
     const struct { const char *n; int cap, au; } caps[] = { { "Fixed", 6, 0 }, { "Refresh rate", 1, 0 }, { "Off", 0, 0 }, { "One per cycle", 4, 0 }, { "Half", 2, 0 }, { "Quarter", 3, 0 }, { "Custom", 5, 0 }, { "Automatic", 6, 1 } };
     for (auto &c : caps) { Click(std::string("Game frame cap|") + c.n); CHECK(g_shared.gameCap == c.cap && (c.cap != 6 || g_shared.capFpsAuto == c.au)); }
+    Click("|Frame warp");
     Click("Fill them with|Interpolation"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 3 && g_shared.warpHalf == 0);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
     Click("|Undo"); CHECK(g_shared.warpInterp == 3); Click("|Undo"); CHECK(g_shared.warpInterp == 0 && g_shared.warpHalf == 1);
     Click("Fill them with|Repeat"); CHECK(g_shared.frameWarp == 0); Click("Fill them with|Frame warp"); CHECK(g_shared.frameWarp == 1 && g_shared.warpHalf == 0);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpEven == 1); Click("Fill them with|Halfway"); CHECK(g_shared.warpHalf == 1); CHECK(ShowsPart("In use: 35 flashes a second"));
+    // the status box's lines open the tab they are about
+    Click("|Picture"); { hits.clear(); Run(1); bool a = false, b = false; std::string la, lb; for (auto &h : hits) { if (h.t.find("###topacing") != std::string::npos) { a = true; la = h.t; } if (h.t.find("###towarp") != std::string::npos) { b = true; lb = h.t; } }
+      CHECK(a && b); Click(la); CHECK(window::tab == window::Pacing); Click(lb); CHECK(window::tab == window::Warp); }
     // ---- the other tabs
     Click("|Picture"); Click("Method|BFI"); CHECK(g_shared.method == 0); Click("Method|Variable MPRT"); Click("Output|HDR10"); CHECK(g_shared.output == 2); Click("Output|Auto"); CHECK(g_shared.output == -1);
     Click("|Frame pacing"); CHECK(ShowsPart("Exclusive fullscreen")); CHECK(!ShowsPart("Show overlays")); Click("Recover by itself|On##sw"); CHECK(g_shared.vkAutoRecover == 0); Click("|Undo"); CHECK(g_shared.vkAutoRecover == 1);
@@ -106,7 +110,7 @@ int main(int argc, char **argv)
     Click("|Mark this moment"); CHECK(g_markAsk.load()); Click("|Cost test"); CHECK(cost::asked.load()); cost::asked = false;
     { hits.clear(); Click("|Frame warp"); hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, 5, "text|") == 0) CHECK(h.t.find("##") == std::string::npos && h.t.find('{') == std::string::npos); }
     // ---- the status box
-    Click("|Play"); Click("|Simple"); H = (int)(1000 * px / 14);
+    Click("|Frame pacing"); Click("|Simple"); H = (int)(1000 * px / 14);
     auto state = [&](const char *n, const char *key) { Sleep(1600); Run(3); Sleep(1600); Run(3); CHECK(ShowsPart(key)); MX = MY = -10; Shot(n); };
     Good(); g_status.gpuLoad = 99; g_status.gameFps = 28; g_status.autoFps = 30; state("vk_s1_card", "the graphics card is full");
     Good(); g_status.layerOrder = 2; snprintf(g_status.caller, 64, "ReShade64.dll"); state("vk_s2_order", "the layer is above ReShade");
