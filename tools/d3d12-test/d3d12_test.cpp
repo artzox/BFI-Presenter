@@ -223,8 +223,8 @@ int main()
     lag = true; Play(3); lag = false; Alive("the presenter's reads a frame late");
     Play(13); Alive("13 s on: idle slots given back"); int used = 0; for (auto t : g_slotUsed) used += Now() - t < 10.0; printf("  %d slots gone round, %d with textures\n", used, Pre()); CHECK(Pre() <= used);
     Between((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile"));
-    ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 4.0, 60) && ipbrake::on.load()); ipbrake::on = false;
-    ipbrake::Second(true, 4.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 4.0, 60); CHECK(!ipbrake::Second(true, 4.0, 60));
+    ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 6.0, 60) && ipbrake::on.load()); ipbrake::on = false;
+    ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::Second(true, 6.0, 60));
     if (getenv("PAIRS_FIRST") == nullptr) Pairs();
     MotionLog();
     ReleaseFrameResources(); CHECK(g_device->GetDeviceRemovedReason() == S_OK);

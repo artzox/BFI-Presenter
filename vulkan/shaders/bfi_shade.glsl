@@ -294,14 +294,35 @@ bool MenuHere(vec2 cp, vec2 p, vec2 size) { int a = SameAt(cp, size); return a =
 // t42 (as DX): one decision at odds with all those around it was drawn as a speck, and each of them as a hard block
 bool IpSame(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
 // t44 (as DX): false where what it would be taken from is HUD -- something that stands still on the screen while the scene moves
-bool IpHud(vec2 p, vec2 size) { return Still(ivec2(clamp(p, vec2(0.5), size - 0.5)), size); }
+// t45: a light test of its own, as DX
+bool IpHud(vec2 p, vec2 m, vec2 size)
+{
+    vec2 q = clamp(p, vec2(0.5), size - 0.5);
+    ivec2 i = ivec2(q);
+    gStillPre = (pc.flags & 16384u) != 0u;
+    vec3 a = StillCur(i);
+    float tol = (pc.flags & 1024u) != 0u ? 0.002 * (0.1 + max(max(a.r, a.g), a.b)) : 0.0016;
+    bool r = false;
+    if (all(lessThanEqual(abs(a - StillPrev(i)), vec3(tol))))
+    {
+        vec3 d = abs(a - StillPrevAt((q - m) / size)), e = abs(a - StillCur(ivec2(clamp(q + m, vec2(0.5), size - 0.5))));
+        float lim = (pc.flags & 1024u) != 0u ? 0.04 * (0.1 + max(max(a.r, a.g), a.b)) : 0.04;
+        if (min(max(max(d.r, d.g), d.b), max(max(e.r, e.g), e.b)) > lim)
+        {
+            const ivec2 o[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+            for (int n = 0; n < 4 && !r; n++) { ivec2 j = clamp(i + o[n], ivec2(0), ivec2(size) - 1); if (all(lessThanEqual(abs(StillCur(j) - StillPrev(j)), vec3(tol)))) r = true; }
+        }
+    }
+    gStillPre = false;
+    return r;
+}
 bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
 {
     float f = 1.0 + pc.warp, g = -pc.warp;
     vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size, inv = 1.0 / size;
     bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
     c = vec3(0.0);
-    bool hn = p.z < 1.5 && moves && IpHud(pn, size), ho = (p.z < 0.5 || older) && moves && IpHud(po, size);
+    bool hn = p.z < 1.5 && moves && IpHud(pn, p.xy * size, size), ho = (p.z < 0.5 || older) && moves && IpHud(po, p.xy * size, size);
     if (older) { if (ho) return false; c = PicCR(srcPrev, po, inv); }
     else if (p.z > 0.5) { if (hn) return false; c = PicCR(srcLin, pn, inv); }
     else

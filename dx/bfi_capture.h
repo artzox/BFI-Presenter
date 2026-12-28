@@ -190,12 +190,18 @@ static void More(Frame &f, UINT64 id, int s, float warp, float lag)   // t9: wha
              (unsigned long long)k.Nt, k.sht, (unsigned long long)k.newest, warp, lag);
     f.more = t;
 }
+static void Place(Frame &f)                              // FrameCaptureArea: a lower corner instead of the middle (HUD)
+{
+    const int a = g_shared.capArea;
+    if (a == 1) f.pic.x = (f.W - f.pic.w) & ~1u; else if (a == 2) f.pic.x = 0;
+    if (a) f.pic.y = (f.H - f.pic.h) & ~1u;
+}
 static void Middle(Frame &f, UINT s)                     // the kept part of the picture
 {
     const D3D12_RESOURCE_DESC d = g_stage[s]->GetDesc();
     f.t = Now(); f.W = (UINT)d.Width; f.H = d.Height;
     const UINT cw = std::min(std::max(64u, f.W / 2) & ~1u, f.W), chh = std::min(std::max(64u, f.H * 3 / 5) & ~1u, f.H);
-    f.pic.x = (f.W - cw) / 2 & ~1u; f.pic.y = (f.H - chh) / 2 & ~1u; f.pic.w = cw; f.pic.h = chh;
+    f.pic.x = (f.W - cw) / 2 & ~1u; f.pic.y = (f.H - chh) / 2 & ~1u; f.pic.w = cw; f.pic.h = chh; Place(f);
     f.uv[0] = (float)f.pic.x / f.W; f.uv[1] = (float)f.pic.y / f.H; f.uv[2] = (float)(f.pic.x + cw) / f.W; f.uv[3] = (float)(f.pic.y + chh) / f.H;
 }
 static void Finish()                                     // all frames kept: written by a thread of its own
@@ -391,7 +397,7 @@ static void Moved(ID3D12GraphicsCommandList *list, ID3D12Resource *back, UINT64 
         Frame &f = movedJob->f[movedJob->n];
         const D3D12_RESOURCE_DESC d = back->GetDesc();
         f.t = Now(); f.W = (UINT)d.Width; f.H = d.Height; f.present = (unsigned)movedJob->n; f.gc = GConsts();
-        f.pic.w = f.W / 2 & ~1u; f.pic.h = f.H * 3 / 5 & ~1u; f.pic.x = (f.W - f.pic.w) / 2 & ~1u; f.pic.y = (f.H - f.pic.h) / 2 & ~1u;
+        f.pic.w = f.W / 2 & ~1u; f.pic.h = f.H * 3 / 5 & ~1u; f.pic.x = (f.W - f.pic.w) / 2 & ~1u; f.pic.y = (f.H - f.pic.h) / 2 & ~1u; Place(f);
         f.uv[0] = (float)f.pic.x / f.W; f.uv[1] = (float)f.pic.y / f.H; f.uv[2] = (float)(f.pic.x + f.pic.w) / f.W; f.uv[3] = (float)(f.pic.y + f.pic.h) / f.H;
         More(f, id, slot, warp, lag);
         D3D12_RESOURCE_BARRIER b = Transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);

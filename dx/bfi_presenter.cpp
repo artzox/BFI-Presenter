@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t44"
+#define BFI_ADDON_VERSION "1.0.80-t45"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -326,6 +326,7 @@ struct Settings
                                    // 1 only the missing frames drawn between two (the rest as rendered), 2 even pacing (every cycle at its time),
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpHalf = 0;            // FrameWarpHalfway (1.0.80 t25): between frame warp and interpolation -- half a frame later than Even pacing
+    int   capArea = 0;             // FrameCaptureArea (1.0.80 t45, ini only): the part a frame capture keeps -- 0 the middle, 1 lower right, 2 lower left (HUD)
     int   warpHalfTurn = 1;        // FrameWarpHalfwayTurn (1.0.80 t34, ini only): later still while the camera turns fast
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
     int   warpInterpBoth = 1;      // FrameWarpInterpolateBoth (1.0.80 t15): each place checked in both frames, and mixed from both where both show it (IpBoth)
@@ -680,6 +681,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpBoth = IniInt("FrameWarpInterpolateBoth", 1) ? 1 : 0;
     s.warpHalf = IniInt("FrameWarpHalfway", 0) ? 1 : 0;
     s.warpHalfTurn = IniInt("FrameWarpHalfwayTurn", 1) ? 1 : 0;
+    s.capArea = std::max(0, std::min(2, IniInt("FrameCaptureArea", 0)));
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
@@ -3402,19 +3404,35 @@ bool IpSame(float4 a, float4 b, float2 size) { return floor(a.z) == floor(b.z) &
 // 1.0.80 t44: is what stands there the HUD? Under solid HUD, or something that stands still on the screen while the scene moves (HUD the
 // layer leaves out: God of War 2018's thin lower lines). The search asks for one place in four and the answers beside it are shared, so the
 // picture asks again for each pixel, as a warped flash does (FetchWarped) -- without it those lines were drawn a second time, moved.
-bool IpHud(float2 p, float2 size, bool layer)
+// t45: a light test of its own (Still, four times over in this shader, doubled what the picture costs: 0.7 ms a refresh at 4K). Nearly every
+// pixel of a moving scene ends after two reads: the same in both frames, and so is one beside it, while the motion says it should not be.
+bool IpHud(float2 p, float2 m, float2 size, bool layer)
 {
     const float2 q = clamp(p, 0.5, size - 0.5);
-    if (layer)
+    [branch] if (layer)
     {
-        const float4 l = LayerAt(q, size);
-        if (l.r >= 0.0 && l.a > 0.85) return true;
-        if (l.r < 0.0 || l.a > 0.0 || any(l.rgb > 0.0)) return false;   // see-through HUD is taken out (IpPic)
+        const float4 l = hudLayer.SampleLevel(linClamp, q / size, 0);
+        [branch] if (any(l != 0.0))
+        {
+            const float4 k = LayerAt(q, size);
+            if (k.r >= 0.0 && k.a > 0.85) return true;
+            if (k.r < 0.0 || k.a > 0.0 || any(k.rgb > 0.0)) return false;   // see-through HUD is taken out (IpPic)
+        }
     }
+    const int3 i = int3(int2(q), 0);
+    const float3 a = preCur.Load(i).rgb;
+    const float tol = (flags & 1024) != 0 ? 0.002 * (0.1 + max(max(a.r, a.g), a.b)) : 0.0016;
     bool r = false;
-    gStillPre = (flags & 32768) != 0;                     // (nearly every pixel of a moving scene ends here, after two reads)
-    [branch] if (Unchanged(int2(q)) || (flags & 131072) != 0) r = Still(int2(q), size);
-    gStillPre = false;
+    [branch] if (all(abs(a - prePrev.Load(i).rgb) <= tol))
+    {
+        const float3 d = abs(a - prePrev.SampleLevel(linClamp, (q - m) / size, 0).rgb), e = abs(a - preCur.SampleLevel(linClamp, (q + m) / size, 0).rgb);
+        const float lim = (flags & 1024) != 0 ? 0.04 * (0.1 + max(max(a.r, a.g), a.b)) : 0.04;
+        [branch] if (min(max(max(d.r, d.g), d.b), max(max(e.r, e.g), e.b)) > lim)
+        {
+            static const int2 o[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+            [loop] for (int n = 0; n < 4 && !r; n++) { const int3 j = i + int3(o[n], 0); if (all(abs(preCur.Load(j).rgb - prePrev.Load(j).rgb) <= tol)) r = true; }
+        }
+    }
     return r;
 }
 // false: the HUD covers it in what it would be taken from
@@ -3424,7 +3442,7 @@ bool IpTake(float4 p, float2 cp, float2 size, bool layer, out float3 c)
     const float2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
     c = float3(0.0, 0.0, 0.0);
     const bool moves = length(p.xy * size) > 1.5;
-    const bool hn = p.z < 1.5 && moves && IpHud(pn, size, layer), ho = (p.z < 0.5 || p.z > 1.5) && moves && IpHud(po, size, layer);
+    const bool hn = p.z < 1.5 && moves && IpHud(pn, p.xy * size, size, layer), ho = (p.z < 0.5 || p.z > 1.5) && moves && IpHud(po, p.xy * size, size, layer);
     [branch] if (p.z > 1.5) { if (ho) return false; c = IpPic(false, po, size, layer); }
     else if (p.z > 0.5) { if (hn) return false; c = IpPic(true, pn, size, layer); }
     else
@@ -4301,7 +4319,7 @@ namespace ipbrake
 static std::atomic<bool> on{false};
 static int over = 0;
 static double until = 0.0, rest = 30.0, last = 0.0;
-constexpr double kMs = 3.0;
+constexpr double kMs = 4.5;   // t45: 3.0 before -- a full GPU and a HUD layer came to 3.3 (God of War), with the better picture gone for that
 static bool Second(bool both, double ms, int flashes)      // once a second; true: just pulled
 {
     if (on.load() && Now() >= until) { on = false; over = 0; last = Now(); }
