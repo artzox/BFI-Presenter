@@ -1097,7 +1097,7 @@ static void TabWarp(const Status &st, Settings &s)
     {
         // "at most": with Less on slow edges the value is the most an edge gets
         const char *dl = game && s.warpDilAuto ? "Edge dilation, at most##dil" : "Edge dilation##dil";
-        ui::Slider(dl, s.warpDilate, 0.0f, kDilMax, kDef.warpDilate, "%.1f", kMain, "Too low: a thin outline stays behind. Too high: a halo. 1-3 fits most games.", 0.5f);
+        ui::Slider(dl, s.warpDilate, 0.0f, kDilMax, kDef.warpDilate, "%.1f", kMain, "Too low: a thin outline stays behind. Too high: a halo. 1-3 fits most games. Halfway and Interpolation use at most 2.", 0.5f);
         if (game)
         {
             char b[64] = "";

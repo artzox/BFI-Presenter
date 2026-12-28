@@ -65,7 +65,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t41"
+#define BFI_VERSION "1.0.80-t42"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -292,6 +292,7 @@ static std::map<std::string, std::string> ReadIni()
 // Same keys as the Direct3D 12 add-on, so one BFIPresenter.ini works for both.
 // Edge dilation's reach in the motion pass's flags, in half texels (up to 10 texels since 1.0.77: a fifth bit, away from the four before)
 static const float kDilMax = 10.0f;
+static const float kDilBetween = 2.0f;           // t42 (as DX): the most for in-between pictures; a wide reach only leaves a rim round everything there
 static uint32_t DilBits(float reach) { const uint32_t h = (uint32_t)std::lround(std::max(0.0f, std::min(kDilMax + 1.0f, reach)) * 2.0f); return (h & 15u) << 4 | ((h & 16u) != 0 ? 4096u : 0u); }
 struct Settings
 {
@@ -7109,7 +7110,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
-    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(DilateUsed())
+    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? std::min(kDilBetween, DilateUsed()) : DilateUsed())
              | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? 0u : 8192u);
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector

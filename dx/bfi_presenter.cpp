@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t41"
+#define BFI_ADDON_VERSION "1.0.80-t42"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -513,6 +513,8 @@ static char     g_dredPath[MAX_PATH] = {};
 static CRITICAL_SECTION g_cfgLock;             // guards g_shared and g_status
 // Edge dilation's reach in the motion pass's flags, in half texels (up to 10 texels since 1.0.77: a fifth bit, away from the four before)
 static const float kDilMax = 10.0f;
+// t42: in-between pictures know from both frames what is behind an outline, so a wide reach only leaves a rim of background round everything
+static const float kDilBetween = 2.0f;
 static uint32_t DilBits(float reach) { const uint32_t h = (uint32_t)std::lround(std::max(0.0f, std::min(kDilMax + 1.0f, reach)) * 2.0f); return (h & 15u) << 16 | ((h & 16u) != 0 ? 4194304u : 0u); }
 static Settings g_shared;                      // edited by overlay / hotkeys, read per refresh
 // 1.0.58 automatic edge dilation: the most a frame was moved by the game's motion in the last second (|warp|, in a
@@ -3393,14 +3395,76 @@ float3 IpShaded(float3 c, bool newer, float f, float v)
     if (outType == 2) return max(c + (newer ? -(1.0 - f) : f) * v, 0.0);
     return c * (newer ? (1.0 + f * v) / (1.0 + v) : 1.0 + f * v);
 }
+// t42: one decision at odds with all those around it (the edge of hair, a lamp, leaves) was drawn as a speck, and each of them as a hard
+// block. Where the ones around a pixel differ, each is replaced by the one of its neighbours that agrees best with them all, and the
+// picture is mixed between the four nearest.
+bool IpSame(float4 a, float4 b, float2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
+float4 IpMid(float4 t[16], int at, float2 size)
+{
+    const float k = size.y / 1080.0;
+    float best = 1e9, own = 1e9; int win = at; float n = 0.0;
+    [loop] for (int i = 0; i < 9; i++)
+    {
+        const int a = i == 0 ? at : at + ((i <= 4 ? i - 1 : i) % 3 - 1) + ((i <= 4 ? i - 1 : i) / 3 - 1) * 4;   // its own first
+        if (t[a].z > 2.5) continue;
+        float s = 0.0; n = 0.0;
+        [loop] for (int j = 0; j < 9; j++)
+        {
+            const float4 b = t[at + (j % 3 - 1) + (j / 3 - 1) * 4];
+            if (b.z > 2.5) continue;
+            s += min(length((t[a].xy - b.xy) * size), 16.0 * k) + (floor(b.z) != floor(t[a].z) ? 6.0 * k : 0.0); n += 1.0;
+        }
+        if (i == 0) own = s;
+        if (s < best) { best = s; win = a; }
+    }
+    return own <= best + n * k ? t[at] : t[win];
+}
+float3 IpTake(float4 p, float2 cp, float2 size, bool layer)
+{
+    const float f = 1.0 + warp, g = -warp;
+    float3 c;
+    [branch] if (p.z > 1.5) c = IpPic(false, cp - p.xy * f * size, size, layer);
+    else
+    {
+        c = IpPic(true, cp + p.xy * g * size, size, layer);
+        [branch] if (p.z < 0.5 && ((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, cp - p.xy * f * size, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
+    }
+    if (p.z > 0.5) c = IpShaded(c, p.z < 1.5, f, p.w);
+    return c;
+}
 bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out float2 at)
 {
     c = float3(0.0, 0.0, 0.0); at = cp;
     const float f = 1.0 + warp, g = -warp;
     uint w, h;
     ipFlow.GetDimensions(w, h);
-    const float4 p = ipFlow.Load(int3(clamp(int2(cp / size * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0));
+    const int2 hi = int2(w, h) - 1;
+    const float2 q = cp / size * float2(w, h) - 0.5, t2 = frac(q);
+    const int2 q0 = int2(floor(q));
+    float4 p = ipFlow.Load(int3(clamp(int2(cp / size * float2(w, h)), int2(0, 0), hi), 0));
     if (p.z > 2.5) return false;
+    float4 m[4]; float mw[4]; int mn = 1;
+    m[0] = m[1] = m[2] = m[3] = p; mw[0] = mw[1] = mw[2] = mw[3] = 0.0;
+    [branch] if (!IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(-1, -1), int2(0, 0), hi), 0)), size) || !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(2, -1), int2(0, 0), hi), 0)), size) ||
+                 !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(-1, 2), int2(0, 0), hi), 0)), size) || !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(2, 2), int2(0, 0), hi), 0)), size) ||
+                 !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(t2.x < 0.5 ? 1 : 0, t2.y < 0.5 ? 1 : 0), int2(0, 0), hi), 0)), size))
+    {
+        float4 t[16];
+        [loop] for (int i = 0; i < 16; i++) t[i] = ipFlow.Load(int3(clamp(q0 + int2(i % 4 - 1, i / 4 - 1), int2(0, 0), hi), 0));
+        const int nr = (t2.x < 0.5 ? 0 : 1) + (t2.y < 0.5 ? 0 : 2);
+        p = m[0] = IpMid(t, 5 + (nr & 1) + (nr >> 1) * 4, size);
+        mw[0] = ((nr & 1) != 0 ? t2.x : 1.0 - t2.x) * ((nr >> 1) != 0 ? t2.y : 1.0 - t2.y);
+        [loop] for (int j = 1; j < 4; j++)
+        {
+            const int o = nr ^ j, x = o & 1, y = o >> 1;
+            const float wt = (x != 0 ? t2.x : 1.0 - t2.x) * (y != 0 ? t2.y : 1.0 - t2.y);
+            if (t[5 + x + y * 4].z > 2.5) continue;
+            const float4 e = IpMid(t, 5 + x + y * 4, size);
+            int g2 = -1;
+            [loop] for (int l = 0; l < mn; l++) if (IpSame(e, m[l], size)) { g2 = l; break; }
+            if (g2 >= 0) mw[g2] += wt; else { m[mn] = e; mw[mn] = wt; mn++; }
+        }
+    }
     // t26: HUD that lets a little through, where nothing moves (a menu): as rendered. Taken off and laid on again it came out a shade different
     // -- flickering text and save pictures (Oblivion), as other flashes show the frame itself.
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0)) && length(p.xy * size) < 0.3) return false;
@@ -3416,13 +3480,13 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         if (menu) return false;
     }
     at = p.z > 1.5 ? po : pn;
-    [branch] if (p.z > 1.5) c = IpPic(false, po, size, layer);
-    else
+    c = IpTake(p, cp, size, layer);
+    [branch] if (mn > 1)
     {
-        c = IpPic(true, pn, size, layer);
-        [branch] if (p.z < 0.5 && ((uint)warpFixMode & 16u) == 0) c = lerp(IpPic(false, po, size, layer), c, f);   // (Keep shadows with the object goes by the newer frame)
+        float sum = mw[0]; c *= sum;
+        [loop] for (int j = 1; j < mn; j++) if (mw[j] > 0.02) { c += IpTake(m[j], cp, size, layer) * mw[j]; sum += mw[j]; }
+        c /= max(sum, 1e-4);
     }
-    if (p.z > 0.5) c = IpShaded(c, p.z < 1.5, f, p.w);
     gFromPrev = p.z > 1.5; gFillSeen = p.z > 0.5 && frac(p.z) > 0.1 ? 2 : 0;   // FrameWarpInterpolateDebug
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
     return true;
@@ -5834,7 +5898,7 @@ static DWORD WINAPI PresenterThread(void *)
     const UINT kIpSrv = kRingSrv + 8;                            // frame interpolation: u0-u2 (landing x, y, resolved), then the resolved as t13
     UINT   ringGenSeen = ~0u, ringRtGen = 0, ringRtSeen = ~0u;
     const UINT kLayerSrv = kIpSrv + 4;                           // the HUD layers (1.0.59 test, gmo), as t14
-    const UINT kIpPickSrv = kLayerSrv + 4;                       // interpolation from both frames: the search's answer, as t13
+    const UINT kIpPickSrv = kLayerSrv + 6;                       // interpolation from both frames: the search's answer, as t13
     UINT   layerViewsSeen = ~0u;
     UINT   crtGrainReused = 0, crtGrainMade = 0;                // moved flashes: with their frame's grain, with their own
     double crtGrainLogT = 0.0;
@@ -5870,7 +5934,7 @@ static DWORD WINAPI PresenterThread(void *)
     hd.NumDescriptors = n;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 4 + 1;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59), + 1: the search's answer   // the stage frames, the APL Limiter's cells and its 1x1 average,
+    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 6 + 1;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59), + 1: the search's answer   // the stage frames, the APL Limiter's cells and its 1x1 average,
                                                                        // frame warp's textures, the game's own motion per stage slot
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
@@ -12896,7 +12960,10 @@ static float uiMap[4] = {};
 static double uiCopyT = -10.0;
 static uint32_t uiType = 0;                              // 23 colour and transparency, 69 transparency only
 static Tag   uiLiveTag; static Res uiLiveRes; static bool uiLive = false; static double uiLiveT = 0.0;
-static const int kLayerN = 3;
+static const int kLayerN = 5;
+// t42: DX11 five of them (as the frame's layer is drawn when the game hands it over, up to three frames before it is finished, and
+// Halfway shows it later still: with three it was drawn over by then, and more than half the flashes had another frame's HUD -- God of War)
+static int LayerCount() { return g_dx11.load() ? 5 : 3; }
 static ID3D12Resource *layerTex[kLayerN] = {};           // COMMON between uses
 static DXGI_FORMAT layerFmt = DXGI_FORMAT_UNKNOWN;
 static UINT  layerW = 0, layerH = 0, layerNext = 0;
@@ -12942,7 +13009,7 @@ static bool tuneRbPend[kStage] = {}, tuneFailed = false;
 static double tuneAcc[3] = {}, tuneAccBase = 0.0, tuneAccT = 0.0; static uint64_t tuneAccN = 0; static int tuneAccFrames = 0;
 static float tuneAccD[3] = { -1.0f, -1.0f, -1.0f };
 static std::mutex tuneLk; static char tuneText[200] = "";  // the latest result, for the settings window
-static const UINT kTuneRtv = kStage + 3 + 3;
+static const UINT kTuneRtv = kStage + 3 + 5;
 // FrameWarpSelfTune = 2: the reach the scores are centred on (half steps, 0-5; -1 not started), and the run of 3 s
 // windows that agreed on a direction (two in a row move it half a texel)
 static float tuneC = -1.0f; static int tuneWant = 0, tuneStreak = 0, tuneModeSeen = 0; static int tuneReadSeen = -1;
@@ -13841,7 +13908,7 @@ static void TuneRelease(bool retire = false)
 // 1.0.76 test (FrameWarpSelfTuneMeasure): its pass and textures, for the motion textures' and the frames' sizes now.
 static bool TuneEnsure()
 {
-    static_assert(kLayerN == 3, "kTuneRtv");
+    static_assert(kLayerN == 5, "kTuneRtv");
     if (tuneFailed || !g_shBlob[kShWarpScore] || !g_shBlob[0] || !g_stage[0] || !flowW) return false;
     if (!psoScore)
     {
@@ -14128,7 +14195,7 @@ static bool EnsureLayer(bool canSmall = false)
     ID3D12Resource *nt[kLayerN] = {};
     // 1.0.60: DX11 -- drawn on the game's DX11 context (the HUD capture there), shared as the staging frames are
     const bool dx11 = g_dx11.load() && g_dev11;
-    for (int i = 0; i < kLayerN; i++)
+    for (int i = 0; i < LayerCount(); i++)
         if (FAILED(g_device->CreateCommittedResource(&hp, dx11 ? D3D12_HEAP_FLAG_SHARED : D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nt[i]))))
         {
             for (int j = 0; j < kLayerN; j++) SafeRelease(nt[j]);
@@ -14136,7 +14203,7 @@ static bool EnsureLayer(bool canSmall = false)
             LOGW("BFI Presenter: frame warp: the HUD layer's textures could not be made -- the HUD mask is used");
             return false;
         }
-    for (int i = 0; i < kLayerN; i++)
+    for (int i = 0; i < LayerCount(); i++)
     {
         nt[i]->SetName(L"BFI frame warp: the HUD layer");
         D3D12_CPU_DESCRIPTOR_HANDLE rh = rtvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -14145,7 +14212,7 @@ static bool EnsureLayer(bool canSmall = false)
     }
     for (int i = 0; i < kLayerN; i++) { SafeRelease(layerRtv11[i]); SafeRelease(layer11[i]); }
     if (dx11)
-        for (int i = 0; i < kLayerN; i++)
+        for (int i = 0; i < LayerCount(); i++)
         {
             HANDLE h = nullptr;
             HRESULT hr = g_device->CreateSharedHandle(nt[i], nullptr, GENERIC_ALL, nullptr, &h);
@@ -14168,7 +14235,7 @@ static bool EnsureLayer(bool canSmall = false)
     }
     LOGI("BFI Presenter: frame warp: the HUD layer's textures made (%ux%u, %s, %u MB)", layerW, layerH,
          fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? "8-bit" : fmt == DXGI_FORMAT_R16_FLOAT ? "one channel" : "16-bit float",
-         (unsigned)((UINT64)layerW * layerH * (fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? 4 : fmt == DXGI_FORMAT_R16_FLOAT ? 2 : 8) * kLayerN >> 20));
+         (unsigned)((UINT64)layerW * layerH * (fmt == DXGI_FORMAT_R8G8B8A8_UNORM ? 4 : fmt == DXGI_FORMAT_R16_FLOAT ? 2 : 8) * LayerCount() >> 20));
     return true;
 }
 
@@ -14539,7 +14606,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;        // shown frames per rendered one: back to a whole rendered frame's motion
     gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp && !HalfOn() ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(DilateUsed())
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpInterp || HalfOn() ? std::min(kDilBetween, DilateUsed()) : DilateUsed())
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp || HalfOn() ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     memcpy(gc.hMap, hlMap, sizeof(gc.hMap));
@@ -14914,7 +14981,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     if (genFrame && kind != 1 && kind != 4 && kind != 5) kind = -1;
     if (kind >= 0 && EnsureLayer(kind == 4 || kind == 5))
     {
-        const int r = (int)(layerNext++ % (UINT)kLayerN);
+        const int r = (int)(layerNext++ % (UINT)LayerCount());
         GConsts lc = gc;
         lc.layerKind = (float)kind + (LayerSmall() ? 10.0f : 0.0f);
         if (kind == 4 || kind == 5 || kind == 6)             // 1.0.66: FrameWarpHudCurve, the game's HUD texture bent as the game does
@@ -15147,10 +15214,12 @@ static ID3D12Resource *LayerFor(int s, UINT64 id, UINT views, int *r)
     }
     // t44 (DX11): none for this frame -- the one drawn last, if recent (the HUD stands still from frame to frame far more
     // often than not; without one it is moved with the scene)
+    // (t42: an older one, not the newest: that one may not be drawn yet)
     if (g_dx11.load() && lastLayer >= 0 && lastLayer < kLayerN && lastLayerGen == layerGen[lastLayer] && layerTex[lastLayer] &&
         Now() - layerDrawnT.load() < 0.1)
     {
-        secLayNear++; *r = lastLayer; return layerTex[lastLayer];
+        const int n = LayerCount(), o = (lastLayer + 2) % n, k = layerNext >= (UINT)n && layerTex[o] ? o : lastLayer;
+        secLayNear++; *r = k; return layerTex[k];
     }
     secLayNone++;
     return nullptr;
@@ -15482,7 +15551,7 @@ static void AtPresent11(UINT s)
     gc.pad[0] = scale > 0.0f ? 1.0f / scale : 1.0f;
     gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !g_shared.warpInterp && !HalfOn() ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
-    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpDilate)
+    gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpInterp || HalfOn() ? std::min(kDilBetween, g_shared.warpDilate) : g_shared.warpDilate)
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp || HalfOn() ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     {
@@ -15530,7 +15599,7 @@ static void AtPresent11(UINT s)
             }
             if (psLayer11 && stageSrv11)
             {
-                const int r = (int)(layerNext++ % (UINT)kLayerN);
+                const int r = (int)(layerNext++ % (UINT)LayerCount());
                 GConsts lc = gc;
                 lc.layerKind = 3.0f;
                 const DXGI_FORMAT cv = ColorView(cap11Desc.Format);
