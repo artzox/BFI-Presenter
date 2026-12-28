@@ -167,6 +167,8 @@ static inline bool CapPaused() { return false; }
 static inline bool SceneBad() { return true; }
 static inline void Release() {}
 static inline void AtPresent11(UINT) {}
+static inline bool BendPre11(ID3D11Texture2D *, ID3D11Texture2D *) { return false; }
+namespace lens11 { static ID3D11Texture2D *pre = nullptr; }
 static inline bool CaptureHudLess11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
 static inline bool CaptureHudFinal11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
 }
@@ -291,7 +293,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t45"
+#define BFI_ADDON_VERSION "1.0.80-t46"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -326,6 +328,7 @@ struct Settings
                                    // 1 only the missing frames drawn between two (the rest as rendered), 2 even pacing (every cycle at its time),
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpHalf = 0;            // FrameWarpHalfway (1.0.80 t25): between frame warp and interpolation -- half a frame later than Even pacing
+    int   hudLens = 1;             // FrameWarpHudLens (1.0.80 t46, ini only, DX11): the HUD layer follows a lens in the finished picture (dx/bfi_lens.h)
     int   capArea = 0;             // FrameCaptureArea (1.0.80 t45, ini only): the part a frame capture keeps -- 0 the middle, 1 lower right, 2 lower left (HUD)
     int   warpHalfTurn = 1;        // FrameWarpHalfwayTurn (1.0.80 t34, ini only): later still while the camera turns fast
     int   warpInterpTime = 1;      // FrameWarpInterpolateByTime (1.0.53): even pacing by the frames' times, not their numbers
@@ -681,6 +684,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpBoth = IniInt("FrameWarpInterpolateBoth", 1) ? 1 : 0;
     s.warpHalf = IniInt("FrameWarpHalfway", 0) ? 1 : 0;
     s.warpHalfTurn = IniInt("FrameWarpHalfwayTurn", 1) ? 1 : 0;
+    s.hudLens = IniInt("FrameWarpHudLens", 1) ? 1 : 0;
     s.capArea = std::max(0, std::min(2, IniInt("FrameCaptureArea", 0)));
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
@@ -4211,6 +4215,7 @@ float4 PSMain(float4 pos : SV_Position) : SV_Target
 )HLSL";
 
 #include "bfi_warp.h"   // frame warp: motion between the last two frames (its shaders and passes)
+#include "bfi_lens.h"   // where a pixel of the finished frame comes from (a lens in ReShade's effects)
 
 struct Constants;
 struct Constants
@@ -4593,10 +4598,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpShade",                                           // the light on moving ground (kWarpShader, 1.0.77 test)
                                          "PSIpPick",                                              // interpolation from both frames, the search (kShader, 1.0.80 t18)
                                          "PSWarpCam",                                           // motion from the picture: the camera's turn (kWarpShader, 1.0.80 t40)
-                                         "PSIpClean" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
+                                         "PSIpClean",
+                                         "PSWarpLensLook", "PSWarpLensBend" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 22;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 24;
+static const int kShLensLook = 22, kShLensBend = 23;   // a lens in the finished picture measured and followed (dx/bfi_lens.h, 1.0.80 t46)
 static const int kShIpClean = 21;                // interpolation from both frames: its answer tidied up (1.0.80 t43)
 static const int kShWarpCam = 20;                // motion from the picture: the camera's turn (1.0.80 t40)
 static const int kShIpPick = 19;                 // interpolation from both frames: which motion, from which frame (1.0.80 t18)
@@ -15369,8 +15376,10 @@ static bool hl11Fresh = false, hf11Fresh = false;
 static double cap11MadeT = -10.0;
 static ID3D11PixelShader *psLayer11 = nullptr;
 static ID3D11Texture2D *stageSrc11 = nullptr; static ID3D11ShaderResourceView *stageSrv11 = nullptr;   // the frame shown
+#include "bfi_lens11.h"    // a lens in the finished picture (1.0.80 t46)
 static void Release11Cap()
 {
+    lens11::Release();
     std::lock_guard<std::mutex> l(cap11Lk);
     SafeRelease(hlSrv11); SafeRelease(hfSrv11); SafeRelease(hl11); SafeRelease(hf11); hl11Fresh = hf11Fresh = false;
     SafeRelease(stageSrv11); stageSrc11 = nullptr;
@@ -15581,6 +15590,26 @@ static void Feed11(ID3D11DeviceContext *ctx, ID3D11Texture2D *mv, ID3D11Texture2
     else
         SetState(2, "the game's motion vectors (%ux%u) from DLSS (DX11) are used, without depth", e.mvW, e.mvH);
 }
+// 1.0.80 t46: the frame from before ReShade's effects, bent as the finished picture is (a lens among the effects), into the slot's texture.
+// false: not bent, copied as it is
+static bool BendPre11(ID3D11Texture2D *from, ID3D11Texture2D *to)
+{
+    if (!lens11::Srv(1) || !lens11::psBend || !EnsureGpu11()) return false;
+    ID3D11DeviceContext1 *c1 = nullptr; ID3D11ShaderResourceView *sv = lens11::View(from); ID3D11RenderTargetView *rt = nullptr;
+    D3D11_TEXTURE2D_DESC d = {}; to->GetDesc(&d);
+    D3D11_RENDER_TARGET_VIEW_DESC rd = {}; rd.Format = ColorView(d.Format) != DXGI_FORMAT_UNKNOWN ? ColorView(d.Format) : d.Format; rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+    const bool ok = sv && SUCCEEDED(g_dev11->CreateRenderTargetView(to, &rd, &rt)) && SUCCEEDED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) && c1;
+    if (ok)
+    {
+        ID3DDeviceContextState *prev = nullptr;
+        c1->SwapDeviceContextState(st11, &prev);
+        lens11::Draw(c1, lens11::psBend, rt, d.Width, d.Height, sv, nullptr, lens11::Srv(1), nullptr, 0);
+        c1->SwapDeviceContextState(prev, nullptr);
+        SafeRelease(prev);
+    }
+    SafeRelease(c1); SafeRelease(sv); SafeRelease(rt);
+    return ok;
+}
 // Step 2 (DX11), at the game's Present (SubmitFrame11Core, under the submit lock) after its frame was copied into slot s.
 static void AtPresent11(UINT s)
 {
@@ -15659,9 +15688,10 @@ static void AtPresent11(UINT s)
                 // t43: lower than on DX12 -- the two copies are of one frame, equal to the bit outside the HUD, and DX11 has
                 // no HUD mask to hold the faint parts the layer leaves out (God of War 2018: less steady than Ragnarok)
                 lc.hudThr = lin ? 0.02f : 0.01f;
+                lc.bend[2] = lens11::Srv(0) ? 2.0f : 0.0f;
                 c1->UpdateSubresource(cb11, 0, nullptr, &lc, 0, 0);
                 c1->PSSetShader(psLayer11, nullptr, 0);
-                ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, nullptr, stageSrv11 };   // t8 after, t9 before, t12 the frame
+                ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, lens11::Srv(0), stageSrv11 };   // t8 after, t9 before, t11 the lens (t46), t12 the frame
                 c1->PSSetShaderResources(8, 5, lv);
                 D3D11_VIEWPORT lvp = { 0.0f, 0.0f, (float)layerW, (float)layerH, 0.0f, 1.0f };
                 c1->RSSetViewports(1, &lvp);
@@ -15670,6 +15700,7 @@ static void AtPresent11(UINT s)
                 ID3D11ShaderResourceView *ln[5] = {};
                 c1->PSSetShaderResources(8, 5, ln);
                 layerR = r;
+                lens11::Tick(c1, stageSrv11, hfSrv11, lin);
             }
             hl11Fresh = hf11Fresh = false;
         }
@@ -18679,9 +18710,10 @@ static HRESULT SubmitFrame11Core(GetFrame getFrame, ShowOwn showOwn)
         {
             D3D11_TEXTURE2D_DESC a = {}, b = {};
             pre->GetDesc(&a); g_pre11[s]->GetDesc(&b);
-            if (a.Width == b.Width && a.Height == b.Height) { g_ctx11->CopyResource(g_pre11[s], pre); preOk = true; }
+            if (a.Width == b.Width && a.Height == b.Height) { if (preWin || !gmo::BendPre11(pre, g_pre11[s])) g_ctx11->CopyResource(g_pre11[s], pre); preOk = true; }
         }
         g_preOk[s] = preOk; g_preWin[s] = preOk && preWin;
+        gmo::lens11::pre = preOk && !preWin ? pre : nullptr;
     }
     gmo::AtPresent11(s);                                 // frame warp: this frame's motion from the game's own vectors (1.0.58)
     g_ctx11->Signal(g_gameFence11, ++g_gameFenceVal);

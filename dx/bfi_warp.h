@@ -789,11 +789,46 @@ float4 WashLayer(float k) { return float4(-1.0, 0.0, 0.0, 1.0 - k); }
 // transparency as they are (1); from its transparency alone and the HUD-less picture (2): HUD = frame - (1 - a) x HUD-less;
 // from the HUD-less picture alone (0): the transparency estimated from how much the frame differs from it -- a small
 // difference is scene (nothing kept), a large one solid HUD.
+// 1.0.80 t46: how far from a pixel of the finished picture its place in the frame before a lens lies (dx/bfi_lens.h: 33 x 19, t11)
+float2 LensAt(float2 uv)
+{
+    const float2 t = clamp(uv * float2(33.0, 19.0) - 0.5, 0.0, float2(32.0, 18.0));
+    const int2 i = min(int2(t), int2(31, 17));
+    const float2 f = t - float2(i);
+    return lerp(lerp(gMvPrev.Load(int3(i, 0)), gMvPrev.Load(int3(i + int2(1, 0), 0)), f.x),
+                lerp(gMvPrev.Load(int3(i + int2(0, 1), 0)), gMvPrev.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
+}
+// the finished picture (t8), the game's frame with its HUD (t9) and the one from before ReShade's effects (t12) at half size, brightness only
+float4 PSWarpLensLook(float4 pos : SV_Position) : SV_Target
+{
+    const int2 q = int2(pos.xy) * 2;
+    float3 r = float3(0.0, 0.0, 0.0);
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        const int3 p = int3(q + int2(k & 1, k >> 1), 0);
+        const float3 w = float3(0.25, 0.6, 0.15);
+        r += float3(dot(max(hFinal.Load(p).rgb, 0.0), w), dot(max(hLess.Load(p).rgb, 0.0), w), dot(max(hUi.Load(p).rgb, 0.0), w)) * 0.25;
+    }
+    if ((gFlags & 8) != 0) r = r / (1.0 + r);
+    return float4(saturate(r), 1.0);
+}
+// a frame from before the lens (t8), bent as the finished picture is
+float4 PSWarpLensBend(float4 pos : SV_Position) : SV_Target
+{
+    uint w, h;
+    hFinal.GetDimensions(w, h);
+    const float2 size = float2(w, h), t = clamp(pos.xy + LensAt(pos.xy / size) - 0.5, 0.0, size - 1.001);
+    const int2 i = int2(t);
+    const float2 f = t - float2(i);
+    return lerp(lerp(hFinal.Load(int3(i, 0)), hFinal.Load(int3(i + int2(1, 0), 0)), f.x), lerp(hFinal.Load(int3(i + int2(0, 1), 0)), hFinal.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
+}
 float4 HudLayerOf(float4 pos, int kind)
 {
     uint fw, fh;
     hFinal.GetDimensions(fw, fh);
-    const int2 q = int2(pos.xy);
+    int2 q = int2(pos.xy);
+    // (the finished picture is bent by a lens after the copies t8, t9 were made: their place there)
+    [branch] if (kind == 3 && gBend.z > 1.5) q = clamp(int2(floor(pos.xy + LensAt(pos.xy / float2(fw, fh)))), int2(0, 0), int2(fw, fh) - 1);
     const float2 uv = pos.xy / float2(fw, fh);
     const float3 f = hFinal.Load(int3(q, 0)).rgb;
     if (kind == 6)

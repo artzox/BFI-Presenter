@@ -89,7 +89,7 @@ static bool Copy(effect_runtime *rt, command_list *cmd, ID3D12Resource *&to12, I
             SafeRelease(to11);
             D3D11_TEXTURE2D_DESC nd = d;
             nd.SampleDesc.Count = 1; nd.SampleDesc.Quality = 0; nd.MipLevels = 1; nd.ArraySize = 1;
-            nd.Usage = D3D11_USAGE_DEFAULT; nd.BindFlags = 0; nd.CPUAccessFlags = 0; nd.MiscFlags = 0;
+            nd.Usage = D3D11_USAGE_DEFAULT; nd.BindFlags = D3D11_BIND_SHADER_RESOURCE; nd.CPUAccessFlags = 0; nd.MiscFlags = 0;
             if (FAILED(g_dev11->CreateTexture2D(&nd, nullptr, &to11))) { to11 = nullptr; return false; }
         }
         if (d.SampleDesc.Count > 1) ctx->ResolveSubresource(to11, 0, bb, 0, d.Format);
