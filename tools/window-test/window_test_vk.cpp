@@ -92,7 +92,7 @@ int main(int argc, char **argv)
     Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); Click("Self-tune dilation|Off");
     Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); Click("Game's motion vectors|Without FG");
     // ---- shortcut keys
-    Click("|Help"); CHECK(ShowsPart("Rebuild")); CHECK(!ShowsPart("Frame capture")); CHECK(ShowsPart("SDR shown as HDR10"));
+    Click("|Help"); CHECK(ShowsPart("Rebuild")); CHECK(ShowsPart("Frame capture")); CHECK(ShowsPart("SDR shown as HDR10"));
     auto press = [&](std::initializer_list<int> ks) { for (int k : ks) Key(k, true); Run(3); for (int k : ks) Key(k, false); Run(3); };
     Click("Frame warp on or off|Ctrl+Shift+W"); CHECK(keys::listening.load() == keys::Warp); press({ ImGuiKey_F9 }); CHECK(keys::combo[keys::Warp].load() == VK_F9);
     { LPCSTR p = g_iniPath.c_str(); WritePrivateProfileStringA("BFI", "KeyOsd", "Alt+Num5", p); LoadShared(); CHECK(keys::combo[keys::OsdShow].load() == (keys::kAlt | VK_NUMPAD5) && keys::from[keys::OsdShow].load() == 2);
