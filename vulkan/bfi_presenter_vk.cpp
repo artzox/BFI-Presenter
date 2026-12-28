@@ -65,7 +65,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t38"
+#define BFI_VERSION "1.0.80-t39"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -3653,7 +3653,7 @@ static void PresenterThread(Swapchain *sc)
                         sc->gSlotId[warpPrev] == warpPrevId && sc->gSlotDepth[warpPrev])
                     {
                         bool made = false;
-                        if (R.warp.RecordPick(d, cb, (uint32_t)pick, (uint32_t)warpPrev, pickId, warpPrevId, c.warp, (c.flags & 1024u) != 0, c.outType == 2, s.warpContact != 0, &made))
+                        if (R.warp.RecordPick(d, cb, (uint32_t)pick, (uint32_t)warpPrev, pickId, warpPrevId, c.warp, (c.flags & 1024u) != 0, c.outType == 2, s.warpContact != 0, (c.flags & 16384u) != 0, &made))
                         {
                             c.warpSrc |= 16384u; if (made) warpTouched = true;
                             static bool said = false;

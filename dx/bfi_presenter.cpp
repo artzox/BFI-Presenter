@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t38"
+#define BFI_ADDON_VERSION "1.0.80-t39"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3021,8 +3021,13 @@ float4 OldFlow(float2 uv)
     return g;
 }
 bool InPic(float2 uv) { return all(uv >= 0.0) && all(uv <= 1.0); }
-// How much the two frames differ along a motion, over a small area (the parts of the picture smaller than it cancel out).
 float3 IpTone(float3 c) { return (flags & 1024) != 0 ? max(c, 0.0) / (1.0 + max(c, 0.0)) : c; }
+// 1.0.80 t39: compared on the frames from before ReShade's effects where they are kept. A CRT shader's scanlines or grain stand still on the
+// screen while the picture moves: the same thing never matched itself, and the search took one motion here and another a line on -- shiny
+// floors torn into strips (Control), and ground beside whatever moves (God of War 2018).
+float3 IpNew(float2 uv) { return IpTone((flags & 32768) != 0 ? preCur.SampleLevel(linClamp, uv, 0).rgb : src.SampleLevel(linClamp, uv, 0).rgb); }
+float3 IpOld(float2 uv) { return IpTone((flags & 32768) != 0 ? prePrev.SampleLevel(linClamp, uv, 0).rgb : srcPrev.SampleLevel(linClamp, uv, 0).rgb); }
+// How much the two frames differ along a motion, over a small area (the parts of the picture smaller than it cancel out).
 float IpDiff(float2 uv, float2 m, float f, float g, float2 size)
 {
     const float2 r = 4.0 * size.y / 1080.0 / size;
@@ -3030,10 +3035,20 @@ float IpDiff(float2 uv, float2 m, float f, float g, float2 size)
     [unroll] for (int i = 0; i < 5; i++)
     {
         const float2 o = i == 4 ? float2(0.0, 0.0) : float2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y);
-        s += IpTone(src.SampleLevel(linClamp, uv + m * g + o, 0).rgb) - IpTone(srcPrev.SampleLevel(linClamp, uv - m * f + o, 0).rgb);
+        s += IpNew(uv + m * g + o) - IpOld(uv - m * f + o);
     }
     s = abs(s) / 5.0;
     return max(max(s.r, s.g), s.b);
+}
+// 1.0.80 t39: the same over a wider area, for choosing between motions where the vectors don't go with the picture (a reflection in a shiny
+// floor, the outer strands of a beard): from a small spot each point chose for itself, and one next to it otherwise -- torn into specks.
+float IpArea(float2 uv, float2 m, float f, float g, float2 size)
+{
+    const float2 r = 9.0 * size.y / 1080.0 / size;
+    float s = IpDiff(uv, m, f, g, size);
+    [loop] for (int i = 0; i < 8; i++)
+        s += IpDiff(uv + (i < 4 ? float2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y) : 1.6 * float2(i == 4 ? r.x : i == 5 ? -r.x : 0.0, i == 6 ? r.y : i == 7 ? -r.y : 0.0)), m, f, g, size);
+    return s / 9.0;
 }
 // 1.0.80 t24: and around it? Water and hills look alike in a small spot along any motion now and then: it takes a surface's worth.
 bool IpAlike(float2 uv, float2 m, float f, float g, float2 size, float lim)
@@ -3132,7 +3147,7 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
                          b.z > 0.5 && b.w > -0.5 && dw < 0.1 && !HudAt(layer, qn, size) && !HudAt(layer, qo, size))
             {
                 // (a shadow or a reflection moves over it: the search below looks into that)
-                const float3 df = abs(IpTone(src.SampleLevel(linClamp, qn, 0).rgb) - IpTone(srcPrev.SampleLevel(linClamp, qo, 0).rgb));
+                const float3 df = abs(IpNew(qn) - IpOld(qo));
                 const float dm = max(max(df.r, df.g), df.b);
                 // (t26: and the soft edge of what is in front, in one of them)
                 [branch] if (dm > 0.01 && length(v * size) > 8.0)
@@ -3230,8 +3245,8 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
         [branch] if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
         {
             float2 alt[3] = { m[2], m[4], float2(0.0, 0.0) };
-            float eb2 = 0.5 * e;
-            [unroll] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb2 && !HudOn(layer, uv, alt[k2], f, g, size)) { eb2 = e2; mb = alt[k2]; } }
+            float eb2 = 0.6 * IpArea(uv, mb, f, g, size);
+            [loop] for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpArea(uv, alt[k2], f, g, size); if (e2 < eb2 && !HudOn(layer, uv, alt[k2], f, g, size)) { eb2 = e2; mb = alt[k2]; } }
         }
         // t24: they still differ, and one of them is beside something nearer, the other clear of it: that one alone
         [branch] if (e > 0.03 && length(mb * size) > 8.0)
@@ -3252,7 +3267,10 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
         [branch] if (k1 >= 0)
         {
             const float2 ma = alt1[k1];
-            const float3 s = lerp(srcPrev.SampleLevel(linClamp, uv - ma * f, 0).rgb, src.SampleLevel(linClamp, uv + ma * g, 0).rgb, f), df = abs(IpTone(s) - IpTone(IpMean(newer, at * inv, size)));
+            const float2 r9 = 4.0 * size.y / 1080.0 / size, q9 = at * inv;
+            float3 o9 = float3(0.0, 0.0, 0.0);
+            [unroll] for (int i9 = 0; i9 < 4; i9++) { const float2 e9 = q9 + float2((i9 & 1) != 0 ? r9.x : -r9.x, (i9 & 2) != 0 ? r9.y : -r9.y); if (newer) o9 += IpNew(e9); else o9 += IpOld(e9); }
+            const float3 df = abs(lerp(IpOld(uv - ma * f), IpNew(uv + ma * g), f) - o9 * 0.25);
             if (max(max(df.r, df.g), df.b) > 0.06) return float4(ma, 0.0, 0.5);
         }
         return float4(m1, newer ? 1.0 : 2.0, 0.5);
@@ -4123,7 +4141,7 @@ struct IpPick
     UINT w = 0, h = 0; bool failed = false; UINT64 fence = 0;
     struct Key { UINT64 id, prev; const void *a, *b, *l; float warp, mode; uint32_t flags; UINT gen; } key = {};
     int made = 0, reused = 0;
-    static uint32_t KeyFlags(uint32_t f) { return f & (262144u | 2097152u | 1024u); }
+    static uint32_t KeyFlags(uint32_t f) { return f & (262144u | 2097152u | 1024u | 32768u); }
     bool Init(ID3D12Device *dev, ID3D12RootSignature *rs, ID3DBlob *vs, ID3DBlob *ps)
     {
         if (!vs || !ps) return false;
@@ -4538,6 +4556,14 @@ static void ShaderCacheSave(uint64_t key)
 }
 
 static bool Compile(PFN_D3DCompile compile, const char *entry, const char *target, ID3DBlob **out);
+static PFN_D3DCompile g_shCompile = nullptr;
+static std::atomic<int> g_shNext{0};
+static DWORD WINAPI ShaderWork(void *)
+{
+    for (int i; (i = kShN - 1 - g_shNext.fetch_add(1)) >= 0;)
+        if (!Compile(g_shCompile, kShEntry[i], kShTarget[i], &g_shBlob[i])) g_shBlob[i] = nullptr;
+    return 0;
+}
 static DWORD WINAPI ShaderThread(void *self)
 {
     // ShaderTestDelayMs (diagnostic, ini only, 0 = off): hold the shaders back this long, as a slow first compile would
@@ -4555,8 +4581,17 @@ static DWORD WINAPI ShaderThread(void *self)
     {
         PFN_D3DCompile compile = dc ? (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile") : nullptr;
         if (!compile) LOGE("BFI Presenter: d3dcompiler_47.dll not available");
-        for (int i = 0; compile && i < kShN; i++)
-            if (!Compile(compile, kShEntry[i], kShTarget[i], &g_shBlob[i])) g_shBlob[i] = nullptr;
+        // 1.0.80 t39: on several threads -- one after the other they took 33-38 s while a game loads, and the screen stays black until they are done
+        g_shCompile = compile; g_shNext = 0;
+        if (compile)
+        {
+            SYSTEM_INFO si = {}; GetSystemInfo(&si);
+            HANDLE th[5] = {}; int n = 0;
+            const int more = std::min(5, (int)si.dwNumberOfProcessors / 2 - 1);
+            for (int i = 0; i < more; i++) if (HANDLE h = CreateThread(nullptr, 0, ShaderWork, nullptr, 0, nullptr)) th[n++] = h;
+            ShaderWork(nullptr);
+            for (int i = 0; i < n; i++) { WaitForSingleObject(th[i], INFINITE); CloseHandle(th[i]); }
+        }
         LOGI("BFI Presenter: shaders compiled in %.0f ms%s", (Now() - t0) * 1000.0,
              g_shBlob[0] && g_shBlob[1] ? " -- kept in BFIPresenter_shaders.bin for the next start" : "");
         if (g_shBlob[0] && g_shBlob[1]) ShaderCacheSave(key);

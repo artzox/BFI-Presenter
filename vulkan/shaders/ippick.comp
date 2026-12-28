@@ -65,6 +65,15 @@ float IpDiff(vec2 uv, vec2 m, float f, float g, vec2 size)
     s = abs(s) / 5.0;
     return max(max(s.r, s.g), s.b);
 }
+// 1.0.80 t39: the same over a wider area, for choosing between motions where the vectors don't go with the picture (as DX)
+float IpArea(vec2 uv, vec2 m, float f, float g, vec2 size)
+{
+    const vec2 r = 9.0 * size.y / 1080.0 / size;
+    float s = IpDiff(uv, m, f, g, size);
+    for (int i = 0; i < 8; i++)
+        s += IpDiff(uv + (i < 4 ? vec2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y) : 1.6 * vec2(i == 4 ? r.x : i == 5 ? -r.x : 0.0, i == 6 ? r.y : i == 7 ? -r.y : 0.0)), m, f, g, size);
+    return s / 9.0;
+}
 // 1.0.80 t24: and around it? Water and hills look alike in a small spot along any motion now and then: it takes a surface's worth.
 bool IpAlike(vec2 uv, vec2 m, float f, float g, vec2 size, float lim)
 {
@@ -233,8 +242,8 @@ vec4 IpChoose(vec2 uv, vec2 size)
         if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
         {
             vec2 alt[3] = vec2[3](m[2], m[4], vec2(0.0, 0.0));
-            float eb2 = 0.5 * e;
-            for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpDiff(uv, alt[k2], f, g, size); if (e2 < eb2) { eb2 = e2; mb = alt[k2]; } }
+            float eb2 = 0.6 * IpArea(uv, mb, f, g, size);
+            for (int k2 = 0; k2 < 3; k2++) { const float e2 = IpArea(uv, alt[k2], f, g, size); if (e2 < eb2) { eb2 = e2; mb = alt[k2]; } }
         }
         // t24: they still differ, and one of them is beside something nearer, the other clear of it: that one alone
         if (e > 0.03 && length(mb * size) > 8.0)
