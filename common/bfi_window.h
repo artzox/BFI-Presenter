@@ -532,7 +532,7 @@ static void FillRows(const Status &st, Settings &s)
         if (w != w0) s.warpInterp = toIni[w];
         ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "Checks every place in both frames: cleaner gaps between arms and body, and shadows that stay put. A little more graphics card time.");
 #ifndef BFI_VK
-        if (ipbrake::on.load()) ui::Warn("Drawing from both frames cost too much graphics card time, so the simple way is used now. Switch this off and on to try again.");
+        if (ipbrake::on.load()) ui::Warn("Drawing from both frames cost too much graphics card time, so the simple way is used for a while. It is tried again by itself.");
 #endif
         const int ip = st.ipNow;
         ui::Note("%s", ip == -1 ? "Not with frame generation: the last frame is moved instead." :

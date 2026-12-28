@@ -293,26 +293,6 @@ bool MenuFrom(vec2 cp, vec2 p, vec2 size)                  // nothing to see her
 bool MenuHere(vec2 cp, vec2 p, vec2 size) { int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
 // t42 (as DX): one decision at odds with all those around it was drawn as a speck, and each of them as a hard block
 bool IpSame(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
-vec4 IpMid(vec4 t[16], int at, vec2 size)
-{
-    float k = size.y / 1080.0, best = 1e9, own = 1e9, n = 0.0; int win = at;
-    for (int i = 0; i < 9; i++)
-    {
-        int e = i <= 4 ? i - 1 : i;
-        int a = i == 0 ? at : at + (e % 3 - 1) + (e / 3 - 1) * 4;   // its own first
-        if (t[a].z > 2.5) continue;
-        float s = 0.0; n = 0.0;
-        for (int j = 0; j < 9; j++)
-        {
-            vec4 b = t[at + (j % 3 - 1) + (j / 3 - 1) * 4];
-            if (b.z > 2.5) continue;
-            s += min(length((t[a].xy - b.xy) * size), 16.0 * k) + (floor(b.z) != floor(t[a].z) ? 6.0 * k : 0.0); n += 1.0;
-        }
-        if (i == 0) own = s;
-        if (s < best) { best = s; win = a; }
-    }
-    return own <= best + n * k ? t[at] : t[win];
-}
 vec3 IpTake(vec4 p, vec2 cp, vec2 size)
 {
     float f = 1.0 + pc.warp, g = -pc.warp;
@@ -338,40 +318,25 @@ bool IpBoth(vec2 cp, vec2 size, out vec3 c)
     if (p.z > 2.5) return false;
     vec2 q = cp / size * vec2(is) - 0.5, t2 = fract(q);
     ivec2 q0 = ivec2(floor(q)), hi = is - 1;
-    vec4 m[4] = vec4[4](p, p, p, p); float mw[4] = float[4](0.0, 0.0, 0.0, 0.0); int mn = 1;
-    if (!IpSame(p, texelFetch(ipFlow, clamp(q0 + ivec2(-1, -1), ivec2(0), hi), 0), size) || !IpSame(p, texelFetch(ipFlow, clamp(q0 + ivec2(2, -1), ivec2(0), hi), 0), size) ||
-        !IpSame(p, texelFetch(ipFlow, clamp(q0 + ivec2(-1, 2), ivec2(0), hi), 0), size) || !IpSame(p, texelFetch(ipFlow, clamp(q0 + ivec2(2, 2), ivec2(0), hi), 0), size) ||
-        !IpSame(p, texelFetch(ipFlow, clamp(q0 + ivec2(t2.x < 0.5 ? 1 : 0, t2.y < 0.5 ? 1 : 0), ivec2(0), hi), 0), size))
-    {
-        vec4 t[16];
-        for (int i = 0; i < 16; i++) t[i] = texelFetch(ipFlow, clamp(q0 + ivec2(i % 4 - 1, i / 4 - 1), ivec2(0), hi), 0);
-        int nr = (t2.x < 0.5 ? 0 : 1) + (t2.y < 0.5 ? 0 : 2);
-        p = m[0] = IpMid(t, 5 + (nr & 1) + (nr >> 1) * 4, size);
-        mw[0] = ((nr & 1) != 0 ? t2.x : 1.0 - t2.x) * ((nr >> 1) != 0 ? t2.y : 1.0 - t2.y);
-        for (int j = 1; j < 4; j++)
-        {
-            int o = nr ^ j, x = o & 1, y = o >> 1;
-            float wt = (x != 0 ? t2.x : 1.0 - t2.x) * (y != 0 ? t2.y : 1.0 - t2.y);
-            if (t[5 + x + y * 4].z > 2.5) continue;
-            vec4 e = IpMid(t, 5 + x + y * 4, size);
-            int g2 = -1;
-            for (int l = 0; l < mn; l++) if (IpSame(e, m[l], size)) { g2 = l; break; }
-            if (g2 >= 0) mw[g2] += wt; else { m[mn] = e; mw[mn] = wt; mn++; }
-        }
-    }
     vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
     int a = SameAt(cp, size);
     if (a == 2 || (a == 1 && ((p.z < 1.5 && MenuFrom(cp, pn, size)) || ((p.z < 0.5 || p.z > 1.5) && MenuFrom(cp, po, size))))) return false;
     bool older = p.z > 1.5;
     if (RsWindow(older ? po : pn, 2.0)) return false;     // ReShade's window: nothing is taken from under it
     gSrcPos = older ? po : pn;
-    c = IpTake(p, cp, size);
-    if (mn > 1)
+    // (ipclean.comp has replaced the ones at odds with their neighbours; mixed between the four nearest where they differ)
+    ivec2 nr = ivec2(t2.x < 0.5 ? 0 : 1, t2.y < 0.5 ? 0 : 1);
+    float own = (nr.x != 0 ? t2.x : 1.0 - t2.x) * (nr.y != 0 ? t2.y : 1.0 - t2.y), sum = 0.0;
+    c = vec3(0.0);
+    for (int j = 1; j < 4; j++)
     {
-        float sum = mw[0]; c *= sum;
-        for (int j = 1; j < mn; j++) if (mw[j] > 0.02) { c += IpTake(m[j], cp, size) * mw[j]; sum += mw[j]; }
-        c /= max(sum, 1e-4);
+        ivec2 o = ivec2(nr.x ^ (j & 1), nr.y ^ (j >> 1));
+        float wt = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
+        vec4 e = texelFetch(ipFlow, clamp(q0 + o, ivec2(0), hi), 0);
+        if (IpSame(e, p, size)) own += wt;
+        else if (e.z < 2.5 && wt > 0.02) { c += IpTake(e, cp, size) * wt; sum += wt; }
     }
+    c = (c + IpTake(p, cp, size) * own) / (own + sum);
     gFromPrev = older;
     if ((pc.flags & 262144u) != 0u && p.z > 0.5) c = mix(c, fract(p.z) > 0.1 ? vec3(1.0, 1.0, 0.0) : older ? vec3(1.0, 0.0, 1.0) : vec3(0.0, 1.0, 1.0), 0.5);
     return true;

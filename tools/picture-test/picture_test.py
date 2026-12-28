@@ -11,11 +11,11 @@ def sh(*a):
 def build():
     rd = lambda p: open(os.path.join(ROOT, p), encoding='utf-8').read()
     cut = lambda s, n: s[s.index('static const char %s[] = R"HLSL(' % n):].split('R"HLSL(', 1)[1].split(')HLSL"', 1)[0]
-    main = rd('dx/bfi_presenter.cpp'); PASS[0] = 'PSIpPick' in main; open(T + '/main.hlsl', 'w').write(cut(main, 'kShader')); open(T + '/warp.hlsl', 'w').write(cut(rd('dx/bfi_warp.h'), 'kWarpShader'))
-    for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
+    main = rd('dx/bfi_presenter.cpp'); PASS[0] = 'PSIpPick' in main; CLEAN[0] = 'PSIpClean' in main; open(T + '/main.hlsl', 'w').write(cut(main, 'kShader')); open(T + '/warp.hlsl', 'w').write(cut(rd('dx/bfi_warp.h'), 'kWarpShader'))
+    for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + ((('main', 'PSIpClean'),) if 'PSIpClean' in main else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
         sh('glslangValidator', '-D', '-V', '-S', 'frag', '-e', e, '--source-entrypoint', e, '--hlsl-offsets', '--stb', 'frag', '0', '--ssb', 'frag', '100', '--scb', 'frag', '200', T + '/%s.hlsl' % f, '-o', T + '/%s.spv' % e)
     open(T + '/v.vert', 'w').write('#version 450\nvoid main(){vec2 u=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);gl_Position=vec4(u*2.0-1.0,0,1);}'); sh('glslangValidator', '-V', T + '/v.vert', '-o', T + '/v.spv')
-    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); PASS_VK[0] = os.path.exists(vs + '/ippick.comp') and not sh('glslangValidator', '-V', vs + '/ippick.comp', '-o', T + '/ippick.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
+    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); PASS_VK[0] = os.path.exists(vs + '/ippick.comp') and not sh('glslangValidator', '-V', vs + '/ippick.comp', '-o', T + '/ippick.spv'); CLEAN[1] = os.path.exists(vs + '/ipclean.comp') and not sh('glslangValidator', '-V', vs + '/ipclean.comp', '-o', T + '/ipclean.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
     sh('g++', '-O2', '-std=c++17', '-w', '-I', os.path.join(ROOT, 'third_party/vulkan-headers'), HERE + '/runner.cpp', '-o', T + '/runner', '-ldl')
 job = []; cnt = [0]
 def put(a):
@@ -30,6 +30,7 @@ SMALL = '--small-layer' in sys.argv   # 1.0.80 t14: the one-channel HUD layer wh
 BOTH = '--both' in sys.argv     # 1.0.80 t15: interpolation from both frames
 PASS = [False]  # 1.0.80 t18: the search in a pass of its own
 PASS_VK = [False]                 # the same in the Vulkan layer (1.0.80 t28)
+CLEAN = [False, False]                        # the search's answer tidied up in a pass of its own (1.0.80 t43)
 KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
 MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
@@ -62,6 +63,7 @@ class DX:
         if layer: t[14] = layer
         if interp and BOTH: t[13] = f.oldflow
         if interp and BOTH and PASS[0]: t[13] = dx_pass('PSIpPick', flow[1], flow[2], c, 0, t, 1, (0, 17))[0]
+        if interp and BOTH and PASS[0] and CLEAN[0]: t[13] = dx_pass('PSIpClean', flow[1], flow[2], c, 0, {0: f.cur, 13: t[13]}, 1, (0, 17))[0]
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
         return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 17), 'rgba32f')[0]
 class VK:
@@ -84,6 +86,9 @@ class VK:
             job.append('pass %s/ippick.spv main comp %d %d' % (T, W // 2, H // 2)); job.append('push ' + blob('fI2I', [warp, 4 if contact else 0, 0, 0]))
             for b, x in enumerate((f.cur, flow, f.prev, f.oldflow)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
             pick = new(W // 2, H // 2); job.append('out 4 %s rgba16f' % pick[0]); job.append('run')
+            if CLEAN[1]:
+                job.append('pass %s/ipclean.spv main comp %d %d' % (T, W // 2, H // 2)); job.append('push ' + blob('fI2f', [warp, 0, W, H])); job.append('csamp 0 0 %s %d %d lin' % pick)
+                pick = new(W // 2, H // 2); job.append('out 4 %s rgba16f' % pick[0]); job.append('run')
         p = blob('4I4fI7fIf2fI3ffI4f2I', [0, 0, 2, 2, .5, 0, .75, 1, fl] + [0.0] * 7 + [0, 0.0, 0, 0, 0, 0, 0, 0, warp, 1 | (2048 if contact else 0) | (0 if not KEEP[0] else 8192) | (16384 if both else 0), 1.0, 0, 0, 0, 0, 0]); job.append('pass %s/bfi.spv main comp %d %d' % (T, W, H)); job.append('push ' + p)
         for s, b, t, m in ((0, 0, f.cur, 'near'), (1, 0, f.cur, 'near'), (2, 0, ZERO, 'lin'), (2, 1, f.prev, 'lin'), (2, 2, f.cur, 'lin'), (2, 3, flow, 'near'), (2, 4, f.cur, 'lin'), (2, 5, f.prev, 'lin'), (2, 6, pick, 'near'), (2, 7, ZERO, 'near'), (2, 8, ZERO, 'lin'), (2, 9, sm, 'lin')): job.append('csamp %d %d %s %d %d %s' % (s, b, *t, m))
         o = new(W, H); job.append('out 1 %s rgba8' % o[0]); job.append('out 2 %s.apl r32f' % o[0]); job.append('run'); return o

@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t42"
+#define BFI_ADDON_VERSION "1.0.80-t43"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3396,29 +3396,9 @@ float3 IpShaded(float3 c, bool newer, float f, float v)
     return c * (newer ? (1.0 + f * v) / (1.0 + v) : 1.0 + f * v);
 }
 // t42: one decision at odds with all those around it (the edge of hair, a lamp, leaves) was drawn as a speck, and each of them as a hard
-// block. Where the ones around a pixel differ, each is replaced by the one of its neighbours that agrees best with them all, and the
-// picture is mixed between the four nearest.
+// block. Where the ones around it differ, each is replaced by the one of its neighbours that agrees best with them all (PSIpClean, once
+// after the search -- t43: t42 did it for every pixel of the screen, 5 ms a refresh at 4K), and the picture is mixed between the four nearest.
 bool IpSame(float4 a, float4 b, float2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
-float4 IpMid(float4 t[16], int at, float2 size)
-{
-    const float k = size.y / 1080.0;
-    float best = 1e9, own = 1e9; int win = at; float n = 0.0;
-    [loop] for (int i = 0; i < 9; i++)
-    {
-        const int a = i == 0 ? at : at + ((i <= 4 ? i - 1 : i) % 3 - 1) + ((i <= 4 ? i - 1 : i) / 3 - 1) * 4;   // its own first
-        if (t[a].z > 2.5) continue;
-        float s = 0.0; n = 0.0;
-        [loop] for (int j = 0; j < 9; j++)
-        {
-            const float4 b = t[at + (j % 3 - 1) + (j / 3 - 1) * 4];
-            if (b.z > 2.5) continue;
-            s += min(length((t[a].xy - b.xy) * size), 16.0 * k) + (floor(b.z) != floor(t[a].z) ? 6.0 * k : 0.0); n += 1.0;
-        }
-        if (i == 0) own = s;
-        if (s < best) { best = s; win = a; }
-    }
-    return own <= best + n * k ? t[at] : t[win];
-}
 float3 IpTake(float4 p, float2 cp, float2 size, bool layer)
 {
     const float f = 1.0 + warp, g = -warp;
@@ -3440,31 +3420,9 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
     ipFlow.GetDimensions(w, h);
     const int2 hi = int2(w, h) - 1;
     const float2 q = cp / size * float2(w, h) - 0.5, t2 = frac(q);
-    const int2 q0 = int2(floor(q));
-    float4 p = ipFlow.Load(int3(clamp(int2(cp / size * float2(w, h)), int2(0, 0), hi), 0));
+    const int2 q0 = int2(floor(q)), nr = int2(t2.x < 0.5 ? 0 : 1, t2.y < 0.5 ? 0 : 1);
+    const float4 p = ipFlow.Load(int3(clamp(q0 + nr, int2(0, 0), hi), 0));
     if (p.z > 2.5) return false;
-    float4 m[4]; float mw[4]; int mn = 1;
-    m[0] = m[1] = m[2] = m[3] = p; mw[0] = mw[1] = mw[2] = mw[3] = 0.0;
-    [branch] if (!IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(-1, -1), int2(0, 0), hi), 0)), size) || !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(2, -1), int2(0, 0), hi), 0)), size) ||
-                 !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(-1, 2), int2(0, 0), hi), 0)), size) || !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(2, 2), int2(0, 0), hi), 0)), size) ||
-                 !IpSame(p, ipFlow.Load(int3(clamp(q0 + int2(t2.x < 0.5 ? 1 : 0, t2.y < 0.5 ? 1 : 0), int2(0, 0), hi), 0)), size))
-    {
-        float4 t[16];
-        [loop] for (int i = 0; i < 16; i++) t[i] = ipFlow.Load(int3(clamp(q0 + int2(i % 4 - 1, i / 4 - 1), int2(0, 0), hi), 0));
-        const int nr = (t2.x < 0.5 ? 0 : 1) + (t2.y < 0.5 ? 0 : 2);
-        p = m[0] = IpMid(t, 5 + (nr & 1) + (nr >> 1) * 4, size);
-        mw[0] = ((nr & 1) != 0 ? t2.x : 1.0 - t2.x) * ((nr >> 1) != 0 ? t2.y : 1.0 - t2.y);
-        [loop] for (int j = 1; j < 4; j++)
-        {
-            const int o = nr ^ j, x = o & 1, y = o >> 1;
-            const float wt = (x != 0 ? t2.x : 1.0 - t2.x) * (y != 0 ? t2.y : 1.0 - t2.y);
-            if (t[5 + x + y * 4].z > 2.5) continue;
-            const float4 e = IpMid(t, 5 + x + y * 4, size);
-            int g2 = -1;
-            [loop] for (int l = 0; l < mn; l++) if (IpSame(e, m[l], size)) { g2 = l; break; }
-            if (g2 >= 0) mw[g2] += wt; else { m[mn] = e; mw[mn] = wt; mn++; }
-        }
-    }
     // t26: HUD that lets a little through, where nothing moves (a menu): as rendered. Taken off and laid on again it came out a shade different
     // -- flickering text and save pictures (Oblivion), as other flashes show the frame itself.
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0)) && length(p.xy * size) < 0.3) return false;
@@ -3480,13 +3438,17 @@ bool IpBoth(float2 cp, float2 size, bool layer, float4 lHere, out float3 c, out 
         if (menu) return false;
     }
     at = p.z > 1.5 ? po : pn;
-    c = IpTake(p, cp, size, layer);
-    [branch] if (mn > 1)
+    float own = (nr.x != 0 ? t2.x : 1.0 - t2.x) * (nr.y != 0 ? t2.y : 1.0 - t2.y), sum = 0.0;
+    c = 0.0;
+    [loop] for (int j = 1; j < 4; j++)
     {
-        float sum = mw[0]; c *= sum;
-        [loop] for (int j = 1; j < mn; j++) if (mw[j] > 0.02) { c += IpTake(m[j], cp, size, layer) * mw[j]; sum += mw[j]; }
-        c /= max(sum, 1e-4);
+        const int2 o = int2(nr.x ^ (j & 1), nr.y ^ (j >> 1));
+        const float wt = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
+        const float4 e = ipFlow.Load(int3(clamp(q0 + o, int2(0, 0), hi), 0));
+        [branch] if (IpSame(e, p, size)) own += wt;
+        else if (e.z < 2.5 && wt > 0.02) { c += IpTake(e, cp, size, layer) * wt; sum += wt; }
     }
+    c = (c + IpTake(p, cp, size, layer) * own) / (own + sum);
     gFromPrev = p.z > 1.5; gFillSeen = p.z > 0.5 && frac(p.z) > 0.1 ? 2 : 0;   // FrameWarpInterpolateDebug
     if (layer && lHere.r >= 0.0 && (lHere.a > 0.0 || any(lHere.rgb > 0.0))) c = lHere.rgb + (1.0 - lHere.a) * c;
     return true;
@@ -4052,6 +4014,38 @@ float DecayShare(uint s, float phi, float T, float n)
 float3 CrtColour(float2 pos) { return Fetch(pos); }
 #endif
 // @CRT_HANDOFF@
+// The search's answer without the ones at odds with their neighbours (t13 = the search's own).
+float4 PSIpClean(float4 pos : SV_Position) : SV_Target
+{
+    uint w, h, sw, sh;
+    ipFlow.GetDimensions(w, h); src.GetDimensions(sw, sh);
+    const int2 q = int2(pos.xy), hi = int2(w, h) - 1;
+    const float2 size = float2(sw, sh);
+    const float k = size.y / 1080.0;
+    float4 t[9]; bool same = true;
+    t[0] = ipFlow.Load(int3(q, 0));
+    [unroll] for (int i = 1; i < 9; i++)
+    {
+        const int e = i <= 4 ? i - 1 : i;
+        t[i] = ipFlow.Load(int3(clamp(q + int2(e % 3 - 1, e / 3 - 1), int2(0, 0), hi), 0));
+        same = same && IpSame(t[i], t[0], size);
+    }
+    [branch] if (same || t[0].z > 2.5) return t[0];
+    float best = 1e9, own = 1e9, n = 0.0; int win = 0;
+    [loop] for (int a = 0; a < 9; a++)
+    {
+        if (t[a].z > 2.5) continue;
+        float s = 0.0; n = 0.0;
+        [loop] for (int b = 0; b < 9; b++)
+        {
+            if (t[b].z > 2.5) continue;
+            s += min(length((t[a].xy - t[b].xy) * size), 16.0 * k) + (floor(t[b].z) != floor(t[a].z) ? 6.0 * k : 0.0); n += 1.0;
+        }
+        if (a == 0) own = s;
+        if (s < best) { best = s; win = a; }
+    }
+    return own <= best + n * k ? t[0] : t[win];
+}
 // Interpolation from both frames, the search (IpChoose), drawn at the game motion's size with t13 = the motion of the frame before.
 float4 PSIpPick(float4 pos : SV_Position) : SV_Target
 {
@@ -4211,75 +4205,86 @@ static bool MakeRootSig(ID3D12Device *dev, ID3D12RootSignature **out, bool cbv =
 // Interpolation from both frames, the search (PSIpPick): a pass at the motion's size, drawn once per moment and read by the picture's shader as t13.
 struct IpPick
 {
-    ID3D12PipelineState *pso = nullptr; ID3D12Resource *tex = nullptr; ID3D12DescriptorHeap *rtv = nullptr;
+    ID3D12PipelineState *pso = nullptr, *psoC = nullptr; ID3D12Resource *tex = nullptr, *raw = nullptr; ID3D12DescriptorHeap *rtv = nullptr; UINT rs_ = 0;   // raw: the search's own answer; tex: tidied up (t43)
     UINT w = 0, h = 0; bool failed = false; UINT64 fence = 0;
     struct Key { UINT64 id, prev; const void *a, *b, *l; float warp, mode; uint32_t flags; UINT gen; } key = {};
     int made = 0, reused = 0;
     static uint32_t KeyFlags(uint32_t f) { return f & (262144u | 2097152u | 1024u | 32768u); }
-    bool Init(ID3D12Device *dev, ID3D12RootSignature *rs, ID3DBlob *vs, ID3DBlob *ps)
+    bool Init(ID3D12Device *dev, ID3D12RootSignature *rs, ID3DBlob *vs, ID3DBlob *ps, ID3DBlob *pc)
     {
-        if (!vs || !ps) return false;
+        if (!vs || !ps || !pc) return false;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
         pd.pRootSignature = rs; pd.VS = { vs->GetBufferPointer(), vs->GetBufferSize() }; pd.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
         pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL; pd.SampleMask = UINT_MAX;
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT; pd.SampleDesc.Count = 1;
-        D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 1;
-        return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))) && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv)));
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 2; rs_ = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) return false;
+        pd.PS = { pc->GetBufferPointer(), pc->GetBufferSize() };
+        return SUCCEEDED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoC))) && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv)));
     }
-    bool Ok() const { return pso && rtv && !failed; }
-    // Its texture, at the motion's size (the view at srvCpu). Nothing of the presenter's may still read the one before: wait() waits for that.
-    template <class F> bool Size(ID3D12Device *dev, ID3D12Resource *flow, D3D12_CPU_DESCRIPTOR_HANDLE srvCpu, F wait)
+    bool Ok() const { return pso && psoC && rtv && !failed; }
+    // Its textures, at the motion's size (the views at srvCpu: tidied up, and the next one: the search's own). Nothing of the presenter's may still read the one before: wait() waits for that.
+    template <class F> bool Size(ID3D12Device *dev, ID3D12Resource *flow, D3D12_CPU_DESCRIPTOR_HANDLE srvCpu, UINT srvStep, F wait)
     {
         const D3D12_RESOURCE_DESC fd = flow->GetDesc();
         if (tex && w == (UINT)fd.Width && h == fd.Height) return true;
-        if (tex) { wait(fence); SafeRelease(tex); }
+        if (tex) { wait(fence); SafeRelease(tex); SafeRelease(raw); }
         w = (UINT)fd.Width; h = fd.Height; key = {};
         D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC rd = {}; rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
         rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1; rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&tex)))) { failed = true; return false; }
-        dev->CreateRenderTargetView(tex, nullptr, rtv->GetCPUDescriptorHandleForHeapStart());
+        for (ID3D12Resource **t : { &tex, &raw })
+            if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(t)))) { SafeRelease(tex); failed = true; return false; }
+        D3D12_CPU_DESCRIPTOR_HANDLE rh = rtv->GetCPUDescriptorHandleForHeapStart(); dev->CreateRenderTargetView(tex, nullptr, rh); rh.ptr += rs_; dev->CreateRenderTargetView(raw, nullptr, rh);
         D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.Format = rd.Format; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
-        dev->CreateShaderResourceView(tex, &sv, srvCpu);
+        dev->CreateShaderResourceView(tex, &sv, srvCpu); srvCpu.ptr += srvStep; dev->CreateShaderResourceView(raw, &sv, srvCpu);
         return true;
     }
     // The picture's root signature, constants and textures are set, with the motion of the frame before as t13 (old). Leaves its result there
     // and the pipeline, target and viewport for the caller to set.
-    void Draw(ID3D12GraphicsCommandList *list, const Key &k, D3D12_GPU_DESCRIPTOR_HANDLE old, D3D12_GPU_DESCRIPTOR_HANDLE result, UINT64 fenceNow)
+    void Draw(ID3D12GraphicsCommandList *list, const Key &k, D3D12_GPU_DESCRIPTOR_HANDLE old, D3D12_GPU_DESCRIPTOR_HANDLE result, UINT srvStep, UINT64 fenceNow)
     {
         fence = fenceNow;
         if (memcmp(&key, &k, sizeof(k)) == 0) { reused++; list->SetGraphicsRootDescriptorTable(11, result); return; }   // the cycle's other refreshes
         key = k; made++;
         list->SetGraphicsRootDescriptorTable(11, old);
-        D3D12_RESOURCE_BARRIER b = Transition(tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        list->ResourceBarrier(1, &b);
         const D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f }; const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
-        const D3D12_CPU_DESCRIPTOR_HANDLE rt = rtv->GetCPUDescriptorHandleForHeapStart();
-        list->SetPipelineState(pso); list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc); list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
-        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list->DrawInstanced(3, 1, 0, 0);
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        list->ResourceBarrier(1, &b);
+        list->RSSetViewports(1, &vp); list->RSSetScissorRects(1, &sc); list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        for (int i = 0; i < 2; i++)                          // the search into raw; tidied up into tex
+        {
+            D3D12_RESOURCE_BARRIER b = Transition(i ? tex : raw, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            list->ResourceBarrier(1, &b);
+            D3D12_CPU_DESCRIPTOR_HANDLE rt = rtv->GetCPUDescriptorHandleForHeapStart(); if (!i) rt.ptr += rs_;
+            if (i) { D3D12_GPU_DESCRIPTOR_HANDLE rg = result; rg.ptr += srvStep; list->SetGraphicsRootDescriptorTable(11, rg); }
+            list->SetPipelineState(i ? psoC : pso); list->OMSetRenderTargets(1, &rt, FALSE, nullptr);
+            list->DrawInstanced(3, 1, 0, 0);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            list->ResourceBarrier(1, &b);
+        }
         list->SetGraphicsRootDescriptorTable(11, result);
     }
-    void Free() { SafeRelease(pso); SafeRelease(tex); SafeRelease(rtv); }
+    void Free() { SafeRelease(pso); SafeRelease(psoC); SafeRelease(tex); SafeRelease(raw); SafeRelease(rtv); }
 };
 // The brake: a flash drawn between two frames costs more than this for three seconds (the search and the picture, ms at the GPU) -- the simple
-// way from then on, until the game is restarted or the setting is switched off and on. t16 and t17 took 5 to 9 ms and halved the game's rate.
+// way for half a minute, then tried again (t43; after each failure for twice as long, at most 8 minutes. Before, for the rest of the session: one
+// heavy moment took the better picture away for good, God of War). t16 and t17 took 5 to 9 ms and halved the game's rate.
 namespace ipbrake
 {
 static std::atomic<bool> on{false};
 static int over = 0;
+static double until = 0.0, rest = 30.0, last = 0.0;
 constexpr double kMs = 3.0;
 static bool Second(bool both, double ms, int flashes)      // once a second; true: just pulled
 {
+    if (on.load() && Now() >= until) { on = false; over = 0; last = Now(); }
     if (!both) { over = 0; return false; }
     if (flashes < 10 || ms < 0.0) return false;
+    if (last > 0.0 && Now() - last > 120.0) { rest = 30.0; last = 0.0; }   // two minutes without trouble
     over = ms > kMs ? over + 1 : 0;
     if (over < 3 || on.load()) return false;
-    on = true; over = 0;
+    on = true; over = 0; until = Now() + rest;
     return true;
 }
 }
@@ -4543,10 +4548,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpScore",                                           // self-tune: Edge dilation reaches scored (kWarpShader, 1.0.76 test)
                                          "PSWarpShade",                                           // the light on moving ground (kWarpShader, 1.0.77 test)
                                          "PSIpPick",                                              // interpolation from both frames, the search (kShader, 1.0.80 t18)
-                                         "PSWarpCam" };                                           // motion from the picture: the camera's turn (kWarpShader, 1.0.80 t40)
+                                         "PSWarpCam",                                           // motion from the picture: the camera's turn (kWarpShader, 1.0.80 t40)
+                                         "PSIpClean" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 21;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 22;
+static const int kShIpClean = 21;                // interpolation from both frames: its answer tidied up (1.0.80 t43)
 static const int kShWarpCam = 20;                // motion from the picture: the camera's turn (1.0.80 t40)
 static const int kShIpPick = 19;                 // interpolation from both frames: which motion, from which frame (1.0.80 t18)
 static const int kShWarpShade = 18;              // FrameWarpKeepShadows (1.0.77 test)
@@ -5934,7 +5941,7 @@ static DWORD WINAPI PresenterThread(void *)
     hd.NumDescriptors = n;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 6 + 1;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59), + 1: the search's answer   // the stage frames, the APL Limiter's cells and its 1x1 average,
+    hd.NumDescriptors = kStage + 2 + WarpGpu::kSrvCount + kStage + kStage + 4 * kStage + 4 + 2 * kStage + 8 + 4 + 6 + 2;   // + 4: frame interpolation's, + 4: the HUD layers (1.0.59), + 1: the search's answer   // the stage frames, the APL Limiter's cells and its 1x1 average,
                                                                        // frame warp's textures, the game's own motion per stage slot
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
@@ -6030,7 +6037,7 @@ static DWORD WINAPI PresenterThread(void *)
         pd.RTVFormats[0]    = g_desc.Format;
         pd.SampleDesc.Count = 1;
         ok = SUCCEEDED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)));
-        if (ok && !ipPick.Init(g_device, rootSig, vs, g_shBlob[kShIpPick]))
+        if (ok && !ipPick.Init(g_device, rootSig, vs, g_shBlob[kShIpPick], g_shBlob[kShIpClean]))
         {
             ipPick.Free();
             LOGW("BFI Presenter: frame interpolation: the pass for drawing from both frames could not be made -- the simple way is used");
@@ -7856,12 +7863,12 @@ static DWORD WINAPI PresenterThread(void *)
             D3D12_CPU_DESCRIPTOR_HANDLE pc = srvHeap->GetCPUDescriptorHandleForHeapStart(); pc.ptr += (SIZE_T)kIpPickSrv * srvStride;
             D3D12_GPU_DESCRIPTOR_HANDLE pg = srvHeap->GetGPUDescriptorHandleForHeapStart(), og = pg;
             pg.ptr += (UINT64)kIpPickSrv * srvStride; og.ptr += (UINT64)(kGameFlowSrv + (UINT)warpPrev) * srvStride;
-            if (ipPick.Size(g_device, gFlow, pc, [&](UINT64 v) { for (int i = 0; i < 2000 && g_presFence->GetCompletedValue() < v; i++) Sleep(1); }))
+            if (ipPick.Size(g_device, gFlow, pc, srvStride, [&](UINT64 v) { for (int i = 0; i < 2000 && g_presFence->GetCompletedValue() < v; i++) Sleep(1); }))
             {
                 IpPick::Key k; memset(&k, 0, sizeof(k));
                 k.id = pickId; k.prev = warpPrevId; k.a = gFlow; k.b = gFlowOld; k.l = hudLay; k.warp = c.warp; k.mode = c.warpFixMode;
                 k.flags = IpPick::KeyFlags(c.flags); k.gen = gameFlowGen;
-                ipPick.Draw(list, k, og, pg, reserve);
+                ipPick.Draw(list, k, og, pg, srvStride, reserve);
                 list->SetPipelineState(pso);
             }
             else
@@ -10493,8 +10500,8 @@ static DWORD WINAPI PresenterThread(void *)
                 cost::Tick(stNow, rs);
                 if ((!s.warpInterp && !s.warpHalf) || !s.warpInterpBoth) ipbrake::on = false;
                 if (ipbrake::Second(secIpBoth && !cost::Running(), secDrawWarpN ? secDrawWarpMs / secDrawWarpN : -1.0, secDrawWarpN))
-                    LOGW("BFI Presenter: frame interpolation: drawing from both frames costs %.1f ms a flash at the GPU -- the simple way from now on (FrameWarpInterpolateBoth off and on tries again)",
-                         secDrawWarpMs / secDrawWarpN);
+                    LOGW("BFI Presenter: frame interpolation: drawing from both frames costs %.1f ms a flash at the GPU -- the simple way for %.0f s, then tried again",
+                         secDrawWarpMs / secDrawWarpN, ipbrake::rest), ipbrake::rest = std::min(480.0, ipbrake::rest * 2.0);
                 if (stNow.ipNow > 0 && secDrawWarpN)
                 {
                     // what interpolation costs, every 10 s: a drawn refresh (two to a flash at 120 Hz), and the search made once for both

@@ -142,10 +142,10 @@ static void Alive(const char *w) { const HRESULT h = g_device->GetDeviceRemovedR
 // to stand halfway; again in the same moment the search isn't made anew; and with other motion sizes its texture is.
 static void Between(PFN_D3DCompile comp)
 {
-    ID3DBlob *pick = nullptr, *pic = nullptr; const double t0 = Now();
-    CHECK(Compile(comp, "PSIpPick", "ps_5_0", &pick)); printf("  the search compiled in %.0f s\n", Now() - t0); fflush(stdout); const double t1 = Now();
+    ID3DBlob *pick = nullptr, *tidy = nullptr, *pic = nullptr; const double t0 = Now();
+    CHECK(Compile(comp, "PSIpPick", "ps_5_0", &pick)); CHECK(Compile(comp, "PSIpClean", "ps_5_0", &tidy)); printf("  the search compiled in %.0f s\n", Now() - t0); fflush(stdout); const double t1 = Now();
     CHECK(Compile(comp, "PSMain", "ps_5_0", &pic)); printf("  the picture's shader in %.0f s\n", Now() - t1); fflush(stdout);
-    ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false)); IpPick ip; CHECK(ip.Init(g_device, rs, g_shBlob[0], pick)); if (!ip.Ok()) return;
+    ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false)); IpPick ip; CHECK(ip.Init(g_device, rs, g_shBlob[0], pick, tidy)); if (!ip.Ok()) return;
     ID3D12PipelineState *pso = nullptr; D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = rs; pd.VS = { g_shBlob[0]->GetBufferPointer(), g_shBlob[0]->GetBufferSize() }; pd.PS = { pic->GetBufferPointer(), pic->GetBufferSize() };
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15; pd.SampleMask = UINT_MAX; pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM; pd.SampleDesc.Count = 1; CHECK(SUCCEEDED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))));
@@ -169,8 +169,8 @@ static void Between(PFN_D3DCompile comp)
         for (int i : { 0, 1, 2, 3 }) b[i] = Transition(tx[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); b[4] = Transition(tx[6], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); b[5] = Transition(tx[4], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET); l->ResourceBarrier(6, b);
         l->SetDescriptorHeaps(1, &vh); l->SetGraphicsRootSignature(rs); l->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
         for (int i = 1; i < 14; i++) if (i != 9 && i != 8 && i != 10 && i != 13) l->SetGraphicsRootDescriptorTable(i, G(i == 5 || i == 7 ? 1 : i == 4 ? 2 : i == 11 ? 3 : i == 12 ? 6 : 0));
-        const UINT64 v = ++g_presFenceVal; CHECK(ip.Size(g_device, tx[2], V(5), [&](UINT64 f) { WaitFence(g_presFence, f, g_gameFenceEvent); }));
-        IpPick::Key k; memset(&k, 0, sizeof(k)); k.id = 5; k.prev = 4; k.a = tx[2]; k.b = tx[3]; k.warp = c.warp; k.mode = c.warpFixMode; k.flags = IpPick::KeyFlags(c.flags); ip.Draw(l, k, G(3), G(5), v);
+        const UINT64 v = ++g_presFenceVal; CHECK(ip.Size(g_device, tx[2], V(5), 2 * vs, [&](UINT64 f) { WaitFence(g_presFence, f, g_gameFenceEvent); }));
+        IpPick::Key k; memset(&k, 0, sizeof(k)); k.id = 5; k.prev = 4; k.a = tx[2]; k.b = tx[3]; k.warp = c.warp; k.mode = c.warpFixMode; k.flags = IpPick::KeyFlags(c.flags); ip.Draw(l, k, G(3), G(5), 2 * vs, v);
         const D3D12_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 }; const D3D12_RECT sc = { 0, 0, (LONG)W, (LONG)H }; auto rt = R(4); l->SetPipelineState(pso); l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc); l->OMSetRenderTargets(1, &rt, FALSE, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); l->DrawInstanced(3, 1, 0, 0); for (auto &x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter); b[5].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE; l->ResourceBarrier(6, b);
         D3D12_TEXTURE_COPY_LOCATION ds = {}, s = {}; ds.pResource = rb; ds.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; ds.PlacedFootprint.Footprint = { DXGI_FORMAT_R10G10B10A2_UNORM, W, 260, 1, (W * 4 + 255) & ~255u }; s.pResource = tx[4]; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; D3D12_BOX bx = { 0, 0, 0, W, 260, 1 };
