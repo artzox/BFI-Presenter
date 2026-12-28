@@ -36,3 +36,4 @@ tools/test-game/build/
 
 # tools/picture-test
 tools/picture-test/__pycache__/
+tools/warp-test/*.mask
