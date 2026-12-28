@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t37"
+#define BFI_ADDON_VERSION "1.0.80-t38"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -6859,10 +6859,11 @@ static DWORD WINAPI PresenterThread(void *)
             const bool halfOn = s.warpHalf && !s.warpInterp && !ipOn && s.warpGame && !g_status.fgActive && gmo::StateFast() > 0;
             warpClock.low = halfOn && half.back > 0.45 ? -0.1 : 0.0;
             warpAhead = warpClock.Cycle((((s.warpEven && !evp::paused.load()) || halfOn) && s.warpGame && gmo::StateFast() > 0 && (!g_status.fgActive || s.warpGameFg)) ? 2 : 1, pickId, pickTime, tVb, (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0),
-                                        halfOn ? 1.0 : s.gameCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
+                                        halfOn ? 1.0 : userCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))) : (double)s.warpMax,
                                         // 1.0.74: at the frame rate cap the game's rate is set on purpose, so Only from (75% by default) gives
                                         // way to it -- 40 fps on a 60 Hz strobe is 67%, the automatic cap's 30 is 50%, and frame warp waited there
-                                        s.gameCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), s.capFpsAuto ? WarpAutoFloor(halfOn) * (s.enabled ? 1.0 : 0.5) : 0.9 * s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))
+                                        // 1.0.80 t38: also where Reflex holds that rate (s.gameCap reads 1 then: God of War 2018, 22 s without warp at 40)
+                                        userCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), s.capFpsAuto ? WarpAutoFloor(halfOn) * (s.enabled ? 1.0 : 0.5) : 0.9 * s.capFps * (double)s.frames / (modeHz > 1.0 ? modeHz : 120.0))
                                                        // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
@@ -15400,6 +15401,7 @@ static void Feed11(ID3D11DeviceContext *ctx, ID3D11Texture2D *mv, ID3D11Texture2
 static void AtPresent11(UINT s)
 {
     if (s >= kStage) return;
+    fcap::Watch11();                                     // frame capture (Ctrl+Shift+G): its copies read back, or given up
     slotId[s] = 0; slotPend[s] = slotOk[s] = false;
     { std::lock_guard<std::mutex> l(flowLk); slotLayerGen[s] = 0; }   // 1.0.60: no HUD layer for it unless drawn below
     if (!On() || !g_ctx11 || (g_status.warpOn == 1 && !g_status.ipCan)) { std::lock_guard<std::mutex> l(lk); pendN = 0; latest = -1; return; }
@@ -15419,6 +15421,11 @@ static void AtPresent11(UINT s)
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(g_shared.warpDilate)
              | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (g_shared.warpInterp || HalfOn() ? 0u : 8388608u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
+    {
+        std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock);
+        const bool pair = cl.owns_lock() && hl11Fresh && hf11Fresh;
+        fcap::Record11(g_ctx11, Stage11(s), s, e, gc, (unsigned)(g_frameId + 1), pair ? hl11 : nullptr, pair ? hf11 : nullptr);
+    }
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;
     ID3DDeviceContextState *prev = nullptr;

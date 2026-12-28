@@ -656,7 +656,7 @@ Everything in the settings window is kept in `BFIPresenter.ini`, next to the gam
 | Ctrl+Shift+O | Vulkan: rebuild the swap chain (if flashes started after an overlay or menu) |
 | Ctrl+Shift+K | Put a marker in the log with the last second's state (frame rate, frame generation, Reflex limit, video memory), to find a moment you noticed when sending a log |
 | Ctrl+Shift+T | For bug reports (v1.0.79): cost test. Stand still in the game; for a few minutes parts of the presenter are switched off in turn, and a text file beside the log says what each costs. One tone at the start, three rising ones at the end; press again to stop |
-| Ctrl+Shift+G | For bug reports (DX12, v1.0.79): frame capture. After 3 seconds, six game frames are written to files beside the log |
+| Ctrl+Shift+G | For bug reports (DX12, v1.0.79; DX11 with DLSS, v1.0.80): frame capture. After 3 seconds, six game frames are written to files beside the log |
 
 ## Good starting points
 

@@ -4,12 +4,15 @@
 // then be run on the same frames, against the frame the game really drew next. Only the middle of the screen is kept
 // (half the width, 60% of the height). Direct3D 12, with frame warp using the game's motion. 1.0.79 t25: with frame generation the
 // pictures alone, as the game (or its frame generation) presents them after ReShade's effects: real and generated ones in turn.
+// 1.0.80 t38: DX11 games too (Record11: staging textures, read on the game's thread once the GPU is done with them).
 namespace fcap
 {
 constexpr int kN = 6;
-struct Part { ID3D12Resource *rb = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; UINT x = 0, y = 0, w = 0, h = 0, bpp = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; };
+struct Part { ID3D12Resource *rb = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; UINT x = 0, y = 0, w = 0, h = 0, bpp = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+              ID3D11Texture2D *st = nullptr; UINT sx = 0, sy = 0; std::vector<uint8_t> mem;   // DX11: the kept part's rows, w * bpp each
+              bool Has() const { return rb || st || !mem.empty(); } };
 struct Frame { Part pic, mv, dp, hb, ha; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; std::string more; };
-struct Job { Frame f[kN]; int n = 0; ID3D12Fence *fence = nullptr; std::string head; char base[MAX_PATH] = {}; bool moved = false; };
+struct Job { Frame f[kN]; int n = 0; ID3D12Fence *fence = nullptr; std::string head; char base[MAX_PATH] = {}; bool moved = false; ID3D11Device *dev11 = nullptr; bool full11 = false; double t11 = 0.0; };
 static std::atomic<double> dueT{0.0};                    // when the capture starts (0 = none asked for)
 static std::atomic<bool> busy{false};
 static std::atomic<double> movedT{0.0};                   // t9: moved flashes with frame generation wanted from then on
@@ -28,8 +31,8 @@ static void Ask()                                        // the hotkey (presente
 static void Free(Job *j)
 {
     if (!j) return;
-    for (int i = 0; i < kN; i++) { SafeRelease(j->f[i].pic.rb); SafeRelease(j->f[i].mv.rb); SafeRelease(j->f[i].dp.rb); SafeRelease(j->f[i].hb.rb); SafeRelease(j->f[i].ha.rb); }
-    SafeRelease(j->fence);
+    for (int i = 0; i < kN; i++) for (Part *p : { &j->f[i].pic, &j->f[i].mv, &j->f[i].dp, &j->f[i].hb, &j->f[i].ha }) { SafeRelease(p->rb); SafeRelease(p->st); }
+    SafeRelease(j->fence); SafeRelease(j->dev11);
     delete j;
 }
 static UINT TexelBytes(DXGI_FORMAT f)
@@ -79,7 +82,9 @@ static bool PackPart(std::vector<uint8_t> &o, Part &p, const char *what, std::st
     uint8_t *m = nullptr;
     // the whole buffer (nullptr): row pitch * height is more than it holds where a row isn't a multiple of 256 bytes, and Map refused
     // that (t2, Hellraiser's 2564 wide depth)
-    const HRESULT hr = p.w && p.h ? p.rb->Map(0, nullptr, (void **)&m) : E_INVALIDARG;
+    const bool mem = !p.mem.empty();                      // DX11: read already, only the kept part
+    if (mem && p.mem.size() < (size_t)p.w * p.h * p.bpp) return false;
+    const HRESULT hr = p.w && p.h && (mem || p.rb) ? (mem ? (m = p.mem.data(), S_OK) : p.rb->Map(0, nullptr, (void **)&m)) : E_INVALIDARG;
     if (FAILED(hr) || !m) { LOGW("BFI Presenter: frame capture: the %s can't be read (%u x %u of %u x %u, 0x%08lx)", what, p.w, p.h, p.fp.Footprint.Width, p.fp.Footprint.Height, (unsigned long)hr); return false; }
     const DXGI_FORMAT f = p.fp.Footprint.Format;
     const bool ten = p.bpp == 4 && pic && (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS), eight = pic && p.bpp == 4 && !ten;
@@ -89,7 +94,7 @@ static bool PackPart(std::vector<uint8_t> &o, Part &p, const char *what, std::st
     std::vector<uint32_t> v((size_t)p.w * p.h * ch);
     for (UINT y = 0; y < p.h; y++)
     {
-        const uint8_t *row = m + (SIZE_T)(p.y + y) * p.fp.Footprint.RowPitch + (SIZE_T)p.x * p.bpp;
+        const uint8_t *row = mem ? m + (SIZE_T)y * p.w * p.bpp : m + (SIZE_T)(p.y + y) * p.fp.Footprint.RowPitch + (SIZE_T)p.x * p.bpp;
         uint32_t *q = &v[(size_t)y * p.w * ch];
         for (UINT x = 0; x < p.w; x++, row += p.bpp, q += ch)
         {
@@ -103,7 +108,7 @@ static bool PackPart(std::vector<uint8_t> &o, Part &p, const char *what, std::st
         }
     }
     const D3D12_RANGE none = { 0, 0 };
-    p.rb->Unmap(0, &none);
+    if (!mem) p.rb->Unmap(0, &none);
     const size_t at = o.size();
     bfipack::Pack(o, v, p.w, p.h, ch, by, pic);
     char t[200];
@@ -116,8 +121,8 @@ static DWORD WINAPI Write(void *arg)
 {
     Job *j = (Job *)arg;
     const double t0 = Now();
-    while (j->fence->GetCompletedValue() < j->f[j->n - 1].fence && Now() - t0 < 10.0) Sleep(5);
-    const UINT64 done = j->fence->GetCompletedValue();
+    while (j->fence && j->fence->GetCompletedValue() < j->f[j->n - 1].fence && Now() - t0 < 10.0) Sleep(5);
+    const UINT64 done = j->fence ? j->fence->GetCompletedValue() : j->f[j->n - 1].fence;   // DX11: read already
     int ok = 0; double mb = 0.0;
     if (done != UINT64_MAX && done >= j->f[j->n - 1].fence)
         for (int i = 0; i < j->n; i++)
@@ -131,8 +136,8 @@ static DWORD WINAPI Write(void *arg)
                      f.gc.mvInvalid, f.gc.flags, f.gc.dilAhead, f.e.reset ? 1 : 0);
             h += t; h += f.more;
             std::vector<uint8_t> o;
-            if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.rb && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.rb && !PackPart(o, f.dp, "depth", h, false)) ||
-                (f.hb.rb && !PackPart(o, f.hb, "nohud", h, true)) || (f.ha.rb && !PackPart(o, f.ha, "withhud", h, true))) break;
+            if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.Has() && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.Has() && !PackPart(o, f.dp, "depth", h, false)) ||
+                (f.hb.Has() && !PackPart(o, f.hb, "nohud", h, true)) || (f.ha.Has() && !PackPart(o, f.ha, "withhud", h, true))) break;
             char path[MAX_PATH];
             snprintf(path, sizeof(path), "%s_%d.bfc", j->base, i + 1);
             FILE *fp = fopen(path, "wb");
@@ -155,7 +160,7 @@ static void GiveUp(const char *why)
     LOGW("BFI Presenter: frame capture: not made -- %s", why);
     MessageBeep(MB_ICONHAND);
     // copies already recorded may still run: kept until the game's queue is past them (Write does that), else freed at once
-    if (job && job->n > 0) { if (HANDLE h = CreateThread(nullptr, 0, Write, job, 0, nullptr)) CloseHandle(h); else busy = false; }
+    if (job && job->n > 0 && !job->dev11) { if (HANDLE h = CreateThread(nullptr, 0, Write, job, 0, nullptr)) CloseHandle(h); else busy = false; }
     else { Free(job); busy = false; }
     job = nullptr; dueT = 0.0;
 }
@@ -164,16 +169,17 @@ static bool Begin()                                      // the first frame: a n
     if (!job)
     {
         job = new Job; busy = true;
-        job->fence = g_gameFence; job->fence->AddRef();
+        if (g_dx11.load()) { job->dev11 = g_dev11; job->dev11->AddRef(); }
+        else { job->fence = g_gameFence; job->fence->AddRef(); }
         SYSTEMTIME lt; GetLocalTime(&lt);
         snprintf(job->base, sizeof(job->base), "%.*sBFICapture_%04u%02u%02u_%02u%02u%02u", (int)(strlen(g_logPath) - strlen("BFIPresenter_log.csv")), g_logPath,
                  lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond);
         char t[400];
-        snprintf(t, sizeof(t), "version=%s\nformat=%d\nfg=%d\nset=dilation %.2f,auto %d,contact %d,ease %.2f %d,ahead %.2f,edge %d,interpolation %d\n", BFI_ADDON_VERSION, (int)StageFormat(),
-                 (int)g_status.fgActive, DilateUsed(), g_shared.warpDilAuto, g_shared.warpContact, g_shared.warpEaseStr, (int)g_shared.warpEaseNoFg, g_shared.warpMax, g_shared.warpEdge, g_shared.warpInterp);
+        snprintf(t, sizeof(t), "version=%s\napi=%d\nformat=%d\nfg=%d\nset=dilation %.2f,auto %d,contact %d,ease %.2f %d,ahead %.2f,edge %d,interpolation %d,halfway %d\n", BFI_ADDON_VERSION, g_dx11.load() ? 11 : 12, (int)StageFormat(),
+                 (int)g_status.fgActive, DilateUsed(), g_shared.warpDilAuto, g_shared.warpContact, g_shared.warpEaseStr, (int)g_shared.warpEaseNoFg, g_shared.warpMax, g_shared.warpEdge, g_shared.warpInterp, g_shared.warpHalf);
         job->head = t;
     }
-    if (job->fence != g_gameFence) { GiveUp("the game's device changed"); return false; }
+    if (g_dx11.load() ? job->dev11 != g_dev11 : job->fence != g_gameFence) { GiveUp("the game's device changed"); return false; }
     return true;
 }
 static void More(Frame &f, UINT64 id, int s, float warp, float lag)   // t9: what the frame was taken for
@@ -265,6 +271,100 @@ static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, cons
     Rect(f.mv, f.uv, gc.mvMap);
     if (f.dp.rb) Rect(f.dp, f.uv, gc.dMap);
     Finish();
+}
+// ---- DX11: the same frames from D3D11 textures. Each is copied into a staging texture (pictures and vectors only their kept part, depth
+// whole: a depth format can't be copied in part), read at a later Present of the game -- its context isn't free-threaded -- and only once
+// the GPU has finished it, then written as above.
+static DXGI_FORMAT ReadAs(DXGI_FORMAT f)                  // depth: as the 32-bit float it is read as
+{
+    return f == DXGI_FORMAT_R24G8_TYPELESS || f == DXGI_FORMAT_R32G8X24_TYPELESS || f == DXGI_FORMAT_R32_TYPELESS ? DXGI_FORMAT_R32_FLOAT : f;
+}
+static bool Copy11(ID3D11DeviceContext *ctx, ID3D11Texture2D *src, Part &p, const float *uv, const float *map, bool whole)
+{
+    D3D11_TEXTURE2D_DESC d = {};
+    src->GetDesc(&d);
+    p.fp = {}; p.fp.Footprint.Width = d.Width; p.fp.Footprint.Height = d.Height; p.fp.Footprint.Format = d.Format; p.fmt = d.Format;
+    if (map) Rect(p, uv, map);
+    p.bpp = d.Format == DXGI_FORMAT_R24G8_TYPELESS ? 4 : d.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? 8 : TexelBytes(d.Format);
+    if (!p.bpp || d.SampleDesc.Count != 1 || !p.w || !p.h || p.x + p.w > d.Width || p.y + p.h > d.Height) return false;
+    p.sx = whole ? p.x : 0; p.sy = whole ? p.y : 0;
+    D3D11_TEXTURE2D_DESC t = {};
+    t.Width = whole ? d.Width : p.w; t.Height = whole ? d.Height : p.h; t.MipLevels = 1; t.ArraySize = 1; t.Format = d.Format; t.SampleDesc.Count = 1;
+    t.Usage = D3D11_USAGE_STAGING; t.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(g_dev11->CreateTexture2D(&t, nullptr, &p.st))) { p.st = nullptr; return false; }
+    const D3D11_BOX box = { p.x, p.y, 0, p.x + p.w, p.y + p.h, 1 };
+    ctx->CopySubresourceRegion(p.st, 0, 0, 0, 0, src, 0, whole ? nullptr : &box);
+    return true;
+}
+// 1: read (its staging texture let go), 0: the GPU isn't there yet, -1: it can't be read
+static int Read11(ID3D11DeviceContext *ctx, Part &p)
+{
+    if (!p.st) return 1;
+    D3D11_MAPPED_SUBRESOURCE m = {};
+    const HRESULT hr = ctx->Map(p.st, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return 0;
+    if (FAILED(hr) || !m.pData) return -1;
+    const DXGI_FORMAT f = p.fmt;
+    const UINT to = ReadAs(f) == DXGI_FORMAT_R32_FLOAT ? 4 : p.bpp;
+    p.mem.resize((size_t)p.w * p.h * to);
+    for (UINT y = 0; y < p.h; y++)
+    {
+        const uint8_t *a = (const uint8_t *)m.pData + (SIZE_T)(p.sy + y) * m.RowPitch + (SIZE_T)p.sx * p.bpp;
+        uint8_t *b = &p.mem[(size_t)y * p.w * to];
+        if (f == DXGI_FORMAT_R24G8_TYPELESS)
+            for (UINT x = 0; x < p.w; x++) { uint32_t v; memcpy(&v, a + 4 * x, 4); const float z = (float)((double)(v & 0xFFFFFFu) / 16777215.0); memcpy(b + 4 * x, &z, 4); }
+        else if (to != p.bpp) for (UINT x = 0; x < p.w; x++) memcpy(b + (size_t)to * x, a + (size_t)p.bpp * x, to);
+        else memcpy(b, a, (size_t)p.w * to);
+    }
+    ctx->Unmap(p.st, 0);
+    SafeRelease(p.st);
+    p.bpp = to; p.fmt = p.fp.Footprint.Format = ReadAs(f);
+    return 1;
+}
+// Every DX11 game Present, before anything else in AtPresent11.
+static void Watch11()
+{
+    if (job && job->full11)
+    {
+        if (job->dev11 != g_dev11 || !g_ctx11) { GiveUp("the game's device changed"); return; }
+        for (int i = 0, read = 0; i < job->n; i++)
+            for (Part *p : { &job->f[i].pic, &job->f[i].mv, &job->f[i].dp, &job->f[i].hb, &job->f[i].ha })
+            {
+                if (!p->st) continue;
+                const int ok = Read11(g_ctx11, *p);
+                if (ok < 0 || (ok == 0 && Now() - job->t11 > 10.0)) { GiveUp("the copies can't be read back"); return; }
+                if (ok == 0 || ++read >= 2) return;             // the rest at the next Present: a frame's time for two at most
+            }
+        SafeRelease(job->dev11);
+        Finish();
+        return;
+    }
+    const double due = dueT.load();
+    if (due <= 0.0 || Now() < due + 3.0) return;
+    GiveUp(g_status.fgActive ? "in a DX11 game it can't be made with frame generation on" : "it needs frame warp on, using the game's own motion (DLSS)");
+}
+// In AtPresent11, on the game's immediate context, before the HUD capture's copies (hudBefore, hudAfter: this frame's, or none) are used up.
+static void Record11(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT s, const Entry &e, const GConsts &gc, unsigned present, ID3D11Texture2D *hudBefore, ID3D11Texture2D *hudAfter)
+{
+    const double due = dueT.load();
+    if (due <= 0.0 || Now() < due || g_status.fgActive || !stage || !g_dev11 || (job && job->full11)) return;
+    if (!Begin()) return;
+    Frame &f = job->f[job->n];
+    Middle(f, s);
+    f.e.reset = e.reset; f.gc = gc; f.present = present;
+    bool ok = Copy11(ctx, stage, f.pic, f.uv, nullptr, false) && Copy11(ctx, e.mv11, f.mv, f.uv, gc.mvMap, false) &&
+              (!e.hasDepth || Copy11(ctx, e.dp11, f.dp, f.uv, gc.dMap, true));
+    if (ok && hudBefore && hudAfter)
+    {
+        D3D11_TEXTURE2D_DESC d = {};
+        hudBefore->GetDesc(&d);
+        const float map[4] = { (float)d.Width, (float)d.Height, 0.0f, 0.0f };
+        ok = Copy11(ctx, hudBefore, f.hb, f.uv, map, false) && Copy11(ctx, hudAfter, f.ha, f.uv, map, false);
+        f.more = "mask=0,0\n";
+    }
+    job->n++;
+    if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }
+    if (job->n >= kN) { job->full11 = true; job->t11 = Now(); }
 }
 // The presenter's thread, at the end of a moved flash's draw list (back in RENDER_TARGET; fence: g_presFence's value after it). With
 // frame generation the frames above are the game's own; what frame warp makes of them, and what goes wrong in it, is here.
