@@ -289,7 +289,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t32"
+#define BFI_ADDON_VERSION "1.0.80-t33"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -18735,10 +18735,10 @@ struct Dx9State
         IDirect3DQuery9   *query = nullptr;       // the game's device has drawn it
         ID3D11Texture2D   *t11 = nullptr;
         UINT64 fence = 0;                         // g_gameFence: copied on from it
-        bool   ask = false;                       // still to be checked: drawn before it was copied?
     } slot[3];
-    int  next = 0, early = 0;
+    int  next = 0;
     bool wait = false;                            // the game's thread waits for the card at every frame (as until t31; DX9Wait=1)
+    bool mt = false;                              // the game's device may be asked from another thread (D3DCREATE_MULTITHREADED)
     ID3D11Device        *d11 = nullptr;           // the add-on's own D3D11 device
     ID3D11DeviceContext *c11 = nullptr;
     UINT w = 0, h = 0;
@@ -18746,12 +18746,88 @@ struct Dx9State
 };
 static Dx9State g_t9;
 static std::atomic<bool> g_dx9{false};
+// 1.0.80 t33: Windows does not keep the order between the game's Direct3D 9 device drawing a shared texture and the add-on's device
+// copying it (measured: every frame wrong under load), so somebody has to wait. Not the game's thread: the copy waits on the graphics
+// card for a fence, and this helper thread signals it once the game's device says the frame is drawn.
+namespace gate9
+{
+static ID3D12Fence *fence = nullptr;
+static ID3D11Fence *fence11 = nullptr;
+static HANDLE thread = nullptr, wake = nullptr;
+static std::atomic<bool> run{false};
+static std::atomic<UINT64> sent{0};
+static IDirect3DQuery9 *ask[8] = {};              // by frame number; owned by the slots
+static DWORD WINAPI Thread(void *)
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /*HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+    bool said = false;
+    ID3D12Fence *const fence = gate9::fence;
+    for (UINT64 n = 1; run.load(); )
+    {
+        if (sent.load() < n) { WaitForSingleObject(wake, 100); continue; }
+        const double t0 = Now();
+        while (run.load() && ask[n % 8]->GetData(nullptr, 0, 0) == S_FALSE)      // (a lost device answers with an error: let go)
+        {
+            if (Now() - t0 > 0.25)
+            {
+                if (!said) LOGW("BFI Presenter: DX9: the game's frame took over 250 ms on the GPU -- not waited for");
+                said = true;
+                break;
+            }
+            LARGE_INTEGER d; d.QuadPart = -1000;                                // 0.1 ms
+            if (tm && SetWaitableTimer(tm, &d, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(tm, 2); else Sleep(0);
+        }
+        fence->Signal(n++);
+    }
+    fence->Signal(sent.load());                                                 // nothing may stay waiting
+    if (tm) CloseHandle(tm);
+    return 0;
+}
+static void Stop()
+{
+    run.store(false);
+    if (thread)
+    {
+        SetEvent(wake);
+        const bool ended = WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0;
+        CloseHandle(thread); thread = nullptr;
+        if (!ended) { LOGW("BFI Presenter: DX9: the helper thread did not end -- its fence is left alone"); fence = nullptr; fence11 = nullptr; return; }
+    }
+    SafeRelease(fence11); SafeRelease(fence);
+}
+static bool Start()
+{
+    Stop();
+    HANDLE h = nullptr;
+    bool ok = SUCCEEDED(g_device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence))) &&
+              SUCCEEDED(g_device->CreateSharedHandle(fence, nullptr, GENERIC_ALL, nullptr, &h)) &&
+              SUCCEEDED(g_dev11->OpenSharedFence(h, IID_PPV_ARGS(&fence11)));
+    if (h) CloseHandle(h);
+    if (!wake) wake = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    sent.store(0);
+    run.store(true);
+    if (ok) ok = wake && (thread = CreateThread(nullptr, 0, Thread, nullptr, 0, nullptr)) != nullptr;
+    if (!ok) Stop();
+    return ok;
+}
+// Before the copy, on the game's thread: what follows on the add-on's device waits until this query's frame is drawn.
+static void Before(IDirect3DQuery9 *q)
+{
+    const UINT64 n = sent.load() + 1;
+    ask[n % 8] = q;
+    g_ctx11->Wait(fence11, n);
+    sent.store(n);
+    SetEvent(wake);
+}
+}
 static void ReleaseDx9()
 {
     g_t9.ready = false;
     if (g_dx9.exchange(false))
     {
-        ReleaseDx11();
+        ReleaseDx11();                    // (waits for the last copies: the helper still runs)
+        gate9::Stop();
         if (g_presenterStuck.load())
         {
             // The presenter thread may still read the staging ring: leave every
@@ -18760,6 +18836,7 @@ static void ReleaseDx9()
             return;
         }
     }
+    gate9::Stop();
     for (auto &x : g_t9.slot) SafeRelease(x.t11);
     SafeRelease(g_t9.c11); SafeRelease(g_t9.d11);
     for (auto &x : g_t9.slot) { SafeRelease(x.query); SafeRelease(x.surf); SafeRelease(x.tex); x = Dx9State::Slot(); }
@@ -19085,28 +19162,13 @@ static HRESULT SubmitGameFrame9Core(ShowOwn showOwn)
     struct Depth { Depth() { t_in9Present++; } ~Depth() { t_in9Present--; } } depth;
     return SubmitFrame11Core(
         [&]() -> ID3D11Texture2D * {
-            // 1.0.80 t32: the game's thread used to wait here until the card had drawn the whole frame, so card and processor worked one
-            // after the other. Now the commands are sent off and the copy on the add-on's device follows them: Windows keeps the order
-            // of what draws on a shared texture and what reads it. That order is checked at every frame; if it is broken, waited again.
-            for (auto &o : g_t9.slot)
-            {
-                if (!o.ask || !o.query || g_gameFence->GetCompletedValue() < o.fence) continue;
-                o.ask = false;
-                const double t0 = Now();
-                HRESULT q;
-                while ((q = o.query->GetData(nullptr, 0, 0)) == S_FALSE && Now() - t0 < 0.0005) YieldProcessor();
-                if (q == S_FALSE && !g_t9.wait && ++g_t9.early >= 2)
-                {
-                    g_t9.wait = true;
-                    LOGW("BFI Presenter: DX9: a frame was copied before the game's device had drawn it -- the game's thread waits for the card again (DX9Wait)");
-                }
-            }
+            // Until 1.0.80 the game's thread waited here until the card had drawn the whole frame, so card and processor worked one
+            // after the other. Now the commands are only sent off, and the copy waits for them on the card (gate9).
             Dx9State::Slot &x = g_t9.slot[g_t9.next];
             g_t9.next = (g_t9.next + 1) % 3;
             // This texture's last copy must be done before the game's device writes it again.
             const UINT64 last = std::min(x.fence, g_gameFenceVal);
             if (last && g_gameFence->GetCompletedValue() < last) WaitFence(g_gameFence, last, g_gameFenceEvent);
-            x.ask = false;
             IDirect3DSurface9 *bb = nullptr;
             if (FAILED(g_t9.dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return nullptr;
             const HRESULT hr = g_t9.dev->StretchRect(bb, nullptr, x.surf, nullptr, D3DTEXF_NONE);
@@ -19124,7 +19186,7 @@ static HRESULT SubmitGameFrame9Core(ShowOwn showOwn)
                     if (el > 0.25) { LOGW("BFI Presenter: DX9: the game's frame took over 250 ms on the GPU -- not waited for"); break; }
                     if (el < 0.002 || (++spins & 15)) YieldProcessor(); else SwitchToThread();
                 }
-                x.ask = !g_t9.wait;
+                if (!g_t9.wait) gate9::Before(x.query);
             }
             if (!g_9firstLogged.exchange(true)) LOGI("BFI Presenter: DX9: first game frame copied");
             x.t11->AddRef();
@@ -19301,7 +19363,7 @@ static void InitDx9(reshade::api::swapchain *swapchain)
         ReleaseDx9();
         return;
     }
-    g_t9.next = g_t9.early = 0;
+    g_t9.next = 0;
     g_t9.wait = GetPrivateProfileIntA("BFI", "DX9Wait", 0, g_iniPath) != 0 || !g_t9.slot[0].query;
     // The add-on's own D3D11 device on the same adapter, past ReShade's hooks.
     LUID luid = {};
@@ -19310,6 +19372,7 @@ static void InitDx9(reshade::api::swapchain *swapchain)
         IDirect3D9Ex *d3dex = nullptr;
         D3DDEVICE_CREATION_PARAMETERS cp = {};
         dev->GetCreationParameters(&cp);
+        g_t9.mt = (cp.BehaviorFlags & D3DCREATE_MULTITHREADED) != 0;
         if (SUCCEEDED(dev->GetDirect3D(&d3d)) && d3d)
         {
             if (SUCCEEDED(d3d->QueryInterface(IID_IDirect3D9Ex, (void **)&d3dex)) && d3dex) { d3dex->GetAdapterLUID(cp.AdapterOrdinal, &luid); d3dex->Release(); }
@@ -19368,8 +19431,8 @@ static void InitDx9(reshade::api::swapchain *swapchain)
     }
     D3D11_TEXTURE2D_DESC td = {};
     g_t9.slot[0].t11->GetDesc(&td);
-    LOGI("BFI Presenter: DX9 init 2/5 -- game frames shared with the add-on's D3D11 device (%ux%u, DXGI format %u), %s",
-         td.Width, td.Height, (unsigned)td.Format, g_t9.wait ? "the game's thread waits for the card at every frame" : "without waiting for the card");
+    LOGI("BFI Presenter: DX9 init 2/5 -- game frames shared with the add-on's D3D11 device (%ux%u, DXGI format %u)",
+         td.Width, td.Height, (unsigned)td.Format);
     // The presenter, as for DX11 games, fed from the add-on's D3D11 device.
     ID3D11Device3 *dev3 = nullptr;
     ID3D11DeviceContext3 *ctx3 = nullptr;
@@ -19408,6 +19471,12 @@ static void InitDx9(reshade::api::swapchain *swapchain)
         ReleaseDx9();
         return;
     }
+    const bool asked = g_t9.wait;
+    if (!asked && (!g_t9.mt || !gate9::Start())) g_t9.wait = true;
+    LOGI("BFI Presenter: DX9: %s", !g_t9.wait ? "the game's thread doesn't wait for the card (the copy does, on the card)" :
+         asked ? "the game's thread waits for the card at every frame (DX9Wait=1)" :
+         !g_t9.mt ? "the game's thread waits for the card at every frame (the game's device can only be used by one thread)" :
+                    "the game's thread waits for the card at every frame (no shared fence for the copy)");
     if (g_dx9WantedFs) MakeBorderless(hwnd, nullptr);
     g_dx9.store(true);
     g_t9.ready = true;

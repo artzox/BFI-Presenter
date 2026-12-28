@@ -585,7 +585,7 @@ A fix for a few DX11 games that slow down over time while BFI runs (Wreckfest). 
 OpenGL games are told not to wait for the screen themselves, since BFI Presenter does the waiting.
 
 **DX9: wait for each frame** · `DX9Wait` · default: off (v1.0.80; before, always on) · ini only\
-On: the game waits until the graphics card has drawn each frame, as before 1.0.80. That costs fps when the card is busy. BFI Presenter goes back to it by itself if frames ever arrive too early.
+On: the game waits until the graphics card has drawn each frame, as before 1.0.80. That costs fps when the card is busy. A few games still wait with it off, because only one thread may use their graphics device; ReShade.log says so.
 
 **Typed buffer description** · `TypedBackBufferDesc` · default: on\
 A technical detail some games check (The Last of Us Part I crashed without it). Leave on.
