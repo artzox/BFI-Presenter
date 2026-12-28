@@ -291,7 +291,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t34"
+#define BFI_ADDON_VERSION "1.0.80-t35"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5479,7 +5479,7 @@ static bool RfxGameLowLatency() { return false; }
 #include "../common/bfi_fgreflex.h"                   // frame generation freed from the driver's Reflex hold
 #include "bfi_autopace.h"                             // ReflexOwnPacing=2: the presenter's pacing only where it helps
 namespace fgq { static void Report(double t, bool on); }   // common/bfi_fgqueue.h
-namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
+namespace pace { static bool Active(); static void Learn(const ReflexSecond &r, double gameFps, double load); static void Submitted(ID3D12Fence *f, UINT64 v); static void Stop(); }   // dx/bfi_simpace.h
 // DX11: the second's NvAPI Reflex calls, handed to the game's present thread (ReflexTick / ReflexServe11).
 struct Rfx11Req { int limitUs = 0, limitAll = 0; bool atSleep = false; };
 static std::mutex g_rfx11Lk;
@@ -10312,7 +10312,7 @@ static DWORD WINAPI PresenterThread(void *)
                 g_status.rfxLimitUs = rs.limitUs;
                 g_status.rfxSimGpuMs = rs.simGpuMs;
                 LeaveCriticalSection(&g_cfgLock);
-                pace::Learn(rs, stNow.gameFps);
+                pace::Learn(rs, stNow.gameFps, stNow.gpuLoad);
                 fgq::Report(t, fgr::Active());
                 if (!cost::Running() && !g_dx11.load())
                 {
@@ -16557,7 +16557,7 @@ static void ReflexServe11()
 static int ReflexGameLimitUs() { return 0; }
 static void ReflexTick(int, ReflexSecond &out) { out = ReflexSecond(); }
 namespace fgq { static void Report(double, bool) {} }
-namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static bool Active() { return false; } static void Learn(const ReflexSecond &, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
+namespace pace { static std::atomic<bool> on{false}; static std::atomic<const char *> why{"64-bit games only"}; static bool Active() { return false; } static void Learn(const ReflexSecond &, double, double) {} static void Submitted(ID3D12Fence *, UINT64) {} static void Stop() {} }
 static void ReflexServe11() {}
 #endif
 

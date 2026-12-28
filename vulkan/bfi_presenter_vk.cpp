@@ -61,11 +61,11 @@
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
-namespace gvk { static void Tick(double t); static int State(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); static void ScaleTextNow(char *w, size_t n); }
+namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_t id); static void Tick(double t); static int State(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); static void ScaleTextNow(char *w, size_t n); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace hcv { static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t30"
+#define BFI_VERSION "1.0.80-t35"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -330,6 +330,7 @@ struct Settings
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
     int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
+    int   warpHalfTurn = 1;     // FrameWarpHalfwayTurn (1.0.80 t35, as DX, ini only): later still while the camera turns fast
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
                               // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
@@ -505,7 +506,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
-    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0;
+    s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0;
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
@@ -3393,7 +3394,15 @@ static void PresenterThread(Swapchain *sc)
                                                        : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
             if (halfOn || half.back > 0.0)
             {
-                warpAhead = half.At(halfOn, warpClock.engaged, warpClock.rate, warpAhead);
+                double fast = 0.0;
+                if (halfOn && s.warpHalfTurn)
+                {
+                    const float px = gvk::CamSpeed(sc->gSlotId, pick, pickId);
+                    fast = HalfTurn(px);
+                    static bool saidTurn = false;
+                    if (!saidTurn && fast >= 1.0) { saidTurn = true; LOGI("BFI Presenter: frame warp, Halfway: a fast turn (%.0f pixels a frame) -- shown up to 0.4 of a game frame later while it lasts", px); }
+                }
+                warpAhead = half.At(halfOn, warpClock.engaged, warpClock.rate, warpAhead, fast);
                 if (warpAhead < 0.0 && !ipOn)
                 {
                     // before the newest frame: drawn between it and the one before it, which may never have been shown
@@ -6930,6 +6939,90 @@ static void TuneRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuf
     }
 }
 
+// 1.0.80 t35 (as DX t34): the camera's step of the last frames, in pixels of a 4K picture, for Halfway (HalfTurn): 8 rows of each frame's
+// motion texture copied into system memory, read by the presenter when it picks the frame (its copy done, the slot not in use again).
+static const uint32_t kCamRows = 8;
+static TuneBuf camRb[kStage];
+static VkDeviceSize camSize[kStage] = {};
+static bool camPend[kStage] = {}, camFailed = false;
+static uint32_t camW[kStage] = {};
+static uint64_t camId[8] = {};                             // the presenter's thread only
+static float camV[8] = {};
+static void CamRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuffer cb)
+{
+    if (!g_shared.warpHalf || g_shared.warpInterp || !g_shared.warpHalfTurn || camFailed || sc->gW < 64 || sc->gH < 64) return;
+    VkDevice dv = d->device;
+    const VkDeviceSize need = (VkDeviceSize)sc->gW * 8 * kCamRows;
+    TuneBuf &r = camRb[slot];
+    if (r.b && camSize[slot] < need) { retiredBufs.push_back({ r, Now() }); r = TuneBuf(); camSize[slot] = 0; }
+    if (!r.b)
+    {
+        VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        bci.size = need; bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bool ok = d->CreateBuffer(dv, &bci, nullptr, &r.b) == VK_SUCCESS;
+        if (ok)
+        {
+            VkMemoryRequirements mr; d->GetBufferMemoryRequirements(dv, r.b, &mr);
+            VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            ai.allocationSize = mr.size;                   // cached system memory, as the self-tune's (t23)
+            ai.memoryTypeIndex = FindMemType(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = FindMemType(d, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            ok = ai.memoryTypeIndex != UINT32_MAX && d->AllocateMemory(dv, &ai, nullptr, &r.m) == VK_SUCCESS && d->BindBufferMemory(dv, r.b, r.m, 0) == VK_SUCCESS &&
+                 d->MapMemory(dv, r.m, 0, VK_WHOLE_SIZE, 0, (void **)&r.p) == VK_SUCCESS && r.p;
+        }
+        if (!ok) { FreeBuf(d, r); r = TuneBuf(); camFailed = true; LOGW("BFI Presenter: frame warp, Halfway: no memory to read the camera's speed into -- not shown later in fast turns"); return; }
+        camSize[slot] = need;
+    }
+    VkImageMemoryBarrier b = ImgBarrier(sc->gFlow[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+    VkBufferImageCopy bc[kCamRows] = {};
+    for (uint32_t i = 0; i < kCamRows; i++)
+    {
+        bc[i].bufferOffset = (VkDeviceSize)i * sc->gW * 8;
+        bc[i].imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        bc[i].imageOffset = { 0, (int32_t)((0.08f + 0.52f * (float)i / (float)(kCamRows - 1)) * (float)sc->gH), 0 };   // the upper 60 % (hands and weapon are below)
+        bc[i].imageExtent = { sc->gW, 1, 1 };
+    }
+    d->CmdCopyImageToBuffer(cb, sc->gFlow[slot], VK_IMAGE_LAYOUT_GENERAL, r.b, kCamRows, bc);
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    camW[slot] = sc->gW; camPend[slot] = true;
+}
+static float CamHalf(uint16_t h)
+{
+    const int e = (h >> 10) & 31; const float m = (float)(h & 1023), g = (h & 0x8000) ? -1.0f : 1.0f;
+    return e == 0 ? g * std::ldexp(m, -24) : e == 31 ? 1e9f : g * std::ldexp(1024.0f + m, e - 25);
+}
+static float CamSpeed(const uint64_t *slotIds, int slot, uint64_t id)
+{
+    if (slot >= 0 && slot < (int)kStage && camId[id % 8] != id)
+    {
+        std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+        if (l.owns_lock() && camPend[slot] && camRb[slot].p && slotIds[slot] == id)
+        {
+            static std::vector<float> a, b; a.clear(); b.clear();
+            const uint16_t *t = (const uint16_t *)camRb[slot].p;
+            for (uint32_t y = 0; y < kCamRows; y++)
+                for (uint32_t x = 4; x < camW[slot]; x += std::max(8u, camW[slot] / 80u))
+                {
+                    const uint16_t *v = t + ((size_t)y * camW[slot] + x) * 4;
+                    if (!(CamHalf(v[2]) >= 0.5f) || CamHalf(v[3]) < -0.5f) continue;     // no vector, or the HUD
+                    a.push_back(CamHalf(v[0])); b.push_back(CamHalf(v[1]));
+                }
+            camPend[slot] = false;
+            if (a.size() >= 64)
+            {
+                auto mid = [](std::vector<float> &v) { std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end()); return v[v.size() / 2]; };
+                camV[id % 8] = std::hypot(mid(a) * 3840.0f, mid(b) * 2160.0f); camId[id % 8] = id;
+            }
+        }
+    }
+    float v = 0.0f;
+    for (uint64_t i = id > 2 ? id - 2 : 1; i <= id; i++) if (camId[i % 8] == i) v = std::max(v, camV[i % 8]);
+    return v;
+}
+
 // At the game's present, on the command buffer that copies its frame into staging slot `slot` (before it is ended):
 // the motion texture for that frame, from the vectors of the DLSS call that belongs to it.
 static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuffer cb)
@@ -6948,6 +7041,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
         if (tn - retiredBufs[i].t > 1.0) { FreeBuf(ringDev ? ringDev : d, retiredBufs[i].b); retiredBufs[i] = retiredBufs.back(); retiredBufs.pop_back(); }
         else i++;
     }
+    camPend[slot] = false;
     TuneHarvest(slot);                                         // 1.0.76 test: the self-tune's scores from this slot's last use
     screenW = sc->extent.width; screenH = sc->extent.height;
     if (!On() || d != ringDev || !sc->gFlow[slot]) { pendN = 0; latest = -1; return; }
@@ -7028,6 +7122,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     b = ImgBarrier(sc->gFlow[slot], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
     d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     sc->gFlowInit[slot] = true;
+    if (!e.reset) CamRecord(d, sc, slot, cb);
     // 1.0.76 test, FrameWarpSelfTune: not with frame generation (a shown frame isn't a whole game frame on)
     if (TuneResting() && !g_shared.warpScaleChk) tuneSeq += 2;                       // a frame kept before the rest is never scored against one after it
     if (((g_shared.warpTune && !TuneResting()) || g_shared.warpScaleChk) && e.hasDepth && f == 1)
@@ -7721,7 +7816,7 @@ static bool BuildSC(Swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
         gi.format = VK_FORMAT_R16G16B16A16_SFLOAT;
         gi.extent = { sc->gW, sc->gH, 1 };
         gi.mipLevels = 1; gi.arrayLayers = 1; gi.samples = VK_SAMPLE_COUNT_1_BIT; gi.tiling = VK_IMAGE_TILING_OPTIMAL;
-        gi.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        gi.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;   // (read back: CamRecord)
         gi.sharingMode = sti.sharingMode; gi.queueFamilyIndexCount = sti.queueFamilyIndexCount; gi.pQueueFamilyIndices = sti.pQueueFamilyIndices;
         bool gok = true;
         for (uint32_t i = 0; gok && i < kStage; i++)
