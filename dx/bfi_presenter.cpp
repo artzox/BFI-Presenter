@@ -298,7 +298,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t55"
+#define BFI_ADDON_VERSION "1.0.80-t56"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -1179,6 +1179,7 @@ struct Status
     double driftFps = 0.0, driftHz = 0.0, driftSuggest = 0.0, driftSlip = 0.0;
     int    late = 0, repeats = 0;
     int    frameRepeats = 0, frameSkips = 0;
+    int    half = 0;         // Halfway: 1 chosen but aside, 2 at work (OSD, 1.0.80 t56)
     int    ipBetween = 0;    // per second: strobe cycles frame interpolation drew between two frames (1.0.53)
     int    picRepeats = 0;   // per second: strobe cycles that lit the same picture again (frame interpolation draws
                              // a frame number twice at different points; 1.0.53)
@@ -7057,7 +7058,7 @@ static DWORD WINAPI PresenterThread(void *)
         if (!s.frameWarp || !warp.ok)
         {
             if (warpClock.lastId) { warpClock.Reset(); warp.Forget(); }
-            warpAhead = 0.0; half.back = 0.0;
+            warpAhead = 0.0; half.back = 0.0; g_status.half = 0;
         }
         else if (cycleStart)
         {
@@ -7073,6 +7074,7 @@ static DWORD WINAPI PresenterThread(void *)
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
                                                        : std::min((double)s.warpMinRate / 100.0, s.fillAuto ? WarpAutoFloor(halfOn) : 1.0) * (s.enabled ? 1.0 : 0.5));
+            g_status.half = half.back > 0.0 ? 2 : halfOn ? 1 : 0;
             if (halfOn || half.back > 0.0)
             {
                 double fast = 0.0;
@@ -20541,6 +20543,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
     d.paused = g_status.hitchPaused; d.bfiOn = g_shared.enabled != 0 && g_status.running; d.relFlashMs = g_status.relFlashMs;
     d.evenPaused = evp::state.load() == 2;
     d.warpWait = !lpause::hold.load() ? 0 : lpause::noRoom.load() ? 2 : 1;
+    d.fillAuto = g_shared.fillAuto && g_shared.frameWarp ? (g_shared.enabled ? afill::state.load() : 0) : -1; d.half = g_status.half;
     d.warpOn = g_status.warpOn; d.warped = g_status.warpCycles; d.warpAhead = g_status.warpAvg;
     d.ipNow = g_status.ipNow; d.ipCan = g_status.ipCan; d.ipBetween = g_status.ipBetween;
     // which motion: what the last second's moved cycles used, or (none moved) what the game hands over -- unless frame

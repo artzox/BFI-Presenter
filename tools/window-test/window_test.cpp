@@ -168,6 +168,20 @@ int main(int argc, char **argv)
     Good(); lpause::hold = lpause::noRoom = true; lpause::missing = 460; lpause::spare = 320; g_status.vramOver = true; state("s9_noroom", "no room in the video memory"); CHECK(ShowsPart("needs 460 MB and 320 MB")); Click("|Use it anyway"); CHECK(lpause::force.load()); lpause::force = false; g_shared.frameWarp = 1; Click("|Turn frame warp off"); CHECK(g_shared.frameWarp == 0); g_shared.frameWarp = 1; lpause::Stop();
     Good(); g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpLoadPause = 1; lpause::hold = lpause::noRoom = true; Click("|Frame warp"); Shot("s10_lowmem"); CHECK(ShowsPart("Ignore low video memory")); CHECK(ShowsPart("fraction of its frame rate")); lpause::Stop(); g_shared.warpLoadPause = 0; Shot("s10_lowmem_on"); CHECK(ShowsPart("Not waiting for video memory")); g_shared.warpLoadPause = 1;
     Good(); g_shared.enabled = 0; state("s7_off", "BFI is off"); g_shared.enabled = 1;
+    // ---- the on-screen display: which way of filling is in use (1.0.80 t56)
+    {
+        struct Case { int fillAuto, on, half; double fps; };
+        static const Case k[6] = { { 0, 0, 0, 60 }, { 1, 2, 0, 54 }, { 2, 2, 2, 45 }, { -1, 2, 2, 45 }, { -1, 2, 1, 59 }, { -1, 2, 0, 45 } };
+        static OsdData d; static int n;
+        const int w0 = W, h0 = H; W = 520; H = 200;
+        for (n = 0; n < 6; n++)
+        {
+            d = OsdData(); d.gameFps = k[n].fps; d.refreshHz = 120; d.fillAuto = k[n].fillAuto; d.warpOn = k[n].on; d.half = k[n].half; d.warped = (int)(60 - k[n].fps); d.warpAhead = 0.4; d.warpSrc = d.warpOn ? 1 : -1; d.warpVia = 1; d.gpuLoad = 80;
+            for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, [] { Osd::Draw(d, 0, false, false, 1.0f); });
+            char f[64]; snprintf(f, sizeof(f), "out/osd_%d.ppm", n); Save(f, W, H);
+        }
+        W = w0; H = h0; Run(2);
+    }
     // ---- a narrow window
     W = (int)(430 * px / 14); Click("|Full"); Click("|Frame warp"); Shot("n_narrow");
     printf("%d checks, %d failed\n", checks, bad);

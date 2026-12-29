@@ -67,7 +67,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t55"
+#define BFI_VERSION "1.0.80-t56"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -752,6 +752,7 @@ struct Status
     int    driftOn = 0;                     // the game runs on a clock of its own, a little off the display (common/bfi_clockdrift.h)
     double driftFps = 0.0, driftHz = 0.0, driftSuggest = 0.0, driftSlip = 0.0;
     int    late = 0, frameRepeats = 0, frameSkips = 0, slotWaits = 0, reused = 0;
+    int    half = 0;         // Halfway: 1 chosen but aside, 2 at work (OSD, 1.0.80 t56)
     int    ipBetween = 0;               // per second: strobe cycles drawn between two frames (as DX, 1.0.53)
     int    picRepeats = 0;              // per second: the same picture lit again (as DX, 1.0.53)
     int    unevenRep = 0, unevenSkip = 0;   // per second: strobe cycles short of / ahead of the expected step
@@ -3395,7 +3396,7 @@ static void PresenterThread(Swapchain *sc)
         if (!s.frameWarp || !R.warp.ok)
         {
             if (warpClock.lastId) { warpClock.Reset(); R.warp.Forget(); }
-            warpAhead = 0.0; half.back = 0.0;
+            warpAhead = 0.0; half.back = 0.0; g_status.half = 0;
         }
         else if (cycleStartW)
         {
@@ -3410,6 +3411,7 @@ static void PresenterThread(Swapchain *sc)
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
                                                        : std::min((double)s.warpMinRate / 100.0, s.fillAuto ? WarpAutoFloor(halfOn) : 1.0) * (s.enabled ? 1.0 : 0.5));
+            g_status.half = half.back > 0.0 ? 2 : halfOn ? 1 : 0;
             if (halfOn || half.back > 0.0)
             {
                 double fast = 0.0;
@@ -9848,6 +9850,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
         d.gameFps = g_status.gameFps; d.refreshHz = g_status.refreshHz; d.frames = g_shared.frames;
         d.lost = g_status.frameSkips; d.repeated = g_status.frameRepeats; d.missed = g_status.late; d.now = Now();
         d.paused = g_status.hitchPaused; d.bfiOn = g_shared.enabled != 0 && g_status.running;
+        d.fillAuto = g_shared.fillAuto && g_shared.frameWarp ? (g_shared.enabled ? afill::state.load() : 0) : -1; d.half = g_status.half;
         d.warpOn = g_status.warpOn; d.warped = g_status.warpCycles; d.warpAhead = g_status.warpAvg;
         d.ipNow = g_status.ipNow; d.ipCan = g_status.ipCan; d.ipBetween = g_status.ipBetween;
         d.vramUse = g_status.vramUse; d.vramBudget = g_status.vramBudget;   // (BFI Presenter's own share isn't counted here)

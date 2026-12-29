@@ -25,6 +25,12 @@ void Init(const char *font, float px)
     F(PopTextWrapPos); F(PushTextWrapPos); F(SameLine); F(Separator); F(SetNextItemWidth); F(SetWindowFontScale); F(SliderFloat); F(SliderInt); F(TextUnformatted);
     T.BeginChild = [](const char *a, const ImVec2 &b, ImGuiChildFlags c, ImGuiWindowFlags d) { return R::BeginChild(a, b, c, d); };
     T.PushID = [](const char *a) { R::PushID(a); };
+    // the on-screen display
+    F(End); F(GetWindowWidth); F(GetWindowHeight); F(SetNextWindowBgAlpha); F(TextV); F(TextDisabledV);
+    T.Begin = [](const char *a, bool *b, ImGuiWindowFlags c) { return R::Begin(a, b, c); };
+    T.SetNextWindowPos = [](const ImVec2 &a, ImGuiCond b, const ImVec2 &c) { R::SetNextWindowPos(a, b, c); };
+    T.TextColoredV = [](const ImVec4 &a, const char *f, va_list v) { R::TextColoredV(a, f, v); };
+    T.GetWindowPos = (decltype(T.GetWindowPos))(void *)+[](ImVec2 *r) { *r = R::GetWindowPos(); return r; };
     T.PushID4 = [](int a) { R::PushID(a); };
     T.PushStyleColor2 = [](ImGuiCol a, const ImVec4 &b) { R::PushStyleColor(a, b); };
     T.PushStyleVar = [](ImGuiStyleVar a, float b) { R::PushStyleVar(a, b); };

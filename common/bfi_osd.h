@@ -22,6 +22,8 @@ struct OsdData
     int    warpOn = 0;         // frame warp: 0 off, 1 waiting (frame rate outside its range), 2 at work, -1 unavailable
     int    warpWait = 0;       // frame warp waits (common/bfi_loadpause.h): 1 a level loads, 2 no room for it
     bool   evenPaused = false; // Even pacing paused: the graphics card is full (common/bfi_evenpause.h)
+    int    fillAuto = -1;      // Fill them with: Automatic is chosen: 0 the last frame again now, 1 frame warp, 2 Halfway; -1 not chosen (1.0.80 t56)
+    int    half = 0;           // Halfway: 1 chosen, but aside (the game has a frame for nearly every flash), 2 at work; 0 not
     int    ipNow = 0;          // frame interpolation: 1 only the missing frames, 2 even pacing (one frame behind); 0 not now
     int    ipCan = 0;          // 1: frame interpolation can run (ready for the first missing frame)
     int    ipBetween = 0;      // per second: strobe cycles it drew between two frames
@@ -164,14 +166,19 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
                        d.repeated, g_totRep.load(), d.missed, g_totMiss.load());
     if (d.paused) { ImGui::SameLine(); ImGui::TextColored(kBad, "  BFI paused"); }
     // frame warp: how many of the second's strobe cycles were shown moved ahead (the repeated ones among them are filled)
-    if (d.ipNow > 0)
+    // 1.0.80 t56: Halfway by its own name, and what Automatic uses now
+    const char *const by = d.fillAuto >= 0 ? " (Automatic)" : "";
+    if (d.fillAuto == 0 && d.warpOn <= 0) ImGui::TextColored(kGood, "repeat%s: a missing frame shows the last one again", by);
+    else if (d.ipNow > 0)
     {
         ImGui::TextColored(kGood, "frame interpolation: %d of %.0f cycles drawn between frames", d.ipBetween, cycles);
         ImGui::TextDisabled("  %s, one frame behind", d.ipNow == 2 ? "even pacing" : "only the missing frames");
     }
-    else if (d.warpOn == 2) ImGui::TextColored(kGood, "frame warp: %d of %.0f cycles moved (%.2f frames ahead)", d.warped, cycles, d.warpAhead);
+    else if (d.warpOn == 2 && d.half == 2) ImGui::TextColored(kGood, "halfway%s: %d of %.0f cycles drawn between frames", by, d.warped, cycles);
+    else if (d.warpOn == 2 && d.half == 1) ImGui::TextDisabled("halfway%s: ready (the game has a frame for nearly every cycle)", by);
+    else if (d.warpOn == 2) ImGui::TextColored(kGood, "frame warp%s: %d of %.0f cycles moved (%.2f frames ahead)", by, d.warped, cycles, d.warpAhead);
     else if (d.warpOn == 1 && d.ipCan) ImGui::TextDisabled("frame interpolation: ready (for the first missing frame)");
-    else if (d.warpOn == 1) ImGui::TextDisabled("frame warp: waiting (frame rate outside its range)");
+    else if (d.warpOn == 1) ImGui::TextDisabled("%s%s: waiting (frame rate outside its range)", d.half ? "halfway" : "frame warp", by);
     else if (d.warpOn < 0) ImGui::TextColored(kBad, "frame warp: not available");
     if (d.warpWait) ImGui::TextColored(kWarn, d.warpWait == 2 ? "Frame warp off: no room in the video memory, lower the game's textures" : "Frame warp waits while a level loads");
     if (d.evenPaused) ImGui::TextColored(kWarn, "Even pacing paused: the graphics card is full, lower the game's settings");
