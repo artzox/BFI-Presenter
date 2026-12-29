@@ -298,7 +298,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t56"
+#define BFI_ADDON_VERSION "1.0.80-t57"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -427,7 +427,7 @@ struct Settings
                               // scale has the other sign
     int   autoReload = 1;     // AutoReloadIni (1.0.77): BFIPresenter.ini edited while the game runs is picked up within a second or two
     int   osd = 0;            // Osd: the in-game on-screen display (common/bfi_osd.h), Ctrl+Shift+F
-    int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right
+    int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 another place at each start (1.0.80 t57)
     int   osdGraph = 1;       // OsdGraph: frame-time graph
     int   osdLoads = 1;       // OsdLoads: CPU / GPU load
     float osdScale = 1.0f;    // OsdScale: text size
@@ -698,7 +698,7 @@ static void LoadSettings(Settings &s)
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
     s.osd = IniInt("Osd", 0) ? 1 : 0;
-    s.osdCorner = std::max(0, std::min(3, IniInt("OsdCorner", 1)));
+    s.osdCorner = std::max(0, std::min(4, IniInt("OsdCorner", 1)));
     s.osdGraph = IniInt("OsdGraph", 1) ? 1 : 0;
     s.osdLoads = IniInt("OsdLoads", 1) ? 1 : 0;
     s.osdScale = std::max(0.75f, std::min(2.5f, IniFloat("OsdScale", 1.0f)));
@@ -8831,10 +8831,10 @@ static DWORD WINAPI PresenterThread(void *)
                 // Fill them with: Automatic (common/bfi_autofill.h)
                 const double hz = g_status.displayHz > 1.0 ? g_status.displayHz : g_status.refreshHz, full = hz > 0.0 ? hz / std::max(1, s.frames) : 0.0;
                 const bool known = !s.learnPerGame || learnGen != 0 || t - afWaitT > 8.0;
-                const bool chosen = s.enabled && g_shared.fillAuto && g_shared.frameWarp && !cost::Running();
+                const bool chosen = s.enabled && g_shared.fillAuto && g_shared.frameWarp;
                 if (!chosen) afWaitT = t;
                 const double cap = userCap == 6 ? (double)s.capFps : userCap >= 1 ? full : 0.0;
-                const afill::Event ev = afill::Tick(chosen && known, !hitchPaused && !lpause::hold.load() && !g_status.vramOver, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap,
+                const afill::Event ev = cost::Running() ? afill::kNothing : afill::Tick(chosen && known, !hitchPaused && !lpause::hold.load() && !g_status.vramOver, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap,
                                                     s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0);
                 if (ev != afill::kNothing)
                 {

@@ -130,7 +130,22 @@ inline int GpuLoad()
     return pct;
 }
 
-// corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+// Corner "Random" (1.0.80 t57, against OLED burn-in): a corner and a distance from it, chosen once at each start of the game: up to a fifth of
+// the picture's width inwards and a sixth of its height, so the middle stays free
+struct Place { int corner; float x, y; };
+inline Place Random(unsigned long long seed)
+{
+    auto next = [&]() { seed += 0x9E3779B97F4A7C15ull; unsigned long long z = seed; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return z ^ (z >> 31); };
+    Place p; p.corner = (int)(next() >> 62); p.x = (float)(next() >> 40) / 16777216.0f * 0.2f; p.y = (float)(next() >> 40) / 16777216.0f * (1.0f / 6.0f);
+    return p;
+}
+inline const Place &RandomPlace()
+{
+    static const Place p = [] { LARGE_INTEGER q; QueryPerformanceCounter(&q); FILETIME f; GetSystemTimeAsFileTime(&f); return Random((unsigned long long)q.QuadPart ^ ((unsigned long long)f.dwLowDateTime << 24) ^ GetCurrentProcessId()); }();
+    return p;
+}
+
+// corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 a place of its own at each start.
 #ifndef BFI_OSD_RECT_DECLARED                    // (the Vulkan layer declares these before it includes this file)
 inline float drawnRect[4] = {};                 // the OSD's window on the frame, pixels (left, top, right, bottom)
 inline std::atomic<double> drawnT{0.0};         // when it was last drawn (OsdData::now)
@@ -139,7 +154,9 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
 {
     const ImGuiIO &io = ImGui::GetIO();
     const float pad = 12.0f;
-    const ImVec2 pos(corner & 1 ? io.DisplaySize.x - pad : pad, corner & 2 ? io.DisplaySize.y - pad : pad);
+    float inX = 0.0f, inY = 0.0f;
+    if (corner >= 4) { const Place &p = RandomPlace(); corner = p.corner; inX = std::floor(p.x * io.DisplaySize.x); inY = std::floor(p.y * io.DisplaySize.y); }
+    const ImVec2 pos(corner & 1 ? io.DisplaySize.x - pad - inX : pad + inX, corner & 2 ? io.DisplaySize.y - pad - inY : pad + inY);
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always, ImVec2(corner & 1 ? 1.0f : 0.0f, corner & 2 ? 1.0f : 0.0f));
     ImGui::SetNextWindowBgAlpha(0.55f);
     const ImGuiWindowFlags fl = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |

@@ -71,7 +71,7 @@ int main(int argc, char **argv)
     g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpEven = 1; g_shared.hudCapture = 1;
     Sleep(1600); Run(3);
     Shot("b_simple");
-    const char *tabs[] = { "Picture", "Frame pacing", "Frame warp", "Help" };
+    const char *tabs[] = { "Picture", "Frame pacing", "Fill missing frames", "Help" };
     for (int full = 0; full < 2; full++)
     {
         Click(full ? "|Full" : "|Simple");
@@ -85,7 +85,7 @@ int main(int argc, char **argv)
     Click("|Save"); Sleep(600); Run(3);
     CHECK(Shows("text|All saved for this game"));
     CHECK((int)GetPrivateProfileIntA("BFI", "FrameWarpEvenPacing", 0, g_iniPath) == 1);
-    Click("|Frame warp");
+    Click("|Fill missing frames");
     Click("Which flashes|Only missing"); CHECK(g_shared.warpEven == 0); Sleep(600); Run(2); CHECK(Shows("text|1 change not saved"));
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpEven == 1);
     Click("|Undo"); CHECK(g_shared.warpEven == 0);
@@ -97,7 +97,7 @@ int main(int argc, char **argv)
     for (auto &c : caps) { Click(std::string("Game frame cap|") + c.n); CHECK(g_shared.gameCap == c.cap && (c.cap != 6 || g_shared.capFpsAuto == c.au)); CHECK(g_gameCap.load() == c.cap); }
     g_shared.gameCap = 1; g_shared.capFps = 45; g_shared.capFpsAuto = 0; Click("Game frame cap|Automatic"); CHECK(g_shared.capFps == 60.0f);
     // filling
-    Click("|Frame warp");
+    Click("|Fill missing frames");
     Click("Fill them with|Interpolation"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 3);
     Click("Which flashes|Only missing"); CHECK(g_shared.warpInterp == 1);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
@@ -119,7 +119,7 @@ int main(int argc, char **argv)
     CHECK(!ShowsPart("Roll-off knee")); Click("Method|BFI"); CHECK(g_shared.method == 0); CHECK(ShowsPart("Roll-off knee")); Click("Method|Variable MPRT"); CHECK(g_shared.method == 1);
     Click("Output|HDR10"); CHECK(g_shared.output == 2); CHECK(!ShowsPart("SDR white")); Click("Output|Auto"); CHECK(g_shared.output == -1);
     // motion vectors, self-tune, the HUD
-    Click("|Frame warp");
+    Click("|Fill missing frames");
     Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); CHECK(!ShowsPart("Keep the HUD still"));
     Click("Game's motion vectors|Always"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 1);
     Click("Game's motion vectors|Without FG"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 0);
@@ -152,7 +152,7 @@ int main(int argc, char **argv)
     Click("Log on every start|Off##sw"); CHECK(g_shared.log == 1 && g_shared.logAll == 1); Click("|Save"); CHECK(GetPrivateProfileIntA("BFI", "Log", 0, g_iniPath) == 1);
     LoadShared(); CHECK(g_shared.log == 1); Click("Log on every start|On##sw"); CHECK(g_shared.log == 0); Click("|Save");
     Click("|Mark this moment"); CHECK(g_markAsk.load());
-    { hits.clear(); Click("|Frame warp"); hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, 5, "text|") == 0) CHECK(h.t.find("##") == std::string::npos); }
+    { hits.clear(); Click("|Fill missing frames"); hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, 5, "text|") == 0) CHECK(h.t.find("##") == std::string::npos); }
     // ---- the status box in trouble
     Click("|Frame pacing"); Click("|Simple"); H = (int)(1000 * px / 14);
     auto state = [&](const char *n, const char *key) { Sleep(1600); Run(3); Sleep(1600); Run(3); CHECK(ShowsPart(key)); MX = MY = -10; Shot(n); };
@@ -166,7 +166,7 @@ int main(int argc, char **argv)
     Good(); g_shared.gameCap = 1; g_shared.warpInterp = 0; g_shared.warpEven = 1; g_shared.warpEvenPause = 1; evp::paused = true; evp::state = 2; g_status.gpuLoad = 98; state("s8_evenpause", "Even pacing is paused");
     CHECK(ShowsPart("Lower the game's settings")); Click("|Keep it on anyway"); CHECK(g_shared.warpEvenPause == 0); g_shared.warpEvenPause = 1; Click("|Turn it off"); CHECK(g_shared.warpEven == 0); evp::Stop(); g_shared.gameCap = 6;
     Good(); lpause::hold = lpause::noRoom = true; lpause::missing = 460; lpause::spare = 320; g_status.vramOver = true; state("s9_noroom", "no room in the video memory"); CHECK(ShowsPart("needs 460 MB and 320 MB")); Click("|Use it anyway"); CHECK(lpause::force.load()); lpause::force = false; g_shared.frameWarp = 1; Click("|Turn frame warp off"); CHECK(g_shared.frameWarp == 0); g_shared.frameWarp = 1; lpause::Stop();
-    Good(); g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpLoadPause = 1; lpause::hold = lpause::noRoom = true; Click("|Frame warp"); Shot("s10_lowmem"); CHECK(ShowsPart("Ignore low video memory")); CHECK(ShowsPart("fraction of its frame rate")); lpause::Stop(); g_shared.warpLoadPause = 0; Shot("s10_lowmem_on"); CHECK(ShowsPart("Not waiting for video memory")); g_shared.warpLoadPause = 1;
+    Good(); g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpLoadPause = 1; lpause::hold = lpause::noRoom = true; Click("|Fill missing frames"); Shot("s10_lowmem"); CHECK(ShowsPart("Ignore low video memory")); CHECK(ShowsPart("fraction of its frame rate")); lpause::Stop(); g_shared.warpLoadPause = 0; Shot("s10_lowmem_on"); CHECK(ShowsPart("Not waiting for video memory")); g_shared.warpLoadPause = 1;
     Good(); g_shared.enabled = 0; state("s7_off", "BFI is off"); g_shared.enabled = 1;
     // ---- the on-screen display: which way of filling is in use (1.0.80 t56)
     {
@@ -180,10 +180,16 @@ int main(int argc, char **argv)
             for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, [] { Osd::Draw(d, 0, false, false, 1.0f); });
             char f[64]; snprintf(f, sizeof(f), "out/osd_%d.ppm", n); Save(f, W, H);
         }
+        // Random: every corner comes up, never the middle, and another place for another start
+        int seen = 0, alike = 0; float widest = 0;
+        for (unsigned long long i = 0; i < 400; i++) { const Osd::Place a = Osd::Random(i * 7919), b = Osd::Random(i * 7919 + 1); seen |= 1 << a.corner; widest = std::max(widest, std::max(a.x / 0.2f, a.y * 6.0f)); alike += a.corner == b.corner && std::fabs(a.x - b.x) < 0.005f && std::fabs(a.y - b.y) < 0.005f; }
+        CHECK(seen == 15 && widest <= 1.0f && widest > 0.95f && alike < 8);
+        W = 1280; H = 720; for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, [] { Osd::Draw(d, 4, false, false, 1.0f); });
+        CHECK(Osd::drawnRect[0] >= 0 && Osd::drawnRect[1] >= 0 && Osd::drawnRect[2] <= 1280 && Osd::drawnRect[3] <= 720);
         W = w0; H = h0; Run(2);
     }
     // ---- a narrow window
-    W = (int)(430 * px / 14); Click("|Full"); Click("|Frame warp"); Shot("n_narrow");
+    W = (int)(430 * px / 14); Click("|Full"); Click("|Missing frames"); Shot("n_narrow");
     printf("%d checks, %d failed\n", checks, bad);
     return bad;
 }

@@ -64,7 +64,7 @@ int main(int argc, char **argv)
     Good();
     g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpHalf = 1; g_shared.hudCapture = 1; g_shared.sdrToHdr = 1;
     Sleep(1600); Run(3);
-    const char *tabs[] = { "Picture", "Frame pacing", "Frame warp", "Help" };
+    const char *tabs[] = { "Picture", "Frame pacing", "Fill missing frames", "Help" };
     for (int full = 0; full < 2; full++)
     {
         Click(full ? "|Full" : "|Simple"); CHECK(ui::g.full == (full != 0));
@@ -77,7 +77,7 @@ int main(int argc, char **argv)
     Click("|Frame pacing");
     const struct { const char *n; int cap, au; } caps[] = { { "Fixed", 6, 0 }, { "Refresh rate", 1, 0 }, { "Off", 0, 0 }, { "One per cycle", 4, 0 }, { "Half", 2, 0 }, { "Quarter", 3, 0 }, { "Custom", 5, 0 }, { "Automatic", 6, 1 } };
     for (auto &c : caps) { Click(std::string("Game frame cap|") + c.n); CHECK(g_shared.gameCap == c.cap && (c.cap != 6 || g_shared.capFpsAuto == c.au)); }
-    Click("|Frame warp");
+    Click("|Fill missing frames");
     Click("Fill them with|Interpolation"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 3 && g_shared.warpHalf == 0);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
     Click("|Undo"); CHECK(g_shared.warpInterp == 3); Click("|Undo"); CHECK(g_shared.warpInterp == 0 && g_shared.warpHalf == 1);
@@ -95,7 +95,7 @@ int main(int argc, char **argv)
     Click("Graphics card priority|High"); CHECK(g_shared.queuePriority == 1); Click("Graphics card priority|Realtime"); CHECK(g_shared.queuePriority == 2);
     Click("Pace Reflex games at their sleep|On##sw"); CHECK(g_shared.reflexAtSleep == 0); Click("|Undo");
     g_shared.gameCap = 1; g_status.autoCapDown = 1; g_status.fsState = 3; g_status.fsLeadMs = 6.5; CHECK(ShowsPart("6.5 ms before the flash")); Shot("vk_pacing_refresh"); g_shared.gameCap = 6;
-    Click("|Frame warp"); Click("Keep the HUD still|On##sw"); CHECK(g_shared.hudCapture == 0); Click("Keep the HUD still|Off##sw"); Click("Show what is held still|Off##sw"); CHECK(g_shared.warpLayerDebug == 1); CHECK(Shows("text|All saved for this game") || true); Click("Show what is held still|On##sw");
+    Click("|Fill missing frames"); Click("Keep the HUD still|On##sw"); CHECK(g_shared.hudCapture == 0); Click("Keep the HUD still|Off##sw"); Click("Show what is held still|Off##sw"); CHECK(g_shared.warpLayerDebug == 1); CHECK(Shows("text|All saved for this game") || true); Click("Show what is held still|On##sw");
     Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); Click("Self-tune dilation|Off");
     Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); Click("Game's motion vectors|Without FG");
     // ---- shortcut keys
@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     CHECK(g_shared.log == 0); Click("|Start timing log"); CHECK(g_shared.log == 1 && g_shared.logAll == 0); g_shared.gain = 0.7f; SaveKey("Gain", "0.6"); MergeIni(); CHECK(g_shared.log == 1); Click("|Stop timing log"); CHECK(g_shared.log == 0); LoadShared();
     Click("Log on every start|Off##sw"); CHECK(g_shared.log == 1 && g_shared.logAll == 1); Click("|Save"); CHECK(Ini("Log", 0) == 1); LoadShared(); CHECK(g_shared.log == 1); Click("Log on every start|On##sw"); Click("|Save"); CHECK(Ini("Log", 1) == 0);
     Click("|Mark this moment"); CHECK(g_markAsk.load()); Click("|Cost test"); CHECK(cost::asked.load()); cost::asked = false;
-    { hits.clear(); Click("|Frame warp"); hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, 5, "text|") == 0) CHECK(h.t.find("##") == std::string::npos && h.t.find('{') == std::string::npos); }
+    { hits.clear(); Click("|Fill missing frames"); hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, 5, "text|") == 0) CHECK(h.t.find("##") == std::string::npos && h.t.find('{') == std::string::npos); }
     // ---- the status box
     Click("|Frame pacing"); Click("|Simple"); H = (int)(1000 * px / 14);
     auto state = [&](const char *n, const char *key) { Sleep(1600); Run(3); Sleep(1600); Run(3); CHECK(ShowsPart(key)); MX = MY = -10; Shot(n); };

@@ -14,7 +14,7 @@ namespace gm = gvk;
 using ui::kFull; using ui::kMain;
 static const Settings kDef;                                  // the defaults, for "reset"
 enum Tab { Picture, Pacing, Warp, Help, Tabs };
-static const char *kTabs[Tabs] = { "Picture", "Frame pacing", "Frame warp", "Help" };
+static const char *kTabs[Tabs] = { "Picture", "Frame pacing", "Fill missing frames", "Help" };
 #ifndef BFI_VK
 #define kNextBuf "Applies at the game's next resize."
 #define kNextHow "at the game's next resize: change the resolution or display mode once (and back), or restart the game."
@@ -1329,7 +1329,7 @@ static void TabHelp(const Status &st, Settings &s)
     ui::Toggle("Show it", s.osd, kDef.osd, kMain, "Frame rate, lost frames, frame-time graph and load, over the game. ({osd})");
     if (s.osd)
     {
-        ui::Choice("Corner", s.osdCorner, kDef.osdCorner, kMain, { "Top left", "Top right", "Bottom left", "Bottom right" }, "Where the display sits.");
+        ui::Choice("Position", s.osdCorner, kDef.osdCorner, kMain, { "Top left", "Top right", "Bottom left", "Bottom right", "Random" }, "Where the display sits. Random: another place near the corners at each start, to protect an OLED screen.");
         ui::Toggle("Frame-time graph", s.osdGraph, kDef.osdGraph, kFull, "Shows the time of each frame as a line.");
         ui::Toggle("CPU / GPU load", s.osdLoads, kDef.osdLoads, kFull, "Shows how busy the processor and the graphics card are.");
         ui::Slider("Size", s.osdScale, 0.75f, 2.5f, kDef.osdScale, "%.2f", kFull, "The size of the display.");
@@ -1490,14 +1490,16 @@ static void Draw()
         ImGui::SetWindowFontScale(1.2f);
         const float w = ui::Avail().x, pad = ImGui::GetStyle().FramePadding.x * 2.0f + em * 0.5f, gap = 3.0f;
         float all = gap * (Tabs - 1);
-        for (int i = 0; i < Tabs; i++) all += ui::TextW(kTabs[i]) + pad;
+        const char *name[Tabs];
+        for (int i = 0; i < Tabs; i++) { name[i] = kTabs[i]; all += ui::TextW(kTabs[i]) + pad; }
+        if (all > w) { all += ui::TextW("Missing frames") - ui::TextW(kTabs[Warp]); name[Warp] = "Missing frames"; }   // a narrow window: one row still
         const float more = all < w ? (w - all) / Tabs : 0.0f;    // (too narrow: they wrap as they are)
         float x = 0.0f;
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetStyle().FramePadding.x, em * 0.4f));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
         for (int i = 0; i < Tabs; i++)
         {
-            float t = std::floor(ui::TextW(kTabs[i]) + pad + more);
+            float t = std::floor(ui::TextW(name[i]) + pad + more);
             if (i == Tabs - 1 && more > 0.0f) t = std::floor(w - x - gap);   // to the edge
             if (i && x + gap + t <= w + 1.0f) { ImGui::SameLine(0.0f, gap); x += gap + t; } else { if (i) ImGui::Dummy(ImVec2(0.0f, gap)); x = t; }
             const bool on = tab == i;
@@ -1505,7 +1507,7 @@ static void Draw()
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, on ? ui::kTabOn : ui::kOnHover);
             ImGui::PushStyleColor(ImGuiCol_ButtonActive, ui::kTabOn);
             ImGui::PushStyleColor(ImGuiCol_Text, on ? ui::kTabText : ui::kWhite);
-            if (ImGui::Button(kTabs[i], ImVec2(t, 0.0f))) Open(i);
+            if (ImGui::Button(name[i], ImVec2(t, 0.0f))) Open(i);
             ui::PopOn();
         }
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::kTabOn);

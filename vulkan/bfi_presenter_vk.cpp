@@ -67,7 +67,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t56"
+#define BFI_VERSION "1.0.80-t57"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -313,7 +313,7 @@ struct Settings
     int   splitSeam = 0;      // soft seam width in pixels (0 = hard edge)
     int   autoReload = 1;     // AutoReloadIni (1.0.77): BFIPresenter.ini edited while the game runs is picked up within a second or two
     int   osd = 0;            // Osd: the in-game on-screen display (common/bfi_osd.h), Ctrl+Shift+F
-    int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right
+    int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 another place at each start (1.0.80 t57)
     int   osdGraph = 1;       // OsdGraph: frame-time graph
     int   osdLoads = 1;       // OsdLoads: CPU / GPU load
     float osdScale = 1.0f;    // OsdScale: text size
@@ -542,7 +542,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.warpPauseLb = KvInt(kv, "FrameWarpPauseCutscenes", 1) ? 1 : 0;
     s.dlssHooks = KvInt(kv, "DlssHooks", 1) ? 1 : 0;
     s.dlssLayout = KvInt(kv, "DlssInputLayout", 1);
-    s.osdCorner = std::max(0, std::min(3, KvInt(kv, "OsdCorner", 1)));
+    s.osdCorner = std::max(0, std::min(4, KvInt(kv, "OsdCorner", 1)));
     s.osdGraph = KvInt(kv, "OsdGraph", 1) ? 1 : 0;
     s.osdLoads = KvInt(kv, "OsdLoads", 1) ? 1 : 0;
     s.osdScale = std::max(0.75f, std::min(2.5f, KvFloat(kv, "OsdScale", 1.0f)));
@@ -4345,10 +4345,10 @@ static void PresenterThread(Swapchain *sc)
                 static double afWaitT = 0.0;
                 const double p = sc->period.load(), full = p > 0.0 ? 1.0 / p / std::max(1, s.frames) : 0.0;
                 const bool known = !s.learnPerGame || learnGen != 0 || t - afWaitT > 8.0;
-                const bool chosen = s.enabled && g_shared.fillAuto && g_shared.frameWarp && !cost::Running();
+                const bool chosen = s.enabled && g_shared.fillAuto && g_shared.frameWarp;
                 if (!chosen) afWaitT = t;
                 const double cap = userCap == 6 ? (double)s.capFps : userCap >= 1 ? full : 0.0;
-                const afill::Event ev = afill::Tick(chosen && known, !hitchPaused, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap, s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0);
+                const afill::Event ev = cost::Running() ? afill::kNothing : afill::Tick(chosen && known, !hitchPaused, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap, s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0);
                 if (ev != afill::kNothing)
                 {
                     const int now = afill::state.load();
