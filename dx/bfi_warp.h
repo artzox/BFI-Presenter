@@ -838,6 +838,7 @@ float4 PSWarpLensBend(float4 pos : SV_Position) : SV_Target
 // looked like HUD (up 2, down 1, HUD from 5), PSWarpStill1 marks those in the motion: w = -2.
 float3 StillAt(Texture2D<float4> t, float2 uv, float2 size)
 {
+    [branch] if ((gFlags & 536870912u) != 0) uv += LensAt(uv);          // t55: these frames are from before the lens, the motion is where it is after it
     const float2 p = clamp(uv * size - 0.5, 0.0, size - 1.001);
     const int2 i = int2(p);
     const float2 f = p - float2(i);

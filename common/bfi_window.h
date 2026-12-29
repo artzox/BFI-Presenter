@@ -558,7 +558,7 @@ static void FillRows(const Status &st, Settings &s)
         "The last frame, moved to where the motion is now. No added delay. ({warp})",
         "Between the two: half a game frame later than Frame warp, so it guesses half as far. Steadier in quick turns.",
         "A picture drawn between two real frames. Cleanest edges, but one game frame later. ({warp})",
-        "Chosen while you play: Repeat while the game has a frame for every flash, Frame warp when a few are missing, Halfway when many are." };
+        "Chosen while you play: Repeat while the game has a frame for every flash, Frame warp when a few are missing, Halfway when many are. With frame generation only the first two." };
     ui::Choice("Fill them with", v, 0, kMain, { "Repeat", "Frame warp", "Halfway", "Interpolation", "Automatic" }, kHelp[v]);
     if (v != was) { s.frameWarp = v ? 1 : 0; s.fillAuto = v == 4; if (v && v < 4) { s.warpInterp = v == 3 ? 3 : 0; s.warpHalf = v == 2; } }
     if (s.frameWarp && s.fillAuto)

@@ -8,19 +8,21 @@ static bool failed = false;
 static unsigned keepSeq = 0; static int cur = 0;             // the Present the kept frame is from; the count written last
 static UINT fW = 0, fH = 0; static DXGI_FORMAT cF = DXGI_FORMAT_UNKNOWN; static UINT cW = 0, cH = 0;
 static uint32_t nAll = 0, nHud = 0, nLook = 0; static double t0 = 0.0; static int said = 0;
-static void Count(bool have, bool looked)
+static void Count(bool have, bool looked, const char *why)
 {
     const double t = Now();
     if (t0 == 0.0) t0 = t;
+    static const char *last = "";
+    if (!have && !looked) last = failed ? "it failed" : why;
     nAll++; nHud += have; nLook += looked;
     if (t - t0 < 10.0) return;
-    if (said < 40) { said++; LOGI("BFI Presenter: HUD: last %.0f s: from the game or captured in %u of %u frames, looked for in the picture in %u", t - t0, nHud, nAll, nLook); }
+    if (said < 40) { said++; LOGI("BFI Presenter: HUD: last %.0f s: from the game or captured in %u of %u frames, looked for in the picture in %u%s%s", t - t0, nHud, nAll, nLook, nHud + nLook < nAll ? "; else: " : "", nHud + nLook < nAll ? last : ""); last = ""; }
     nAll = nHud = nLook = 0; t0 = t;
 }
 static void Fail(const char *what) { failed = true; LOGW("BFI Presenter: HUD: not looked for in the picture: %s", what); }
-static GConsts Set(UINT mW, UINT mH, bool linear, bool first)
+static GConsts Set(UINT mW, UINT mH, bool linear, bool first, bool lens)
 {
-    GConsts g = {}; g.outTexel[0] = 1.0f / (float)mW; g.outTexel[1] = 1.0f / (float)mH; g.flags = linear ? 8u : 0u; g.hudMode = first ? 1u : 0u; return g;
+    GConsts g = {}; g.outTexel[0] = 1.0f / (float)mW; g.outTexel[1] = 1.0f / (float)mH; g.flags = (linear ? 8u : 0u) | (lens ? 536870912u : 0u); g.hudMode = first ? 1u : 0u; return g;
 }
 static DXGI_FORMAT Fmt(DXGI_FORMAT f) { return ColorView(f) != DXGI_FORMAT_UNKNOWN ? ColorView(f) : f; }
 
@@ -75,12 +77,12 @@ static bool Ready(ID3D12Resource *frame)
     LetGo(); Fail("no memory for its textures");
     return false;
 }
-static void Views(ID3D12GraphicsCommandList *l, UINT s, int block, ID3D12Resource *t8, ID3D12Resource *t9, ID3D12Resource *t10, ID3D12Resource *t12)
+static void Views(ID3D12GraphicsCommandList *l, UINT s, int block, ID3D12Resource *t7, ID3D12Resource *t8, ID3D12Resource *t9, ID3D12Resource *t10, ID3D12Resource *t12)
 {
     D3D12_CPU_DESCRIPTOR_HANDLE c = srvHeap->GetCPUDescriptorHandleForHeapStart(); D3D12_GPU_DESCRIPTOR_HANDLE g = srvHeap->GetGPUDescriptorHandleForHeapStart();
     c.ptr += (SIZE_T)(kSrv + 16 * s + 8 * block) * srvStride; g.ptr += (UINT64)(kSrv + 16 * s + 8 * block) * srvStride;
     D3D12_SHADER_RESOURCE_VIEW_DESC sv = {}; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
-    ID3D12Resource *v[8] = { nullptr, nullptr, nullptr, t8, t9, t10, nullptr, t12 };
+    ID3D12Resource *v[8] = { nullptr, nullptr, t7, t8, t9, t10, nullptr, t12 };
     for (int i = 0; i < 8; i++)
     {
         sv.Format = v[i] ? Fmt(v[i]->GetDesc().Format) : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -90,7 +92,7 @@ static void Views(ID3D12GraphicsCommandList *l, UINT s, int block, ID3D12Resourc
 }
 // The motion of slot s was just drawn (flow[s] is still the render target, the viewport its size). frame: this frame (COMMON). Changes the root
 // constants, the table and the pipeline: true if so.
-static bool Look(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *frame, unsigned seqNow, bool look, bool linear)
+static bool Look(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *frame, ID3D12Resource *lens, unsigned seqNow, bool look, bool linear)
 {
     if (!look || !Ready(frame)) return false;
     const bool have = keepSeq != 0 && keepSeq + 1 == seqNow;  // the frame before is there
@@ -99,21 +101,21 @@ static bool Look(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *frame, un
     if (first) fresh = true;
     if (have)
     {
-        const GConsts g = Set(cW, cH, linear, fresh);
+        const GConsts g = Set(cW, cH, linear, fresh, lens != nullptr);
         const int to = 1 - cur;
         D3D12_RESOURCE_BARRIER b[3] = { Transition(flow[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
                                         Transition(count[to], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
                                         Transition(frame, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) };
         l->ResourceBarrier(3, b);
         l->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &g, 0);
-        Views(l, s, 0, frame, kept, count[cur], flow[s]);
+        Views(l, s, 0, lens, frame, kept, count[cur], flow[s]);
         l->SetPipelineState(pso[0]);
         D3D12_CPU_DESCRIPTOR_HANDLE r = rtvHeap->GetCPUDescriptorHandleForHeapStart(), f = r; r.ptr += (SIZE_T)(kRtv + to) * rtvStride; f.ptr += (SIZE_T)s * rtvStride;
         l->OMSetRenderTargets(1, &r, FALSE, nullptr);
         l->DrawInstanced(3, 1, 0, 0);
         for (D3D12_RESOURCE_BARRIER &x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
         l->ResourceBarrier(3, b);
-        Views(l, s, 1, nullptr, nullptr, count[to], nullptr);
+        Views(l, s, 1, nullptr, nullptr, nullptr, count[to], nullptr);
         l->SetPipelineState(pso[1]);
         l->OMSetRenderTargets(1, &f, FALSE, nullptr);
         l->DrawInstanced(3, 1, 0, 0);

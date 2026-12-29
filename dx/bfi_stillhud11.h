@@ -29,7 +29,7 @@ static bool Ready(ID3D11Texture2D *frame)
     return ok;
 }
 // The motion of slot s was just drawn, the state of our own (st11) is set and the viewport is the motion's
-static void Look(ID3D11DeviceContext1 *c, ID3D11Texture2D *frame, ID3D11Texture2D *flowT, ID3D11RenderTargetView *flowR, unsigned seqNow, bool linear)
+static void Look(ID3D11DeviceContext1 *c, ID3D11Texture2D *frame, ID3D11Texture2D *flowT, ID3D11RenderTargetView *flowR, ID3D11ShaderResourceView *lens, unsigned seqNow, bool linear)
 {
     using namespace stillhud;
     if (!frame || !flowT || !flowR || !Ready(frame)) return;
@@ -41,14 +41,14 @@ static void Look(ID3D11DeviceContext1 *c, ID3D11Texture2D *frame, ID3D11Texture2
         ID3D11ShaderResourceView *fs = lens11::View(frame), *ms = lens11::View(flowT);
         if (fs && ms)
         {
-            const GConsts g = Set(cW, cH, linear, fresh);
+            const GConsts g = Set(cW, cH, linear, fresh, lens != nullptr);
             const int to = 1 - cur;
             c->UpdateSubresource(cb11, 0, nullptr, &g, 0, 0);
-            ID3D11ShaderResourceView *v[5] = { fs, keptSrv, srv[cur], nullptr, ms }, *none[5] = {};
-            c->OMSetRenderTargets(1, &rtv[to], nullptr); c->PSSetShaderResources(8, 5, v); c->PSSetShader(ps[0], nullptr, 0); c->Draw(3, 0);
-            c->PSSetShaderResources(8, 5, none);
+            ID3D11ShaderResourceView *v[6] = { lens, fs, keptSrv, srv[cur], nullptr, ms }, *none[6] = {};
+            c->OMSetRenderTargets(1, &rtv[to], nullptr); c->PSSetShaderResources(7, 6, v); c->PSSetShader(ps[0], nullptr, 0); c->Draw(3, 0);
+            c->PSSetShaderResources(7, 6, none);
             c->OMSetRenderTargets(1, &flowR, nullptr); c->PSSetShaderResources(10, 1, &srv[to]); c->PSSetShader(ps[1], nullptr, 0); c->Draw(3, 0);
-            c->PSSetShaderResources(8, 5, none);
+            c->PSSetShaderResources(7, 6, none);
             cur = to; fresh = false;
         }
         SafeRelease(fs); SafeRelease(ms);

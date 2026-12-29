@@ -298,7 +298,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t54"
+#define BFI_ADDON_VERSION "1.0.80-t55"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -8833,17 +8833,17 @@ static DWORD WINAPI PresenterThread(void *)
                 if (!chosen) afWaitT = t;
                 const double cap = userCap == 6 ? (double)s.capFps : userCap >= 1 ? full : 0.0;
                 const afill::Event ev = afill::Tick(chosen && known, !hitchPaused && !lpause::hold.load() && !g_status.vramOver, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap,
-                                                    s.learnPerGame ? learnRead.fill : 0);
+                                                    s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0);
                 if (ev != afill::kNothing)
                 {
                     const int now = afill::state.load();
                     static int n = 0;
                     if (n++ < 100) LOGI("BFI Presenter: missing flashes, Automatic: %s%s (%.0f fps, %d of %.0f flashes without a new frame, GPU %.0f%%)", afill::Name(now),
                                         ev == afill::kStart ? ", as this game's last session ended" : ev == afill::kUp ? ": the game falls short" : ev == afill::kFull ? ": the game holds its rate" :
-                                        ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", to see whether the filling costs the game its frames" :
+                                        ev == afill::kFgOn ? ": frame generation started, judged anew" : ev == afill::kFgOff ? ": frame generation stopped, judged anew" : ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", to see whether the filling costs the game its frames" :
                                         ev == afill::kKept ? " for now: the game is faster this way" : " again: it made no difference",
                                         g_status.gameFps, secFrameRepeats, full, g_status.gpuLoad);
-                    if (s.learnPerGame && ev != afill::kTry && ev != afill::kStart) g_learnFill = now;
+                    if (s.learnPerGame && !g_status.fgActive && ev != afill::kTry && ev != afill::kStart && ev != afill::kFgOff) g_learnFill = now;
                 }
             }
             g_status.warpOn       = !s.frameWarp ? 0 : !warp.ok ? -1 : warpClock.engaged ? 2 : 1;
@@ -14849,9 +14849,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         bool have = hudMaskOk || capPair || ul != nullptr;
         { std::lock_guard<std::mutex> l(lk); const double tu = std::max(uiCapT[0], uiCapT[1]); have = have || ((uiCap[0] || uiCap[1]) && (uiSparse.load() ? tu > 0.0 : Now() - tu < 0.1)); }
         ID3D12Resource *const pre = pfx::Peek12();
-        const bool look = !have && !g_status.fgActive && !e.reset && !lens12::Tex();
-        stillhud::Count(have, look && !stillhud::failed);
-        if (stillhud::Look(list, s, pre ? pre : g_stage[s], (unsigned)tuneSeq, look, linear))
+        ID3D12Resource *const bent = lens12::Tex();      // t55: a lens in ReShade's effects (t54 did not look then: Oblivion with a curved screen)
+        const bool look = !have && !g_status.fgActive && !e.reset && (!bent || pre);
+        stillhud::Count(have, look && !stillhud::failed, have ? "given" : g_status.fgActive ? "frame generation runs" : bent ? "a lens without the frame before it" : "a camera cut");
+        if (stillhud::Look(list, s, pre ? pre : g_stage[s], bent, (unsigned)tuneSeq, look, linear))
         {
             list->SetPipelineState(pso);
             list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &gc, 0);
@@ -15731,9 +15732,10 @@ static void AtPresent11(UINT s)
     {
         bool have = false;
         { std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock); have = !cl.owns_lock() || (hl11Fresh && hf11Fresh && g_shared.hudLayer && g_shared.hudCapture); }
-        const bool look = !have && !g_status.fgActive && !e.reset && !lens11::Any();
-        stillhud::Count(have, look && !stillhud::failed);
-        if (look) stillhud11::Look(c1, lens11::pre ? lens11::pre : Stage11(s), flow11[s], flowRtv11[s], (unsigned)(g_frameId + 1), linear);
+        ID3D11ShaderResourceView *const bent = lens11::pre ? lens11::Srv(1) : nullptr;
+        const bool look = !have && !g_status.fgActive && !e.reset && (!lens11::Any() || bent);
+        stillhud::Count(have, look && !stillhud::failed, have ? "given" : g_status.fgActive ? "frame generation runs" : lens11::Any() ? "a lens without the frame before it" : "a camera cut");
+        if (look) stillhud11::Look(c1, lens11::pre ? lens11::pre : Stage11(s), flow11[s], flowRtv11[s], bent, (unsigned)(g_frameId + 1), linear);
     }
     // 1.0.60: the HUD layer from the HUD capture (the frame before and after its HUD, this frame's) -- as kind 3 on DX12
     int layerR = -1;

@@ -116,7 +116,7 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
         {
             const float fx = (X + .5f) * W / fd.Width, fy = (Y + .5f) * H / fd.Height; const bool is = *(uint16_t *)(p + Y * pitch + X * 8 + 6) == 0xC000;      // w = -2
             auto in = [&](int x0, int y0, int x1, int y1, int g) { return fx > x0 - g && fx < x1 + g && fy > y0 - g && fy < y1 + g; };
-            if (in(40, 40, 240, 80, 0) || in(600, 440, 800, 480, 0)) { hudOf++; hudIn += is; } else if (!in(40, 40, 240, 80, 6) && !in(600, 440, 800, 480, 6)) { hudAll++; hudWrong += is; }
+            if (in(40, 40, 240, 80, 0) || in(600, 440, 800, 480, 0)) { hudOf++; hudIn += is; } else if (!in(40, 40, 240, 80, gmo::lens12::Tex() ? 16 : 6) && !in(600, 440, 800, 480, gmo::lens12::Tex() ? 16 : 6)) { hudAll++; hudWrong += is; }
         }
         D3D12_RANGE none0 = { 0, 0 }; rb->Unmap(0, &none0);
     }
@@ -274,6 +274,11 @@ static void Find()
     g_shared.hudFind = 1; const int f0 = frames; Play(3.0, false); printf("a HUD never captured: %d frames, %.1f%% of it held, %.3f%% of the rest\n", frames - f0, 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll));
     CHECK(hudIn > 0.5 * hudOf); CHECK(hudWrong < 0.005 * hudAll); Alive("a HUD found from the picture"); CHECK(!gmo::stillhud::failed);
     for (int i = 0; i < 10; i++) { lpause::hold = i & 1; Play(0.2, false); } lpause::hold = false; Play(8, false); Alive("and with loads in between"); printf("  %.1f%% of it held, %.3f%% of the rest, %d frames\n", 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll), frames - f0); CHECK(hudIn > 0.4 * hudOf); g_shared.hudLens = 1;
+    if (gmo::lens12::w.one[0].r == 2 && gmo::lens12::texReady)                 // t55: with the lens found before (Lens()): the HUD is marked where the finished picture has it
+    {
+        gmo::lens12::w.nextT = Now() + 1000; gmo::stillhud::keepSeq = 0; Play(6, false); CHECK(gmo::lens12::Tex() != nullptr);
+        printf("  with a lens: %.1f%% of it held, %.3f%% of the rest\n", 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll)); CHECK(hudIn > 0.4 * hudOf); CHECK(hudWrong < 0.01 * hudAll);
+    }
     find = false; g_shared.hudFind = 0; Play(0.5);
 }
 int main()
@@ -302,7 +307,7 @@ int main()
     gmo::state = 1;
 
     if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
-    if (getenv("FIND_FIRST")) { Play(1); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
+    if (getenv("FIND_FIRST")) { Play(1); if (atoi(getenv("FIND_FIRST")) > 1) Lens(); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
