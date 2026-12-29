@@ -9,4 +9,4 @@ x86_64-w64-mingw32-g++ -O1 -std=c++17 -static -w -DImTextureID=ImU64 -I ../../th
     -ld3d12 -ldxgi -luser32 -ldxguid -lole32 -ladvapi32 -lversion -lgdi32
 [ -n "$D3DCOMPILER" ] && cp "$D3DCOMPILER" "$B/"
 cd "$B"
-env -i HOME="$HOME" PATH="$PATH" WINEDEBUG=-all WINEDLLOVERRIDES=d3dcompiler_47=n VK_ICD_FILENAMES=${VK_ICD:-/usr/share/vulkan/icd.d/lvp_icd.json} xvfb-run -a wine ./d3d12_test.exe
+env -i ${FIND_FIRST:+FIND_FIRST=1} HOME="$HOME" PATH="$PATH" WINEDEBUG=-all WINEDLLOVERRIDES=d3dcompiler_47=n VK_ICD_FILENAMES=${VK_ICD:-/usr/share/vulkan/icd.d/lvp_icd.json} xvfb-run -a wine ./d3d12_test.exe

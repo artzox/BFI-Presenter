@@ -833,6 +833,58 @@ float4 PSWarpLensBend(float4 pos : SV_Position) : SV_Target
     const float2 f = t - float2(i);
     return lerp(lerp(hFinal.Load(int3(i, 0)), hFinal.Load(int3(i + int2(1, 0), 0)), f.x), lerp(hFinal.Load(int3(i + int2(0, 1), 0)), hFinal.Load(int3(i + int2(1, 1), 0)), f.x), f.y);
 }
+// 1.0.80 t54: a HUD neither the game nor the HUD capture gives, found from the picture (dx/bfi_stillhud.h; as vulkan/shaders/stillhud.comp,
+// where it is explained). t8 this frame, t9 the one before, t10 the counts, t12 this frame's motion. PSWarpStill0 counts how often a place
+// looked like HUD (up 2, down 1, HUD from 5), PSWarpStill1 marks those in the motion: w = -2.
+float3 StillAt(Texture2D<float4> t, float2 uv, float2 size)
+{
+    const float2 p = clamp(uv * size - 0.5, 0.0, size - 1.001);
+    const int2 i = int2(p);
+    const float2 f = p - float2(i);
+    const float3 c = max(lerp(lerp(t.Load(int3(i, 0)).rgb, t.Load(int3(i + int2(1, 0), 0)).rgb, f.x), lerp(t.Load(int3(i + int2(0, 1), 0)).rgb, t.Load(int3(i + int2(1, 1), 0)).rgb, f.x), f.y), 0.0);
+    return (gFlags & 8) != 0 ? sqrt(c / (1.0 + c)) : c;
+}
+bool StillSame(float2 uv, float2 own, int2 s, float2 size)
+{
+    const float4 o = hUi.Load(int3(clamp(int2(uv * float2(s)), int2(0, 0), s - 1), 0));
+    return o.z >= 0.5 && length(o.xy * size - own) <= 0.25 * length(own) + 2.0;
+}
+float4 PSWarpStill0(float4 pos : SV_Position) : SV_Target
+{
+    const int2 q = int2(pos.xy);
+    uint fw, fh, mw, mh;
+    hFinal.GetDimensions(fw, fh); hUi.GetDimensions(mw, mh);
+    const float2 size = float2(fw, fh);
+    const int2 s = int2(mw, mh);
+    const float4 g = hUi.Load(int3(q, 0));
+    float n = gHudMode != 0 ? 0.0 : floor(hPrev.Load(int3(q, 0)) * 255.0 + 0.5);
+    const bool was = n >= 5.0;
+    const float2 uv = pos.xy * gOutTexel, a = uv - g.xy, b = uv + g.xy, own = g.xy * size;
+    [branch] if (g.w >= -0.5 && g.z >= 0.5 && length(own) >= 2.0 && all(min(a, b) >= 0.0) && all(max(a, b) <= 1.0) && StillSame(a, own, s, size) && StillSame(b, own, s, size))
+    {
+        const float3 i1 = StillAt(hFinal, uv, size), i0 = StillAt(hLess, uv, size), s1 = StillAt(hLess, a, size), s0 = StillAt(hFinal, b, size);
+        const float3 e1 = i1 - s1, e0 = i0 - s0, seen = i1 - i0, scene = s1 - s0;
+        const float n1 = length(e1), n0 = length(e0), least = min(n1, n0);
+        const float k = clamp(dot(seen, scene) / max(dot(scene, scene), 1e-6), 0.0, 0.8);
+        const bool hud = least >= (was ? 0.05 : 0.1) && dot(e1, e0) >= 0.75 * n1 * n0 && length(seen - k * scene) <= (was ? 0.4 : 0.25) * least;
+        n = hud ? min(n + 2.0, 12.0) : max(n - 1.0, 0.0);
+    }
+    return float4(n / 255.0, 0.0, 0.0, 1.0);
+}
+float4 PSWarpStill1(float4 pos : SV_Position) : SV_Target
+{
+    static const int2 o[12] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1), int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };
+    const int2 q = int2(pos.xy);
+    uint w, h;
+    hPrev.GetDimensions(w, h);
+    if (hPrev.Load(int3(q, 0)) < 4.5 / 255.0)
+    {
+        int n = 0;
+        [unroll] for (int i = 0; i < 12; i++) if (hPrev.Load(int3(clamp(q + o[i], int2(0, 0), int2(w, h) - 1), 0)) >= 4.5 / 255.0) n++;
+        if (n < 2) discard;
+    }
+    return float4(0.0, 0.0, 0.0, -2.0);
+}
 float4 HudLayerOf(float4 pos, int kind)
 {
     uint fw, fh;

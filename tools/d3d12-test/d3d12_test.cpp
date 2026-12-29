@@ -21,6 +21,7 @@ static ID3D12Resource *hudTex, *mv, *dep, *rb; static ID3D12DescriptorHeap *rtvs
 static D3D12_CPU_DESCRIPTOR_HANDLE Rtv(int i) { auto h = rtvs->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * rstep; return h; }
 static UINT64 shownId = 0; static float layerAt[3] = { -9, -9, -9 }; static int flowMiss = 0, layerMiss = 0, frames = 0; static UINT64 slotsSeen = 0;
 static ID3D12Resource *lensPre = nullptr, *lensFin = nullptr; static int layerRun[2] = { -1, -1 };   // a lens among the effects: the frame before and after it; the HUD layer in row 60
+static bool find = false; static int hudIn = 0, hudOf = 0, hudWrong = 0, hudAll = 0;      // a HUD drawn into the frame and never captured (t54): what the motion says is HUD
 static bool lag = false;                                                       // the presenter's reads finish a frame late
 static void OneFrame(bool hud, bool dlss = true, bool effects = true)
 {
@@ -32,7 +33,22 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     l->ResourceBarrier(4, b);
     const float sky[4] = { .2f, .3f, .4f, 1 }, car[4] = { .8f, .1f, .1f, 1 }, bar[4] = { .1f, .9f, .1f, 1 }, none[4] = {}, m[4] = { 7.0f / W, 0, 0, 0 }, z[4] = { .3f, 0, 0, 0 };
     D3D12_RECT rc = { (LONG)x, 200, (LONG)x + 200, 400 }, rh = { 40, 40, 240, 80 };
-    l->ClearRenderTargetView(Rtv(g_cur), sky, 0, nullptr); l->ClearRenderTargetView(Rtv(g_cur), car, 1, &rc); if (hud) l->ClearRenderTargetView(Rtv(g_cur), bar, 1, &rh);
+    l->ClearRenderTargetView(Rtv(g_cur), sky, 0, nullptr); l->ClearRenderTargetView(Rtv(g_cur), car, 1, &rc); if (hud || find) l->ClearRenderTargetView(Rtv(g_cur), bar, 1, &rh);
+    if (find)                                                                   // stripes moving 7 px to the left a frame, and strokes like letters standing still: solid ones, and some half see-through
+    {
+        auto stripes = [&](int x0, int x1, int y0, int y1, float a)
+        {
+            for (int i = 0, X = -(frames * 7 % 2310); X < x1; i++)
+            {
+                const int w = 11 + (i % 210) * 37 % 23; const float c = (float)((i % 210) * 53 % 97) / 97.f, col[4] = { c * (1 - a) + .95f * a, (1 - c) * (1 - a) + .95f * a, .3f * (1 - a) + .95f * a, 1 };
+                D3D12_RECT q = { std::max(X, x0), y0, std::min(X + w, x1), y1 }; if (q.right > q.left) l->ClearRenderTargetView(Rtv(g_cur), col, 1, &q); X += w;
+            }
+        };
+        stripes(0, W, 0, H, 0);
+        const float white[4] = { .95f, .95f, .95f, 1 };
+        for (int k = 0, X = 44; X < 234; k++) { D3D12_RECT q = { X, 40, X + 3 + k % 3, 80 }; l->ClearRenderTargetView(Rtv(g_cur), white, 1, &q); X += 9 + k * 5 % 7; }
+        for (int k = 0, X = 604; X < 794; k++) { stripes(X, X + 3 + k % 3, 440, 480, .6f); X += 9 + k * 5 % 7; }
+    }
     l->ClearRenderTargetView(Rtv(6), none, 0, nullptr); if (hud) l->ClearRenderTargetView(Rtv(6), bar, 1, &rh);
     l->ClearRenderTargetView(Rtv(7), m, 0, nullptr); l->ClearRenderTargetView(Rtv(8), z, 0, nullptr);
     for (auto &t : b) std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
@@ -82,9 +98,28 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
         d.PlacedFootprint.Footprint = { f, W, 200, 1, (W * bpp + 255) & ~255u }; s.pResource = la; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; D3D12_BOX bx = { 0, 0, 0, W, 200, 1 };
         l->CopyTextureRegion(&d, 0, 0, 0, &s, &bx); std::swap(t.Transition.StateBefore, t.Transition.StateAfter); l->ResourceBarrier(1, &t);
     }
+    if (find && fl)
+    {
+        D3D12_RESOURCE_BARRIER q = Transition(fl, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE); l->ResourceBarrier(1, &q);
+        D3D12_TEXTURE_COPY_LOCATION d = {}, s = {}; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d.PlacedFootprint.Offset = 2 << 20; const D3D12_RESOURCE_DESC fd = fl->GetDesc();
+        d.PlacedFootprint.Footprint = { fd.Format, (UINT)fd.Width, fd.Height, 1, ((UINT)fd.Width * 8 + 255) & ~255u }; s.pResource = fl; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        l->CopyTextureRegion(&d, 0, 0, 0, &s, nullptr); std::swap(q.Transition.StateBefore, q.Transition.StateAfter); l->ResourceBarrier(1, &q);
+    }
     const UINT64 v = ++g_presFenceVal; g_presQueue->Wait(g_gameFence, g_stageFence[pick]); Send(pres, g_presQueue, g_presFence, v);
     EnterCriticalSection(&g_lock); g_readFence[pick] = v; if (g_presPrevSlot >= 0) g_readFence[g_presPrevSlot] = v; LeaveCriticalSection(&g_lock);
     shownId = id; g_shownGameFrames.store(id);
+    if (find && fl)
+    {
+        WaitFence(g_presFence, v, g_gameFenceEvent); uint8_t *p = nullptr; rb->Map(0, nullptr, (void **)&p); p += 2 << 20; const D3D12_RESOURCE_DESC fd = fl->GetDesc(); const UINT pitch = ((UINT)fd.Width * 8 + 255) & ~255u;
+        hudIn = hudOf = hudWrong = hudAll = 0;
+        for (UINT Y = 0; Y < fd.Height; Y++) for (UINT X = 0; X < fd.Width; X++)
+        {
+            const float fx = (X + .5f) * W / fd.Width, fy = (Y + .5f) * H / fd.Height; const bool is = *(uint16_t *)(p + Y * pitch + X * 8 + 6) == 0xC000;      // w = -2
+            auto in = [&](int x0, int y0, int x1, int y1, int g) { return fx > x0 - g && fx < x1 + g && fy > y0 - g && fy < y1 + g; };
+            if (in(40, 40, 240, 80, 0) || in(600, 440, 800, 480, 0)) { hudOf++; hudIn += is; } else if (!in(40, 40, 240, 80, 6) && !in(600, 440, 800, 480, 6)) { hudAll++; hudWrong += is; }
+        }
+        D3D12_RANGE none0 = { 0, 0 }; rb->Unmap(0, &none0);
+    }
     if (la && !lag)
     {
         WaitFence(g_presFence, v, g_gameFenceEvent); uint8_t *p = nullptr; D3D12_RANGE none0 = { 0, 0 }; rb->Map(0, nullptr, (void **)&p); const UINT bpp = la->GetDesc().Format == DXGI_FORMAT_R16_FLOAT ? 2 : 8, pitch = (W * bpp + 255) & ~255u;
@@ -233,6 +268,14 @@ static void Between(PFN_D3DCompile comp)
     }
     ip.Free();
 }
+static void Find()
+{
+    find = true; g_shared.hudFind = 0; g_shared.hudLens = 0; Play(1.5, false); CHECK(hudAll > 0 && hudIn == 0 && hudWrong == 0);
+    g_shared.hudFind = 1; const int f0 = frames; Play(3.0, false); printf("a HUD never captured: %d frames, %.1f%% of it held, %.3f%% of the rest\n", frames - f0, 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll));
+    CHECK(hudIn > 0.5 * hudOf); CHECK(hudWrong < 0.005 * hudAll); Alive("a HUD found from the picture"); CHECK(!gmo::stillhud::failed);
+    for (int i = 0; i < 10; i++) { lpause::hold = i & 1; Play(0.2, false); } lpause::hold = false; Play(8, false); Alive("and with loads in between"); printf("  %.1f%% of it held, %.3f%% of the rest, %d frames\n", 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll), frames - f0); CHECK(hudIn > 0.4 * hudOf); g_shared.hudLens = 1;
+    find = false; g_shared.hudFind = 0; Play(0.5);
+}
 int main()
 {
     reshade::internal::get_reshade_module_handle(GetModuleHandleA(nullptr));
@@ -254,11 +297,12 @@ int main()
 #ifdef SHADERS_IN
     { ID3DBlob *was[kShN]; HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); const uint64_t k = ShaderKey(); CHECK(!ShaderBuiltIn(dc, k + 1)); CHECK(ShaderBuiltIn(dc, k)); bool all = true; for (int i = 0; i < kShN; i++) { all = all && g_shBlob[i]; was[i] = g_shBlob[i]; g_shBlob[i] = nullptr; } CHECK(all); for (auto *b : was) if (b) b->Release(); }
 #endif
-    { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer, kShLensLook, kShLensBend }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
+    { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer, kShLensLook, kShLensBend, kShStill, kShStill + 1 }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
     g_shared.enabled = 1; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
     gmo::state = 1;
 
     if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
+    if (getenv("FIND_FIRST")) { Play(1); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
@@ -280,6 +324,7 @@ int main()
     if (getenv("PAIRS_FIRST") == nullptr) Pairs();
     MotionLog();
     Lens();
+    Find();
     ReleaseFrameResources(); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); return 0;
 }

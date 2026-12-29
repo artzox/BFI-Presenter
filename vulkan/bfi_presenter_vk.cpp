@@ -58,6 +58,7 @@
 
 #include "shaders_spv.h"
 #include "../common/bfi_warpclock.h"
+#include "../common/bfi_autofill.h"
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
@@ -66,7 +67,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t53"
+#define BFI_VERSION "1.0.80-t54"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -332,6 +333,7 @@ struct Settings
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
     int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
+    int   fillAuto = 0;         // FrameWarpFillAuto (1.0.80 t54, as DX): Repeat, Frame warp or Halfway, as the game needs (common/bfi_autofill.h)
     int   hudFind = 1;          // FrameWarpHudFromPicture (1.0.80 t49, ini only): a HUD the capture doesn't find is found from the picture
     int   capArea = 0;          // FrameCaptureArea (1.0.80 t51, as DX, ini only): the part a frame capture keeps -- 0 the middle, 1 lower right, 2 lower left (HUD)
     int   hudLens = 1;          // FrameWarpHudLens (1.0.80 t47, as DX, ini only): what is from before a lens among ReShade's effects follows it
@@ -511,6 +513,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
+    s.fillAuto = KvInt(kv, "FrameWarpFillAuto", 0) ? 1 : 0;
     s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0; s.hudFind = KvInt(kv, "FrameWarpHudFromPicture", 1) ? 1 : 0; s.capArea = Clamp(KvInt(kv, "FrameCaptureArea", 0), 0, 2);
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
@@ -624,7 +627,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     auto F = [&](const char *n, float v) { snprintf(b, sizeof(b), "%.3f", v); k.push_back({n, b}); };
     I("Enabled", s.enabled); I("Method", s.method); I("Frames", s.frames); F("Gain", s.gain);
     F("DarkFloor", s.dfloor); I("SineBFI", s.sine); I("InvertCycle", s.invert); I("HighlightRolloff", s.rolloff);
-    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("FrameWarpInterpolateBoth", s.warpInterpBoth); I("FrameWarpHalfway", s.warpHalf); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
+    I("RollingScan", s.rolling); I("SplitCompare", s.split); I("SplitCompareSide", s.splitSide); I("SplitComparePosition", s.splitPos); I("SplitCompareSeamPx", s.splitSeam); I("AutoReloadIni", s.autoReload); I("Osd", s.osd); I("FrameWarp", s.frameWarp); F("FrameWarpMaxAhead", s.warpMax); I("FrameWarpMinRate", s.warpMinRate); I("FrameWarpGameMotion", s.warpGame); I("FrameWarpGameMotionWithFG", s.warpGameFg); F("FrameWarpGameMotionMaxAheadFG", s.warpMaxGameFg); F("FrameWarpSnapX", s.warpSnapX); F("FrameWarpSnapY", s.warpSnapY); I("FrameWarpEvenPacing", s.warpEven); I("FrameWarpEdge", s.warpEdge); I("FrameWarpInterpolate", s.warpInterp); I("FrameWarpInterpolateByTime", s.warpInterpTime); I("FrameWarpInterpolateSplat", s.warpInterpSplat); I("FrameWarpInterpolateBoth", s.warpInterpBoth); I("FrameWarpHalfway", s.warpHalf); I("FrameWarpFillAuto", s.fillAuto); I("FrameWarpHudFromPicture", s.hudFind); I("HudCapture", s.hudCapture); I("CrtStandaloneHandoff", s.crtHandoff); I("FrameWarpGameMotionEaseNoFG", s.warpEaseNoFg); F("FrameWarpGameMotionEaseStrength", s.warpEaseStr); I("FrameWarpInputEase", s.warpInputEase); F("FrameWarpInputEaseMs", s.warpInputEaseMs); I("FrameWarpWholePixels", s.warpWholePx); I("FrameWarpVectorsDebug", s.warpVecDebug); I("FrameWarpMeasuredWhereWrong", s.warpMeasFix); F("FrameWarpZoom", s.warpZoom); F("FrameWarpGameMotionScale", s.warpGameScale); F("FrameWarpGameDilate", s.warpDilate); I("FrameWarpGameDilateAuto", s.warpDilAuto); I("FrameWarpSelfTune", s.warpTune); F("FrameWarpSelfTuneLean", s.warpTuneLean); I("FrameWarpGameMotionScaleCheck", s.warpScaleChk); I("FrameWarpContactEdges", s.warpContact); I("FrameWarpKeepShadows", s.warpShade); I("FrameWarpStillBeforeEffects", s.warpStillPre); I("FrameWarpPauseCutscenes", s.warpPauseLb); I("OsdCorner", s.osdCorner); I("OsdGraph", s.osdGraph); I("OsdLoads", s.osdLoads); F("OsdScale", s.osdScale); I("LcdPhaseSwap", s.lcdSwap); I("LcdPhaseSwapSeconds", s.lcdSwapSec); I("LcdSaverGradual", s.lcdGradual); I("LcdGradualSeconds", s.lcdGradSec); I("LcdGradualHoldSeconds", s.lcdHoldSec); I("LcdGradualDriftSeconds", s.lcdDriftSec); F("RollingSeam", s.rollSeam); F("RollingPhosphorDecay", s.rollDecay);
     I("CapJustInTime", s.capJit); I("AutoFrameCap", s.autoCap); I("FrameGenDllCheck", s.fgDllCheck); I("SleepLimitGrid", s.sleepGrid); I("ReflexOwnLimit", s.reflexOwn); I("FrameGenReflexFix", s.fgReflexFix); I("ReflexLimitAtSleep", s.reflexAtSleep); I("ReflexAlign", s.reflexAlign); I("LearnReflexStart", s.learnReflex); I("ReflexAlignCoarse", s.alignCoarse); I("AutoCapAtFrameStart", s.autoCapFrameStart); I("LearnPerGame", s.learnPerGame); I("PresenterThreadBoost", s.threadBoost); I("LaterRelease", s.laterRelease); F("LaterReleaseMarginMs", s.laterReleaseMs);
     F("RolloffKnee", s.knee); F("DisplayPeakNits", s.peakNits);
     k.push_back({"Output", s.output == 0 ? "sdr" : s.output == 1 ? "scrgb" : s.output == 2 ? "hdr10" : "auto"});
@@ -2333,6 +2336,7 @@ struct LearnRec
     // Frame interpolation, Automatic (1.0.51): it settled on even pacing in an earlier session -- the next one starts on it.
     // Not tied to the refresh rate; written on its own (g_learnIpEven).
     int    ipEven = 0;
+    int    fill = 0;        // Fill them with: Automatic, how the last session ended (as DX, 1.0.80 t54)
     int    tuneDil = 0;     // FrameWarpSelfTune = 2 (1.0.76 test): the Edge dilation it settled on, half texels + 1 (0 = none)
 };
 static SRWLOCK     g_learnLock = SRWLOCK_INIT;
@@ -2343,6 +2347,7 @@ static LearnRec    g_learnOut;          // to be written to it
 static bool        g_learnDirty = false;
 // "Forget this game" in the overlay: the helper thread deletes the game's section, the presenter starts over.
 static std::atomic<bool> g_learnForgetFile{false}, g_learnForgetNow{false};
+static std::atomic<int>  g_learnFill{-1};     // to write: MissingFlashes (0 removed, 1 frame warp, 2 Halfway), -1 = nothing
 static std::atomic<int>  g_learnIpEven{-1};   // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnTuneDil{-1};  // to write: SelfTuneDilateHalf (half texels + 1), -1 = nothing
 static std::atomic<int>  g_tuneDilRead{0};    // read for this game (half texels + 1, 0 = none): the self-tune starts there
@@ -2415,7 +2420,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
 {
     const std::string key = LearnKeyFor(exe, wnd);
     const bool forget = g_learnForgetFile.exchange(false);
-    const int ipEven = g_learnIpEven.exchange(-1);
+    const int ipEven = g_learnIpEven.exchange(-1), fill = g_learnFill.exchange(-1);
     const int tuneDil = g_learnTuneDil.exchange(-1);
     AcquireSRWLockExclusive(&g_learnLock);
     const bool dirty = g_learnDirty && !forget;
@@ -2426,6 +2431,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     char b[64];
     if (ipEven >= 0 && !cur.empty() && !forget)
         WritePrivateProfileStringA(cur.c_str(), "InterpolationEvenPacing", ipEven ? "1" : nullptr, path);
+    if (fill >= 0 && !cur.empty() && !forget) WritePrivateProfileStringA(cur.c_str(), "MissingFlashes", fill == 2 ? "2" : fill == 1 ? "1" : nullptr, path);
     if (tuneDil >= 0 && !cur.empty() && !forget)
     {
         char tb[8]; snprintf(tb, sizeof(tb), "%d", tuneDil);
@@ -2480,7 +2486,7 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
         r.rfxFg       = (int)get("ReflexFrameGen", 0);
     }
     r.rfxGaveUp = (int)get("ReflexAlignGaveUp", 0);
-    r.ipEven = (int)get("InterpolationEvenPacing", 0);
+    r.ipEven = (int)get("InterpolationEvenPacing", 0); r.fill = std::max(0, std::min(2, (int)get("MissingFlashes", 0)));
     r.tuneDil = (int)get("SelfTuneDilateHalf", 0);
     AcquireSRWLockExclusive(&g_learnLock);
     g_learnKey = key;
@@ -2490,10 +2496,11 @@ static void LearnTick(const char *path, const char *exe, HWND wnd)
     ReleaseSRWLockExclusive(&g_learnLock);
 }
 #else
-struct LearnRec { int down = -1; double fsMs = 0.0, bestMs = 0.0, hz = 0.0; int frames = 0; double rfxMs = -1.0, rfxMarginMs = 0.0; int rfxFg = 0, rfxGaveUp = 0, ipEven = 0, tuneDil = 0; };
+struct LearnRec { int down = -1; double fsMs = 0.0, bestMs = 0.0, hz = 0.0; int frames = 0; double rfxMs = -1.0, rfxMarginMs = 0.0; int rfxFg = 0, rfxGaveUp = 0, ipEven = 0, tuneDil = 0, fill = 0; };
 static void LearnPost(const LearnRec &) {}
 static int LearnFetch(int, LearnRec &) { return 0; }
 static std::atomic<bool> g_learnForgetFile{false}, g_learnForgetNow{false};
+static std::atomic<int>  g_learnFill{-1};     // to write: MissingFlashes (0 removed, 1 frame warp, 2 Halfway), -1 = nothing
 static std::atomic<int>  g_learnIpEven{-1};   // to write: 1 = InterpolationEvenPacing, 0 = removed, -1 = nothing
 static std::atomic<int>  g_learnTuneDil{-1};  // to write: SelfTuneDilateHalf (half texels + 1), -1 = nothing
 static std::atomic<int>  g_tuneDilRead{0};    // read for this game (half texels + 1, 0 = none): the self-tune starts there
@@ -2784,6 +2791,7 @@ static void PresenterThread(Swapchain *sc)
             std::lock_guard<std::mutex> l(g_cfgLock);
             s = g_shared;
         }
+        afill::Apply(s);                            // 1.0.80 t54: how missing flashes are filled now (common/bfi_autofill.h)
         qaSetting = s.queueAhead;
         if (s.queueAhead == 2) s.queueAhead = qaAuto ? 1 : 0;   // automatic (1.0.57): the rest of the loop sees on or off
         // BFI off: a plain presenter, a new game frame every refresh. Kept at
@@ -3397,11 +3405,11 @@ static void PresenterThread(Swapchain *sc)
                                         pickId, pickTime, Now(), (double)s.frames * sc->period.load(),
                                         halfOn ? 1.0 : userCap == 6 ? std::max((double)s.warpMax, WarpEvenNeed(s.capFps * s.frames * sc->period.load())) : (double)s.warpMax,
                                         // 1.0.74 (as DX): at the frame rate cap Only from gives way to the rate set
-                                        userCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), s.capFpsAuto ? WarpAutoFloor(halfOn) * (s.enabled ? 1.0 : 0.5) : 0.9 * s.capFps * s.frames * sc->period.load())
+                                        userCap == 6 ? std::min((double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5), s.capFpsAuto || s.fillAuto ? WarpAutoFloor(halfOn) * (s.enabled ? 1.0 : 0.5) : 0.9 * s.capFps * s.frames * sc->period.load())
                                                        // 1.0.76: with BFI off every refresh is a cycle (120 a second), so Only from
                                                        // is taken against half of them, as with BFI on -- 75% of 120 asked for 90 fps,
                                                        // and Oblivion at 38 fps (32%) flipped on and off around a lowered 30%
-                                                       : (double)s.warpMinRate / 100.0 * (s.enabled ? 1.0 : 0.5));
+                                                       : std::min((double)s.warpMinRate / 100.0, s.fillAuto ? WarpAutoFloor(halfOn) : 1.0) * (s.enabled ? 1.0 : 0.5));
             if (halfOn || half.back > 0.0)
             {
                 double fast = 0.0;
@@ -4330,6 +4338,27 @@ static void PresenterThread(Swapchain *sc)
             g_status.picRepeats = secPicRepeats;
             g_status.ipBetween = secIpBetween;
             g_status.frameSkips   = secFrameSkips;
+            {
+                // Fill them with: Automatic (common/bfi_autofill.h, as DX)
+                static double afWaitT = 0.0;
+                const double p = sc->period.load(), full = p > 0.0 ? 1.0 / p / std::max(1, s.frames) : 0.0;
+                const bool known = !s.learnPerGame || learnGen != 0 || t - afWaitT > 8.0;
+                const bool chosen = s.enabled && g_shared.fillAuto && g_shared.frameWarp && !cost::Running();
+                if (!chosen) afWaitT = t;
+                const double cap = userCap == 6 ? (double)s.capFps : userCap >= 1 ? full : 0.0;
+                const afill::Event ev = afill::Tick(chosen && known, !hitchPaused, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap, s.learnPerGame ? learnRead.fill : 0);
+                if (ev != afill::kNothing)
+                {
+                    const int now = afill::state.load();
+                    static int n = 0;
+                    if (n++ < 100) LOGI("BFI Presenter: missing flashes, Automatic: %s%s (%.0f fps, %d of %.0f flashes without a new frame, GPU %.0f%%)", afill::Name(now),
+                                        ev == afill::kStart ? ", as this game's last session ended" : ev == afill::kUp ? ": the game falls short" : ev == afill::kFull ? ": the game holds its rate" :
+                                        ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", to see whether the filling costs the game its frames" :
+                                        ev == afill::kKept ? " for now: the game is faster this way" : " again: it made no difference",
+                                        g_status.gameFps, secFrameRepeats, full, g_status.gpuLoad);
+                    if (s.learnPerGame && ev != afill::kTry && ev != afill::kStart) g_learnFill = now;
+                }
+            }
             {
                 const int wOn = !s.frameWarp ? 0 : !R.warp.ok ? -1 : warpClock.engaged ? 2 : 1;
                 static int warpWas = 0;
@@ -5296,6 +5325,7 @@ static void PresenterThread(Swapchain *sc)
                     LOGI("BFI Presenter: remembered data for this game cleared -- the automatic frame cap starts over");
                     g_tuneDilRead = 0;                    // the self-tune starts again from the slider (1.0.76 test)
                     if (ipLearnedEven) { ipEvenStick = ipLearnedEven = false; ipToEven = 0; }   // Automatic chooses again
+                    afill::Stop(); learnRead.fill = 0;
                 }
                 learnHoldAhead = false;
                 if (s.learnPerGame)
@@ -6313,7 +6343,7 @@ static void NoteLetterbox(bool lb, unsigned w, unsigned h, unsigned fw, unsigned
     }
 }
 
-static bool On() { return g_shared.frameWarp && g_shared.warpGame && g_shared.dlssHooks; }
+static bool On() { return afill::Fills(g_shared) && g_shared.warpGame && g_shared.dlssHooks; }
 
 static void FreeImg(DeviceData *d, Img &i)
 {
@@ -6878,7 +6908,7 @@ static void FindHud(DeviceData *d, Swapchain *sc, uint32_t slot, int before, VkC
         if (said < 40) { said++; LOGI("BFI Presenter: HUD: last %.0f s: captured in %u of %u frames, looked for in the picture in %u", t - t0, cap, frames, looked); }
         frames = cap = looked = 0; t0 = t;
     }
-    if (captured || !g_shared.hudFind || before < 0 || before == (int)slot || stillHud.failed || (stillOf && stillOf != sc)) return;
+    if (captured || !g_shared.hudCapture || !g_shared.hudFind || before < 0 || before == (int)slot || stillHud.failed || (stillOf && stillOf != sc)) return;
     const bool pre = sc->preOk[slot] && sc->preOk[before] && sc->preView[slot] && sc->preView[before];
     if (!pre && (!sc->stageView[slot] || !sc->stageView[before])) return;
     if (!stillHud.Ensure(d, sc->gW, sc->gH)) { if (stillHud.failed) LOGW("BFI Presenter: HUD: not looked for in the picture: its passes could not be made (Vulkan)"); return; }
@@ -7020,7 +7050,7 @@ static uint64_t camId[8] = {};                             // the presenter's th
 static float camV[8] = {};
 static void CamRecord(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuffer cb)
 {
-    if (!g_shared.warpHalf || g_shared.warpInterp || !g_shared.warpHalfTurn || camFailed || sc->gW < 64 || sc->gH < 64) return;
+    if (!afill::Half(g_shared) || afill::Interp(g_shared) || !g_shared.warpHalfTurn || camFailed || sc->gW < 64 || sc->gH < 64) return;
     VkDevice dv = d->device;
     const VkDeviceSize need = (VkDeviceSize)sc->gW * 8 * kCamRows;
     TuneBuf &r = camRb[slot];
@@ -7185,8 +7215,8 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     gp.outTexel[0] = 1.0f / (float)sc->gW; gp.outTexel[1] = 1.0f / (float)sc->gH;
     gp.mvScale[0] = e.mvScale[0] * scale * g_shared.warpGameScale; gp.mvScale[1] = e.mvScale[1] * scale * g_shared.warpGameScale;
     memcpy(gp.mvMap, e.mvMap, sizeof(gp.mvMap)); memcpy(gp.dMap, e.dMap, sizeof(gp.dMap));
-    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? std::min(kDilBetween, DilateUsed()) : DilateUsed())
-             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (g_shared.warpInterp || (g_shared.warpHalf && std::max(1, g_vkFgFactor.load()) <= 1) ? 0u : 8192u);
+    gp.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | DilBits(afill::Interp(g_shared) || (afill::Half(g_shared) && std::max(1, g_vkFgFactor.load()) <= 1) ? std::min(kDilBetween, DilateUsed()) : DilateUsed())
+             | (g_shared.warpDilAuto ? 256u : 0u) | (hud ? 512u : 0u) | (hud && hudLayer ? 1024u : 0u) | (g_shared.warpContact ? 2048u : 0u) | (afill::Interp(g_shared) || (afill::Half(g_shared) && std::max(1, g_vkFgFactor.load()) <= 1) ? 0u : 8192u);
     if (lensvk::On(sc)) gp.flags |= 65536u;
     gp.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     gp.mvInvalid = 3.402823466e38f;                                // DLSS has no marker for a missing vector
@@ -7869,7 +7899,7 @@ static bool BuildSC(Swapchain *sc, const VkSwapchainCreateInfoKHR *ci)
     if (!ok) { LOGE("BFI Presenter: could not create the staging images"); DestroySCResources(sc); return false; }
     // FrameWarpStillBeforeEffects: one more image per slot and one for the capture (optional: without them the still test
     // reads the finished frames)
-    if (g_shared.frameWarp && g_shared.warpStillPre)
+    if (afill::Fills(g_shared) && g_shared.warpStillPre)
     {
         bool pok = CreateImageMem(d, sti, &sc->clean, &sc->cleanMem);
         for (uint32_t i = 0; pok && i < kStage; i++)
@@ -9384,7 +9414,7 @@ static bool CopyClean(reshade::api::effect_runtime *rt, reshade::api::command_li
 static void on_overlay_window(reshade::api::effect_runtime *rt)
 {
 #ifdef _WIN64
-    if (!g_rsOverlayOpen.load() || !rt || !g_shared.frameWarp || !g_shared.warpStillPre) return;
+    if (!g_rsOverlayOpen.load() || !rt || !afill::Fills(g_shared) || !g_shared.warpStillPre) return;
     if (g_status.warpOn == 1 && !g_status.ipCan) return;
     reshade::api::command_queue *q = rt->get_command_queue();
     reshade::api::command_list *cmd = q ? q->get_immediate_command_list() : nullptr;
@@ -9400,7 +9430,7 @@ static void on_overlay_window(reshade::api::effect_runtime *rt)
 static void on_begin_effects(reshade::api::effect_runtime *rt, reshade::api::command_list *cmd, reshade::api::resource_view, reshade::api::resource_view)
 {
 #ifdef _WIN64
-    if (!rt || !cmd || !g_shared.frameWarp || !g_shared.warpStillPre) return;
+    if (!rt || !cmd || !afill::Fills(g_shared) || !g_shared.warpStillPre) return;
     if (g_status.warpOn == 1 && !g_status.ipCan) return;   // frame warp waits (frame rate outside its range): nothing is moved (as DX 1.0.50)
     {
         static int on = -1;

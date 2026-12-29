@@ -81,6 +81,9 @@ int main(int argc, char **argv)
     Click("Fill them with|Interpolation"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 3 && g_shared.warpHalf == 0);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
     Click("|Undo"); CHECK(g_shared.warpInterp == 3); Click("|Undo"); CHECK(g_shared.warpInterp == 0 && g_shared.warpHalf == 1);
+    Click("Fill them with|Automatic"); CHECK(g_shared.frameWarp == 1 && g_shared.fillAuto == 1);
+    { Settings e = g_shared; e.warpInterp = 3; afill::state = 0; afill::Apply(e); CHECK(e.frameWarp == 0); e = g_shared; afill::state = 2; afill::Apply(e); CHECK(e.frameWarp == 1 && e.warpHalf == 1 && e.warpInterp == 0 && e.warpEven == 0); afill::state = 0; }
+    Click("Fill them with|Interpolation"); CHECK(g_shared.fillAuto == 0 && g_shared.warpInterp == 3);
     Click("Fill them with|Repeat"); CHECK(g_shared.frameWarp == 0); Click("Fill them with|Frame warp"); CHECK(g_shared.frameWarp == 1 && g_shared.warpHalf == 0);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpEven == 1); Click("Fill them with|Halfway"); CHECK(g_shared.warpHalf == 1); CHECK(ShowsPart("In use: 35 flashes a second"));
     // the status box's lines open the tab they are about

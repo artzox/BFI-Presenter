@@ -135,7 +135,7 @@ static Head Headline(const Status &st, const Settings &s)
     if (st.vramOver) return { 2, "vram", "Uneven: the video memory is full" };
     if (st.driftOn) return { 1, "drift", "Uneven: the game's clock drifts" };
 #ifndef BFI_VK
-    if (evp::state.load() == 2 && s.warpEven && !s.warpHalf) return { 1, "evenpause", "Even pacing is paused: the graphics card is full" };
+    if (evp::state.load() == 2 && s.warpEven && !s.warpHalf && !s.fillAuto) return { 1, "evenpause", "Even pacing is paused: the graphics card is full" };
 #endif
     if (st.flashHint) return { 1, "flash", "Flicker: refreshes keep being missed" };
     const double cap = CapRate(st, s);
@@ -147,7 +147,7 @@ static Head Headline(const Status &st, const Settings &s)
         snprintf(b, sizeof(b), "Uneven: the game makes %.0f of %.0f fps", st.gameFps, cap);
         return { 1, "short", b };
     }
-    if (s.gameCap == 6 && !st.fgActive && (!s.frameWarp || !(s.warpInterp ? s.warpInterp != 1 : s.warpHalf || s.warpEven)) && cap > 0.0 && cap < 0.97 * StrobeHz(st, s))
+    if (s.gameCap == 6 && !st.fgActive && !(s.frameWarp && s.fillAuto) && (!s.frameWarp || !(s.warpInterp ? s.warpInterp != 1 : s.warpHalf || s.warpEven)) && cap > 0.0 && cap < 0.97 * StrobeHz(st, s))
         return { 1, "fill", "Uneven: some flashes repeat the last frame" };
     if (s.gameCap != 6 && st.unevenRep + st.unevenSkip >= 3)
     {
@@ -167,7 +167,7 @@ static std::string Limits(const Status &st, const Settings &s, const Head &h)
     const double cap = CapRate(st, s);
     if (st.gpuLoad >= 97.0)
     {
-        snprintf(b, sizeof(b), "the graphics card is full%s.", s.frameWarp && !s.warpInterp && !s.warpHalf && s.warpEven && !EvenPaused() && st.warpOn == 2
+        snprintf(b, sizeof(b), "the graphics card is full%s.", s.frameWarp && !s.fillAuto && !s.warpInterp && !s.warpHalf && s.warpEven && !EvenPaused() && st.warpOn == 2
                  ? ". Even pacing takes part of it (5-10 % at 4K in God of War, 2-3 % with only the missing flashes)" : "");
         return b;
     }
@@ -216,6 +216,12 @@ static void Link(const char *text, int t, const char *id)
 // How flashes without a new frame are filled now
 static std::string FillLine(const Status &st, const Settings &s)
 {
+    if (s.frameWarp && s.fillAuto)
+    {
+        Settings e = s; e.fillAuto = 0; e.warpInterp = 0; e.warpEven = 0; e.warpHalf = afill::state.load() == 2;
+        if (afill::state.load() == 0 || !s.enabled) return "Missing flashes, Automatic: none to fill";
+        return "Automatic: " + FillLine(st, e);
+    }
     if (!s.frameWarp) return "Missing flashes: the last frame again";
     std::string n = s.warpInterp ? "Interpolation" : s.warpHalf ? "Halfway" : s.warpEven && s.warpGame ? "Frame warp, Even pacing" : "Frame warp";
     char b[80] = ": ready";
@@ -283,7 +289,7 @@ static void StatusBox(const Status &st, Settings &s)
         if (!strcmp(cur.key, "fill"))
         {
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "At this frame rate, frame warp with Even pacing makes the steps even. No added delay.");
-            if (ImGui::SmallButton("Use Even pacing")) { s.frameWarp = 1; s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; }
+            if (ImGui::SmallButton("Use Even pacing")) { s.frameWarp = 1; s.fillAuto = 0; s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; }
         }
 #ifndef BFI_VK
         else if (!strcmp(cur.key, "noroom"))
@@ -311,9 +317,9 @@ static void StatusBox(const Status &st, Settings &s)
         else if (!strcmp(cur.key, "short") && s.gameCap >= 1 && s.gameCap != 6 && s.warpGame && strobe > 1.0)
         {
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "The Automatic cap with frame warp holds a steady rate it can keep.");
-            if (ImGui::SmallButton("Use Automatic")) { s.gameCap = 6; s.capFpsAuto = 1; s.capFps = (float)strobe; s.frameWarp = 1; s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; }
+            if (ImGui::SmallButton("Use Automatic")) { s.gameCap = 6; s.capFpsAuto = 1; s.capFps = (float)strobe; s.frameWarp = 1; s.fillAuto = 0; s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; }
         }
-        else if (!strcmp(cur.key, "short") && st.gpuLoad >= 97.0 && s.frameWarp && !s.warpInterp && !s.warpHalf && s.warpEven)
+        else if (!strcmp(cur.key, "short") && st.gpuLoad >= 97.0 && s.frameWarp && !s.fillAuto && !s.warpInterp && !s.warpHalf && s.warpEven)
         {
             if (ImGui::SmallButton("Fill only the missing flashes")) s.warpEven = 0;
         }
@@ -327,7 +333,7 @@ static void StatusBox(const Status &st, Settings &s)
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], st.gpuLoad >= 0.0 && st.gpuLoad < 90.0
                 ? "The graphics card has room, so the game finishes frames right at the refresh on its own clock. Frame warp fills the gaps; Smooth pacing or a lower cap also help."
                 : "The graphics card is probably finishing frames right at the refresh. Frame warp fills the gaps; lower settings or a lower cap also help.");
-            if (!s.frameWarp) { if (ImGui::SmallButton("Use frame warp")) s.frameWarp = 1; } else offered = false;
+            if (!s.frameWarp) { if (ImGui::SmallButton("Use frame warp")) { s.frameWarp = 1; s.fillAuto = 0; } } else offered = false;
         }
         else offered = false;
         if (offered) { ImGui::SameLine(); if (ImGui::SmallButton("Not now")) dismissed[cur.key] = true; }
@@ -545,16 +551,25 @@ static void MemoryRow(Settings &s);
 #endif
 static void FillRows(const Status &st, Settings &s)
 {
-    int v = !s.frameWarp ? 0 : s.warpInterp ? 3 : s.warpHalf ? 2 : 1;
+    int v = !s.frameWarp ? 0 : s.fillAuto ? 4 : s.warpInterp ? 3 : s.warpHalf ? 2 : 1;
     const int was = v;
     static const char *const kHelp[] = {
         "The last frame once more. Costs nothing, but motion stutters when frames are missing. ({warp})",
         "The last frame, moved to where the motion is now. No added delay. ({warp})",
         "Between the two: half a game frame later than Frame warp, so it guesses half as far. Steadier in quick turns.",
-        "A picture drawn between two real frames. Cleanest edges, but one game frame later. ({warp})" };
-    ui::Choice("Fill them with", v, 0, kMain, { "Repeat", "Frame warp", "Halfway", "Interpolation" }, kHelp[v]);
-    if (v != was) { s.frameWarp = v ? 1 : 0; if (v) { s.warpInterp = v == 3 ? 3 : 0; s.warpHalf = v == 2; } }
-    if (s.frameWarp && s.warpInterp)
+        "A picture drawn between two real frames. Cleanest edges, but one game frame later. ({warp})",
+        "Chosen while you play: Repeat while the game has a frame for every flash, Frame warp when a few are missing, Halfway when many are." };
+    ui::Choice("Fill them with", v, 0, kMain, { "Repeat", "Frame warp", "Halfway", "Interpolation", "Automatic" }, kHelp[v]);
+    if (v != was) { s.frameWarp = v ? 1 : 0; s.fillAuto = v == 4; if (v && v < 4) { s.warpInterp = v == 3 ? 3 : 0; s.warpHalf = v == 2; } }
+    if (s.frameWarp && s.fillAuto)
+    {
+        const int now = afill::state.load();
+        if (!s.enabled) ui::Note("Only with BFI on: the last frame is repeated now.");
+        else ui::Note("Now: %s", now == 2 ? "Halfway. The game misses many flashes." : now == 1 ? "Frame warp, only the missing flashes." : "Repeat. The game has a frame for every flash, so nothing extra runs.");
+        if (now < 2 && afill::dear.load() <= 2) ui::Note(afill::dear.load() == 2 ? "Halfway cost the game too many frames here." : "Filling cost the game too many frames here.");
+        ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "For Halfway. Checks every place in both frames: cleaner gaps between arms and body. A little more graphics card time.");
+    }
+    else if (s.frameWarp && s.warpInterp)
     {
         static const int toIni[3] = { 3, 1, 2 }, toUi[4] = { 0, 1, 2, 0 };
         int w = toUi[std::max(0, std::min(3, s.warpInterp))];
@@ -960,7 +975,7 @@ static void TabPacing(const Status &st, Settings &s)
 static void TabWarp(const Status &st, Settings &s)
 {
     const bool on = s.frameWarp != 0, game = on && s.warpGame;
-    const bool moving = on && !(s.warpInterp && st.ipNow >= 0);          // the last frame is moved (interpolation off, or can't run)
+    const bool moving = on && (s.fillAuto || !(s.warpInterp && st.ipNow >= 0));          // the last frame is moved (interpolation off, or can't run)
     ui::Section("Flashes without a new frame");
     if (!on) ui::Line(kMain, "Choose Frame warp, Halfway or Interpolation to see its settings.");
     else if (st.warpOn < 0) { ui::Shown(kMain, false); ui::Wrapped(ui::kRed, "Frame warp isn't available here (see its log)."); }
@@ -1053,6 +1068,7 @@ static void TabWarp(const Status &st, Settings &s)
                 ui::Toggle("Capture the HUD", s.hudCapture, kDef.hudCapture, kMain, "Finds the HUD in the game's own drawing. Turn it on if the HUD shakes with frame warp.",
                            s.hudCapture && gmo::CapPaused() ? "paused for this session: see the log" : nullptr);
 #endif
+            ui::Toggle("Look for it in the picture", s.hudFind, kDef.hudFind, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held. Takes a moment to notice a new part. Not with frame generation.");
             if (s.hudLayer)
             {
                 const int was = s.warpLayerDebug;
@@ -1101,6 +1117,7 @@ static void TabWarp(const Status &st, Settings &s)
         ui::Toggle("Keep the HUD still", s.hudCapture, kDef.hudCapture, kMain, "Finds the HUD in the game's own drawing, so it isn't moved with the scene. Turn it on if the HUD shakes with frame warp.");
         if (s.hudCapture)
         {
+            ui::Toggle("Look for it in the picture", s.hudFind, kDef.hudFind, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held. Takes a moment to notice a new part. Not with frame generation.");
             const int was = s.warpLayerDebug;
             ui::Toggle("Show what is held still", s.warpLayerDebug, 0, kMain, "Tints green what is held. The rest moves with the scene. Off again at the next start.");
             if (was && !s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);      // off is saved at once
