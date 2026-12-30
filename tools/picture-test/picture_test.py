@@ -17,7 +17,7 @@ def build():
     for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + ((('main', 'PSIpClean'),) if 'PSIpClean' in main else ()) + ((('main', 'PSSoftA'), ('main', 'PSSoftB')) if SOFT[0] else ()) + ((('main', 'PSIpNear'),) if NEAR[0] else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
         sh('glslangValidator', '-D', '-V', '-S', 'frag', '-e', e, '--source-entrypoint', e, '--hlsl-offsets', '--stb', 'frag', '0', '--ssb', 'frag', '100', '--scb', 'frag', '200', T + '/%s.hlsl' % f, '-o', T + '/%s.spv' % e)
     open(T + '/v.vert', 'w').write('#version 450\nvoid main(){vec2 u=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);gl_Position=vec4(u*2.0-1.0,0,1);}'); sh('glslangValidator', '-V', T + '/v.vert', '-o', T + '/v.spv')
-    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); PASS_VK[0] = os.path.exists(vs + '/ippick.comp') and not sh('glslangValidator', '-V', vs + '/ippick.comp', '-o', T + '/ippick.spv'); SOFT[1] = os.path.exists(vs + '/ipsoft.comp') and not sh('glslangValidator', '-V', vs + '/ipsoft.comp', '-o', T + '/ipsoft.spv'); CLEAN[1] = os.path.exists(vs + '/ipclean.comp') and not sh('glslangValidator', '-V', vs + '/ipclean.comp', '-o', T + '/ipclean.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
+    vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); PASS_VK[0] = os.path.exists(vs + '/ippick.comp') and not sh('glslangValidator', '-V', vs + '/ippick.comp', '-o', T + '/ippick.spv'); NEARV = os.path.exists(vs + '/ipnear.comp') and not sh('glslangValidator', '-V', vs + '/ipnear.comp', '-o', T + '/ipnear.spv'); NEAR.append(NEARV); SOFT[1] = os.path.exists(vs + '/ipsoft.comp') and not sh('glslangValidator', '-V', vs + '/ipsoft.comp', '-o', T + '/ipsoft.spv'); CLEAN[1] = os.path.exists(vs + '/ipclean.comp') and not sh('glslangValidator', '-V', vs + '/ipclean.comp', '-o', T + '/ipclean.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
     sh('g++', '-O2', '-std=c++17', '-w', '-I', os.path.join(ROOT, 'third_party/vulkan-headers'), HERE + '/runner.cpp', '-o', T + '/runner', '-ldl')
 job = []; cnt = [0]
 def put(a):
@@ -96,8 +96,13 @@ class VK:
                 job.append('pass %s/ipsoft.spv main comp %d %d' % (T, W // 2, H // 2)); job.append('push ' + blob('fI2I', [warp, 0, 0, 0]))
                 for b, x in ((0, f.cur), (2, f.prev)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
                 soft = [new(W // 2, H // 2), new(W // 2, H // 2)]; job.append('out 7 %s rgba16f' % soft[0][0]); job.append('out 8 %s rgba16f' % soft[1][0]); job.append('run')
+            if NEAR[-1] and len(NEAR) > 1:
+                nr = new((W // 2 + 7) // 8 * 2, (H // 2 + 7) // 8); job.append('pass %s/ipnear.spv main comp %d %d' % (T, *nr[1:])); job.append('push ' + blob('fI2I', [warp, 0, 0, 0]))
+                for b, x in ((1, flow), (3, f.oldflow)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
+                job.append('out 10 %s rgba16f' % nr[0]); job.append('run')
             job.append('pass %s/ippick.spv main comp %d %d' % (T, W // 2, H // 2)); job.append('push ' + blob('fI2I', [warp, 4 if contact else 0, 0, 0]))
             for b, x in enumerate((f.cur, flow, f.prev, f.oldflow)): job.append('csamp 0 %d %s %d %d lin' % (b, *x))
+            if NEAR[-1] and len(NEAR) > 1: job.append('csamp 0 9 %s %d %d lin' % nr)
             for b, x in enumerate(soft): job.append('csamp 0 %d %s %d %d lin' % (b + 5, *x))
             pick = new(W // 2, H // 2); job.append('out 4 %s rgba16f' % pick[0]); job.append('run')
             if CLEAN[1]:

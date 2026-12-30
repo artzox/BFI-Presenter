@@ -58,7 +58,7 @@ struct WarpVk
     uint64_t outNew = 0;                                // 1.0.62: the newer frame of the pair the evened-out motion holds
     // Frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown (shaders/ipsplat.comp),
     // at the game motion texture's size: two r32ui landing textures and the resolved motion (set 2 binding 6).
-    static const int kIpImgs = 6;                          // [3] the search's own answer, [4] [5] the two frames' averages (t61)
+    static const int kIpImgs = 7;                          // [3] the search's own answer, [4] [5] the two frames' averages (t61), [6] the nearest things around (t65)
     VkImage        ipImg[kIpImgs] = {};
     VkDeviceMemory ipMem[kIpImgs] = {};
     VkImageView    ipView[kIpImgs] = {};
@@ -82,6 +82,8 @@ struct WarpVk
     VkPipeline            psoC = VK_NULL_HANDLE;
     VkShaderModule        csA = VK_NULL_HANDLE;          // t61 (shaders/ipsoft.comp): the two frames' averages for the search
     VkPipeline            psoA = VK_NULL_HANDLE;
+    VkShaderModule        csN = VK_NULL_HANDLE;          // t65 (shaders/ipnear.comp): the nearest things around, for the search
+    VkPipeline            psoN = VK_NULL_HANDLE;
     VkDescriptorSet       setC = VK_NULL_HANDLE;
     VkDescriptorPool      dpK = VK_NULL_HANDLE;
     VkDescriptorSet       setK[2][kStage][kStage] = {};  // [1: compared on the frames from before ReShade's effects, 1.0.80 t39][newer][the one before]
@@ -204,8 +206,8 @@ struct WarpVk
         if (!gameFlowView || !d->CreateComputePipelines || !d->CmdDispatch) return false;
         for (uint32_t i = 0; i < kStage; i++) if (!gameFlowView[i]) return false;
         VkDevice dev = d->device;
-        static const int kB = 9;                               // 0-3 5 6 textures, 4 7 8 written
-        auto stores = [](int i) { return i == 4 || i >= 7; };
+        static const int kB = 11;                              // 0-3 5 6 9 textures, 4 7 8 10 written
+        auto stores = [](int i) { return i == 4 || i == 7 || i == 8 || i == 10; };
         VkDescriptorSetLayoutBinding b[kB] = {};
         for (int i = 0; i < kB; i++)
         {
@@ -227,12 +229,15 @@ struct WarpVk
         psoC = csC ? MakeComputePipeline(d, plK, csC) : VK_NULL_HANDLE;
         csA = MakeShader(d, kIpSoftSpv, sizeof(kIpSoftSpv));
         psoA = csA ? MakeComputePipeline(d, plK, csA) : VK_NULL_HANDLE;
-        if (!psoK || !psoC || !psoA) return false;
+        csN = MakeShader(d, kIpNearSpv, sizeof(kIpNearSpv));
+        psoN = csN ? MakeComputePipeline(d, plK, csN) : VK_NULL_HANDLE;
+        if (!psoK || !psoC || !psoA || !psoN) return false;
+        if (!MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, (ipW + 7) / 8 * 2, (ipH + 7) / 8, &ipImg[6], &ipMem[6], &ipView[6])) return false;
         for (int i = 4; i < 6; i++)
             if (!MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, ipW, ipH, &ipImg[i], &ipMem[i], &ipView[i])) return false;
         if (!MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, ipW, ipH, &ipImg[3], &ipMem[3], &ipView[3])) return false;
         const uint32_t n = 2 * kStage * kStage + 1;             // + 1: the tidying up
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * n }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * n } };
+        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 7 * n }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * n } };
         VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dpi.maxSets = n; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
         if (d->CreateDescriptorPool(dev, &dpi, nullptr, &dpK) != VK_SUCCESS) return false;
@@ -248,7 +253,8 @@ struct WarpVk
             {
                 const bool b4 = e == 1 && preView && preView[x] && preView[y];
                 VkDescriptorImageInfo ii[kB] = { { lin, b4 ? preView[x] : stageView[x], S }, { lin, gameFlowView[x], G }, { lin, b4 ? preView[y] : stageView[y], S }, { lin, gameFlowView[y], G },
-                                                { VK_NULL_HANDLE, ipView[3], G }, { lin, ipView[4], G }, { lin, ipView[5], G }, { VK_NULL_HANDLE, ipView[4], G }, { VK_NULL_HANDLE, ipView[5], G } };
+                                                { VK_NULL_HANDLE, ipView[3], G }, { lin, ipView[4], G }, { lin, ipView[5], G }, { VK_NULL_HANDLE, ipView[4], G }, { VK_NULL_HANDLE, ipView[5], G },
+                                                { lin, ipView[6], G }, { VK_NULL_HANDLE, ipView[6], G } };
                 VkWriteDescriptorSet wr[kB] = {};
                 for (int k = 0; k < kB; k++)
                 {
@@ -575,6 +581,9 @@ struct WarpVk
         if (psoA) d->DestroyPipeline(dev, psoA, nullptr);
         if (csA) d->DestroyShaderModule(dev, csA, nullptr);
         psoA = VK_NULL_HANDLE; csA = VK_NULL_HANDLE;
+        if (psoN) d->DestroyPipeline(dev, psoN, nullptr);
+        if (csN) d->DestroyShaderModule(dev, csN, nullptr);
+        psoN = VK_NULL_HANDLE; csN = VK_NULL_HANDLE;
         psoC = VK_NULL_HANDLE; csC = VK_NULL_HANDLE; setC = VK_NULL_HANDLE;
         if (dpK) d->DestroyDescriptorPool(dev, dpK, nullptr);
         if (plK) d->DestroyPipelineLayout(dev, plK, nullptr);
@@ -780,6 +789,8 @@ struct WarpVk
         d->CmdPushConstants(cb, plK, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoA);   // t61: the averages first
         d->CmdDispatch(cb, (ipW + 7) / 8, (ipH + 7) / 8, 1);
+        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoN);   // t65: and the nearest things around (neither reads the other)
+        d->CmdDispatch(cb, ((ipW + 7) / 8 * 2 + 7) / 8, ((ipH + 7) / 8 + 7) / 8, 1);
         Between(d, cb);
         d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoK);
         d->CmdDispatch(cb, (ipW + 7) / 8, (ipH + 7) / 8, 1);

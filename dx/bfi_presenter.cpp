@@ -301,7 +301,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t67"
+#define BFI_ADDON_VERSION "1.0.80-t68"
 
 // ---------------------------------------------------------------- settings
 struct Settings
