@@ -180,6 +180,22 @@ int main(int argc, char **argv)
             for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, [] { Osd::Draw(d, 0, false, false, 1.0f); });
             char f[64]; snprintf(f, sizeof(f), "out/osd_%d.ppm", n); Save(f, W, H);
         }
+        // ReShade's own display, upper right: found where it is, only while its settings show it
+        W = 1280; H = 720;
+        static int show; static double clock = 100.0;
+        for (show = 0; show < 3; show++)
+        {
+            clock += 5.0; Osd::rsT = 0.0;
+            for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, []
+            {
+                ImGui::SetNextWindowPos(ImVec2(1280 - 5, 5), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+                if (ImGui::Begin("OSD", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize)) { ImGui::Text("12:34"); ImGui::Text("a line that is wider: 60 fps"); }
+                ImGui::End();
+                Osd::NoteReShade(clock, [](const char *k) { return !strcmp(k, "ShowFPS") ? show : 0; });
+            });
+            CHECK((Osd::rsT.load() == clock) == (show == 1));
+            if (show == 1) { printf("ReShade's display found at %.0f,%.0f to %.0f,%.0f\n", Osd::rsRect[0], Osd::rsRect[1], Osd::rsRect[2], Osd::rsRect[3]); CHECK(std::fabs(Osd::rsRect[2] - 1279) < 1.5f && std::fabs(Osd::rsRect[1] - 1) < 1.5f && Osd::rsRect[0] > 900 && Osd::rsRect[0] < 1100 && Osd::rsRect[3] > 40 && Osd::rsRect[3] < 80); }
+        }
         // Random: every corner comes up, about as often
         int seen[4] = {}; for (unsigned long long i = 0; i < 4000; i++) seen[Osd::CornerOf(i * 7919)]++;
         CHECK(std::min({ seen[0], seen[1], seen[2], seen[3] }) > 850);

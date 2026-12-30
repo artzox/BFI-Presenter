@@ -248,11 +248,14 @@ bool RsWindow(vec2 p, float reach)
     }
     return false;
 }
-bool InOsd(vec2 p)
+bool InOsd(vec2 p)                                        // common/bfi_osdrect.h
 {
-    if (pc.osdB == 0u) return false;
-    vec2 a = vec2(float(pc.osdA & 0xFFFFu), float(pc.osdA >> 16)), b = vec2(float(pc.osdB & 0xFFFFu), float(pc.osdB >> 16));
-    return all(greaterThanEqual(p, a)) && all(lessThan(p, b));
+    uvec4 r = uvec4(pc.osdA & 2047u, pc.osdA >> 11 & 2047u, pc.osdB & 2047u, pc.osdB >> 11 & 2047u) * 4u;
+    if (r.z != 0u && all(greaterThanEqual(p, vec2(r.xy))) && all(lessThan(p, vec2(r.zw)))) return true;
+    uint w = (pc.osdB >> 22) * 8u;                        // ReShade's own display: from a corner so far in
+    if (w == 0u) return false;
+    vec2 size = vec2(textureSize(src, 0)), q = vec2((pc.osdA & 4194304u) != 0u ? size.x - p.x : p.x, (pc.osdA & 8388608u) != 0u ? size.y - p.y : p.y);
+    return q.x <= float(w) && q.y <= float((pc.osdA >> 24) * 8u);
 }
 // ---- 1.0.80, interpolation from both frames (warpSrc & 16384; as DX, IpBoth): ippick.comp has found where each place's thing is in the two
 // frames; here the picture is taken from them, both mixed by time or the one that shows it.
@@ -317,6 +320,12 @@ bool IpHud(vec2 p, vec2 m, vec2 size)
     gStillPre = false;
     return r;
 }
+vec3 IpPic(bool newer, vec2 p, vec2 inv)
+{
+    // t60 (as DX): under ReShade's window the scene comes from the frame without it, as in a moved flash
+    if (RsWindow(p, 2.0)) return newer ? textureLod(preCur, p * inv, 0.0).rgb : textureLod(prePrev, p * inv, 0.0).rgb;
+    return newer ? PicCR(srcLin, p, inv) : PicCR(srcPrev, p, inv);
+}
 bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
 {
     float f = 1.0 + pc.warp, g = -pc.warp;
@@ -324,13 +333,13 @@ bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
     bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
     c = vec3(0.0);
     bool hn = p.z < 1.5 && (InOsd(pn) || (moves && IpHud(pn, p.xy * size, size))), ho = (p.z < 0.5 || older) && (InOsd(po) || (moves && IpHud(po, p.xy * size, size)));   // t59: nor from the BFI OSD
-    if (older) { if (ho) return false; c = PicCR(srcPrev, po, inv); }
-    else if (p.z > 0.5) { if (hn) return false; c = PicCR(srcLin, pn, inv); }
+    if (older) { if (ho) return false; c = IpPic(false, po, inv); }
+    else if (p.z > 0.5) { if (hn) return false; c = IpPic(true, pn, inv); }
     else
     {
         if (hn && ho) return false;
-        if (!hn) c = PicCR(srcLin, pn, inv);
-        if (hn || (!ho && (pc.warpSrc & 8192u) == 0u)) { vec3 o = PicCR(srcPrev, po, inv); c = hn ? o : mix(o, c, f); }   // (Keep shadows with the object goes by the newer frame)
+        if (!hn) c = IpPic(true, pn, inv);
+        if (hn || (!ho && (pc.warpSrc & 8192u) == 0u)) { vec3 o = IpPic(false, po, inv); c = hn ? o : mix(o, c, f); }   // (Keep shadows with the object goes by the newer frame)
     }
     if (p.z > 0.5)                                         // one frame alone: as bright as the mix beside it
         c = pc.outType == 2u ? max(c + (older ? f : -(1.0 - f)) * p.w, 0.0) : c * (older ? 1.0 + f * p.w : (1.0 + f * p.w) / (1.0 + p.w));
@@ -349,7 +358,6 @@ bool IpBoth(vec2 cp, vec2 size, out vec3 c)
     int a = SameAt(cp, size);
     if (a == 2 || (a == 1 && ((p.z < 1.5 && MenuFrom(cp, pn, size)) || ((p.z < 0.5 || p.z > 1.5) && MenuFrom(cp, po, size))))) return false;
     bool older = p.z > 1.5;
-    if (RsWindow(older ? po : pn, 2.0)) return false;     // ReShade's window: nothing is taken from under it
     gSrcPos = older ? po : pn;
     // (ipclean.comp has replaced the ones at odds with their neighbours; mixed between the four nearest where they differ)
     ivec2 nr = ivec2(t2.x < 0.5 ? 0 : 1, t2.y < 0.5 ? 0 : 1);

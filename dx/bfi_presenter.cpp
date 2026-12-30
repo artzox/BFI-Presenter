@@ -298,7 +298,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t59"
+#define BFI_ADDON_VERSION "1.0.80-t60"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2362,7 +2362,7 @@ cbuffer C : register(b0)
                       // motion vectors are for (a generated frame sits between two rendered ones; 0 = the rendered frame)
     float warpEase;   // the game's motion: 1 = the part of a move past the rendered frame is scaled by how much the motion
                       // kept up from the frame before (z - 1 of the motion texture): no overshoot when the camera slows down
-    float osdX0, osdY0, osdX1, osdY1;   // frame warp: the BFI OSD on the frame (game-frame pixels; x1 <= x0 = none): never moved
+    uint osdA, osdB, rsA, rsB;          // frame warp: the BFI OSD and ReShade's own display on the frame (left | top << 16, right | bottom << 16; 0 = none): never moved
     float warpSoft;   // 1.0.69, FrameWarpSoftFill (flags & 268435456): how much uncovered background is softened, 0..1
     float warpZoom;       // 1.0.75 test, FrameWarpZoom: the picture zoomed in by this factor about the centre (1 = off; Fetch)
     float warpFixMode;    // 1.0.75 tests: +1 FrameWarpMeasuredWhereWrong (fixTex, t15), +2 FrameWarpVectorsDebug; 1.0.76: +4 FrameWarpContactEdges, +8 its debug; 1.0.77: +16 FrameWarpKeepShadows
@@ -2737,7 +2737,8 @@ bool MenuHere(float2 cp, float2 p, float2 size)
     [branch] if (a == 1) r = MenuFrom(cp, p, size);
     return r;
 }
-bool InOsd(float2 p) { return osdX1 > osdX0 && p.x >= osdX0 && p.x < osdX1 && p.y >= osdY0 && p.y < osdY1; }
+bool InRect(float2 p, uint a, uint b) { return b != 0 && p.x >= float(a & 65535u) && p.y >= float(a >> 16) && p.x < float(b & 65535u) && p.y < float(b >> 16); }
+bool InOsd(float2 p) { return InRect(p, osdA, osdB) || InRect(p, rsA, rsB); }
 
 // The game's frame moved ahead: each output pixel is taken from where its part of the picture is in the frame.
 // False = show the pixel as rendered: what stands still on the screen is never moved, and nothing that stands
@@ -3106,6 +3107,7 @@ bool HudOn(bool layer, float2 uv, float2 m, float f, float g, float2 size) { ret
 float3 IpPic(bool newer, float2 p, float2 size, bool layer)
 {
     const float2 inv = 1.0 / size;
+    [branch] if (RsWindow(p, 2.0)) return newer ? preCur.SampleLevel(linClamp, p * inv, 0).rgb : prePrev.SampleLevel(linClamp, p * inv, 0).rgb;   // t60: the scene from under ReShade's window, as a moved flash
     if (layer)
     {
         const float4 l = LayerAt(clamp(p, 0.5, size - 0.5), size);
@@ -4255,10 +4257,15 @@ struct Constants
     float    warpSnapX, warpSnapY;      // frame warp: moves rounded to whole steps of this many game-frame pixels (0 = off)
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
     float    warpEase;                  // the game's motion: moves past the rendered frame ease off as the motion slows, this hard (0 = off)
-    float    osdX0, osdY0, osdX1, osdY1;  // frame warp: the BFI OSD on the frame, game-frame pixels (none: x1 <= x0)
+    uint32_t osdA, osdB, rsA, rsB;        // frame warp: the BFI OSD and ReShade's own display (1.0.80 t60) on the frame, game-frame pixels: left | top << 16, right | bottom << 16 (0: none)
     float    warpSoft, warpZoom, warpFixMode, pad69;   // 1.0.69, FrameWarpSoftFill: how much uncovered background is softened (0..1);
                                              // 1.0.75 test: FrameWarpZoom (factor, 1 = off)
 };
+static void OsdRect(const float *r, uint32_t &a, uint32_t &b)
+{
+    auto px = [](float v) { return (uint32_t)std::max(0.0f, std::min(65535.0f, v)); };
+    a = px(r[0]) | px(r[1]) << 16; b = px(r[2]) | px(r[3]) << 16;
+}
 static_assert(sizeof(Constants) / 4 + 8 + 3 <= 64, "root signature: the constants, eight tables and a root CBV in at most 64 DWORDs");
 
 // The presenter's root signature: b0 the constants (0), t0 the frame (1), t1 (2), t2 (3), t3 (4), t4 (5), t5 (6), t6 (7), t7-t10 (8), b1 (9),
@@ -7280,7 +7287,8 @@ static DWORD WINAPI PresenterThread(void *)
                 if (s.warpStillPre && g_pre[pick] && g_pre[warpPrev] && g_preOk[pick] && g_preOk[warpPrev])
                     c.flags |= 32768u | (g_preWin[pick] && g_preWin[warpPrev] ? 134217728u : pfx::OverlayOpen() ? 131072u : 0u);
                 if (s.osd && Now() - Osd::drawnT.load() < 0.5)
-                { c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3]; }
+                OsdRect(Osd::drawnRect, c.osdA, c.osdB);
+                if (Now() - Osd::rsT.load() < 0.5) OsdRect(Osd::rsRect, c.rsA, c.rsB);
                 const char *pauseWhy = nullptr;
                 if (gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy)) { c.warp = 0.0f; c.warpSrc = 0; gFlow = nullptr; c.flags &= ~262144u; }
                 else if (s.warpInterpBoth && !ipbrake::on.load() && ipPick.Ok() && !s.warpInterpSplat && gsrc == 1 && gmo::SlotFor(warpPrev, warpPrevId) == 1 &&
@@ -7345,8 +7353,9 @@ static DWORD WINAPI PresenterThread(void *)
                 c.flags |= 32768u | (g_preWin[pick] && g_preWin[warpPrev] ? 134217728u : pfx::OverlayOpen() ? 131072u : 0u);   // ReShade's window open: the finished frames too
             if (s.osd && Now() - Osd::drawnT.load() < 0.5)    // the BFI OSD on the frame: never moved (its background is see-through)
             {
-                c.osdX0 = Osd::drawnRect[0]; c.osdY0 = Osd::drawnRect[1]; c.osdX1 = Osd::drawnRect[2]; c.osdY1 = Osd::drawnRect[3];
+                OsdRect(Osd::drawnRect, c.osdA, c.osdB);
             }
+            if (Now() - Osd::rsT.load() < 0.5) OsdRect(Osd::rsRect, c.rsA, c.rsB);   // and ReShade's own (1.0.80 t60)
             // Around a camera cut, and in a letterboxed cutscene: shown as rendered (no motion connects two shots).
             const char *pauseWhy = nullptr;
             if (c.warp != 0.0f && gmo::PauseNow(pickId, s.warpPauseLb != 0, &pauseWhy))
@@ -20557,6 +20566,7 @@ static void on_osd(reshade::api::effect_runtime *rt)
     d.gpuLoad = g_status.gpuLoad;
     d.queueAhead = !g_shared.pacing ? 0 : g_shared.queueAhead == 1 ? 1 : (g_shared.queueAhead == 2 && g_status.qaAuto) ? 2 : 0;
     LeaveCriticalSection(&g_cfgLock);
+    Osd::NoteReShade(Now(), [&](const char *k) { char v[32] = ""; size_t n = sizeof(v) - 1; return reshade::get_config_value(rt, "OVERLAY", k, v, &n) ? atoi(v) : -1; });
     if (on) Osd::Draw(d, corner, graph != 0, loads != 0, scale);
 }
 

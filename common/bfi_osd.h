@@ -139,6 +139,32 @@ inline int RandomCorner()
 }
 
 // corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 one of them by chance at each start.
+#ifndef BFI_OSD_RECT_DECLARED                    // ReShade's own display (clock, frame rate ...), as drawnRect
+inline float rsRect[4] = {};
+inline std::atomic<double> rsT{0.0};
+#endif
+// Where it is (1.0.80 t60): from the overlay event, after ReShade has drawn it. Its lines are in a window called "OSD": opened once more, nothing
+// written. Only where its settings say it is always shown (with ReShade's window open the frame from before both is known), and with its own
+// flags, so nothing appears where ReShade left it out for a message of its own. get: ReShade's get_config_value for [OVERLAY], or -1.
+template <class G> inline void NoteReShade(double now, G get)
+{
+    static double t0 = -10.0;
+    static bool shown = false;
+    if (now - t0 > 1.0) { t0 = now; shown = get("ShowClock") == 1 || get("ShowFPS") == 1 || get("ShowFrameTime") == 1 || get("ShowPresetName") == 1; }
+    if (!shown) { rsT.store(0.0); return; }
+    if (ImGui::Begin("OSD", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        const float w = ImGui::GetWindowWidth(), h = ImGui::GetWindowHeight();
+        ImVec2 p(0.0f, 0.0f);                      // (returned through a hidden pointer, see below)
+        typedef ImVec2 *(*PosMsvc)(ImVec2 *);
+        reinterpret_cast<PosMsvc>(imgui_function_table_instance()->GetCursorScreenPos)(&p);
+        const float x0 = p.x - ImGui::GetCursorPosX(), y0 = p.y - ImGui::GetCursorPosY();
+        rsRect[0] = x0 - 4.0f; rsRect[1] = y0 - 4.0f; rsRect[2] = x0 + w + 4.0f; rsRect[3] = y0 + h + 4.0f;
+        rsT.store(w > 32.0f && h > 12.0f ? now : 0.0);
+    }
+    ImGui::End();
+}
 #ifndef BFI_OSD_RECT_DECLARED                    // (the Vulkan layer declares these before it includes this file)
 inline float drawnRect[4] = {};                 // the OSD's window on the frame, pixels (left, top, right, bottom)
 inline std::atomic<double> drawnT{0.0};         // when it was last drawn (OsdData::now)

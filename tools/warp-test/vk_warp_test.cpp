@@ -78,6 +78,7 @@ static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShad
 }
 #include "../../vulkan/bfi_warp_vk.h"
 #include "../../vulkan/bfi_stillhud_vk.h"
+#include "../../common/bfi_osdrect.h"
 #include "gen_constants_vk.h"   // struct Constants, extracted from vulkan/bfi_presenter_vk.cpp by run_vk.sh
 
 #define CHECK(x) do { VkResult r_ = (x); if (r_ != VK_SUCCESS) { printf("FAILED %s: %d (line %d)\n", #x, (int)r_, __LINE__); return 1; } } while (0)
@@ -340,7 +341,8 @@ int main(int argc, char **argv)
         Constants c = {};
         c.frames = 2; c.method = 2; c.gain = 0.5f; c.knee = 0.75f; c.ceilLin = 1.0f; c.outType = 0;
         c.warp = -0.5f; c.warpPrevN = 1.0f; c.warpSrc = 1u; c.flags = 65536u | 8192u;
-        if (osd) { c.osdA = 496u | 296u << 16; c.osdB = 904u | 424u << 16; }   // (four pixels round it, as Osd::Draw notes it)
+        // (four pixels round it, as Osd::Draw notes it; and ReShade's in the upper right corner)
+        if (osd) { const float own[4] = { 496, 296, 904, 424 }, rs[4] = { 1640, 1, 1919, 90 }; osdrect::Pack(own, rs, W, H, c.osdA, c.osdB); }
         bool made = false, again = true;
         Begin();
         if (!warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &made) || !made || !warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &again) || again) { printf("RecordPick FAILED\n"); return 1; }
@@ -351,8 +353,9 @@ int main(int argc, char **argv)
             for (int i = 0; i < 2; i++)
             {
                 FILE *f = fopen(i == 0 ? "f0.rgba" : "f1.rgba", "rb"); if (!f || fread(hp, 1, (size_t)W * H * 4, f) != (size_t)W * H * 4) return 1; fclose(f);
-                for (int y = 300; y < 420; y++) for (int x = 500; x < 900; x++)
+                for (int y = 0; y < 420; y++) for (int x = 500; x < W; x++)
                 {
+                    if (!(y >= 300 && x < 900) && !(y >= 5 && y < 86 && x >= 1644 && x < 1915)) continue;
                     uint8_t *q = (uint8_t *)hp + ((size_t)y * W + x) * 4; const bool ink = x % 14 < 4 && y % 24 < 15;
                     for (int k = 0; k < 3; k++) q[k] = (uint8_t)(ink ? 250 + i * 3 : q[k] * 0.45f);
                 }

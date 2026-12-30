@@ -59,6 +59,7 @@
 #include "shaders_spv.h"
 #include "../common/bfi_warpclock.h"
 #include "../common/bfi_autofill.h"
+#include "../common/bfi_osdrect.h"
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
@@ -67,7 +68,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t59"
+#define BFI_VERSION "1.0.80-t60"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -169,7 +170,7 @@ static void Log(const char *lvl, const char *fmt, ...)
 #include "../common/bfi_keys.h"        // shortcut keys (1.0.80), and what the settings window remembers
 #include "../common/bfi_inputease.h"   // FrameWarpInputEase (as DX 1.0.64): the controller and mouse
 namespace Osd { inline void FramePush(double tNowSec); inline void AddSecond(int, int, int, double); inline void ResetTotals(double);
-                inline float drawnRect[4] = {}; inline std::atomic<double> drawnT{0.0}; }   // common/bfi_osd.h (included with ImGui further down)
+                inline float drawnRect[4] = {}, rsRect[4] = {}; inline std::atomic<double> drawnT{0.0}, rsT{0.0}; }   // common/bfi_osd.h (included with ImGui further down)
 static SysCheck g_sysCheck;      // power plan, GPUs, displays (checked on the window watch thread)
 static std::atomic<float> g_autoFps{0.0f};
 static std::atomic<bool> g_autoTop{false};   // t15: the automatic frame rate cap is at the strobe rate -- the game is capped as one frame per strobe cycle   // 1.0.74: the automatic frame rate cap's rate, held on the game's thread (0: the slider's)
@@ -976,7 +977,7 @@ struct Constants
     float    warpPrevN;                 // the game's own motion: game frames back to the frame shown before
     float    warpSnapX, warpSnapY;      // moves rounded to whole steps of this many game-frame pixels (0 = off)
     float    warpLag;                   // the game's motion with frame generation: shown frames behind its vectors' frame
-    uint32_t osdA, osdB;                // frame warp: the BFI OSD on the frame, left | top << 16 and right | bottom << 16
+    uint32_t osdA, osdB;                // frame warp: the BFI OSD and ReShade's own display on the frame (common/bfi_osdrect.h)
                                         // (game-frame pixels; 0 = none): never moved (1.0.47)
 };
 static_assert(sizeof(Constants) <= 128, "push constants: 128 bytes is the most every GPU offers");
@@ -3443,12 +3444,8 @@ static void PresenterThread(Swapchain *sc)
         // what stands still, found in the frames from before ReShade's effects (FrameWarpStillBeforeEffects)
         if (s.warpStillPre && warpPrev >= 0 && sc->pre[pick] && sc->preOk[pick] && sc->preOk[warpPrev])
             c.flags |= 16384u | (sc->preWin[pick] && sc->preWin[warpPrev] ? 16777216u : g_rsOverlayOpen.load() ? 32768u : 0u);   // ReShade's window open: the finished frames too
-        if (s.osd && Now() - Osd::drawnT.load() < 0.5)    // the BFI OSD on the frame: never moved (its background is see-through)
-        {
-            auto px = [](float v) { return (uint32_t)std::max(0.0f, std::min(65535.0f, v)); };
-            c.osdA = px(Osd::drawnRect[0]) | px(Osd::drawnRect[1]) << 16;
-            c.osdB = px(Osd::drawnRect[2]) | px(Osd::drawnRect[3]) << 16;
-        }
+        // the BFI OSD and ReShade's own display (1.0.80 t60) on the frame: never moved (their background is see-through)
+        osdrect::Pack(s.osd && Now() - Osd::drawnT.load() < 0.5 ? Osd::drawnRect : nullptr, Now() - Osd::rsT.load() < 0.5 ? Osd::rsRect : nullptr, sc->extent.width, sc->extent.height, c.osdA, c.osdB);
         bool ipDrawn = false;
         if (ipCycle && warpPrevReady && warpPrevId == ipA && pickId == ipA + 1 && sc->gSlotId[pick] == pickId && pickId != 0)
         {
@@ -9831,6 +9828,7 @@ static void on_finish(reshade::api::effect_runtime *, reshade::api::command_list
 #endif
 } // namespace crtvk
 
+static HMODULE    g_rsModule = nullptr;     // ReShade we are registered with
 static void on_osd(reshade::api::effect_runtime *rt)
 {
     // One runtime only (ImGui's context is shared between ReShade's runtimes; see the DX add-on): the first that draws,
@@ -9857,6 +9855,12 @@ static void on_osd(reshade::api::effect_runtime *rt)
         d.gpuLoad = g_status.gpuLoad;
         d.queueAhead = !g_shared.pacing ? 0 : g_shared.queueAhead == 1 ? 1 : (g_shared.queueAhead == 2 && g_status.qaAuto) ? 2 : 0;
     }
+    Osd::NoteReShade(Now(), [&](const char *k)
+    {
+        auto get = (bool (*)(HMODULE, reshade::api::effect_runtime *, const char *, const char *, char *, size_t *))(void *)(g_rsModule ? GetProcAddress(g_rsModule, "ReShadeGetConfigValue") : nullptr);
+        char v[32] = ""; size_t n = sizeof(v) - 1;
+        return get && get(nullptr, rt, "OVERLAY", k, v, &n) ? atoi(v) : -1;
+    });
     if (on) Osd::Draw(d, corner, graph != 0, loads != 0, scale);
 }
 
@@ -9870,7 +9874,6 @@ static void on_osd(reshade::api::effect_runtime *rt)
 // reloads ReShade's layer with it, and the settings window must be added to
 // the new ReShade each time.
 static std::mutex g_rsLock;
-static HMODULE    g_rsModule = nullptr;     // ReShade we are registered with
 static HMODULE FindReShade()
 {
     HMODULE mods[1024];
