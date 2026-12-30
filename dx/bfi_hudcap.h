@@ -169,7 +169,9 @@ static thread_local TL11 tl11;
 // frame's first full-screen pass -- before that it is one of the scene's own textures -- and copied when the game leaves it.
 static std::atomic<uint64_t> ui11{0};                            // cleared this frame
 static bool FrameSized11(uint64_t h);
-static std::atomic<bool> ui11Inv{false};                        // cleared to an alpha of 1: how much of the scene is left, not of the HUD
+static std::atomic<int> ui11Mode{0};                            // 1 cleared to an alpha of 1: how much of the scene is left, not of the HUD; 2 to a colour: that isn't the HUD's light (t71)
+static std::atomic<uint32_t> seen11[5] = {};                    // t71, the log: cleared, before the frame's first full-screen pass, drawn into, left, left with nothing drawn
+static std::atomic<int> clr11Logs{16};
 static std::atomic<uint32_t> ui11Draws{0}, ui11Copies{0}, fsAt11{~0u};
 static std::atomic<uint64_t> uiReal11{0};                       // what the context really draws into (RenoDX puts its own copy there); held while set
 static std::atomic<double> ui11T{-100.0};
@@ -180,10 +182,12 @@ static void UiDraw11(command_list *cl)
 {
     ui11Draws++;
     // asked at every draw (some tens a frame): another add-on may put its own target there only at the first one
+    seen11[2]++;
     ID3D11RenderTargetView *v = nullptr;
     ((ID3D11DeviceContext *)(uintptr_t)cl->get_native())->OMGetRenderTargets(1, &v, nullptr);
-    if (!v) return;
-    ID3D11Resource *res = nullptr; v->GetResource(&res); v->Release();
+    ID3D11Resource *res = nullptr;
+    if (v) { v->GetResource(&res); v->Release(); }
+    if (!res) { if (uiReal11.load()) return; res = (ID3D11Resource *)(uintptr_t)ui11.load(); if (!res) return; res->AddRef(); }   // (t71: the game's own then)
     const uint64_t was = uiReal11.exchange((uint64_t)(uintptr_t)res);
     if (was) ((IUnknown *)(uintptr_t)was)->Release();
 }
@@ -191,15 +195,16 @@ static void UiLeft11(command_list *cl)
 {
     const uint32_t nd = ui11Draws.exchange(0);
     ID3D11Resource *res = (ID3D11Resource *)(uintptr_t)uiReal11.exchange(0);
+    seen11[3]++; if (!nd) seen11[4]++;
     if (nd && res && ui11Copies.load() < 4)
     {
-        const bool ok = gmo::CaptureUi11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), res, ui11Inv.load());
+        const bool ok = gmo::CaptureUi11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), res, ui11Mode.load());
         if (ok) { ui11Copies++; secUi++; ui11T = Now(); }
         if (ui11Logs.load() > 0 && g_running.load())
         {
             ui11Logs--;
             LOGI("BFI Presenter: HUD capture (DX11): frame %u: the game's own HUD texture %p left after %u draws%s%s -- %s", presents.load(), (void *)(uintptr_t)ui11.load(), nd,
-                 (uint64_t)(uintptr_t)res != ui11.load() ? ", drawn into another texture in its place (another add-on's)" : "", ui11Inv.load() ? ", its alpha the other way round" : "",
+                 (uint64_t)(uintptr_t)res != ui11.load() ? ", drawn into another texture in its place (another add-on's)" : "", (ui11Mode.load() & 1) ? ", its alpha the other way round" : "",
                  ok ? "copied" : "not copied");
         }
     }
@@ -207,15 +212,32 @@ static void UiLeft11(command_list *cl)
 }
 static void Clear11(uint64_t h, const float *c)
 {
-    if (!h || !c || c[0] != 0.0f || c[1] != 0.0f || c[2] != 0.0f || (c[3] != 0.0f && c[3] != 1.0f)) return;
-    if (drawnFrames.load() < 300 || fsAt11.load() != presents.load() || !FrameSized11(h)) return;
+    if (!h || !c || h == bb11.load()) return;
     ID3D11Texture2D *t = nullptr;
     if (FAILED(((IUnknown *)(uintptr_t)h)->QueryInterface(IID_PPV_ARGS(&t))) || !t) return;
     D3D11_TEXTURE2D_DESC d = {}; t->GetDesc(&d); t->Release();
+    if (d.Width != g_srcW || d.Height != g_srcH) return;
     if (d.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
         d.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return;
+    const bool early = fsAt11.load() != presents.load(), alpha = c[3] <= 0.01f || c[3] >= 0.99f, one = d.SampleDesc.Count == 1 && d.ArraySize == 1;
+    seen11[0]++; if (early) seen11[1]++;
+    // t71: whatever it is cleared to, and with a mip chain -- t70 asked for black and one mip, and found nothing in Assassin's Creed Unity
+    const bool ok = !early && alpha && one && drawnFrames.load() >= 300;
+    if (clr11Logs.load() > 0 && g_running.load() && drawnFrames.load() >= 300)
+    {
+        static uint64_t said[16] = {}; static int n = 0; bool had = false;   // (the game's thread)
+        for (int i = 0; i < n; i++) if (said[i] == h) had = true;
+        if (!had && n < 16)
+        {
+            said[n++] = h; clr11Logs--;
+            LOGI("BFI Presenter: HUD capture (DX11): an 8-bit texture the frame's size cleared (%p, format %d, %u mips, %u layers, %u samples) to %.3f %.3f %.3f %.3f, %s -- %s", (void *)(uintptr_t)h,
+                 (int)d.Format, d.MipLevels, d.ArraySize, d.SampleDesc.Count, c[0], c[1], c[2], c[3], early ? "before the frame's first full-screen pass" : "after a full-screen pass",
+                 ok ? "taken for its HUD's if it is drawn into" : "not its HUD's");
+        }
+    }
+    if (!ok) return;
     DropReal11();
-    ui11Inv = c[3] == 1.0f; ui11Draws = 0; ui11 = h;
+    ui11Mode = (c[3] >= 0.99f ? 1 : 0) | (std::max(std::max(c[0], c[1]), c[2]) > 0.004f ? 2 : 0); ui11Draws = 0; ui11 = h;
 }
 static bool FrameSized11(uint64_t h)
 {
@@ -244,8 +266,8 @@ static void Draw11(command_list *cl, bool fullScreen)
 {
     if (tl11.cl != cl || !tl11.rt) return;
     if (tl11.rt == bb11.load()) { if (fullScreen) lastFull11 = 0; return; }
-    if (!tl11.full) return;
     if (tl11.rt == ui11.load()) { if (tl11.n == 1) UiDraw11(cl); return; }
+    if (!tl11.full) return;
     if (Ui11On()) { cap11 = 0; return; }                         // its HUD is in its own texture: no copies around one
     if (cap11.load() == tl11.rt)
     {
@@ -682,6 +704,10 @@ static void AtPresent()
     if (logT == 0.0) logT = t;
     if (t - logT >= 10.0)
     {
+        if (g_dx11.load() && logs < 30)
+            LOGI("BFI Presenter: HUD capture (DX11): last %.0f s: 8-bit textures the frame's size cleared %u times (%u before the frame's first full-screen pass), %u draws into one taken for its HUD's, left %u times (%u with nothing drawn into it)",
+                 t - logT, seen11[0].load(), seen11[1].load(), seen11[2].load(), seen11[3].load(), seen11[4].load());
+        for (auto &x : seen11) x = 0;
         if (logs < 30)
         {
             logs++;

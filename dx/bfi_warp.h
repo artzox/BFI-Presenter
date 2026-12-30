@@ -739,7 +739,14 @@ HudOut PSWarpHud(float4 pos : SV_Position)
 // Its transparency is there at the screen's corners and changes slowly from pixel to pixel; text, icons and panels do neither.
 // 1.0.80 t70: the game's own HUD texture (kinds 4, 5) with its alpha the other way round -- 1 where the scene is left as it is (the
 // texture cleared to that, DX11): gHMap.x below 0, which nothing else sets
-float4 UiTex(int2 q) { float4 u = hLess.Load(int3(q, 0)); if (gHMap.x < 0.0) u.a = 1.0 - u.a; return u; }
+// -1 that, -2 cleared to a colour (its brightness then says nothing), -3 both
+float4 UiTex(int2 q)
+{
+    float4 u = hLess.Load(int3(q, 0));
+    if (gHMap.x < -1.5) u.rgb = 0.0;
+    if ((gHMap.x < 0.0 && gHMap.x > -1.5) || gHMap.x < -2.5) u.a = 1.0 - u.a;
+    return u;
+}
 float WashAlphaA(int2 q, bool colour)
 {
     uint w, h;

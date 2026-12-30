@@ -128,7 +128,7 @@ static bool LensBend(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *pre, 
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
 static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
-static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, bool inv);   // 1.0.80 t70: the game's own HUD texture
+static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, int mode);   // 1.0.80 t70: the game's own HUD texture
 static bool Ui11Covered();
 }
 #else
@@ -181,7 +181,7 @@ static inline bool BendPre11(ID3D11Texture2D *, ID3D11Texture2D *) { return fals
 namespace lens11 { static ID3D11Texture2D *pre = nullptr; }
 static inline bool CaptureHudLess11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
 static inline bool CaptureHudFinal11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
-static inline bool CaptureUi11(ID3D11DeviceContext *, ID3D11Resource *, bool) { return false; }
+static inline bool CaptureUi11(ID3D11DeviceContext *, ID3D11Resource *, int) { return false; }
 static inline bool Ui11Covered() { return false; }
 }
 #endif
@@ -305,7 +305,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t70"
+#define BFI_ADDON_VERSION "1.0.80-t71"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -15700,7 +15700,8 @@ static ID3D11Texture2D *stageSrc11 = nullptr; static ID3D11ShaderResourceView *s
 // 1.0.80 t70: the game's own HUD texture, copied when the game has drawn its HUD into it (Assassin's Creed Unity; as CaptureUi on DX12)
 static ID3D11Texture2D *ui11Tex = nullptr, *ui11Pts = nullptr; static ID3D11ShaderResourceView *ui11Srv = nullptr;
 static D3D11_TEXTURE2D_DESC ui11Desc = {};
-static bool ui11Fresh = false, ui11InvA = false, ui11PtsPend = false;
+static int ui11How = 0;
+static bool ui11Fresh = false, ui11PtsPend = false;
 static double ui11PtsT = -10.0;
 static std::atomic<bool> ui11Cov{false};                       // it covers most of the screen: a menu, or no HUD at all -- not used while it does
 static std::atomic<bool> ui11Good{false};                      // seen not covering it: it is the HUD's, and a menu when it does
@@ -15762,7 +15763,7 @@ static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src)
     hf11Fresh = true;
     return true;
 }
-static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, bool inv)
+static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, int mode)   // mode: hc::ui11Mode
 {
     if (FgUnused() || !g_shared.warpGameHud || !g_shared.hudLayer || !g_dev11) return false;
     std::unique_lock<std::mutex> l(cap11Lk, std::try_to_lock);
@@ -15793,7 +15794,7 @@ static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, bool inv)
     }
     if (d.MipLevels == 1 && d.ArraySize == 1) ctx->CopyResource(ui11Tex, src);
     else ctx->CopySubresourceRegion(ui11Tex, 0, 0, 0, 0, src, 0, nullptr);
-    ui11Fresh = true; ui11InvA = inv;
+    ui11Fresh = true; ui11How = mode;
     return true;
 }
 // How much of the screen it covers, by 256 points twice a second, read when they are ready (never waited for). Over 70 %: a menu that
@@ -15809,22 +15810,29 @@ static void Ui11Cover()
     {
         D3D11_MAPPED_SUBRESOURCE m = {};
         if (FAILED(g_ctx11->Map(ui11Pts, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) return;
-        int n = 0;
+        int n = 0, any = 0, col = 0;
         for (int y = 0; y < 16; y++)
             for (int x = 0; x < 16; x++)
             {
                 const uint8_t *q = (const uint8_t *)m.pData + y * m.RowPitch + x * (f16 ? 8 : 4);
                 const float a = f16 ? HalfF(((const uint16_t *)q)[3]) : q[3] / 255.0f;
-                if ((ui11InvA ? 1.0f - a : a) > 0.5f) n++;
+                const float u = (ui11How & 1) ? 1.0f - a : a;
+                float l = 0.0f; for (int k = 0; k < 3; k++) l = std::max(l, f16 ? HalfF(((const uint16_t *)q)[k]) : q[k] / 255.0f);
+                if (u > 0.5f) n++;
+                if (u > 0.004f) any++;
+                if (l > 0.02f) col++;
             }
         g_ctx11->Unmap(ui11Pts, 0);
         ui11PtsPend = false;
-        const bool cov = n > 180;
+        // (the brightness counts as cover in the layer too, unless the texture was cleared to a colour: t71)
+        const bool cov = n > 180 || any > 220 || (!(ui11How & 2) && col > 220);
+        static int first = 0;
+        if (first < 4) { first++; LOGI("BFI Presenter: HUD capture (DX11): of 256 points of the HUD texture %d are solid, %d not clear, %d have colour (kind %d)", n, any, col, ui11How); }
         if (!cov) ui11Good = true;
         if (ui11Cov.exchange(cov) != cov)
         {
             static int logs = 0;
-            if (logs++ < 10) LOGI("BFI Presenter: HUD capture (DX11): the HUD texture covers %d %% of the screen -- %s", n * 100 / 256, cov ? "not used while it does (a menu, or not a HUD)" : "used again");
+            if (logs++ < 10) LOGI("BFI Presenter: HUD capture (DX11): the HUD texture covers %d %% of the screen -- %s", std::max(n, std::max(any, (ui11How & 2) ? 0 : col)) * 100 / 256, cov ? "not used while it does (a menu, or not a HUD)" : "used again");
         }
     }
     if (Now() - ui11PtsT < 0.5) return;
@@ -16113,7 +16121,7 @@ static void AtPresent11(UINT s)
                 if (own)
                 {
                     lc.flags = gc.flags;
-                    lc.hMap[0] = ui11InvA ? -1.0f : 1.0f;
+                    lc.hMap[0] = ui11How ? -(float)ui11How : 1.0f;          // UiTex
                     const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
                     lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
                     lc.bend2[0] = g_shared.hudScaleX; lc.bend2[1] = g_shared.hudScaleY; lc.bend2[2] = g_shared.hudOffX * 0.01f; lc.bend2[3] = g_shared.hudOffY * 0.01f;
