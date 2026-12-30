@@ -73,6 +73,7 @@
 #include "../common/bfi_pack.h"
 #include "../common/bfi_keys.h"
 #include "../common/bfi_ui.h"
+namespace gcam { static const float kNone = 1000.0f; static bool Feeding(); }   // dx/bfi_gamecam11.h: no vector here (it moves by itself); vectors being made
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace cin { static void Want(int on); static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // FrameWarpInputEase: the controller and mouse, defined before slp
@@ -300,7 +301,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t63"
+#define BFI_ADDON_VERSION "1.0.80-t64"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -2406,22 +2407,9 @@ float4 GameFlowRaw(float2 uv)   // the game's motion as made, without the measur
     flowTex.GetDimensions(w, h);
     return FlowMark(flowTex.Load(int3(clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1), 0)));
 }
-float4 GameFlow(float2 uv)
-{
-    uint w, h;
-    flowTex.GetDimensions(w, h);
-    int2 q = clamp(int2(uv * float2(w, h)), int2(0, 0), int2(w, h) - 1);
-    const float4 g = FlowMark(flowTex.Load(int3(q, 0)));
-    if (((uint)warpFixMode & 1u) == 0 || g.w < -0.5) return g;
-    const float4 m = fixTex.SampleLevel(linClamp, uv, 0);
-    if (!(m.z > 0.02)) return g;
-    uint fw, fh;
-    fixTex.GetDimensions(fw, fh);
-    const float far = fixTex.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).w;
-    const float k = min(m.z, 1.0) * (far > 0.0 ? smoothstep(1.1, 1.3, g.w / far) : 1.0);
-    if (k <= 0.0) return g;
-    return float4(lerp(g.z > 0.5 ? g.xy : float2(0.0, 0.0), m.xy, k), max(g.z, 1.0), g.w);
-}
+// (1.0.80 t64: the measured motion is mixed in once per pair of frames, by a pass of its own that makes the texture read here (PSWarpMix,
+// dx/bfi_warp.h). Asked for at every look-up it cost every game a quarter of a moved flash, used or not.)
+float4 GameFlow(float2 uv) { return GameFlowRaw(uv); }
 // With the game's own motion (one vector per pixel of the game's vectors, per game frame, with how near each point is): the place
 // the output pixel comes from is found in up to three steps along the motion, and each step checked -- does the
 // point found really move onto this pixel? Of the steps that do, the nearest point wins: what is in front covers
@@ -2656,8 +2644,21 @@ bool Unchanged(int2 q)
 // edge then took in the scene from beside it -- the stamina bar, the OSD's and ReShade's windows.)
 bool StillIn(int2 q, float2 size)
 {
-    if (!Unchanged(q)) return false;
+    [branch] if (!Unchanged(q)) return false;
     const float3 a0 = StillCur(q);
+    // 1.0.80 t64: the motion asked first (it was last): two reads, and the many pixels it settles -- dark or even areas, the same in both
+    // frames by nature -- need none of the 18 to 36 around them
+    {
+        const float2 c = float2(q) + 0.5;
+        const float4 f = flowTex.SampleLevel(linClamp, c / size, 0);
+        const float2 step = f.xy * size * (warpSrc != 0 ? min(f.z, 1.0) * warpPrevN : f.z);   // this part of the scene's motion since the frame before, pixels
+        [branch] if (dot(step, step) >= 2.25)              // under a pixel and a half: nothing to tell apart
+        {
+            const float3 d = abs(a0 - StillPrevAt((c - step) / size));
+            const float lim = (flags & 1024) != 0 ? 0.04 * (0.1 + max(max(a0.r, a0.g), a0.b)) : 0.04;
+            [branch] if (!(max(max(d.r, d.g), d.b) > lim)) return false;
+        }
+    }
     const float lc = (flags & 1024) != 0 ? 0.06 * (0.1 + max(max(a0.r, a0.g), a0.b)) : 0.03;
     int n = 0;
     float con = 0.0;
@@ -2676,17 +2677,11 @@ bool StillIn(int2 q, float2 size)
             [unroll] for (int x = -1; x <= 1; x++)
                 if (any(StillCur(q + int2(x, y)) != StillPrev(q + int2(x, y)))) return false;
     }
-    float2 c = float2(q) + 0.5;
-    float4 f = flowTex.SampleLevel(linClamp, c / size, 0);
-    float2 step = f.xy * size * (warpSrc != 0 ? min(f.z, 1.0) * warpPrevN : f.z);   // this part of the scene's motion since the frame before, pixels
-    if (dot(step, step) < 2.25) return true;               // under a pixel and a half: nothing to tell apart
-    float3 a = StillCur(q);
-    float3 d = abs(a - StillPrevAt((c - step) / size));
-    float lim = (flags & 1024) != 0 ? 0.04 * (0.1 + max(max(a.r, a.g), a.b)) : 0.04;
-    return max(max(d.r, d.g), d.b) > lim;
+    return true;
 }
 bool Still(int2 q, float2 size)
 {
+    // (asked in two places, not in a loop: measured, a loop here makes a moved flash cost twice as much)
     gStillPre = (flags & 32768) != 0;
     const bool r = StillIn(q, size);
     gStillPre = false;
@@ -2824,33 +2819,37 @@ bool FetchWarped(float2 pos, out float3 c)
     gEdgeSeen = false;
     const bool both = (flags & 262144) != 0 && ((uint)warpFixMode & 256u) != 0;   // interpolation from both frames (IpBoth)
     float2 d = float2(0.0, 0.0);
-    [branch] if (!both)
-    {
-        d = WarpShift(cp * inv) * size;
-        if ((flags & 8192) != 0) d = EdgeFade(cp, d, size);
-    }
-    if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
-    if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
     // 1.0.79 (warpFixMode & 64, FrameWarpSmoothEdges): the motion is half the frame's size, so the edge of something moved came out
     // in steps of two pixels. At an edge the picture is taken with the motion a pixel off to each side as well, and averaged.
     // Only where a motion the search above looked at lies at an edge.
-    float2 dd[4] = { d, d, d, d };
+    // (1.0.80 t64: one loop, so the search stands in the shader once and not five times over -- that alone was 40% of a moved flash)
+    float4 ddx4 = float4(0.0, 0.0, 0.0, 0.0), ddy4 = ddx4;
     bool soft = false;
-    [branch] if (gEdgeSeen && warpSrc != 0 && ((uint)warpFixMode & 64u) != 0 && (flags & 262144) == 0 && !gContact)
+    [branch] if (!both)
     {
-        static const float2 so[4] = { float2(1, 1), float2(-1, 1), float2(1, -1), float2(-1, -1) };
+        int k0 = 0; float k1 = 0.0; float2 k2 = float2(0.0, 0.0); bool k3 = false, k4 = false;
+        [loop] for (int i = 0; i < 5; i++)
         {
-            const int k0 = gFillSeen; const float k1 = gSoftBack; const float2 k2 = gSoftAxis;
-            [unroll] for (int i = 0; i < 4; i++)
+            const float2 so = i == 0 ? float2(0.0, 0.0) : float2((i & 1) != 0 ? 1.0 : -1.0, i < 3 ? 1.0 : -1.0);
+            float2 e = WarpShift((cp + so) * inv) * size;
+            if ((flags & 8192) != 0) e = EdgeFade(cp, e, size);
+            [branch] if (i == 0)
             {
-                float2 e = WarpShift((cp + so[i]) * inv) * size;
-                if ((flags & 8192) != 0) e = EdgeFade(cp, e, size);
-                dd[i] = e;
+                d = e;
+                k0 = gFillSeen; k1 = gSoftBack; k2 = gSoftAxis; k3 = gContact; k4 = gFromPrev;
+                if (!(gEdgeSeen && warpSrc != 0 && ((uint)warpFixMode & 64u) != 0 && (flags & 262144) == 0 && !gContact)) break;
+            }
+            else
+            {
+                const bool4 at = int4(1, 2, 3, 4) == i;
+                ddx4 = at ? e.xxxx : ddx4; ddy4 = at ? e.yyyy : ddy4;
                 if (dot(e - d, e - d) > 1.0) soft = true;
             }
-            gFillSeen = k0; gSoftBack = k1; gSoftAxis = k2; gContact = false;
         }
+        gFillSeen = k0; gSoftBack = k1; gSoftAxis = k2; gContact = k3; gFromPrev = k4;
     }
+    if (warpSnapX > 0.0) d.x = round(d.x / warpSnapX) * warpSnapX;
+    if (warpSnapY > 0.0) d.y = round(d.y / warpSnapY) * warpSnapY;
     if (!soft && !both && dot(d, d) < 0.0004) return false;        // under 1/50 pixel
     if (InOsd(cp)) return false;                          // the BFI OSD: never moved
     if (lHere.r >= 0.0 && Still(int2(cp), size)) return false;   // under a dark rim (red below 0) an even sky is the same in every frame
@@ -2983,7 +2982,7 @@ bool FetchWarped(float2 pos, out float3 c)
     }
     if (soft && !(layer && (LayerHud(lHere) || LayerHud(lThere))))
     {
-        [unroll] for (int i = 0; i < 4; i++) c += 0.25 * src.SampleLevel(linClamp, clamp(cp - dd[i], float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
+        [unroll] for (int i = 0; i < 4; i++) c += 0.25 * src.SampleLevel(linClamp, clamp(cp - float2(ddx4[i], ddy4[i]), float2(0.5, 0.5), size - 0.5) * inv, 0).rgb;
         if (layer && (lHere.r < 0.0 || lThere.r < 0.0)) c = UnderWash(c, lHere, lThere);
         return true;
     }
@@ -4705,10 +4704,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSIpClean",
                                          "PSWarpLensLook", "PSWarpLensBend",
                                          "PSWarpStill0", "PSWarpStill1",
-                                         "PSIpSoft" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
+                                         "PSIpSoft",
+                                         "PSWarpMix" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 27;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 28;
+static const int kShWarpMix = 27;                // the measured motion mixed into the game's (kWarpShader, 1.0.80 t64)
 static const int kShIpSoft = 26;                 // interpolation from both frames: the frames' averages for its search (1.0.80 t61)
 static const int kShStill = 24;                  // a HUD found from the picture, two passes (dx/bfi_stillhud.h, 1.0.80 t54)
 static const int kShLensLook = 22, kShLensBend = 23;   // a lens in the finished picture measured and followed (dx/bfi_lens.h, 1.0.80 t46)
@@ -6302,7 +6303,7 @@ static DWORD WINAPI PresenterThread(void *)
     {
         // Frame warp's textures, sized from the game's frames (the staging ring)
         const D3D12_RESOURCE_DESC fd = g_stage[0]->GetDesc();
-        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpShade], g_shBlob[kShWarpCam]))
+        if (!warp.Init(g_device, rootSig, vs, psWarp, srvHeap, kStage + 2, (UINT)fd.Width, fd.Height, g_shBlob[kShWarpFix], g_shBlob[kShWarpShade], g_shBlob[kShWarpCam], g_shBlob[kShWarpMix]))
             LOGW("BFI Presenter: frame warp unavailable (its shaders or textures could not be created)");
         UINT64 freq = 0;
         if (queue && SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq)
@@ -7367,6 +7368,7 @@ static DWORD WINAPI PresenterThread(void *)
                 ipDrawn = true;
                 c.warp = -(float)(floor((1.0 - (double)ipF) * 256.0 + 0.5) / 256.0);
                 c.warpPrevN = 1.0f; c.warpSrc = (uint32_t)gsrc; c.warpLag = 0.0f; c.warpEase = 0.0f;
+                if (gcam::Feeding() && s.frameWarp && warp.ok && warp.FixOk() && (warpOld = warp.PairFor(pickId, pickTime)) == warpPrevId) c.warpFixMode = 512.0f;   // t64: what moves by itself
                 c.flags |= 262144u;
                 if (s.warpInterpDebug) c.flags |= 1048576u;     // 1.0.56: the tint without FrameWarpInterpolateSplat too
                 if (s.warpEdge == 0) c.flags |= 8192u; else if (s.warpEdge == 1) c.flags |= 4096u;
@@ -7427,7 +7429,8 @@ static DWORD WINAPI PresenterThread(void *)
             if (s.warpWholePx) c.flags |= 33554432u;            // 1.0.64 test: moved pixels taken whole (FrameWarpWholePixels)
             if (s.warpSoftFill > 0.0f) c.flags |= 268435456u;   // 1.0.69: FrameWarpSoftFill
             c.warpSoft = s.warpSoftFill;
-            c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
+            if (c.warpSrc != 0 && gcam::Feeding() && warp.FixOk()) c.warpFixMode = 512.0f;   // t64: vectors made from the camera; what moves by itself from the picture
+            else c.warpFixMode = c.warpSrc != 0 && warp.FixOk() ? (float)((s.warpMeasFix ? 1 : 0) | (s.warpMeasFix && s.warpVecDebug ? 2 : 0)) : 0.0f;   // 1.0.75 tests
             if (c.warpSrc == 1 && s.warpShade && warp.ShadeOk()) c.warpFixMode += 16.0f;   // 1.0.77 test: FrameWarpKeepShadows
             if (c.warpSrc == 1 && s.warpSmooth) c.warpFixMode += 64.0f;    // 1.0.79 test: FrameWarpSmoothEdges
             if (c.warpSrc == 1 && s.warpContact) c.warpFixMode += (float)(4 | (s.warpVecDebug ? 8 : 0));   // 1.0.76 test: FrameWarpContactEdges
@@ -7783,14 +7786,15 @@ static DWORD WINAPI PresenterThread(void *)
                 warp.RecordLuma(list, srv, pickId, pickTime, StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT);
                 touched = true;
             }
-            if (c.warp != 0.0f && (c.warpSrc == 0 || ((int)c.warpFixMode & 1)) && (warp.flowNew != pickId || warp.flowOld != warpOld))
+            if (c.warp != 0.0f && (c.warpSrc == 0 || ((int)c.warpFixMode & 513)) && (warp.flowNew != pickId || warp.flowOld != warpOld))
             {
                 warp.RecordFlow(list, s.warpMatch != 0);
-                if (((int)c.warpFixMode & 1) && c.warpSrc != 0 && gFlow)   // 1.0.75 test: where the measured motion replaces the game's
+                if (((int)c.warpFixMode & 513) && c.warpSrc != 0 && gFlow)   // 1.0.75 test: where the measured motion replaces the game's
                 {
                     D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
                     gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
-                    warp.RecordFix(list, gs);
+                    warp.RecordFix(list, gs, ((int)c.warpFixMode & 512) != 0);
+                    warp.RecordMix(list, gs, ((int)c.warpFixMode & 512) != 0, gFlow, pickId, gameFlowGen);
                 }
                 touched = true;
             }
@@ -7952,6 +7956,7 @@ static DWORD WINAPI PresenterThread(void *)
         {
             D3D12_GPU_DESCRIPTOR_HANDLE gs = srvHeap->GetGPUDescriptorHandleForHeapStart();
             gs.ptr += (UINT64)(kGameFlowSrv + (UINT)pick) * srvStride;
+            if ((int)c.warpFixMode & 513) warp.MixFor(pickId, gameFlowGen, gs);    // with the measured motion in it (1.0.80 t64)
             list->SetGraphicsRootDescriptorTable(4, gs);                           // t3: the game's own motion for this frame
         }
         else list->SetGraphicsRootDescriptorTable(4, warp.ok ? warp.FlowSrv() : srv);   // t3 (read only while a frame is shown moved)
@@ -8030,6 +8035,7 @@ static DWORD WINAPI PresenterThread(void *)
             D3D12_CPU_DESCRIPTOR_HANDLE pc = srvHeap->GetCPUDescriptorHandleForHeapStart(); pc.ptr += (SIZE_T)kIpPickSrv * srvStride;
             D3D12_GPU_DESCRIPTOR_HANDLE pg = srvHeap->GetGPUDescriptorHandleForHeapStart(), og = pg;
             pg.ptr += (UINT64)kIpPickSrv * srvStride; og.ptr += (UINT64)(kGameFlowSrv + (UINT)warpPrev) * srvStride;
+            if ((int)c.warpFixMode & 513) warp.MixFor(warpPrevId, gameFlowGen, og);
             if (ipPick.Size(g_device, gFlow, (UINT)g_stage[0]->GetDesc().Width, g_stage[0]->GetDesc().Height, pc, srvStride, [&](UINT64 v) { for (int i = 0; i < 2000 && g_presFence->GetCompletedValue() < v; i++) Sleep(1); }))
             {
                 IpPick::Key k; memset(&k, 0, sizeof(k));
@@ -15818,7 +15824,8 @@ static void AtPresent11(UINT s)
     gc.pad[1] = prevOk ? 1.0f + (g_shared.warpEase && g_shared.warpEaseNoFg && !afill::Interp(g_shared) && !HalfOn() ? g_shared.warpEaseStr : 0.0f) : 0.0f;   // t4: over 1, the change in motion carried on by this much
     const bool linear = StageFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT;
     gc.flags = (e.depthRev ? 1u : 0u) | (e.hasDepth ? 2u : 0u) | (linear ? 8u : ResolveOutput(g_shared) == 2 ? 134217728u : 0u) | DilBits(afill::Interp(g_shared) || HalfOn() ? std::min(kDilBetween, g_shared.warpDilate) : g_shared.warpDilate)
-             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (afill::Interp(g_shared) || HalfOn() ? 0u : 8388608u);
+             | (g_shared.warpDilAuto ? 1048576u : 0u) | (g_shared.warpContact ? 2097152u : 0u) | (afill::Interp(g_shared) || HalfOn() ? 0u : 8388608u)
+             | (gc.mvInvalid == gcam::kNone ? 1073741824u : 0u);
     gc.dilAhead = g_dilAhead.load(std::memory_order_relaxed);
     {
         std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock);

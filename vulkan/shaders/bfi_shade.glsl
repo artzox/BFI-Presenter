@@ -182,6 +182,17 @@ bool StillIn(ivec2 q, vec2 size)
     // (as DX: no 5-of-8 shortcut since 1.0.46 -- a clear sky stood still with a tree's outline against it; and since
     // 1.0.47 a flat area only where it is exactly the same around it, as a HUD is -- patches of soft clouds were held)
     vec3 a0 = StillCur(q);
+    {   // (as DX, t64: the motion asked first, it settles most)
+        vec2 c = vec2(q) + 0.5;
+        vec4 f = (pc.warpSrc & 255u) != 0u ? textureLod(gameFlow, c / size, 0.0) : textureLod(flowTex, c / size, 0.0);
+        vec2 step = f.xy * size * ((pc.warpSrc & 255u) != 0u ? min(f.z, 1.0) * pc.warpPrevN : f.z);
+        if (dot(step, step) >= 2.25)
+        {
+            vec3 d = abs(a0 - StillPrevAt((c - step) / size));
+            float lim = (pc.flags & 1024u) != 0u ? 0.04 * (0.1 + max(max(a0.r, a0.g), a0.b)) : 0.04;
+            if (!(max(max(d.r, d.g), d.b) > lim)) return false;
+        }
+    }
     float lc = (pc.flags & 1024u) != 0u ? 0.06 * (0.1 + max(max(a0.r, a0.g), a0.b)) : 0.03;
     int n = 0;
     float con = 0.0;
@@ -202,14 +213,7 @@ bool StillIn(ivec2 q, vec2 size)
                 ivec2 nq = clamp(q + ivec2(x, y), ivec2(0), isz - 1);
                 if (any(notEqual(StillCur(nq), StillPrev(nq)))) return false;
             }
-    vec2 c = vec2(q) + 0.5;
-    vec4 f = (pc.warpSrc & 255u) != 0u ? textureLod(gameFlow, c / size, 0.0) : textureLod(flowTex, c / size, 0.0);
-    vec2 step = f.xy * size * ((pc.warpSrc & 255u) != 0u ? min(f.z, 1.0) * pc.warpPrevN : f.z);
-    if (dot(step, step) < 2.25) return true;
-    vec3 a = StillCur(q);
-    vec3 d = abs(a - StillPrevAt((c - step) / size));
-    float lim = (pc.flags & 1024u) != 0u ? 0.04 * (0.1 + max(max(a.r, a.g), a.b)) : 0.04;
-    return max(max(d.r, d.g), d.b) > lim;
+    return true;
 }
 bool Still(ivec2 q, vec2 size)
 {

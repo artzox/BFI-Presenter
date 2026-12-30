@@ -448,7 +448,7 @@ float4 PSWarpGame(float4 pos : SV_Position) : SV_Target
                 }
         }
     }
-    if (!mOk) return float4(0.0, 0.0, 0.0, 0.0);
+    if (!mOk) return float4(0.0, 0.0, 0.0, (gFlags & 1073741824u) != 0 ? nearv : 0.0);   // t64: vectors from the camera: how near what moves by itself is
     // How much the motion kept up (z = 1 + k): this point's motion against its motion one rendered frame before, where it
     // was then; slower now -> k < 1, and a move past the rendered frame is scaled by it (WarpShiftGame). Both under half
     // a pixel: still, k = 1.
@@ -1188,6 +1188,25 @@ bool WFixOff(int2 c, float2 fsz, out float4 gOut, out float2 fOut, out float fwO
     const float lf = length(mm), lg = length(gm), dd = length(mm - gm);
     return (lf > 2.0 && lg < 0.25 * lf && dd > 2.0) || dd > max(2.0, 0.5 * max(lf, lg));
 }
+// 1.0.80 t64: the motion the flash is moved by -- the game's (ta) with the measured one (tb, PSWarpFix's map) where that takes over. The
+// size of the game's motion. wmode & 1: vectors made from the camera (dx/bfi_gamecam11.h), what has none moves by itself: the measured one.
+float4 PSWarpMix(float4 pos : SV_Position) : SV_Target
+{
+    const float4 r = ta.Load(int3(int2(pos.xy), 0));
+    if (r.w < -0.5) return r;
+    const float edge = r.z > 3.5 ? 4.0 : 0.0;            // the mark of an edge (1.0.79) kept
+    const float4 g = float4(r.xy, r.z - edge, r.w);
+    const float2 uv = pos.xy * texel;
+    const float4 m = tb.SampleLevel(linClamp, uv, 0);
+    if ((wmode & 1u) != 0) return g.z > 0.5 ? r : float4(m.xy, 2.0 + edge, g.w);
+    if (!(m.z > 0.02)) return r;
+    uint fw, fh;
+    tb.GetDimensions(fw, fh);
+    const float far = tb.Load(int3(clamp(int2(uv * float2(fw, fh)), int2(0, 0), int2(fw, fh) - 1), 0)).w;
+    const float k = min(m.z, 1.0) * (far > 0.0 ? smoothstep(1.1, 1.3, g.w / far) : 1.0);
+    if (k <= 0.0) return r;
+    return float4(lerp(g.z > 0.5 ? g.xy : float2(0.0, 0.0), m.xy, k), max(g.z, 1.0) + edge, g.w);
+}
 float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
 {
     const int2 q = int2(pos.xy);
@@ -1197,6 +1216,26 @@ float4 PSWarpFix(float4 pos : SV_Position) : SV_Target
     const float oz = (old.z >= 0.0 && old.z <= 1.0) ? old.z : 0.0;    // undefined at first: none
     const float ow = (old.w > 0.0 && old.w < 1e4) ? old.w : 0.0;
     const float2 oxy = (abs(old.x) < 1.0 && abs(old.y) < 1.0) ? old.xy : float2(0.0, 0.0);
+    // 1.0.80 t64 (wmode & 1, vectors made from the camera): what moves by itself has no vector (z = 0). Its motion here is the measured one of its
+    // own cells only, out to three cells past its outline, so none of the ground's gets in between them when the map is read smoothly.
+    [branch] if ((wmode & 1u) != 0)
+    {
+        uint tw, th;
+        ta.GetDimensions(tw, th);
+        float3 sum = float3(0.0, 0.0, 0.0);
+        [loop] for (int y = -3; y <= 3; y++)
+            [loop] for (int x = -3; x <= 3; x++)
+            {
+                const int2 c = q + int2(x, y);
+                if (any(c < 0) || any(c >= int2(tw, th))) continue;
+                const float4 o = WFixGame((float2(c) + 0.5) * texel);
+                if (o.z > 0.5 || o.w < -0.5) continue;
+                const float4 t = ta.Load(int3(c, 0));
+                const float d2 = float(x * x + y * y);
+                sum += float3(t.xy, 1.0) * (saturate(t.z) / (1.0 + d2 * d2));
+            }
+        return float4(sum.z > 1e-3 ? sum.xy / sum.z : oxy, 0.0, ow);
+    }
     float raw = 0.0, far = ow;
     float4 g;
     float2 f;
@@ -1388,6 +1427,10 @@ struct WarpGpu
     UINT   shW = 0, shH = 0;
     UINT64 shadeNew = 0, shadeOld = 0;                  // the pair of frames it was made for
     ID3D12PipelineState  *psoFix = nullptr;
+    // 1.0.80 t64: the game's motion with the measured one mixed in (PSWarpMix), this frame's and the one before's; made when first wanted
+    ID3D12Resource       *mix[2] = {};
+    ID3D12PipelineState  *psoMix = nullptr;
+    UINT64 mixId[2] = {}; UINT mixGen = 0; int mixCur = 0; bool mixFailed = false;
     int   fixCur = 0;
     ID3D12Device         *device = nullptr;             // the presenter's (not owned)
     ID3D12DescriptorHeap *rtvHeap = nullptr;
@@ -1402,7 +1445,7 @@ struct WarpGpu
     UINT64 outNew = 0;                                  // 1.0.62: the newer frame of the pair flowOut[Out()] holds
     bool  ok = false;
 
-    static const UINT kSrvCount = 4 * kLevels + 4;  // descriptors it takes in the presenter's SRV heap (+ 4: each fix map (1.0.75) with the light map (1.0.77) after it)
+    static const UINT kSrvCount = 4 * kLevels + 6;  // descriptors it takes in the presenter's SRV heap (+ 4: each fix map (1.0.75) with the light map (1.0.77) after it; + 2: mix)
 
     static D3D12_RESOURCE_BARRIER Tr(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
     {
@@ -1440,7 +1483,7 @@ struct WarpGpu
 
     // psBlobs: PSWarpLuma, PSWarpDown, PSWarpFlow, PSWarpSmooth. heap/base: kSrvCount free descriptors in the presenter's SRV heap.
     bool Init(ID3D12Device *dev, ID3D12RootSignature *rootSig, ID3DBlob *vs, ID3DBlob *const *psBlobs,
-              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr, ID3DBlob *psShadeBlob = nullptr, ID3DBlob *psCamBlob = nullptr)
+              ID3D12DescriptorHeap *heap, UINT base, UINT frameW, UINT frameH, ID3DBlob *psFixBlob = nullptr, ID3DBlob *psShadeBlob = nullptr, ID3DBlob *psCamBlob = nullptr, ID3DBlob *psMixBlob = nullptr)
     {
         ok = false;
         if (!dev || !rootSig || !vs || !psBlobs[0] || !psBlobs[1] || !psBlobs[2] || !psBlobs[3] || !heap || frameW < 64 || frameH < 64) return false;
@@ -1478,6 +1521,11 @@ struct WarpGpu
             pd.PS = { psFixBlob->GetBufferPointer(), psFixBlob->GetBufferSize() };
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoFix)))) psoFix = nullptr;
         }
+        if (m && psMixBlob)
+        {
+            pd.PS = { psMixBlob->GetBufferPointer(), psMixBlob->GetBufferSize() };
+            if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoMix)))) psoMix = nullptr;
+        }
         if (m && psCamBlob)     // optional (1.0.80 t40): the camera's turn first
         {
             pd.PS = { psCamBlob->GetBufferPointer(), psCamBlob->GetBufferSize() };
@@ -1491,7 +1539,7 @@ struct WarpGpu
 
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 4 * kLevels + 3;   // + 3: the fix maps (1.0.75), the light map (1.0.77)
+        hd.NumDescriptors = 4 * kLevels + 5;   // + 3: the fix maps (1.0.75), the light map (1.0.77)
         m = m && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
 
         D3D12_HEAP_PROPERTIES hp = {};
@@ -1614,6 +1662,9 @@ struct WarpGpu
     {
         for (int i = 0; i < 2; i++) if (fix[i]) { fix[i]->Release(); fix[i] = nullptr; }
         if (psoFix) { psoFix->Release(); psoFix = nullptr; }
+        for (int i = 0; i < 2; i++) if (mix[i]) { mix[i]->Release(); mix[i] = nullptr; }
+        if (psoMix) { psoMix->Release(); psoMix = nullptr; }
+        mixId[0] = mixId[1] = 0; mixFailed = false;
         if (shade) { shade->Release(); shade = nullptr; }
         if (psoShade) { psoShade->Release(); psoShade = nullptr; }
         for (int i = 0; i < kLevels; i++) if (flowOut[i]) { flowOut[i]->Release(); flowOut[i] = nullptr; }
@@ -1630,7 +1681,7 @@ struct WarpGpu
     }
 
     // Forget the frames seen (frame warp switched off and on again, a gap in the frames).
-    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; outNew = 0; shadeNew = shadeOld = 0; }
+    void Forget() { id[0] = id[1] = 0; flowNew = flowOld = 0; outNew = 0; shadeNew = shadeOld = 0; mixId[0] = mixId[1] = 0; }
 
     // The frame the motion of `frameId` would be measured from, if that frame were shown now: 0 = none usable.
     // (The frame before it must be the one shown just before, at most 4 game frames and a quarter second older.)
@@ -1733,18 +1784,64 @@ struct WarpGpu
 
     // 1.0.75 test (FrameWarpMeasuredWhereWrong): after RecordFlow, which parts take the measured motion (PSWarpFix), with
     // the game's motion texture of the frame shown (gameSrv). Sets t0-t2; the caller sets its own again after.
-    void RecordFix(ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE gameSrv)
+    void RecordFix(ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE gameSrv, bool ownOnly = false)
     {
         if (!FixOk()) return;
         const int prev = fixCur;
         fixCur = 1 - fixCur;
         WarpConstants wc = {};
         wc.texelX = 1.0f / (float)w[Last()]; wc.texelY = 1.0f / (float)h[Last()];
-        wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH;
+        wc.texel2X = 1.0f / (float)srcW; wc.texel2Y = 1.0f / (float)srcH; wc.mode = ownOnly ? 1u : 0u;
         list->SetGraphicsRootDescriptorTable(1, FlowSrvAt(Last()));
         list->SetGraphicsRootDescriptorTable(2, gameSrv);
         list->SetGraphicsRootDescriptorTable(3, Srv((UINT)(4 * kLevels + 2 * prev)));
         Pass(list, psoFix, fix[fixCur], (UINT)(4 * kLevels + fixCur), w[Last()], h[Last()], wc);
+    }
+
+    // 1.0.80 t64: after RecordFix, the motion the flash is moved by for frame `frameId` (PSWarpMix), as large as the game's motion texture
+    // gameTex (gameSrv). gen: the generation of those textures. Sets t0 and t1; the caller sets its own again after.
+    void RecordMix(ID3D12GraphicsCommandList *list, D3D12_GPU_DESCRIPTOR_HANDLE gameSrv, bool ownOnly, ID3D12Resource *gameTex, UINT64 frameId, UINT gen)
+    {
+        if (!FixOk() || !psoMix || mixFailed || !gameTex) return;
+        const D3D12_RESOURCE_DESC gd = gameTex->GetDesc();
+        if (!mix[1])                                     // the first time: nothing drawn has read these two views yet
+        {
+            D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC rd = {};
+            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rd.Width = gd.Width; rd.Height = gd.Height; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+            rd.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; rd.SampleDesc.Count = 1;
+            rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            D3D12_CLEAR_VALUE cv = {}; cv.Format = rd.Format;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sv = {};
+            sv.Format = rd.Format; sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sv.Texture2D.MipLevels = 1;
+            for (int i = 0; i < 2; i++)
+            {
+                if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &cv, IID_PPV_ARGS(&mix[i])))) { mix[i] = nullptr; mixFailed = true; return; }
+                mix[i]->SetName(L"BFI frame warp: the game's motion with the measured motion in it");
+                device->CreateRenderTargetView(mix[i], nullptr, Rtv((UINT)(4 * kLevels + 3 + i)));
+                D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
+                sh.ptr += (SIZE_T)(srvBase + 4 * kLevels + 4 + (UINT)i) * srvStride;
+                device->CreateShaderResourceView(mix[i], &sv, sh);
+            }
+        }
+        const D3D12_RESOURCE_DESC md = mix[0]->GetDesc();
+        if (gen != mixGen) { mixGen = gen; mixId[0] = mixId[1] = 0; }
+        if (mixId[mixCur] != frameId) mixCur = 1 - mixCur;
+        WarpConstants wc = {};
+        wc.texelX = 1.0f / (float)md.Width; wc.texelY = 1.0f / (float)md.Height; wc.mode = ownOnly ? 1u : 0u;
+        mixId[mixCur] = 0;
+        if (md.Width != gd.Width || md.Height != gd.Height) return;   // the game's motion at another size: read as it is
+        list->SetGraphicsRootDescriptorTable(1, gameSrv);
+        list->SetGraphicsRootDescriptorTable(2, FixSrv());
+        Pass(list, psoMix, mix[mixCur], (UINT)(4 * kLevels + 3 + mixCur), (UINT)md.Width, md.Height, wc);
+        mixId[mixCur] = frameId;
+    }
+    // that texture's view, if it was made for this frame (else the one passed in stays)
+    void MixFor(UINT64 frameId, UINT gen, D3D12_GPU_DESCRIPTOR_HANDLE &srv) const
+    {
+        for (int i = 0; i < 2; i++) if (mix[i] && frameId && mixId[i] == frameId && mixGen == gen) srv = Srv((UINT)(4 * kLevels + 4 + i));
     }
 
     // 1.0.77 test (FrameWarpKeepShadows): the light on moving ground (PSWarpShade) from this frame, the game's motion texture for it and
