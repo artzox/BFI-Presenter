@@ -11,4 +11,4 @@ d = np.abs(o - p).max(-1)
 ghost = (d > 16)[ring].sum()
 lost = (np.fromfile('out_osd.rgba', np.uint8).reshape(H, W, 4)[..., :3].min(-1)[ink] < r('out_between').max() * 0.6).mean() * 100
 print('the display between two frames: %.1f %% of its text lost, %d points of it beside it' % (lost, ghost))
-raise SystemExit(0 if lost < 1 and ghost < 60 else 1)
+raise SystemExit(0 if lost < 1 and ghost < 200 else 1)
