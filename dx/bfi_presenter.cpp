@@ -128,6 +128,8 @@ static bool LensBend(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *pre, 
 static void AtPresent11(UINT s);                 // DX11 (1.0.58): the motion texture on the game's DX11 context
 static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    // the HUD capture on DX11 (1.0.60)
 static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
+static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, bool inv);   // 1.0.80 t70: the game's own HUD texture
+static bool Ui11Covered();
 }
 #else
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
@@ -179,6 +181,8 @@ static inline bool BendPre11(ID3D11Texture2D *, ID3D11Texture2D *) { return fals
 namespace lens11 { static ID3D11Texture2D *pre = nullptr; }
 static inline bool CaptureHudLess11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
 static inline bool CaptureHudFinal11(ID3D11DeviceContext *, ID3D11Resource *) { return false; }
+static inline bool CaptureUi11(ID3D11DeviceContext *, ID3D11Resource *, bool) { return false; }
+static inline bool Ui11Covered() { return false; }
 }
 #endif
 #include "bfi_crt_gen.h"    // CRT-Standalone's pattern stage, copied from the shader (tools/crt-handoff)
@@ -301,7 +305,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t69"
+#define BFI_ADDON_VERSION "1.0.80-t70"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -15693,6 +15697,14 @@ static bool hl11Fresh = false, hf11Fresh = false;
 static double cap11MadeT = -10.0;
 static ID3D11PixelShader *psLayer11 = nullptr;
 static ID3D11Texture2D *stageSrc11 = nullptr; static ID3D11ShaderResourceView *stageSrv11 = nullptr;   // the frame shown
+// 1.0.80 t70: the game's own HUD texture, copied when the game has drawn its HUD into it (Assassin's Creed Unity; as CaptureUi on DX12)
+static ID3D11Texture2D *ui11Tex = nullptr, *ui11Pts = nullptr; static ID3D11ShaderResourceView *ui11Srv = nullptr;
+static D3D11_TEXTURE2D_DESC ui11Desc = {};
+static bool ui11Fresh = false, ui11InvA = false, ui11PtsPend = false;
+static double ui11PtsT = -10.0;
+static std::atomic<bool> ui11Cov{false};                       // it covers most of the screen: a menu, or no HUD at all -- not used while it does
+static std::atomic<bool> ui11Good{false};                      // seen not covering it: it is the HUD's, and a menu when it does
+static bool Ui11Covered() { return ui11Cov.load() && !ui11Good.load(); }   // (the frame before and after its HUD is looked for only then)
 #include "bfi_lens11.h"    // a lens in the finished picture (1.0.80 t46)
 #include "bfi_stillhud11.h" // a HUD found from the picture (1.0.80 t54)
 static void Release11Cap()
@@ -15702,6 +15714,7 @@ static void Release11Cap()
     SafeRelease(hlSrv11); SafeRelease(hfSrv11); SafeRelease(hl11); SafeRelease(hf11); hl11Fresh = hf11Fresh = false;
     SafeRelease(stageSrv11); stageSrc11 = nullptr;
     SafeRelease(psLayer11);
+    SafeRelease(ui11Srv); SafeRelease(ui11Tex); SafeRelease(ui11Pts); ui11Fresh = ui11PtsPend = false; ui11Cov = false; ui11Good = false;
 }
 // cap11Lk held
 static bool EnsureCap11(ID3D11Resource *src)
@@ -15748,6 +15761,82 @@ static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src)
     ctx->CopyResource(hf11, src);
     hf11Fresh = true;
     return true;
+}
+static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, bool inv)
+{
+    if (FgUnused() || !g_shared.warpGameHud || !g_shared.hudLayer || !g_dev11) return false;
+    std::unique_lock<std::mutex> l(cap11Lk, std::try_to_lock);
+    if (!l.owns_lock() || capPaused) return false;
+    ID3D11Texture2D *t = nullptr;
+    if (FAILED(src->QueryInterface(IID_PPV_ARGS(&t))) || !t) return false;
+    D3D11_TEXTURE2D_DESC d = {};
+    t->GetDesc(&d); t->Release();
+    if (d.SampleDesc.Count != 1) return false;
+    if (!ui11Tex || d.Width != ui11Desc.Width || d.Height != ui11Desc.Height || d.Format != ui11Desc.Format)
+    {
+        static double madeT = -10.0;
+        if (Now() - madeT < 1.0 || (ui11Tex && CapRemade())) return false;
+        madeT = Now();
+        SafeRelease(ui11Srv); SafeRelease(ui11Tex); SafeRelease(ui11Pts); ui11Fresh = ui11PtsPend = false;
+        D3D11_TEXTURE2D_DESC n = {};
+        n.Width = d.Width; n.Height = d.Height; n.MipLevels = n.ArraySize = 1; n.Format = d.Format; n.SampleDesc.Count = 1;
+        n.Usage = D3D11_USAGE_DEFAULT; n.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = ColorView(d.Format) != DXGI_FORMAT_UNKNOWN ? ColorView(d.Format) : d.Format;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        if (FAILED(g_dev11->CreateTexture2D(&n, nullptr, &ui11Tex)) || FAILED(g_dev11->CreateShaderResourceView(ui11Tex, &sv, &ui11Srv)))
+        { SafeRelease(ui11Srv); SafeRelease(ui11Tex); return false; }
+        n.Width = n.Height = 16; n.Usage = D3D11_USAGE_STAGING; n.BindFlags = 0; n.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(g_dev11->CreateTexture2D(&n, nullptr, &ui11Pts))) ui11Pts = nullptr;
+        ui11Desc = d;
+        LOGI("BFI Presenter: HUD capture (DX11): the game draws its HUD into a texture of its own (%ux%u, format %d) -- that is captured", d.Width, d.Height, (int)d.Format);
+    }
+    if (d.MipLevels == 1 && d.ArraySize == 1) ctx->CopyResource(ui11Tex, src);
+    else ctx->CopySubresourceRegion(ui11Tex, 0, 0, 0, 0, src, 0, nullptr);
+    ui11Fresh = true; ui11InvA = inv;
+    return true;
+}
+// How much of the screen it covers, by 256 points twice a second, read when they are ready (never waited for). Over 70 %: a menu that
+// fills the screen, or a texture of the scene taken for the HUD's -- holding all of it still would stop the picture. cap11Lk held
+static float HalfF(uint16_t h) { const int e = h >> 10 & 31; const float v = e ? ldexpf((float)(1024 + (h & 1023)), e - 25) : ldexpf((float)(h & 1023), -24); return h & 32768 ? -v : v; }
+static void Ui11Cover()
+{
+    const DXGI_FORMAT cv = ColorView(ui11Desc.Format);
+    const bool f16 = cv == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool b8 = cv == DXGI_FORMAT_R8G8B8A8_UNORM || cv == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || cv == DXGI_FORMAT_B8G8R8A8_UNORM || cv == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    if (!ui11Pts || (!f16 && !b8)) return;
+    if (ui11PtsPend)
+    {
+        D3D11_MAPPED_SUBRESOURCE m = {};
+        if (FAILED(g_ctx11->Map(ui11Pts, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m))) return;
+        int n = 0;
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++)
+            {
+                const uint8_t *q = (const uint8_t *)m.pData + y * m.RowPitch + x * (f16 ? 8 : 4);
+                const float a = f16 ? HalfF(((const uint16_t *)q)[3]) : q[3] / 255.0f;
+                if ((ui11InvA ? 1.0f - a : a) > 0.5f) n++;
+            }
+        g_ctx11->Unmap(ui11Pts, 0);
+        ui11PtsPend = false;
+        const bool cov = n > 180;
+        if (!cov) ui11Good = true;
+        if (ui11Cov.exchange(cov) != cov)
+        {
+            static int logs = 0;
+            if (logs++ < 10) LOGI("BFI Presenter: HUD capture (DX11): the HUD texture covers %d %% of the screen -- %s", n * 100 / 256, cov ? "not used while it does (a menu, or not a HUD)" : "used again");
+        }
+    }
+    if (Now() - ui11PtsT < 0.5) return;
+    ui11PtsT = Now();
+    for (UINT y = 0; y < 16; y++)
+        for (UINT x = 0; x < 16; x++)
+        {
+            const UINT px = (2 * x + 1) * ui11Desc.Width / 32, py = (2 * y + 1) * ui11Desc.Height / 32;
+            const D3D11_BOX b = { px, py, 0, px + 1, py + 1, 1 };
+            g_ctx11->CopySubresourceRegion(ui11Pts, 0, x, y, 0, ui11Tex, 0, &b);
+        }
+    ui11PtsPend = true;
 }
 static void Release11Gpu()
 {
@@ -15983,17 +16072,20 @@ static void AtPresent11(UINT s)
     if (g_shared.warpGameHud && g_shared.hudFind)            // 1.0.80 t54, as on DX12
     {
         bool have = false;
-        { std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock); have = !cl.owns_lock() || (hl11Fresh && hf11Fresh && g_shared.hudLayer && g_shared.hudCapture); }
+        { std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock); have = !cl.owns_lock() || (((hl11Fresh && hf11Fresh) || (ui11Fresh && !ui11Cov.load())) && g_shared.hudLayer && g_shared.hudCapture); }
         ID3D11ShaderResourceView *const bent = lens11::pre ? lens11::Srv(1) : nullptr;
         const bool look = !have && !g_status.fgActive && !e.reset && (!lens11::Any() || bent);
         stillhud::Count(have, look && !stillhud::failed, have ? "given" : g_status.fgActive ? "frame generation runs" : lens11::Any() ? "a lens without the frame before it" : "a camera cut");
         if (look) stillhud11::Look(c1, lens11::pre ? lens11::pre : Stage11(s), flow11[s], flowRtv11[s], bent, (unsigned)(g_frameId + 1), linear);
     }
     // 1.0.60: the HUD layer from the HUD capture (the frame before and after its HUD, this frame's) -- as kind 3 on DX12
-    int layerR = -1;
+    // (t70: or the game's own HUD texture, as kind 4)
+    int layerR = -1, layerK = 3;
     {
         std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock);
-        if (cl.owns_lock() && hl11Fresh && hf11Fresh && hlSrv11 && hfSrv11 && g_shared.hudLayer && g_shared.hudCapture && !FgUnused() &&
+        if (cl.owns_lock() && ui11Fresh && ui11Tex) Ui11Cover();
+        const bool own = cl.owns_lock() && ui11Fresh && ui11Srv && !ui11Cov.load();
+        if (cl.owns_lock() && (own || (hl11Fresh && hf11Fresh && hlSrv11 && hfSrv11)) && g_shared.hudLayer && g_shared.hudCapture && !FgUnused() &&
             Stage11(s) && EnsureLayer() && layerRtv11[0])
         {
             if (!psLayer11 && g_shBlob[kShWarpHudLayer])
@@ -16010,19 +16102,29 @@ static void AtPresent11(UINT s)
             {
                 const int r = (int)(layerNext++ % (UINT)LayerCount());
                 GConsts lc = gc;
-                lc.layerKind = 3.0f;
-                const DXGI_FORMAT cv = ColorView(cap11Desc.Format);
+                layerK = own ? 4 : 3;
+                lc.layerKind = (float)layerK;
+                const DXGI_FORMAT cv = own ? ColorView(StageFormat()) : ColorView(cap11Desc.Format);
                 const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
                 lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
                 // t43: lower than on DX12 -- the two copies are of one frame, equal to the bit outside the HUD, and DX11 has
                 // no HUD mask to hold the faint parts the layer leaves out (God of War 2018: less steady than Ragnarok)
                 lc.hudThr = lin ? 0.02f : 0.01f;
+                if (own)
+                {
+                    lc.flags = gc.flags;
+                    lc.hMap[0] = ui11InvA ? -1.0f : 1.0f;
+                    const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
+                    lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
+                    lc.bend2[0] = g_shared.hudScaleX; lc.bend2[1] = g_shared.hudScaleY; lc.bend2[2] = g_shared.hudOffX * 0.01f; lc.bend2[3] = g_shared.hudOffY * 0.01f;
+                    lc.bend[2] = (g_shared.hudCurve != 0.0f || g_shared.hudScaleX != 1.0f || g_shared.hudScaleY != 1.0f || g_shared.hudOffX != 0.0f || g_shared.hudOffY != 0.0f) ? 1.0f : 0.0f;
+                }
                 ID3D11ShaderResourceView *lz = lens11::Srv(0), *l0 = nullptr;    // t7: the lens (t46)
                 lc.flags = lz ? lc.flags | 536870912u : lc.flags & ~536870912u;
                 c1->PSSetShaderResources(7, 1, &lz);
                 c1->UpdateSubresource(cb11, 0, nullptr, &lc, 0, 0);
                 c1->PSSetShader(psLayer11, nullptr, 0);
-                ID3D11ShaderResourceView *lv[5] = { hfSrv11, hlSrv11, nullptr, nullptr, stageSrv11 };   // t8 after, t9 before, t12 the frame
+                ID3D11ShaderResourceView *lv[5] = { own ? ui11Srv : hfSrv11, own ? ui11Srv : hlSrv11, nullptr, nullptr, stageSrv11 };   // t8 after, t9 before, t12 the frame
                 c1->PSSetShaderResources(8, 5, lv);
                 D3D11_VIEWPORT lvp = { 0.0f, 0.0f, (float)layerW, (float)layerH, 0.0f, 1.0f };
                 c1->RSSetViewports(1, &lvp);
@@ -16031,10 +16133,11 @@ static void AtPresent11(UINT s)
                 ID3D11ShaderResourceView *ln[5] = {};
                 c1->PSSetShaderResources(8, 5, ln); c1->PSSetShaderResources(7, 1, &l0);
                 layerR = r;
-                lens11::Tick(c1, stageSrv11, hfSrv11, lin);
+                if (!own) lens11::Tick(c1, stageSrv11, hfSrv11, lin);
             }
             hl11Fresh = hf11Fresh = false;
         }
+        if (cl.owns_lock()) ui11Fresh = false;
         if (layerR < 0 && g_shared.hudLayer && g_shared.hudCapture) secLay11Skip++;
     }
     c1->OMSetRenderTargets(0, nullptr, nullptr);
@@ -16053,7 +16156,9 @@ static void AtPresent11(UINT s)
         }
         secLay11Drawn++;
         layerDrawnT = Now();
-        if (layerKindSeen.exchange(3) != 3)
+        if (layerKindSeen.exchange(layerK) == layerK) {}
+        else if (layerK == 4) LOGI("BFI Presenter: frame warp (DX11): the HUD is laid back on top of the moved scene (HUD layer) -- from the game's own HUD texture");
+        else
             LOGI("BFI Presenter: frame warp (DX11): the HUD is laid back on top of the moved scene (HUD layer) -- from the frame captured before and after its HUD (%ux%u, format %d)",
                  cap11Desc.Width, cap11Desc.Height, (int)cap11Desc.Format);
     }

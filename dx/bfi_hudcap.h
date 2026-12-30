@@ -162,8 +162,61 @@ static inline bool On11() { return enabled && g_active.load(std::memory_order_re
 static std::atomic<uint64_t> bb11{0};                           // the game's back buffer (its Present)
 static std::atomic<uint64_t> cap11{0}, lastFull11{0};
 static std::atomic<uint32_t> cap11Draws{0}, lastFull11At{0};
-struct TL11 { command_list *cl = nullptr; uint64_t rt = 0; bool full = false; };
+struct TL11 { command_list *cl = nullptr; uint64_t rt = 0; bool full = false; uint32_t n = 0; };
 static thread_local TL11 tl11;
+// 1.0.80 t70: the game's own HUD texture on DX11 too (Assassin's Creed Unity: a frame-sized 8-bit texture cleared, its HUD drawn into
+// it with indirect draws, then one full-screen pass lays it over the picture). Taken when it is bound alone and drawn into after the
+// frame's first full-screen pass -- before that it is one of the scene's own textures -- and copied when the game leaves it.
+static std::atomic<uint64_t> ui11{0};                            // cleared this frame
+static bool FrameSized11(uint64_t h);
+static std::atomic<bool> ui11Inv{false};                        // cleared to an alpha of 1: how much of the scene is left, not of the HUD
+static std::atomic<uint32_t> ui11Draws{0}, ui11Copies{0}, fsAt11{~0u};
+static std::atomic<uint64_t> uiReal11{0};                       // what the context really draws into (RenoDX puts its own copy there); held while set
+static std::atomic<double> ui11T{-100.0};
+static std::atomic<int> ui11Logs{8};
+static bool Ui11On() { return Now() - ui11T.load() < 3.0 && !gmo::Ui11Covered(); }
+static void DropReal11() { const uint64_t h = uiReal11.exchange(0); if (h) ((IUnknown *)(uintptr_t)h)->Release(); }
+static void UiDraw11(command_list *cl)
+{
+    ui11Draws++;
+    // asked at every draw (some tens a frame): another add-on may put its own target there only at the first one
+    ID3D11RenderTargetView *v = nullptr;
+    ((ID3D11DeviceContext *)(uintptr_t)cl->get_native())->OMGetRenderTargets(1, &v, nullptr);
+    if (!v) return;
+    ID3D11Resource *res = nullptr; v->GetResource(&res); v->Release();
+    const uint64_t was = uiReal11.exchange((uint64_t)(uintptr_t)res);
+    if (was) ((IUnknown *)(uintptr_t)was)->Release();
+}
+static void UiLeft11(command_list *cl)
+{
+    const uint32_t nd = ui11Draws.exchange(0);
+    ID3D11Resource *res = (ID3D11Resource *)(uintptr_t)uiReal11.exchange(0);
+    if (nd && res && ui11Copies.load() < 4)
+    {
+        const bool ok = gmo::CaptureUi11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), res, ui11Inv.load());
+        if (ok) { ui11Copies++; secUi++; ui11T = Now(); }
+        if (ui11Logs.load() > 0 && g_running.load())
+        {
+            ui11Logs--;
+            LOGI("BFI Presenter: HUD capture (DX11): frame %u: the game's own HUD texture %p left after %u draws%s%s -- %s", presents.load(), (void *)(uintptr_t)ui11.load(), nd,
+                 (uint64_t)(uintptr_t)res != ui11.load() ? ", drawn into another texture in its place (another add-on's)" : "", ui11Inv.load() ? ", its alpha the other way round" : "",
+                 ok ? "copied" : "not copied");
+        }
+    }
+    if (res) res->Release();
+}
+static void Clear11(uint64_t h, const float *c)
+{
+    if (!h || !c || c[0] != 0.0f || c[1] != 0.0f || c[2] != 0.0f || (c[3] != 0.0f && c[3] != 1.0f)) return;
+    if (drawnFrames.load() < 300 || fsAt11.load() != presents.load() || !FrameSized11(h)) return;
+    ID3D11Texture2D *t = nullptr;
+    if (FAILED(((IUnknown *)(uintptr_t)h)->QueryInterface(IID_PPV_ARGS(&t))) || !t) return;
+    D3D11_TEXTURE2D_DESC d = {}; t->GetDesc(&d); t->Release();
+    if (d.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+        d.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return;
+    DropReal11();
+    ui11Inv = c[3] == 1.0f; ui11Draws = 0; ui11 = h;
+}
 static bool FrameSized11(uint64_t h)
 {
     if (!h || h == bb11.load()) return false;
@@ -183,13 +236,17 @@ static void Bind11(command_list *cl, uint32_t count, const resource_view *rv)
         if (presents.load() - capAt.load() > 1 || capFinalsN.load() >= 4) cap11 = 0;
         else if (gmo::CaptureHudFinal11((ID3D11DeviceContext *)(uintptr_t)cl->get_native(), (ID3D11Resource *)(uintptr_t)c)) { secFinals++; capFinalsN++; }
     }
-    tl11.cl = cl; tl11.rt = r; tl11.full = FrameSized11(r);
+    const uint64_t u = ui11.load();
+    if (u && tl11.cl == cl && tl11.rt == u && (r != u || count != 1)) UiLeft11(cl);
+    tl11.cl = cl; tl11.rt = r; tl11.n = count; tl11.full = FrameSized11(r);
 }
 static void Draw11(command_list *cl, bool fullScreen)
 {
     if (tl11.cl != cl || !tl11.rt) return;
     if (tl11.rt == bb11.load()) { if (fullScreen) lastFull11 = 0; return; }
     if (!tl11.full) return;
+    if (tl11.rt == ui11.load()) { if (tl11.n == 1) UiDraw11(cl); return; }
+    if (Ui11On()) { cap11 = 0; return; }                         // its HUD is in its own texture: no copies around one
     if (cap11.load() == tl11.rt)
     {
         if (fullScreen) cap11 = 0;                              // the next frame's scene
@@ -419,9 +476,10 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
             return;
         }
 }
-static bool on_clear(command_list *cl, resource_view rtv, const float *, uint32_t, const rect *)
+static bool on_clear(command_list *cl, resource_view rtv, const float *color, uint32_t rects, const rect *)
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
+    if (On11()) { if (!rects) Clear11((uint64_t)(uintptr_t)hp::ViewRes(rtv.handle), color); return false; }
     if (!On()) return false;
     ID3D12Resource *r = hp::ViewRes(rtv.handle);
     bool ours = false;
@@ -515,7 +573,7 @@ static bool on_copy_region(command_list *cl, resource src, uint32_t ss, const su
 static bool on_draw(command_list *cl, uint32_t v, uint32_t n, uint32_t, uint32_t)
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
-    if (On11()) { Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
+    if (On11()) { if ((v == 3 || v == 4 || v == 6) && n <= 1 && tl11.cl == cl && tl11.full) fsAt11 = presents.load(); Draw11(cl, v == 3 && n <= 1); return false; }   // DX11: a full-screen triangle only (its HUD is quads)
     Draw(cl, (v == 3 || v == 4 || v == 6) && n <= 1); return false;
 }
 static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t, int32_t, uint32_t)
@@ -544,13 +602,15 @@ static void on_viewports(command_list *cl, uint32_t first, uint32_t count, const
 static bool on_indirect(command_list *cl, indirect_command type, resource, uint64_t, uint32_t, uint32_t)
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
-    if (type != indirect_command::dispatch) { if (On11()) Draw11(cl, false); else Draw(cl, false); }
+    // (t70: into the game's HUD texture, whatever it is called: only draws can go there)
+    if (On11()) { if (type != indirect_command::dispatch || (tl11.cl == cl && tl11.rt && tl11.rt == ui11.load())) Draw11(cl, false); return false; }
+    if (type != indirect_command::dispatch) Draw(cl, false);
     return false;
 }
 
 // At the game's Present: a new frame; once in 10 s, how often it was captured.
 static void Sync();
-static bool UiTexture() { return uiPattern.load(); }   // 1.0.69: the HUD is taken from the game's own HUD texture now (the settings window)
+static bool UiTexture() { return uiPattern.load() || (g_dx11.load() && Ui11On()); }   // 1.0.69: the HUD is taken from the game's own HUD texture now (the settings window)
 static void AtPresent()
 {
     Sync();
@@ -562,6 +622,7 @@ static void AtPresent()
     if (finNew.exchange(false)) { if (finExec.load()) secFinExec++; else secFinLate++; } else secNoFin++;
     presents++;
     uiCandN = 0; uiRecopies = 0;
+    ui11 = 0; ui11Draws = 0; ui11Copies = 0; DropReal11();          // (DX11, t70: this frame's only)
     {
         // 1.0.73: how often the game draws into or clears its HUD texture -- in fewer than 60% of frames over 5 s, and again after
         // a pause of 0.2 s or more 3 times in 30 s (its HUD changing now and then, not a menu opened once): its last copy is used

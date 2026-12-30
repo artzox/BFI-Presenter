@@ -224,9 +224,10 @@ static void Dump(double at)
             if (e.kind == 2 || e.kind == 3 || e.kind == 4 || e.kind == 9)
             {
                 // a run of draws into the same target
-                size_t j = i; uint32_t mn = UINT_MAX, mx = 0, inst = 0, nd = 0, full3 = 0;
+                size_t j = i; uint32_t mn = UINT_MAX, mx = 0, inst = 0, nd = 0, full3 = 0, ind = 0, disp = 0;
                 while (j < ev.size() && (ev[j].kind == 2 || ev[j].kind == 3 || ev[j].kind == 4 || ev[j].kind == 9) && ev[j].tgt == e.tgt)
                 {
+                    if (ev[j].kind == 9) disp++; if (ev[j].kind == 4) ind++;
                     mn = std::min(mn, ev[j].a); mx = std::max(mx, ev[j].a); inst = std::max(inst, ev[j].b); nd++;
                     if (ev[j].kind == 2 && (ev[j].a == 3 || ev[j].a == 4 || ev[j].a == 6) && ev[j].b <= 1) full3++;
                     j++;
@@ -238,6 +239,7 @@ static void Dump(double at)
                 if (again) line += " (x" + std::to_string(again + 1) + ")";
                 again = 0; last.clear();
                 line += b;
+                if (disp + ind) line += " (" + std::to_string(ind) + " indirect draws, " + std::to_string(disp) + " indirect dispatches)";
                 i = j;
                 continue;
             }

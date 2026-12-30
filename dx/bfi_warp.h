@@ -737,13 +737,16 @@ HudOut PSWarpHud(float4 pos : SV_Position)
 // 1.0.79 t7: a wash over the whole screen that the game draws with its HUD -- the dark rim while sneaking (Oblivion), a red one
 // when hurt. Held like the rest of the HUD, everything under it stood still and only the clear ellipse in the middle was moved.
 // Its transparency is there at the screen's corners and changes slowly from pixel to pixel; text, icons and panels do neither.
+// 1.0.80 t70: the game's own HUD texture (kinds 4, 5) with its alpha the other way round -- 1 where the scene is left as it is (the
+// texture cleared to that, DX11): gHMap.x below 0, which nothing else sets
+float4 UiTex(int2 q) { float4 u = hLess.Load(int3(q, 0)); if (gHMap.x < 0.0) u.a = 1.0 - u.a; return u; }
 float WashAlphaA(int2 q, bool colour)
 {
     uint w, h;
     if (colour) hLess.GetDimensions(w, h); else hFinal.GetDimensions(w, h);
     q = clamp(q, int2(0, 0), int2(w, h) - 1);
     if (!colour) return hFinal.Load(int3(q, 0)).a;
-    const float4 u = hLess.Load(int3(q, 0));
+    const float4 u = UiTex(q);
     return max(u.a, max(max(u.r, u.g), u.b));
 }
 float WashAlpha(float2 uv, float2 off, int kind)
@@ -983,7 +986,7 @@ float4 HudLayerOf(float4 pos, int kind)
         hLess.GetDimensions(lw, lh);
         hUi.GetDimensions(uw, uh);
         const float2 ub = HudBend(ug);                       // 1.0.66: the HUD texture where the game bends it onto the screen
-        const float4 u0 = hLess.Load(int3(clamp(int2(ub * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1), 0));
+        const float4 u0 = UiTex(clamp(int2(ub * float2(lw, lh)), int2(0, 0), int2(lw, lh) - 1));
         float ua = u0.a;
         // t32: HUD drawn into the texture with colour but (almost) no alpha -- added light (Mortal Shell's stamina bar under its
         // health bar, glows): its brightness counts as cover, else that part was taken as scene and moved
@@ -1008,7 +1011,7 @@ float4 HudLayerOf(float4 pos, int kind)
                 [unroll] for (int x = -2; x <= 2; x++)
                 {
                     const int2 st = (gFlags & 8388608u) != 0 ? int2(0, 0) : int2(y & 1, x & 1);   // t17, as for kind 6
-                    const float4 un = hLess.Load(int3(clamp(int2(ub * float2(lw, lh)) + int2(x, y) * 2 + st, int2(0, 0), int2(lw, lh) - 1), 0));
+                    const float4 un = UiTex(clamp(int2(ub * float2(lw, lh)) + int2(x, y) * 2 + st, int2(0, 0), int2(lw, lh) - 1));
                     an = max(an, max(un.a, max(max(un.r, un.g), un.b)));
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
