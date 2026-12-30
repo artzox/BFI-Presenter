@@ -137,6 +137,21 @@ static bool Reproject(const Cam &now, const Cam &was, double m[4][4])
     return true;
 }
 
+// On its own, not in kWarpShader: there its constants made the compiler give seven of frame warp's shaders a second constant buffer, which the
+// presenter's root signature hasn't -- NVIDIA's driver refused them and frame warp was gone (t61).
+static const char kCamShader[] = R"HLSL(
+// 1.0.80 t61, test (dx/bfi_gamecam11.h): the vectors of what stands still in the world, from the game's depth and its camera now and one frame
+// before: how far each place was then from where it is now (uv), as an upscaler's vectors.
+Texture2D<float> gDepth : register(t6);
+cbuffer GameCam : register(b3) { row_major float4x4 camTo; float4 camSize; };
+float2 PSGameCam(float4 pos : SV_Position) : SV_Target
+{
+    const float2 p = min(floor(pos.xy) * 2.0, camSize.xy - 1.0), uv = (p + 0.5) / camSize.xy;
+    const float4 q = mul(camTo, float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, gDepth.Load(int3(int2(p), 0)), 1.0));
+    if (!(q.w > 1e-6)) return float2(0.0, 0.0);            // behind the camera then
+    return float2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5) - uv;
+}
+)HLSL";
 static ID3D11PixelShader *ps = nullptr; static ID3D11Buffer *cb = nullptr;
 static ID3D11Texture2D *mvTex = nullptr; static ID3D11RenderTargetView *mvRtv = nullptr;
 static ID3D11Texture2D *depthTex = nullptr; static ID3D11ShaderResourceView *depthSrv = nullptr;
@@ -193,9 +208,14 @@ static void AtPresent()
     }
     if (!ps)
     {
-        ID3DBlob *b = g_shBlob[kShWarpGameCam];
+        ID3DBlob *b = nullptr, *e = nullptr;
+        const HMODULE dc = LoadLibraryA("d3dcompiler_47.dll");
+        const PFN_D3DCompile comp = dc ? (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile") : nullptr;
+        if (comp) comp(kCamShader, sizeof(kCamShader) - 1, "BFIGameCam", nullptr, nullptr, "PSGameCam", "ps_5_0", 1 << 15, 0, &b, &e);
+        SafeRelease(e);
         D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 80; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        if (!b || FAILED(g_dev11->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps)) || FAILED(g_dev11->CreateBuffer(&bd, nullptr, &cb))) { Fail("its pass could not be made"); return; }
+        if (!b || FAILED(g_dev11->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps)) || FAILED(g_dev11->CreateBuffer(&bd, nullptr, &cb))) { SafeRelease(b); Fail("its pass could not be made"); return; }
+        SafeRelease(b);
     }
     const UINT W = (dd.Width + 1) / 2, H = (dd.Height + 1) / 2;
     if (!mvTex || mvW != W || mvH != H)

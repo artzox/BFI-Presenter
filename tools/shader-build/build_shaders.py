@@ -27,4 +27,11 @@ with tempfile.TemporaryDirectory() as d:
     env = None if os.name == 'nt' else {k: os.environ[k] for k in ('HOME', 'PATH') if k in os.environ} | dict(WINEDEBUG='-all', WINEDLLOVERRIDES='d3dcompiler_47=n')   # (a clean one: something set here can stop Wine)
     r = subprocess.run(wine + ['./b.exe', 'list', 'out.bin'], cwd=d, env=env, capture_output=True, text=True); print('shaders:', r.stdout.strip())
     if r.returncode or not os.path.exists(d + '/out.bin'): sys.exit('shaders failed: ' + r.stderr[-300:])
+    # one constant buffer each: the presenter's root signature has no more, and a driver refuses the pipeline then (1.0.80 t61: frame warp gone)
+    b = open(d + '/out.bin', 'rb').read(); q = 16
+    for e in E:
+        m = struct.unpack_from('<I', b, q)[0]; x = b[q + 4:q + 4 + m]; q += 4 + m
+        if not m: sys.exit('shaders failed: ' + e + ' did not compile')
+        for a in struct.unpack_from('<%dI' % struct.unpack_from('<I', x, 28)[0], x, 32):
+            if x[a:a + 4] == b'RDEF' and (c := struct.unpack_from('<I', x, a + 8)[0]) > 1: sys.exit('shaders failed: %s has %d constant buffers' % (e, c))
     shutil.copy(d + '/out.bin', OUT)

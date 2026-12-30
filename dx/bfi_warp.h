@@ -886,16 +886,6 @@ float4 PSWarpStill1(float4 pos : SV_Position) : SV_Target
     }
     return float4(0.0, 0.0, 0.0, -2.0);
 }
-// 1.0.80 t61, test (dx/bfi_gamecam11.h): the vectors of what stands still in the world, from the game's depth and its camera now and one frame
-// before: how far each place was then from where it is now (uv), as an upscaler's vectors.
-cbuffer GameCam : register(b3) { row_major float4x4 camTo; float4 camSize; };
-float2 PSWarpGameCam(float4 pos : SV_Position) : SV_Target
-{
-    const float2 p = min(floor(pos.xy) * 2.0, camSize.xy - 1.0), uv = (p + 0.5) / camSize.xy;
-    const float4 q = mul(camTo, float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, gDepth.Load(int3(int2(p), 0)), 1.0));
-    if (!(q.w > 1e-6)) return float2(0.0, 0.0);            // behind the camera then
-    return float2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5) - uv;
-}
 float4 HudLayerOf(float4 pos, int kind)
 {
     uint fw, fh;
