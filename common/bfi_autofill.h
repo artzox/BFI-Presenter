@@ -5,7 +5,7 @@
 // Replayed on 270 minutes of recorded play: 6 short seconds of the last 10 start it, 20 at the full rate end it (t55; a whole minute in t54:
 // as many switches, and any few short seconds kept it going) -- 93 % of the short seconds filled. Seconds with a hitch or a load aren't judged.
 // Drawing costs the graphics card something: a game that would just hold the full rate alone can be kept below it by the filling. Where the
-// card is full and the rate not far off, the last frame is repeated for a few seconds to see -- after a minute, then less and less often --
+// card is full and the rate not far off, the last frame is repeated for a few seconds to see -- after 40 seconds, then less and less often --
 // and only a game that then does hold the full rate stays there. (t54-t57 gave the filling up for good where the game merely was faster
 // without it: Hellraiser, 52 fps against 47, and no fill any more when it fell further.)
 #pragma once
@@ -18,10 +18,10 @@ namespace afill
 {
 enum Event { kNothing, kUp, kDown, kFull, kTry, kKept, kNoGain, kStart, kFgOn, kFgOff };
 static std::atomic<int> state{0};                        // 0 repeat, 1 frame warp (only the missing), 2 Halfway
-constexpr int kWin = 10, kShort = 6, kStay = 20;
-constexpr int kTryAfter = 60, kTryMost = 960, kTrySettle = 3, kTrySecs = 9;    // a try without the filling: when, at most every, its first seconds left out, its length
+constexpr int kWin = 10, kShort = 6, kStay = 20, kLight = 8;
+constexpr int kTryAfter = 40, kTryMost = 960, kTrySettle = 3, kTrySecs = 9;    // a try without the filling: when, at most every, its first seconds left out, its length
 constexpr int kHeldFor[3] = { 0, 15, 20 };               // so many of the last seconds at the full rate, one in fifteen may be short
-constexpr double kHoldRate = 0.95, kHalfBelow = 0.85, kWarpAbove = 0.90, kTryAbove = 0.75;
+constexpr double kHoldRate = 0.95, kHalfBelow = 0.83, kWarpAbove = 0.88, kTryAbove = 0.75;
 static double hist[kWin] = {};
 static uint64_t good = 0;                                // the last 64 judged seconds, 1: at the full rate
 static int hn = 0, held = 0, high = 0, since = 0;
@@ -88,13 +88,14 @@ static Event Tick(bool chosen, bool ok, double shown, double full, double fps, d
         return kFull;
     }
     // is it the filling that keeps the game from the full rate? Only where the card is full and no cap holds the game
-    const bool full_ = gpu >= 96.0 && !(cap > 0.0 && cap < 0.99 * full) && mean >= kTryAbove * full && mean < kHoldRate * full;
+    const bool full_ = gpu >= 93.0 && !(cap > 0.0 && cap < 0.99 * full) && mean >= kTryAbove * full && mean < kHoldRate * full;
     busy = full_ ? busy + 1 : std::max(0, busy - 3);
     if (busy >= wait) { const int b = st; Go(0); back = b; secs = bad = 0; return kTry; }
-    if (since < kStay || hn < kWin) return kNothing;
-    if (st == 1 && !fg && mean < kHalfBelow * full) { const int b = busy; Go(2); busy = b; return kUp; }
-    high = st == 2 && mean > kWarpAbove * full && mean < kHoldRate * full ? high + 1 : 0;
-    if (high >= kStay) { const int b = busy; Go(1); busy = b; return kDown; }
+    if (hn < kWin) return kNothing;
+    if (st == 1 && since >= (mean < 0.78 * full ? kWin : kStay) && !fg && mean < kHalfBelow * full) { const int b = busy; Go(2); busy = b; return kUp; }
+    // (t59: above it at all, and a short second takes two off instead of all: a game at 55 stayed at Halfway for minutes)
+    high = st == 2 && shown > kWarpAbove * full ? high + 1 : std::max(0, high - 2);
+    if (high >= kLight && mean > kWarpAbove * full) { const int b = busy; Go(1); busy = b; return kDown; }
     return kNothing;
 }
 // The settings as they are in use now, on the presenter's own copy of them (as the load pause does)

@@ -24,3 +24,6 @@ python3 check_hud.py
 python3 check_hud.py found
 ./vk_warp_test plain > /dev/null
 python3 check_hud.py plain
+# and the on-screen display: none of it beside itself
+./vk_warp_test osd > /dev/null
+python3 check_osd.py

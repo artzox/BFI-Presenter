@@ -85,6 +85,7 @@ static VkPipeline MakeComputePipeline(DeviceData *d, VkPipelineLayout pl, VkShad
 int main(int argc, char **argv)
 {
     const bool hud = argc > 1 && !strcmp(argv[1], "hud");   // the frames with a see-through HUD (make_hud.py)
+    const bool osd = argc > 1 && !strcmp(argv[1], "osd");   // the on-screen display drawn on the frames, half see-through: nothing of it is taken along (t59)
     const bool find = argc > 2 && !strcmp(argv[2], "find"), plain = argc > 1 && !strcmp(argv[1], "plain");   // ... not in the mask: found from the picture (stillhud.comp); plain: the frames as they are, what is found there
     const uint32_t W = 1920, H = 1080;
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW);
@@ -339,9 +340,33 @@ int main(int argc, char **argv)
         Constants c = {};
         c.frames = 2; c.method = 2; c.gain = 0.5f; c.knee = 0.75f; c.ceilLin = 1.0f; c.outType = 0;
         c.warp = -0.5f; c.warpPrevN = 1.0f; c.warpSrc = 1u; c.flags = 65536u | 8192u;
+        if (osd) { c.osdA = 496u | 296u << 16; c.osdB = 904u | 424u << 16;   // (four pixels round it, as Osd::Draw notes it) }
         bool made = false, again = true;
         Begin();
         if (!warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &made) || !made || !warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &again) || again) { printf("RecordPick FAILED\n"); return 1; }
+        if (osd)
+        {
+            // drawn on the frames now: the search goes by the frames from before ReShade's drawing (a little different in each: its numbers)
+            Run();
+            for (int i = 0; i < 2; i++)
+            {
+                FILE *f = fopen(i == 0 ? "f0.rgba" : "f1.rgba", "rb"); if (!f || fread(hp, 1, (size_t)W * H * 4, f) != (size_t)W * H * 4) return 1; fclose(f);
+                for (int y = 300; y < 420; y++) for (int x = 500; x < 900; x++)
+                {
+                    uint8_t *q = (uint8_t *)hp + ((size_t)y * W + x) * 4; const bool ink = x % 14 < 4 && y % 24 < 15;
+                    for (int k = 0; k < 3; k++) q[k] = (uint8_t)(ink ? 250 + i * 3 : q[k] * 0.45f);
+                }
+                Begin();
+                VkImageMemoryBarrier b = ImgBarrier(stage[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                D.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                VkBufferImageCopy bic = {}; bic.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }; bic.imageExtent = { W, H, 1 };
+                D.CmdCopyBufferToImage(cb, hb, stage[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bic);
+                b = ImgBarrier(stage[i], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+                D.CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+                Run();
+            }
+            Begin(); warp.ToGeneral(d, cb);
+        }
         c.warpSrc |= 16384u; warp.ToShade(d, cb);
         VkDescriptorSet ws = warp.dsW[1][0];
         D.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pso);
@@ -351,7 +376,7 @@ int main(int argc, char **argv)
         D.CmdPushConstants(cb, plC, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(c), &c);
         D.CmdDispatch(cb, (W + 7) / 8, (H + 7) / 8, 1);
         Run();
-        Download(out, VK_IMAGE_LAYOUT_GENERAL, W, H, 4, hud ? "out_hud.rgba" : "out_between.rgba");
+        Download(out, VK_IMAGE_LAYOUT_GENERAL, W, H, 4, osd ? "out_osd.rgba" : hud ? "out_hud.rgba" : "out_between.rgba");
     }
     return 0;
 }

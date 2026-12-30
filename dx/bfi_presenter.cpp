@@ -298,7 +298,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t58"
+#define BFI_ADDON_VERSION "1.0.80-t59"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3459,7 +3459,7 @@ bool IpTake(float4 p, float2 cp, float2 size, bool layer, out float3 c)
     const float2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
     c = float3(0.0, 0.0, 0.0);
     const bool moves = length(p.xy * size) > 1.5;
-    const bool hn = p.z < 1.5 && moves && IpHud(pn, p.xy * size, size, layer), ho = (p.z < 0.5 || p.z > 1.5) && moves && IpHud(po, p.xy * size, size, layer);
+    const bool hn = p.z < 1.5 && (InOsd(pn) || (moves && IpHud(pn, p.xy * size, size, layer))), ho = (p.z < 0.5 || p.z > 1.5) && (InOsd(po) || (moves && IpHud(po, p.xy * size, size, layer)));   // t59: nor from the BFI OSD
     [branch] if (p.z > 1.5) { if (ho) return false; c = IpPic(false, po, size, layer); }
     else if (p.z > 0.5) { if (hn) return false; c = IpPic(true, pn, size, layer); }
     else

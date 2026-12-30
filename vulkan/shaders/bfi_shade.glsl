@@ -323,7 +323,7 @@ bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
     vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size, inv = 1.0 / size;
     bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
     c = vec3(0.0);
-    bool hn = p.z < 1.5 && moves && IpHud(pn, p.xy * size, size), ho = (p.z < 0.5 || older) && moves && IpHud(po, p.xy * size, size);
+    bool hn = p.z < 1.5 && (InOsd(pn) || (moves && IpHud(pn, p.xy * size, size))), ho = (p.z < 0.5 || older) && (InOsd(po) || (moves && IpHud(po, p.xy * size, size)));   // t59: nor from the BFI OSD
     if (older) { if (ho) return false; c = PicCR(srcPrev, po, inv); }
     else if (p.z > 0.5) { if (hn) return false; c = PicCR(srcLin, pn, inv); }
     else
