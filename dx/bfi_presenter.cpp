@@ -305,7 +305,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t71"
+#define BFI_ADDON_VERSION "1.0.80-t72"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -15772,7 +15772,7 @@ static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, int mode)
     if (FAILED(src->QueryInterface(IID_PPV_ARGS(&t))) || !t) return false;
     D3D11_TEXTURE2D_DESC d = {};
     t->GetDesc(&d); t->Release();
-    if (d.SampleDesc.Count != 1) return false;
+    const DXGI_FORMAT vf = ColorView(d.Format) != DXGI_FORMAT_UNKNOWN ? ColorView(d.Format) : d.Format;
     if (!ui11Tex || d.Width != ui11Desc.Width || d.Height != ui11Desc.Height || d.Format != ui11Desc.Format)
     {
         static double madeT = -10.0;
@@ -15781,18 +15781,19 @@ static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, int mode)
         SafeRelease(ui11Srv); SafeRelease(ui11Tex); SafeRelease(ui11Pts); ui11Fresh = ui11PtsPend = false;
         D3D11_TEXTURE2D_DESC n = {};
         n.Width = d.Width; n.Height = d.Height; n.MipLevels = n.ArraySize = 1; n.Format = d.Format; n.SampleDesc.Count = 1;
-        n.Usage = D3D11_USAGE_DEFAULT; n.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        n.Usage = D3D11_USAGE_DEFAULT; n.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
         D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
-        sv.Format = ColorView(d.Format) != DXGI_FORMAT_UNKNOWN ? ColorView(d.Format) : d.Format;
+        sv.Format = vf;
         sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
         if (FAILED(g_dev11->CreateTexture2D(&n, nullptr, &ui11Tex)) || FAILED(g_dev11->CreateShaderResourceView(ui11Tex, &sv, &ui11Srv)))
         { SafeRelease(ui11Srv); SafeRelease(ui11Tex); return false; }
         n.Width = n.Height = 16; n.Usage = D3D11_USAGE_STAGING; n.BindFlags = 0; n.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         if (FAILED(g_dev11->CreateTexture2D(&n, nullptr, &ui11Pts))) ui11Pts = nullptr;
         ui11Desc = d;
-        LOGI("BFI Presenter: HUD capture (DX11): the game draws its HUD into a texture of its own (%ux%u, format %d) -- that is captured", d.Width, d.Height, (int)d.Format);
+        LOGI("BFI Presenter: HUD capture (DX11): the game draws its HUD into a texture of its own (%ux%u, format %d, %u samples) -- that is captured", d.Width, d.Height, (int)d.Format, d.SampleDesc.Count);
     }
-    if (d.MipLevels == 1 && d.ArraySize == 1) ctx->CopyResource(ui11Tex, src);
+    if (d.SampleDesc.Count > 1) ctx->ResolveSubresource(ui11Tex, 0, src, 0, vf);   // t72: its samples averaged, as the game lays it over the picture
+    else if (d.MipLevels == 1 && d.ArraySize == 1) ctx->CopyResource(ui11Tex, src);
     else ctx->CopySubresourceRegion(ui11Tex, 0, 0, 0, 0, src, 0, nullptr);
     ui11Fresh = true; ui11How = mode;
     return true;

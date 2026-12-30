@@ -219,7 +219,7 @@ static void Clear11(uint64_t h, const float *c)
     if (d.Width != g_srcW || d.Height != g_srcH) return;
     if (d.Format != DXGI_FORMAT_R8G8B8A8_TYPELESS && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM && d.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
         d.Format != DXGI_FORMAT_B8G8R8A8_TYPELESS && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM && d.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return;
-    const bool early = fsAt11.load() != presents.load(), alpha = c[3] <= 0.01f || c[3] >= 0.99f, one = d.SampleDesc.Count == 1 && d.ArraySize == 1;
+    const bool early = fsAt11.load() != presents.load(), alpha = c[3] <= 0.01f || c[3] >= 0.99f, one = d.ArraySize == 1;   // (t72: multisampled too -- Assassin's Creed Unity draws its HUD with 2 samples a pixel)
     seen11[0]++; if (early) seen11[1]++;
     // t71: whatever it is cleared to, and with a mip chain -- t70 asked for black and one mip, and found nothing in Assassin's Creed Unity
     const bool ok = !early && alpha && one && drawnFrames.load() >= 300;
