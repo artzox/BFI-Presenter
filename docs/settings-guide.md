@@ -638,7 +638,7 @@ Everything in the settings window is kept in `BFIPresenter.ini`, next to the gam
 
 - **Save to BFIPresenter.ini** writes only what you changed (since v1.0.77). Until then a change lasts for the session, also when the resolution changes.
 - **Pick up changes to the ini** (`AutoReloadIni`, default on; in the DX add-on since v1.0.77): the file saved in an editor while the game runs is picked up within a second or two. Only what changed in it is taken, so unsaved changes in the settings window stay.
-- **Reload ini** (or Ctrl+Shift+R) takes everything as the file has it and drops unsaved changes.
+- **Reload ini**, also at the bottom of the window next to Undo (or Ctrl+Shift+R), takes everything as the file has it and drops unsaved changes. Undo brings them back.
 - **Changed defaults:** an existing file keeps its values. Only a fix is switched in it, once, where it still has exactly the old default; the DX add-on says so in the settings window, with a way to put it back.
 
 ## Hotkeys

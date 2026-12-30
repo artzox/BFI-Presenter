@@ -76,6 +76,19 @@ static void UndoLast(Settings &s)
     for (size_t i = 0; i < sizeof(Settings); i += 4)
         if (memcmp((const char *)&u.a + i, (const char *)&u.b + i, 4) != 0) memcpy((char *)&s + i, (const char *)&u.a + i, 4);
 }
+// The file as it is; Undo brings back what that replaced
+static void ReloadIni(const Settings &was)
+{
+    LoadShared();
+    Settings now;
+#ifndef BFI_VK
+    EnterCriticalSection(&g_cfgLock); now = g_shared; LeaveCriticalSection(&g_cfgLock);
+#else
+    { std::lock_guard<std::mutex> l(g_cfgLock); now = g_shared; }
+#endif
+    if (memcmp(&was, &now, sizeof(Settings)) == 0) return;
+    undo.push_back({ was, now }); if (undo.size() > 64) undo.erase(undo.begin());
+}
 // How many settings differ from the file
 static int Unsaved(const Settings &s)
 {
@@ -1411,10 +1424,10 @@ static void TabHelp(const Status &st, Settings &s)
     ui::Toggle("Pick up changes to the ini", s.autoReload, kDef.autoReload, kFull, "Picks up changes saved in an editor while the game runs. Only what you changed in the file is taken.");
     switch (ui::Buttons(kFull, { "Reload ini", "Forget this game" }))
     {
-    case 0: LoadShared(); undo.clear(); break;
+    case 0: ReloadIni(s); break;
     case 1: g_learnForgetFile.store(true); g_learnForgetNow.store(true); break;
     }
-    ui::Line(kFull, "Reload drops unsaved changes. Forget deletes what was found for this game: its cap, frame start and Edge dilation.");
+    ui::Line(kFull, "Reload drops unsaved changes (Undo brings them back). Forget deletes what was found for this game: its cap, frame start and Edge dilation.");
     ui::EndSection();
 }
 
@@ -1549,19 +1562,29 @@ static void Draw()
         ImGui::PopStyleColor();
     }
     // ---------------------------------------------------------------- footer
-    bool save = false, undoNow = false;
+    bool save = false, undoNow = false, reload = false;
     {
         const int n = Unsaved(s);
         const float pad = ImGui::GetStyle().FramePadding.x * 2.0f + em * 0.8f, right = ImGui::GetCursorPosX() + ui::Avail().x;
         const float wu = ui::TextW("Undo") + pad, ws = ui::TextW("Save") + pad;
+        float wr = ui::TextW("Reload ini") + pad;
+        const char *rl = "Reload ini";
         char b[64];
         if (n) snprintf(b, sizeof(b), "%d change%s not saved", n, n == 1 ? "" : "s"); else snprintf(b, sizeof(b), "All saved for this game");
+        if (ui::TextW(b) + wr + wu + ws + 3.0f * sp > ui::Avail().x)           // a narrow window: shorter words
+        {
+            rl = "Reload"; wr = ui::TextW(rl) + pad;
+            if (n) snprintf(b, sizeof(b), "%d not saved", n); else snprintf(b, sizeof(b), "Saved");
+        }
         ImGui::AlignTextToFramePadding();
         ImGui::PushStyleColor(ImGuiCol_Text, n ? ui::kAmber : ui::Soft());
         ImGui::TextUnformatted(b);
         ImGui::PopStyleColor();
         ImGui::SameLine();
-        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right - wu - ws - sp));
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), right - wr - wu - ws - 2.0f * sp));
+        reload = ImGui::Button(rl, ImVec2(wr, 0.0f));
+        if (ImGui::IsItemHovered()) { ui::g.at.clear(); ui::g.helpHead = "Reload ini"; ui::g.helpText = "Takes everything as BFIPresenter.ini has it and drops unsaved changes. Undo brings them back."; }
+        ImGui::SameLine(0.0f, sp);
         ImGui::BeginDisabled(undo.empty());
         undoNow = ImGui::Button("Undo", ImVec2(wu, 0.0f));
         ImGui::EndDisabled();
@@ -1570,6 +1593,7 @@ static void Draw()
         save = ImGui::Button("Save", ImVec2(ws, 0.0f));
         ui::PopOn();
     }
+    if (reload) ReloadIni(s);
     if (undoNow) UndoLast(s);
     if (memcmp(&s, &before, sizeof(Settings)) != 0)
     {

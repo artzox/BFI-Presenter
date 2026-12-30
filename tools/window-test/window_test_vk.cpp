@@ -79,6 +79,7 @@ int main(int argc, char **argv)
     for (auto &c : caps) { Click(std::string("Game frame cap|") + c.n); CHECK(g_shared.gameCap == c.cap && (c.cap != 6 || g_shared.capFpsAuto == c.au)); }
     Click("|Fill missing frames");
     Click("Fill them with|Interpolation"); CHECK(g_shared.frameWarp == 1 && g_shared.warpInterp == 3 && g_shared.warpHalf == 0);
+    Click("|Reload ini"); CHECK(g_shared.warpInterp == 0 && g_shared.warpHalf == 1); Shot("vk_reload"); Click("|Undo"); CHECK(g_shared.warpInterp == 3 && g_shared.warpHalf == 0);
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpInterp == 2);
     Click("|Undo"); CHECK(g_shared.warpInterp == 3); Click("|Undo"); CHECK(g_shared.warpInterp == 0 && g_shared.warpHalf == 1);
     Click("Fill them with|Automatic"); CHECK(g_shared.frameWarp == 1 && g_shared.fillAuto == 1);

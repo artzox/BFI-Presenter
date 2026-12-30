@@ -89,6 +89,7 @@ int main(int argc, char **argv)
     Click("Which flashes|Only missing"); CHECK(g_shared.warpEven == 0); Sleep(600); Run(2); CHECK(Shows("text|1 change not saved"));
     Click("Which flashes|Even pacing"); CHECK(g_shared.warpEven == 1);
     Click("|Undo"); CHECK(g_shared.warpEven == 0);
+    Click("|Reload ini"); CHECK(g_shared.warpEven == 1); Shot("reload"); Click("|Undo"); CHECK(g_shared.warpEven == 0);   // the file as it is, and back
     g_shared.osd = 1;                                        // a shortcut used meanwhile stays
     Click("|Undo"); CHECK(g_shared.warpEven == 1 && g_shared.osd == 1); g_shared.osd = 0;
     // the caps and what they stand for
