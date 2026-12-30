@@ -272,7 +272,7 @@ static void Between(PFN_D3DCompile comp)
 // scene that goes 200 left; the vectors say -200 for him too, marked. His own motion has to come out, and nothing else change.
 static void Own(PFN_D3DCompile comp)
 {
-    ID3DBlob *w[kWarpShN] = {}, *own[4] = {}; for (int i = 0; i < kWarpShN; i++) CHECK(Compile(comp, kWarpEntry[i], "ps_5_0", &w[i])); for (int i = 0; i < 4; i++) CHECK(Compile(comp, kShEntry[kShOwn + i], "ps_5_0", &own[i]));
+    ID3DBlob *w[kWarpShN] = {}, *own[5] = {}; for (int i = 0; i < kWarpShN; i++) CHECK(Compile(comp, kWarpEntry[i], "ps_5_0", &w[i])); for (int i = 0; i < 5; i++) CHECK(Compile(comp, kShEntry[kShOwn + i], "ps_5_0", &own[i]));
     ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false));
     ID3D12DescriptorHeap *rh = nullptr, *vh = nullptr; D3D12_DESCRIPTOR_HEAP_DESC d = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 }; g_device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&rh));
     d = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4 + WarpGpu::kSrvCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 }; g_device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&vh)); const UINT vs = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);

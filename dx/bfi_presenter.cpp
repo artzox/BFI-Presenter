@@ -301,7 +301,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t65"
+#define BFI_ADDON_VERSION "1.0.80-t66"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3168,15 +3168,22 @@ float4 PSIpNear(float4 pos : SV_Position) : SV_Target
     int2 q = int2(pos.xy);
     const bool old = q.x >= cw;
     if (old) q.x -= cw;
-    float4 b = float4(0.0, 0.0, 0.0, -1.0);
-    [loop] for (int y = -kNearCell; y < 2 * kNearCell; y++)
-        [loop] for (int x = -kNearCell; x < 2 * kNearCell; x++)
+    // (four places a read: one at a time this was a fifth of the search)
+    float4 b = float4(-1.0, -1.0, -1.0, -1.0); int4 bx = int4(0, 0, 0, 0), by = bx;
+    const float2 inv = 1.0 / float2(w, h);
+    [loop] for (int y = -kNearCell; y < 2 * kNearCell; y += 2)
+        [loop] for (int x = -kNearCell; x < 2 * kNearCell; x += 2)
         {
-            const int3 i = int3(clamp(q * kNearCell + int2(x, y), int2(0, 0), int2(w, h) - 1), 0);
-            float4 a; if (old) a = ipFlow.Load(i); else a = flowTex.Load(i);
-            if (a.z > 0.5 && a.w > b.w) b = a;
+            const int2 at = q * kNearCell + int2(x, y);
+            float4 a; if (old) a = ipFlow.GatherAlpha(linClamp, (float2(at) + 1.0) * inv); else a = flowTex.GatherAlpha(linClamp, (float2(at) + 1.0) * inv);
+            const bool4 more = a > b;
+            b = more ? a : b; bx = more ? at.xxxx : bx; by = more ? at.yyyy : by;
         }
-    return b;
+    int k = b.y > b.x ? 1 : 0; if (b.z > b[k]) k = 2; if (b.w > b[k]) k = 3;
+    static const int2 o[4] = { int2(0, 1), int2(1, 1), int2(1, 0), int2(0, 0) };
+    const int3 i = int3(clamp(int2(bx[k], by[k]) + o[k], int2(0, 0), int2(w, h) - 1), 0);
+    float4 r; if (old) r = ipFlow.Load(i); else r = flowTex.Load(i);
+    return r.z > 0.5 ? r : float4(0.0, 0.0, 0.0, -1.0);
 }
 float4 NearAt(bool old, float2 uv)
 {
@@ -4796,12 +4803,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpStill0", "PSWarpStill1",
                                          "PSIpSoft",
                                          "PSWarpMix", "PSIpNear",
-                                         "PSWarpOwnLuma", "PSWarpOwnDown", "PSWarpOwn", "PSWarpOwnMix" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
+                                         "PSWarpOwnLuma", "PSWarpOwnDown", "PSWarpOwn", "PSWarpOwnMix", "PSWarpOwnEven" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 33;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 34;
 static const int kShIpNear = 28;                 // interpolation from both frames: the nearest things around (1.0.80 t65)
-static const int kShOwn = 29;                    // what moves by itself, with vectors made from the camera, four passes (1.0.80 t65)
+static const int kShOwn = 29;                    // what moves by itself, with vectors made from the camera, five passes (1.0.80 t65)
 static const int kShWarpMix = 27;                // the measured motion mixed into the game's (kWarpShader, 1.0.80 t64)
 static const int kShIpSoft = 26;                 // interpolation from both frames: the frames' averages for its search (1.0.80 t61)
 static const int kShStill = 24;                  // a HUD found from the picture, two passes (dx/bfi_stillhud.h, 1.0.80 t54)

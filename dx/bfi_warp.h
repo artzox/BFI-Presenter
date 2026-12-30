@@ -1416,7 +1416,7 @@ float OwnCost(float2 uv, float2 f, float4 cur[9])
         const float4 c = cur[i], o = tb.SampleLevel(linClamp, uv + kTap[i] * texel - f, 0);
         const float k = min(c.g, o.g);
         if (k > 0.02) s += k * (min(abs(c.r / c.g - o.r / o.g), 0.25) + 0.3 * min(abs(c.b / c.g - o.b / o.g) / max(c.b / c.g, 1e-6), 0.5));
-        s += 0.15 * abs(c.g - o.g);
+        s += 0.4 * abs(c.g - o.g);
         n += max(c.g, o.g);
     }
     return s / max(n, 1e-3);
@@ -1471,7 +1471,7 @@ float4 PSWarpOwn(float4 pos : SV_Position) : SV_Target
         [loop] for (int k = 0; k < 8; k++)
         {
             const float2 f = base + kR[k] * (stepPx * texel);
-            const float c = OwnCost(uv, f, cur) + 0.0005 + 0.002 * max(length((f - lead) / texel) - 0.5, 0.0);
+            const float c = OwnCost(uv, f, cur) + 0.0005 + 0.02 * max(length((f - lead) / texel) - 0.5, 0.0);
             if (c < bestC) { bestC = c; best = f; }
         }
         stepPx *= 0.5;
@@ -1517,6 +1517,42 @@ float4 PSWarpOwnMix(float4 pos : SV_Position) : SV_Target
     [loop] for (int i2 = 0; i2 < 9; i2++) { const float x = (e[i2] - lo) / 0.01; s += float3(v[i2], 1.0) * w[i2] * exp(-min(x * x, 40.0)); }
     return float4(s.xy / max(s.z, 1e-12) / OWN_N, 2.0 + edge, r.w);
 }
+
+// t66: made to agree: in plain cloth everything matches everything, and each patch had chosen for itself. Each place takes, of the motions around it, the one
+// that lies nearest to all of them (those as near to the camera count) and still matches the picture. (ta, tb as PSWarpOwn's last level, tc the motion so far)
+float4 PSWarpOwnEven(float4 pos : SV_Position) : SV_Target
+{
+    const int2 q = int2(pos.xy);
+    const float4 me = tc.Load(int3(q, 0));
+    if (me.z < 0.5) return me;
+    const float2 uv = pos.xy * texel;
+    uint cw, ch;
+    tc.GetDimensions(cw, ch);
+    float4 cur[9];
+    [unroll] for (int i = 0; i < 9; i++) cur[i] = ta.SampleLevel(linClamp, uv + kTap[i] * texel, 0);
+    float3 n[25]; float2 mean = float2(0.0, 0.0); float sum = 0.0;
+    [unroll] for (int k = 0; k < 25; k++)
+    {
+        const int2 o = int2(k % 5 - 2, k / 5 - 2) * (wmode < 2u ? 2 : 1);
+        const float4 a = tc.Load(int3(clamp(q + o, int2(0, 0), int2(cw, ch) - 1), 0));
+        const float near_ = abs(a.w - me.w) / max(me.w, 1e-6);
+        const float w = a.z < 0.5 ? 0.0 : exp(-min(near_ * near_ * 100.0, 20.0)) * exp(-(a.z - 1.0) * 20.0) * exp(-dot(float2(o), float2(o)) * 0.02);
+        n[k] = float3(a.xy, w); mean += a.xy * w; sum += w;
+    }
+    mean /= max(sum, 1e-6);
+    float2 best = me.xy; float bc = 1e9, bm = me.z - 1.0;
+    [loop] for (int j = 0; j < 27; j++)
+    {
+        const float2 v = j == 25 ? me.xy : j == 26 ? mean : n[min(j, 24)].xy;
+        if (j < 25 && n[min(j, 24)].z < 0.02) continue;
+        float d = 0.0;
+        [loop] for (int m = 0; m < 25; m++) d += n[m].z * min(length((v - n[m].xy) / texel), 6.0);   // in cells of 8 pixels
+        const float match = OwnCost(uv, v, cur);
+        const float c = d / max(sum, 1e-6) * 0.2 + match;
+        if (c < bc) { bc = c; best = v; bm = match; }
+    }
+    return float4(best, 1.0 + bm, me.w);
+}
 )HLSL";
 
 static const char *const kWarpEntry[] = { "PSWarpLuma", "PSWarpDown", "PSWarpFlow", "PSWarpSmooth", "PSWarpGame", "PSWarpHud" };
@@ -1551,8 +1587,8 @@ struct WarpGpu
     ID3D12Resource       *mix[2] = {};
     ID3D12PipelineState  *psoMix = nullptr;
     // 1.0.80 t65: what moves by itself, with vectors made from the camera (PSWarpOwn*): its brightness pyramids for the two frames, its motion
-    ID3D12Resource       *ownL[2][kLevels] = {}, *ownF[kLevels] = {};
-    ID3D12PipelineState  *psoOwn[4] = {};                // PSWarpOwnLuma, PSWarpOwnDown, PSWarpOwn, PSWarpOwnMix
+    ID3D12Resource       *ownL[2][kLevels] = {}, *ownF[kLevels] = {}, *ownE[kLevels] = {};
+    ID3D12PipelineState  *psoOwn[5] = {};                // PSWarpOwnLuma, PSWarpOwnDown, PSWarpOwn, PSWarpOwnMix, PSWarpOwnEven
     UINT64 ownId[2] = {}, ownNew = 0, ownOld = 0; UINT ownGen = 0; int ownCur = 0; bool ownFailed = false;
     UINT64 mixId[2] = {}; UINT mixGen = 0; int mixCur = 0; bool mixFailed = false;
     int   fixCur = 0;
@@ -1569,7 +1605,7 @@ struct WarpGpu
     UINT64 outNew = 0;                                  // 1.0.62: the newer frame of the pair flowOut[Out()] holds
     bool  ok = false;
 
-    static const UINT kSrvCount = 4 * kLevels + 6 + 3 * kLevels;  // descriptors it takes in the presenter's SRV heap (+ 4: each fix map (1.0.75) with the light map (1.0.77) after it; + 2: mix; + 3 levels' worth: what moves by itself, t65)
+    static const UINT kSrvCount = 4 * kLevels + 6 + 4 * kLevels;  // descriptors it takes in the presenter's SRV heap (+ 4: each fix map (1.0.75) with the light map (1.0.77) after it; + 2: mix; + 4 levels' worth: what moves by itself, t65)
 
     static D3D12_RESOURCE_BARRIER Tr(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
     {
@@ -1650,7 +1686,7 @@ struct WarpGpu
             pd.PS = { psMixBlob->GetBufferPointer(), psMixBlob->GetBufferSize() };
             if (FAILED(dev->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&psoMix)))) psoMix = nullptr;
         }
-        for (int i = 0; m && psOwn && i < 4; i++)
+        for (int i = 0; m && psOwn && i < 5; i++)
         {
             if (!psOwn[i]) break;
             pd.PS = { psOwn[i]->GetBufferPointer(), psOwn[i]->GetBufferSize() };
@@ -1669,7 +1705,7 @@ struct WarpGpu
 
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        hd.NumDescriptors = 4 * kLevels + 5 + 3 * kLevels;   // + 3: the fix maps (1.0.75), the light map (1.0.77)
+        hd.NumDescriptors = 4 * kLevels + 5 + 4 * kLevels;   // + 3: the fix maps (1.0.75), the light map (1.0.77)
         m = m && SUCCEEDED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
 
         D3D12_HEAP_PROPERTIES hp = {};
@@ -1796,7 +1832,7 @@ struct WarpGpu
         if (psoMix) { psoMix->Release(); psoMix = nullptr; }
         mixId[0] = mixId[1] = 0; mixFailed = false;
         for (auto &o : psoOwn) if (o) { o->Release(); o = nullptr; }
-        for (int l = 0; l < kLevels; l++) for (ID3D12Resource **o : { &ownL[0][l], &ownL[1][l], &ownF[l] }) if (*o) { (*o)->Release(); *o = nullptr; }
+        for (int l = 0; l < kLevels; l++) for (ID3D12Resource **o : { &ownL[0][l], &ownL[1][l], &ownF[l], &ownE[l] }) if (*o) { (*o)->Release(); *o = nullptr; }
         ownId[0] = ownId[1] = ownNew = ownOld = 0; ownFailed = false;
         if (shade) { shade->Release(); shade = nullptr; }
         if (psoShade) { psoShade->Release(); psoShade = nullptr; }
@@ -1980,7 +2016,7 @@ struct WarpGpu
     }
     // 1.0.80 t65: the same with vectors made from the camera, for frame idNew with the one shown before it: the motion of what moves by itself
     // (PSWarpOwn*). frame, gameSrv: this frame and its motion texture; frameOld, gameOld the ones before. Sets t0-t3; the caller sets its own again after.
-    bool OwnOk() const { return ok && psoOwn[3] && !ownFailed; }
+    bool OwnOk() const { return ok && psoOwn[4] && !ownFailed; }
     bool OwnMade(UINT64 idNew, UINT64 idOld) const { return idNew == ownNew && idOld == ownOld; }
     static UINT OwnSrv(int set, int l) { return (UINT)(4 * kLevels + 6 + set * kLevels + l); }
     static UINT OwnRtv(int set, int l) { return (UINT)(4 * kLevels + 5 + set * kLevels + l); }
@@ -1990,9 +2026,9 @@ struct WarpGpu
         UINT tw = 0, th = 0;
         if (!OwnOk() || !MixTarget(gameTex, idNew, gen, tw, th)) return;
         for (int l = 0; l < kLevels; l++)
-            for (int k = 0; k < 3; k++)
+            for (int k = 0; k < 4; k++)
             {
-                ID3D12Resource **t = k < 2 ? &ownL[k][l] : &ownF[l];
+                ID3D12Resource **t = k < 2 ? &ownL[k][l] : k == 2 ? &ownF[l] : &ownE[l];
                 if (!*t && !Tex(t, w[l], h[l], OwnRtv(k, l), OwnSrv(k, l), L"BFI frame warp: what moves by itself")) { ownFailed = true; return; }
             }
         if (gen != ownGen) { ownGen = gen; ownId[0] = ownId[1] = 0; }
@@ -2030,6 +2066,13 @@ struct WarpGpu
             list->SetGraphicsRootDescriptorTable(3, Srv(l < kLevels - 1 ? OwnSrv(2, l + 1) : OwnSrv(old, l)));
             list->SetGraphicsRootDescriptorTable(4, gameSrv);
             Pass(list, psoOwn[2], ownF[l], OwnRtv(2, l), w[l], h[l], wc);
+            // t66: and made to agree with what is around it, there and back (an even number: the answer ends in ownF)
+            for (int k = 0; k < (l == Last() ? 4 : 2); k++)
+            {
+                wc.mode = l == Last() ? (uint32_t)k : 1u;
+                list->SetGraphicsRootDescriptorTable(3, Srv(OwnSrv(k & 1 ? 3 : 2, l)));
+                Pass(list, psoOwn[4], k & 1 ? ownF[l] : ownE[l], OwnRtv(k & 1 ? 2 : 3, l), w[l], h[l], wc);
+            }
         }
         WarpConstants wc = {};
         wc.texelX = 1.0f / (float)tw; wc.texelY = 1.0f / (float)th; wc.mode = apart;
