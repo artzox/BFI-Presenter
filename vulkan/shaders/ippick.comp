@@ -1,13 +1,15 @@
 #version 450
 // Interpolation from both frames, the search (as dx/bfi_presenter.cpp, PSIpPick / IpChoose, 1.0.80): a pass at the game motion's size, once per
 // moment shown, read by the BFI pass (bfi_shade.glsl, IpBoth). dst: xy = the motion, z = 0 both frames, 1 the newer, 2 the one before,
-// 3 as rendered (1.25 / 2.25: a guess), w = with one frame alone, how much its shade is off there.
+// 3 as rendered (1.25 / 2.25: a guess), w = with one frame alone, how much its shade is off there; 8 on top of z: something here may stand still.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;        // the newer frame, linear, clamped
 layout(set = 0, binding = 1) uniform sampler2D flowNew;    // its motion from the game (gameflow.comp, the vectors as they are)
 layout(set = 0, binding = 2) uniform sampler2D srcPrev;    // the frame before
 layout(set = 0, binding = 3) uniform sampler2D flowOld;    // and its motion
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 5) uniform sampler2D softNew;    // the two frames' averages (ipsoft.comp, t61)
+layout(set = 0, binding = 6) uniform sampler2D softOld;
 layout(push_constant) uniform P
 {
     float warp;      // -(1 - f): the newer frame moved back to the moment shown
@@ -53,16 +55,10 @@ vec4 OldFlow(vec2 uv)
 bool InPic(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 // How much the two frames differ along a motion, over a small area (the parts of the picture smaller than it cancel out).
 vec3 IpTone(vec3 c) { return (pc.flags & 1u) != 0u ? max(c, 0.0) / (1.0 + max(c, 0.0)) : c; }
+// (t61, as DX: averaged once for each frame, ipsoft.comp, not again for every comparison)
 float IpDiff(vec2 uv, vec2 m, float f, float g, vec2 size)
 {
-    const vec2 r = 4.0 * size.y / 1080.0 / size;
-    vec3 s = vec3(0.0, 0.0, 0.0);
-    for (int i = 0; i < 5; i++)
-    {
-        const vec2 o = i == 4 ? vec2(0.0, 0.0) : vec2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y);
-        s += IpTone(textureLod(src, uv + m * g + o, 0).rgb) - IpTone(textureLod(srcPrev, uv - m * f + o, 0).rgb);
-    }
-    s = abs(s) / 5.0;
+    const vec3 s = abs(textureLod(softNew, uv + m * g, 0).rgb - textureLod(softOld, uv - m * f, 0).rgb);
     return max(max(s.r, s.g), s.b);
 }
 // 1.0.80 t39: the same over a wider area, for choosing between motions where the vectors don't go with the picture (as DX)
@@ -380,12 +376,25 @@ vec2 IpOff(bool newer, vec2 q, vec2 size)
     return InPic(to) && b.z > 0.5 && b.w > -0.5 && abs(b.w - o.w) <= 0.1 * o.w && !IpRim(newer, to + normalize(s) * r * 2.0, size) ? to - q : vec2(0.0, 0.0);   // (not in a narrow gap)
 }
 
+// t61 (as DX): may something here stand still on the screen (HUD)? None of the frame's pixels under this place the same in both: no, and the
+// picture needn't ask for each of its pixels (bfi_shade.glsl, IpHud). Marked for sure where a place isn't one or 2 x 2 pixels of the frame.
+bool IpMayStand(vec2 at, vec2 msz, vec2 size)
+{
+    const vec2 k = size / msz, uv = at / msz;
+    if (any(greaterThan(abs(k - 2.0), vec2(0.001))) && any(greaterThan(abs(k - 1.0), vec2(0.001)))) return true;
+    if (GameFlow(uv).w < -0.5) return true;
+    const vec2 u = uv + 0.25 / size;
+    const vec4 r = textureGather(src, u, 0), g = textureGather(src, u, 1);
+    vec4 tol = vec4(0.0017);
+    if ((pc.flags & 1u) != 0u) tol = 0.0021 * (0.1 + max(max(r, g), textureGather(src, u, 2)));
+    return any(lessThanEqual(max(abs(r - textureGather(srcPrev, u, 0)), abs(g - textureGather(srcPrev, u, 1))), tol));
+}
 void main()
 {
     const ivec2 q = ivec2(gl_GlobalInvocationID.xy), sz = imageSize(dst);
     if (any(greaterThanEqual(q, sz))) return;
     const vec2 uv = (vec2(q) + 0.5) / vec2(sz), size = vec2(textureSize(src, 0));
-    if (GameFlow(uv).w < -0.5) { imageStore(dst, q, vec4(0.0, 0.0, 3.0, 0.0)); return; }   // HUD: held as rendered
+    if (GameFlow(uv).w < -0.5) { imageStore(dst, q, vec4(0.0, 0.0, 11.0, 0.0)); return; }   // HUD: held as rendered
     SearchStart(uv, size);
     vec4 p = IpChoose(uv, size);
     if (p.z > 0.5 && p.z < 2.5)
@@ -400,5 +409,6 @@ void main()
             if ((nw ? g : f) > 0.02) p.xy += nw ? o / g : -o / f;
         }
     }
+    if (IpMayStand(vec2(q) + 0.5, vec2(sz), size)) p.z += 8.0;
     imageStore(dst, q, p);
 }

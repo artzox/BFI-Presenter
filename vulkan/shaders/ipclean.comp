@@ -5,6 +5,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D raw;
 layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
 layout(push_constant) uniform P { float warp; uint flags; float w, h; } pc;   // w, h: the frame's size
+vec4 Answer(ivec2 q) { vec4 t = texelFetch(raw, q, 0); if (t.z > 7.5) t.z -= 8.0; return t; }   // (t61: without the mark of what may stand still)
 bool Same(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
 void main()
 {
@@ -13,14 +14,15 @@ void main()
     vec2 size = vec2(pc.w, pc.h);
     float k = size.y / 1080.0;
     vec4 t[9]; bool same = true;
-    t[0] = texelFetch(raw, q, 0);
+    t[0] = Answer(q);
+    vec4 mark = vec4(0.0, 0.0, texelFetch(raw, q, 0).z > 7.5 ? 8.0 : 0.0, 0.0);
     for (int i = 1; i < 9; i++)
     {
         int e = i <= 4 ? i - 1 : i;
-        t[i] = texelFetch(raw, clamp(q + ivec2(e % 3 - 1, e / 3 - 1), ivec2(0), s - 1), 0);
+        t[i] = Answer(clamp(q + ivec2(e % 3 - 1, e / 3 - 1), ivec2(0), s - 1));
         same = same && Same(t[i], t[0], size);
     }
-    if (same || t[0].z > 2.5) { imageStore(dst, q, t[0]); return; }
+    if (same || t[0].z > 2.5) { imageStore(dst, q, t[0] + mark); return; }
     float best = 1e9, own = 1e9, n = 0.0; int win = 0;
     for (int a = 0; a < 9; a++)
     {
@@ -34,5 +36,5 @@ void main()
         if (a == 0) own = d;
         if (d < best) { best = d; win = a; }
     }
-    imageStore(dst, q, own <= best + n * k ? t[0] : t[win]);
+    imageStore(dst, q, (own <= best + n * k ? t[0] : t[win]) + mark);
 }

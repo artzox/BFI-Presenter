@@ -295,12 +295,14 @@ bool MenuFrom(vec2 cp, vec2 p, vec2 size)                  // nothing to see her
 }
 bool MenuHere(vec2 cp, vec2 p, vec2 size) { int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
 // t42 (as DX): one decision at odds with all those around it was drawn as a speck, and each of them as a hard block
+vec4 IpAnswer(ivec2 q) { vec4 t = texelFetch(ipFlow, q, 0); if (t.z > 7.5) t.z -= 8.0; return t; }   // (t61: 8 on top: something here may stand still)
 bool IpSame(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
 // t44 (as DX): false where what it would be taken from is HUD -- something that stands still on the screen while the scene moves
 // t45: a light test of its own, as DX
 bool IpHud(vec2 p, vec2 m, vec2 size)
 {
     vec2 q = clamp(p, vec2(0.5), size - 0.5);
+    if (texelFetch(ipFlow, ivec2(q * vec2(textureSize(ipFlow, 0)) / size), 0).z < 7.5) return false;   // t61: the search noted that nothing does
     if (GameFlowRaw(q / size).w < -0.5) return true;       // t49: the HUD capture's (it stands where it stood: for the frame before too)
     ivec2 i = ivec2(q);
     gStillPre = (pc.flags & 16384u) != 0u;
@@ -326,21 +328,25 @@ vec3 IpPic(bool newer, vec2 p, vec2 inv)
     if (RsWindow(p, 2.0)) return newer ? textureLod(preCur, p * inv, 0.0).rgb : textureLod(prePrev, p * inv, 0.0).rgb;
     return newer ? PicCR(srcLin, p, inv) : PicCR(srcPrev, p, inv);
 }
+// (t61, as DX: what fetches the picture stands here once, and IpBoth calls it from one place)
 bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
 {
-    float f = 1.0 + pc.warp, g = -pc.warp;
-    vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size, inv = 1.0 / size;
-    bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
+    const float f = 1.0 + pc.warp, g = -pc.warp;
+    const bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
     c = vec3(0.0);
-    bool hn = p.z < 1.5 && (InOsd(pn) || (moves && IpHud(pn, p.xy * size, size))), ho = (p.z < 0.5 || older) && (InOsd(po) || (moves && IpHud(po, p.xy * size, size)));   // t59: nor from the BFI OSD
-    if (older) { if (ho) return false; c = IpPic(false, po, inv); }
-    else if (p.z > 0.5) { if (hn) return false; c = IpPic(true, pn, inv); }
-    else
+    float w = 0.0;
+    for (int k = 0; k < 2; k++)                            // the newer frame, the one before
     {
-        if (hn && ho) return false;
-        if (!hn) c = IpPic(true, pn, inv);
-        if (hn || (!ho && (pc.warpSrc & 8192u) == 0u)) { vec3 o = IpPic(false, po, inv); c = hn ? o : mix(o, c, f); }   // (Keep shadows with the object goes by the newer frame)
+        // (Keep shadows with the object goes by the newer frame)
+        if (k == 0 ? older : (p.z > 0.5 && !older) || (w > 0.0 && (pc.warpSrc & 8192u) != 0u)) continue;
+        const vec2 q = k == 0 ? cp + p.xy * g * size : cp - p.xy * f * size;
+        if (InOsd(q)) continue;                            // t59: nor from the BFI OSD
+        if (moves) { if (IpHud(q, p.xy * size, size)) continue; }
+        const float a = k == 0 ? f : g;
+        c += IpPic(k == 0, q, 1.0 / size) * a; w += a;
     }
+    if (w <= 0.0) return false;
+    c /= w;
     if (p.z > 0.5)                                         // one frame alone: as bright as the mix beside it
         c = pc.outType == 2u ? max(c + (older ? f : -(1.0 - f)) * p.w, 0.0) : c * (older ? 1.0 + f * p.w : (1.0 + f * p.w) / (1.0 + p.w));
     return true;
@@ -350,7 +356,7 @@ bool IpBoth(vec2 cp, vec2 size, out vec3 c)
     c = vec3(0.0);
     float f = 1.0 + pc.warp, g = -pc.warp;
     ivec2 is = textureSize(ipFlow, 0);
-    vec4 p = texelFetch(ipFlow, clamp(ivec2(cp / size * vec2(is)), ivec2(0), is - 1), 0);
+    vec4 p = IpAnswer(clamp(ivec2(cp / size * vec2(is)), ivec2(0), is - 1));
     if (p.z > 2.5) return false;
     vec2 q = cp / size * vec2(is) - 0.5, t2 = fract(q);
     ivec2 q0 = ivec2(floor(q)), hi = is - 1;
@@ -361,17 +367,19 @@ bool IpBoth(vec2 cp, vec2 size, out vec3 c)
     gSrcPos = older ? po : pn;
     // (ipclean.comp has replaced the ones at odds with their neighbours; mixed between the four nearest where they differ)
     ivec2 nr = ivec2(t2.x < 0.5 ? 0 : 1, t2.y < 0.5 ? 0 : 1);
-    float own = (nr.x != 0 ? t2.x : 1.0 - t2.x) * (nr.y != 0 ? t2.y : 1.0 - t2.y), sum = 0.0;
-    c = vec3(0.0);
+    vec4 e[4]; float wt[4]; float sum = 0.0;
+    e[0] = p; wt[0] = (nr.x != 0 ? t2.x : 1.0 - t2.x) * (nr.y != 0 ? t2.y : 1.0 - t2.y);
     for (int j = 1; j < 4; j++)
     {
         ivec2 o = ivec2(nr.x ^ (j & 1), nr.y ^ (j >> 1));
-        float wt = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
-        vec4 e = texelFetch(ipFlow, clamp(q0 + o, ivec2(0), hi), 0);
-        if (IpSame(e, p, size)) own += wt;
-        else if (e.z < 2.5 && wt > 0.02) { vec3 t; if (IpTake(e, cp, size, t)) { c += t * wt; sum += wt; } }
+        wt[j] = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
+        e[j] = IpAnswer(clamp(q0 + o, ivec2(0), hi));
+        if (IpSame(e[j], p, size)) { wt[0] += wt[j]; wt[j] = 0.0; }
+        else if (e[j].z > 2.5 || wt[j] <= 0.02) wt[j] = 0.0;
     }
-    { vec3 t; if (IpTake(p, cp, size, t)) { c += t * own; sum += own; } }
+    c = vec3(0.0);
+    for (int n = 0; n < 4; n++)
+        if (wt[n] > 0.0) { vec3 t; if (IpTake(e[n], cp, size, t)) { c += t * wt[n]; sum += wt[n]; } }
     if (sum < 0.02) return false;                         // the scene here is under the HUD wherever it could come from: as rendered
     c /= sum;
     gFromPrev = older;

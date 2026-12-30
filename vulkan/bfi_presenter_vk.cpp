@@ -59,6 +59,7 @@
 #include "shaders_spv.h"
 #include "../common/bfi_warpclock.h"
 #include "../common/bfi_autofill.h"
+#include "../common/bfi_tunerest.h"
 #include "../common/bfi_osdrect.h"
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
@@ -68,7 +69,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t60"
+#define BFI_VERSION "1.0.80-t61"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -6621,7 +6622,8 @@ static std::vector<RetiredBuf> retiredBufs;
 // 1.0.77: once settled (8 windows with real motion and no step; 4 when it checks again) the scoring rests -- 2 minutes, then 4, 8
 // and 10 at most -- instead of costing GPU time for scores that keep changing sides within half a percent (Hellraiser, DriveClub-PC)
 static int tuneQuiet = 0; static double tuneRestUntil = 0.0, tuneRestLen = 0.0;
-static bool TuneResting() { return g_shared.warpTune == 2 && tuneRestUntil > Now(); }
+// (t61: nor during a cost test -- what it costs for a while isn't what filling costs)
+static bool TuneResting() { return g_shared.warpTune == 2 && (tuneRestUntil > Now() || cost::Running()); }
 static float TuneCenter()
 {
     if (g_shared.warpTune != 2) { tuneModeSeen = g_shared.warpTune; return g_shared.warpDilate; }
@@ -6790,6 +6792,18 @@ static void ScaleHarvest(int set, const double *e, double base, uint64_t n)
     scT = Now();
 }
 static void ScaleTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneLk); snprintf(w, n, "%s", scText); }
+// t61: a window with or without real motion; without any for a while the scoring rests (common/bfi_tunerest.h)
+static void TuneIdle(bool moving)
+{
+    const double r = tunerest::Window(moving);
+    if (r <= 0.0) return;
+    tuneRestUntil = Now() + r;
+    const float use = std::max(0.0f, tuneC - g_shared.warpTuneLean);
+    static int logs = 0;
+    if (logs++ < 40) LOGI("BFI Presenter: frame warp self-tune: no real motion to learn from -- Edge dilation stays at %.1f; the scoring rests for %.0f s", use, r);
+    std::lock_guard<std::mutex> l(tuneLk);
+    snprintf(tuneText, sizeof(tuneText), "Using %.1f. Waiting for more movement; looks again every %.0f seconds.", use, r);
+}
 // Slot s's readback, from when it was last used (its copy fence was waited for): summed, and every 3 s logged.
 static void TuneHarvest(uint32_t s)
 {
@@ -6821,10 +6835,18 @@ static void TuneHarvest(uint32_t s)
         for (int k = 0; k < 3; k++) { tuneAcc[k] = 0.0; tuneAccD[k] = tuneRbD[s][k]; }
         tuneAccBase = 0.0; tuneAccN = 0; tuneAccFrames = 0; tuneAccT = Now();
     }
-    if (n < 200) return;                                   // hardly any moving edges: not counted
-    for (int k = 0; k < 3; k++) tuneAcc[k] += e[k];
-    tuneAccBase += base; tuneAccN += n; tuneAccFrames++;
-    if (Now() - tuneAccT < 3.0 || tuneAccN == 0) return;
+    if (n >= 200)                                          // hardly any moving edges: not counted
+    {
+        for (int k = 0; k < 3; k++) tuneAcc[k] += e[k];
+        tuneAccBase += base; tuneAccN += n; tuneAccFrames++;
+    }
+    if (Now() - tuneAccT < 3.0) return;
+    if (tuneAccN == 0)
+    {   // t61: nothing moved at all
+        tuneAccT = Now();
+        if (g_shared.warpTune == 2) TuneIdle(false);
+        return;
+    }
     const double m[3] = { tuneAcc[0] / tuneAccN, tuneAcc[1] / tuneAccN, tuneAcc[2] / tuneAccN };
     const int b = m[0] <= m[1] && m[0] <= m[2] ? 0 : (m[1] <= m[2] ? 1 : 2);
     char t[200];
@@ -6876,6 +6898,7 @@ static void TuneHarvest(uint32_t s)
         std::lock_guard<std::mutex> l(tuneLk);
         snprintf(tuneText, sizeof(tuneText), "Settled: using %.1f. Not measuring now (no GPU cost); checks again every %.0f minutes.", use, tuneRestLen / 60.0);
     }
+    else if (g_shared.warpTune == 2) TuneIdle(tuneMoving && tuneAccFrames >= 10);
     for (int k = 0; k < 3; k++) tuneAcc[k] = 0.0;
     tuneAccBase = 0.0; tuneAccN = 0; tuneAccFrames = 0; tuneAccT = Now();
 }

@@ -1,0 +1,23 @@
+#version 450
+// Interpolation from both frames: each frame's averages over a small area (five places), at half its size, for the search's comparisons
+// (ippick.comp, IpDiff; as dx/bfi_presenter.cpp, PSIpSoft, 1.0.80 t61). The search's layout.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 2) uniform sampler2D srcPrev;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D dstNew;
+layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D dstOld;
+layout(push_constant) uniform P { float warp; uint flags; float w, h; } pc;
+vec3 IpTone(vec3 c) { return (pc.flags & 1u) != 0u ? max(c, 0.0) / (1.0 + max(c, 0.0)) : c; }
+void main()
+{
+    const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, imageSize(dstNew)))) return;
+    const vec2 size = vec2(textureSize(src, 0)), uv = (vec2(q) + 0.5) * 2.0 / size, r = 4.0 * size.y / 1080.0 / size;
+    vec3 a = vec3(0.0), b = vec3(0.0);
+    for (int i = 0; i < 5; i++)
+    {
+        const vec2 u = uv + (i == 4 ? vec2(0.0) : vec2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y));
+        a += IpTone(textureLod(src, u, 0).rgb) * 0.2; b += IpTone(textureLod(srcPrev, u, 0).rgb) * 0.2;
+    }
+    imageStore(dstNew, q, vec4(a, 1.0)); imageStore(dstOld, q, vec4(b, 1.0));
+}

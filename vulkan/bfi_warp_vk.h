@@ -58,9 +58,10 @@ struct WarpVk
     uint64_t outNew = 0;                                // 1.0.62: the newer frame of the pair the evened-out motion holds
     // Frame interpolation (1.0.54 test): the newer frame's motion pushed forward to the moment shown (shaders/ipsplat.comp),
     // at the game motion texture's size: two r32ui landing textures and the resolved motion (set 2 binding 6).
-    VkImage        ipImg[4] = {};
-    VkDeviceMemory ipMem[4] = {};
-    VkImageView    ipView[4] = {};
+    static const int kIpImgs = 6;                          // [3] the search's own answer, [4] [5] the two frames' averages (t61)
+    VkImage        ipImg[kIpImgs] = {};
+    VkDeviceMemory ipMem[kIpImgs] = {};
+    VkImageView    ipView[kIpImgs] = {};
     uint32_t       frW = 0, frH = 0;                       // the frame
     uint32_t       ipW = 0, ipH = 0;
     VkDescriptorSetLayout dslI = VK_NULL_HANDLE;
@@ -79,6 +80,8 @@ struct WarpVk
     VkPipeline            psoK = VK_NULL_HANDLE;
     VkShaderModule        csC = VK_NULL_HANDLE;          // t43 (shaders/ipclean.comp): its answer (ipView[3]) tidied up into ipView[2]
     VkPipeline            psoC = VK_NULL_HANDLE;
+    VkShaderModule        csA = VK_NULL_HANDLE;          // t61 (shaders/ipsoft.comp): the two frames' averages for the search
+    VkPipeline            psoA = VK_NULL_HANDLE;
     VkDescriptorSet       setC = VK_NULL_HANDLE;
     VkDescriptorPool      dpK = VK_NULL_HANDLE;
     VkDescriptorSet       setK[2][kStage][kStage] = {};  // [1: compared on the frames from before ReShade's effects, 1.0.80 t39][newer][the one before]
@@ -201,15 +204,17 @@ struct WarpVk
         if (!gameFlowView || !d->CreateComputePipelines || !d->CmdDispatch) return false;
         for (uint32_t i = 0; i < kStage; i++) if (!gameFlowView[i]) return false;
         VkDevice dev = d->device;
-        VkDescriptorSetLayoutBinding b[5] = {};
-        for (int i = 0; i < 5; i++)
+        static const int kB = 9;                               // 0-3 5 6 textures, 4 7 8 written
+        auto stores = [](int i) { return i == 4 || i >= 7; };
+        VkDescriptorSetLayoutBinding b[kB] = {};
+        for (int i = 0; i < kB; i++)
         {
             b[i].binding = (uint32_t)i;
-            b[i].descriptorType = i < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            b[i].descriptorType = stores(i) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         }
         VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        dli.bindingCount = 5; dli.pBindings = b;
+        dli.bindingCount = kB; dli.pBindings = b;
         bool p = d->CreateDescriptorSetLayout(dev, &dli, nullptr, &dslK) == VK_SUCCESS;
         VkPushConstantRange pr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
         VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -220,10 +225,14 @@ struct WarpVk
         psoK = csK ? MakeComputePipeline(d, plK, csK) : VK_NULL_HANDLE;
         csC = MakeShader(d, kIpCleanSpv, sizeof(kIpCleanSpv));
         psoC = csC ? MakeComputePipeline(d, plK, csC) : VK_NULL_HANDLE;
-        if (!psoK || !psoC) return false;
+        csA = MakeShader(d, kIpSoftSpv, sizeof(kIpSoftSpv));
+        psoA = csA ? MakeComputePipeline(d, plK, csA) : VK_NULL_HANDLE;
+        if (!psoK || !psoC || !psoA) return false;
+        for (int i = 4; i < 6; i++)
+            if (!MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, ipW, ipH, &ipImg[i], &ipMem[i], &ipView[i])) return false;
         if (!MakeImgFmt(d, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, ipW, ipH, &ipImg[3], &ipMem[3], &ipView[3])) return false;
         const uint32_t n = 2 * kStage * kStage + 1;             // + 1: the tidying up
-        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 * n }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, n } };
+        VkDescriptorPoolSize ps[2] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 6 * n }, { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * n } };
         VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dpi.maxSets = n; dpi.poolSizeCount = 2; dpi.pPoolSizes = ps;
         if (d->CreateDescriptorPool(dev, &dpi, nullptr, &dpK) != VK_SUCCESS) return false;
@@ -238,19 +247,19 @@ struct WarpVk
             for (uint32_t y = 0; y < kStage; y++)
             {
                 const bool b4 = e == 1 && preView && preView[x] && preView[y];
-                VkDescriptorImageInfo ii[5] = { { lin, b4 ? preView[x] : stageView[x], S }, { lin, gameFlowView[x], G }, { lin, b4 ? preView[y] : stageView[y], S }, { lin, gameFlowView[y], G },
-                                                { VK_NULL_HANDLE, ipView[3], G } };
-                VkWriteDescriptorSet wr[5] = {};
-                for (int k = 0; k < 5; k++)
+                VkDescriptorImageInfo ii[kB] = { { lin, b4 ? preView[x] : stageView[x], S }, { lin, gameFlowView[x], G }, { lin, b4 ? preView[y] : stageView[y], S }, { lin, gameFlowView[y], G },
+                                                { VK_NULL_HANDLE, ipView[3], G }, { lin, ipView[4], G }, { lin, ipView[5], G }, { VK_NULL_HANDLE, ipView[4], G }, { VK_NULL_HANDLE, ipView[5], G } };
+                VkWriteDescriptorSet wr[kB] = {};
+                for (int k = 0; k < kB; k++)
                 {
                     wr[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[k].dstSet = setK[e][x][y]; wr[k].dstBinding = (uint32_t)k;
                     wr[k].descriptorCount = 1; wr[k].pImageInfo = &ii[k];
-                    wr[k].descriptorType = k < 4 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                    wr[k].descriptorType = stores(k) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 }
-                d->UpdateDescriptorSets(dev, 5, wr, 0, nullptr);
+                d->UpdateDescriptorSets(dev, kB, wr, 0, nullptr);
                 if (e || x || y) continue;                     // the tidying up: every texture the search's answer (one is read)
-                for (int k = 0; k < 5; k++) { ii[k].imageView = k < 4 ? ipView[3] : ipView[2]; ii[k].imageLayout = G; wr[k].dstSet = setC; }
-                d->UpdateDescriptorSets(dev, 5, wr, 0, nullptr);
+                for (int k = 0; k < kB; k++) { if (k < 5) ii[k].imageView = k < 4 ? ipView[3] : ipView[2]; ii[k].imageLayout = G; wr[k].dstSet = setC; }
+                d->UpdateDescriptorSets(dev, kB, wr, 0, nullptr);
             }
         return true;
     }
@@ -552,7 +561,7 @@ struct WarpVk
             if (csI[i]) d->DestroyShaderModule(dev, csI[i], nullptr);
             psoI[i] = VK_NULL_HANDLE; csI[i] = VK_NULL_HANDLE;
         }
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < kIpImgs; i++)
         {
             if (ipView[i]) d->DestroyImageView(dev, ipView[i], nullptr);
             if (ipImg[i]) d->DestroyImage(dev, ipImg[i], nullptr);
@@ -563,6 +572,9 @@ struct WarpVk
         if (csK) d->DestroyShaderModule(dev, csK, nullptr);
         if (psoC) d->DestroyPipeline(dev, psoC, nullptr);
         if (csC) d->DestroyShaderModule(dev, csC, nullptr);
+        if (psoA) d->DestroyPipeline(dev, psoA, nullptr);
+        if (csA) d->DestroyShaderModule(dev, csA, nullptr);
+        psoA = VK_NULL_HANDLE; csA = VK_NULL_HANDLE;
         psoC = VK_NULL_HANDLE; csC = VK_NULL_HANDLE; setC = VK_NULL_HANDLE;
         if (dpK) d->DestroyDescriptorPool(dev, dpK, nullptr);
         if (plK) d->DestroyPipelineLayout(dev, plK, nullptr);
@@ -594,7 +606,7 @@ struct WarpVk
     void ToGeneral(DeviceData *d, VkCommandBuffer cb)
     {
         if (inGeneral) return;
-        VkImageMemoryBarrier b[kImgs + 6];
+        VkImageMemoryBarrier b[kImgs + 2 + kIpImgs];
         uint32_t n = 0;
         for (int i = 0; i < kImgs; i++)
             if (img[i]) b[n++] = ImgBarrier(img[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
@@ -603,7 +615,7 @@ struct WarpVk
                                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);   // 1.0.75: undefined -- read as none
         if (shImg) b[n++] = ImgBarrier(shImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                                        VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);   // 1.0.77: read only once made
-        for (int i = 0; i < 4; i++)   // frame interpolation's (the resolved one is in set 2 from the start)
+        for (int i = 0; i < kIpImgs; i++)   // frame interpolation's (the resolved one is in set 2 from the start)
             if (ipImg[i]) b[n++] = ImgBarrier(ipImg[i], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, 0,
                                               VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
@@ -764,9 +776,12 @@ struct WarpVk
         d->CmdPipelineBarrier(cb, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                               0, 1, &mb, 0, nullptr, 0, nullptr);
         struct { float warp; uint32_t flags; float w, h; } pc = { warp, (linear ? 1u : 0u) | (pq ? 2u : 0u) | (contact ? 4u : 0u), (float)frW, (float)frH };
-        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoK);
         d->CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, plK, 0, 1, &setK[before ? 1 : 0][slot][prev], 0, nullptr);
         d->CmdPushConstants(cb, plK, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoA);   // t61: the averages first
+        d->CmdDispatch(cb, (ipW + 7) / 8, (ipH + 7) / 8, 1);
+        Between(d, cb);
+        d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoK);
         d->CmdDispatch(cb, (ipW + 7) / 8, (ipH + 7) / 8, 1);
         Between(d, cb);
         d->CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, psoC);
