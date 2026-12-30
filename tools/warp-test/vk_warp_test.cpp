@@ -340,7 +340,7 @@ int main(int argc, char **argv)
         Constants c = {};
         c.frames = 2; c.method = 2; c.gain = 0.5f; c.knee = 0.75f; c.ceilLin = 1.0f; c.outType = 0;
         c.warp = -0.5f; c.warpPrevN = 1.0f; c.warpSrc = 1u; c.flags = 65536u | 8192u;
-        if (osd) { c.osdA = 496u | 296u << 16; c.osdB = 904u | 424u << 16;   // (four pixels round it, as Osd::Draw notes it) }
+        if (osd) { c.osdA = 496u | 296u << 16; c.osdB = 904u | 424u << 16; }   // (four pixels round it, as Osd::Draw notes it)
         bool made = false, again = true;
         Begin();
         if (!warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &made) || !made || !warp.RecordPick(d, cb, 1, 0, 101, 100, c.warp, false, false, true, false, &again) || again) { printf("RecordPick FAILED\n"); return 1; }
