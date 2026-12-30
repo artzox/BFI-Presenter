@@ -178,15 +178,16 @@ cbuffer GameCam : register(b3) { row_major float4x4 camTo; float4 camSize; };
 float2 PSGameCam(float4 pos : SV_Position) : SV_Target
 {
     const float2 p = min(floor(pos.xy) * 2.0, camSize.xy - 1.0), uv = (p + 0.5) / camSize.xy;
+    float2 own = float2(0.0, 0.0);
     [branch] if (camSize.z > 0.5)
     {
         float a = 0.0;
         [unroll] for (int i = 0; i < 4; i++) a = max(a, gKind.Load(int3(int2(p) + int2(i & 1, i >> 1), 0)).a);
-        if (a > 0.25) return camSize.ww;                   // moves by itself: no vector (gcam::kNone)
+        if (a > 0.25) own = camSize.ww;                    // moves by itself: marked by this much more (gcam::kNone)
     }
     const float4 q = mul(camTo, float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, gDepth.Load(int3(int2(p), 0)), 1.0));
-    if (!(q.w > 1e-6)) return float2(0.0, 0.0);            // behind the camera then
-    return float2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5) - uv;
+    if (!(q.w > 1e-6)) return own;                        // behind the camera then
+    return float2(q.x / q.w * 0.5 + 0.5, 0.5 - q.y / q.w * 0.5) - uv + own;
 }
 )HLSL";
 static ID3D11PixelShader *ps = nullptr; static ID3D11Buffer *cb = nullptr;
@@ -278,7 +279,7 @@ static void AtPresent()
     if (!mvTex || mvW != W || mvH != H)
     {
         SafeRelease(mvRtv); SafeRelease(mvTex);
-        D3D11_TEXTURE2D_DESC td = {}; td.Width = W; td.Height = H; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R16G16_FLOAT; td.SampleDesc.Count = 1;
+        D3D11_TEXTURE2D_DESC td = {}; td.Width = W; td.Height = H; td.MipLevels = td.ArraySize = 1; td.Format = DXGI_FORMAT_R32G32_FLOAT /* the mark leaves too little of 16 bits */; td.SampleDesc.Count = 1;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         if (FAILED(g_dev11->CreateTexture2D(&td, nullptr, &mvTex)) || FAILED(g_dev11->CreateRenderTargetView(mvTex, nullptr, &mvRtv))) { Fail("no memory for its vectors"); return; }
         mvW = W; mvH = H;

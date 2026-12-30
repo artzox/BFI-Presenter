@@ -228,10 +228,10 @@ static void Alive(const char *w) { const HRESULT h = g_device->GetDeviceRemovedR
 // to stand halfway; again in the same moment the search isn't made anew; and with other motion sizes its texture is.
 static void Between(PFN_D3DCompile comp)
 {
-    ID3DBlob *pick = nullptr, *tidy = nullptr, *soft = nullptr, *pic = nullptr; const double t0 = Now();
-    CHECK(Compile(comp, "PSIpPick", "ps_5_0", &pick)); CHECK(Compile(comp, "PSIpClean", "ps_5_0", &tidy)); CHECK(Compile(comp, "PSIpSoft", "ps_5_0", &soft)); printf("  the search compiled in %.0f s\n", Now() - t0); fflush(stdout); const double t1 = Now();
+    ID3DBlob *pick = nullptr, *tidy = nullptr, *soft = nullptr, *nearB = nullptr, *pic = nullptr; const double t0 = Now();
+    CHECK(Compile(comp, "PSIpPick", "ps_5_0", &pick)); CHECK(Compile(comp, "PSIpClean", "ps_5_0", &tidy)); CHECK(Compile(comp, "PSIpSoft", "ps_5_0", &soft)); CHECK(Compile(comp, "PSIpNear", "ps_5_0", &nearB)); printf("  the search compiled in %.0f s\n", Now() - t0); fflush(stdout); const double t1 = Now();
     CHECK(Compile(comp, "PSMain", "ps_5_0", &pic)); printf("  the picture's shader in %.0f s\n", Now() - t1); fflush(stdout);
-    ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false)); IpPick ip; CHECK(ip.Init(g_device, rs, g_shBlob[0], pick, tidy, soft)); if (!ip.Ok()) return;
+    ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false)); IpPick ip; CHECK(ip.Init(g_device, rs, g_shBlob[0], pick, tidy, soft, nearB)); if (!ip.Ok()) return;
     ID3D12PipelineState *pso = nullptr; D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = rs; pd.VS = { g_shBlob[0]->GetBufferPointer(), g_shBlob[0]->GetBufferSize() }; pd.PS = { pic->GetBufferPointer(), pic->GetBufferSize() };
     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15; pd.SampleMask = UINT_MAX; pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R10G10B10A2_UNORM; pd.SampleDesc.Count = 1; CHECK(SUCCEEDED(g_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso))));
@@ -256,7 +256,7 @@ static void Between(PFN_D3DCompile comp)
         l->SetDescriptorHeaps(1, &vh); l->SetGraphicsRootSignature(rs); l->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
         for (int i = 1; i < 14; i++) if (i != 9 && i != 8 && i != 10 && i != 13) l->SetGraphicsRootDescriptorTable(i, G(i == 5 || i == 7 ? 1 : i == 4 ? 2 : i == 11 ? 3 : i == 12 ? 6 : 0));
         const UINT64 v = ++g_presFenceVal; CHECK(ip.Size(g_device, tx[2], W, H, V(10), vs, [&](UINT64 f) { WaitFence(g_presFence, f, g_gameFenceEvent); }));
-        IpPick::Key k; memset(&k, 0, sizeof(k)); k.id = 5; k.prev = 4; k.a = tx[2]; k.b = tx[3]; k.warp = c.warp; k.mode = c.warpFixMode; k.flags = IpPick::KeyFlags(c.flags); ip.Draw(l, k, G(3), G(10), vs, v);
+        IpPick::Key k; memset(&k, 0, sizeof(k)); k.id = 5; k.prev = 4; k.a = tx[2]; k.b = tx[3]; k.warp = c.warp; k.mode = c.warpFixMode; k.flags = IpPick::KeyFlags(c.flags); ip.Draw(l, k, G(3), G(10), vs, v, G(0));
         const D3D12_VIEWPORT vp = { 0, 0, (float)W, (float)H, 0, 1 }; const D3D12_RECT sc = { 0, 0, (LONG)W, (LONG)H }; auto rt = R(4); l->SetPipelineState(pso); l->RSSetViewports(1, &vp); l->RSSetScissorRects(1, &sc); l->OMSetRenderTargets(1, &rt, FALSE, nullptr);
         l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); l->DrawInstanced(3, 1, 0, 0); for (auto &x : b) std::swap(x.Transition.StateBefore, x.Transition.StateAfter); b[5].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE; l->ResourceBarrier(6, b);
         D3D12_TEXTURE_COPY_LOCATION ds = {}, s = {}; ds.pResource = rb; ds.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; ds.PlacedFootprint.Footprint = { DXGI_FORMAT_R10G10B10A2_UNORM, W, 260, 1, (W * 4 + 255) & ~255u }; s.pResource = tx[4]; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; D3D12_BOX bx = { 0, 0, 0, W, 260, 1 };
@@ -267,6 +267,46 @@ static void Between(PFN_D3DCompile comp)
         CHECK(run == 0 ? ip.made == 1 && ip.reused == 0 : run == 1 ? ip.made == 1 && ip.reused == 1 : ip.made == 2);
     }
     ip.Free();
+}
+// 1.0.80 t65: what moves by itself with vectors made from the camera (WarpGpu::RecordOwn): someone in stripes walks 24 pixels right in front of a
+// scene that goes 200 left; the vectors say -200 for him too, marked. His own motion has to come out, and nothing else change.
+static void Own(PFN_D3DCompile comp)
+{
+    ID3DBlob *w[kWarpShN] = {}, *own[4] = {}; for (int i = 0; i < kWarpShN; i++) CHECK(Compile(comp, kWarpEntry[i], "ps_5_0", &w[i])); for (int i = 0; i < 4; i++) CHECK(Compile(comp, kShEntry[kShOwn + i], "ps_5_0", &own[i]));
+    ID3D12RootSignature *rs = nullptr; CHECK(MakeRootSig(g_device, &rs, false));
+    ID3D12DescriptorHeap *rh = nullptr, *vh = nullptr; D3D12_DESCRIPTOR_HEAP_DESC d = { D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0 }; g_device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&rh));
+    d = { D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4 + WarpGpu::kSrvCount, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0 }; g_device->CreateDescriptorHeap(&d, IID_PPV_ARGS(&vh)); const UINT vs = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto R = [&](int i) { auto h = rh->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * rstep; return h; }; auto G = [&](int i) { auto h = vh->GetGPUDescriptorHandleForHeapStart(); h.ptr += i * vs; return h; };
+    WarpGpu wg; CHECK(wg.Init(g_device, rs, g_shBlob[0], w, vh, 4, W, H, nullptr, nullptr, nullptr, nullptr, own)); CHECK(wg.OwnOk()); if (!wg.OwnOk()) return;
+    const UINT FW = W / 2, FH = H / 2; ID3D12Resource *tx[4];                 // 0 new, 1 old, 2 new's motion, 3 old's
+    for (int i = 0; i < 4; i++) { tx[i] = Tex(i < 2 ? W : FW, i < 2 ? H : FH, i < 2 ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT, true); g_device->CreateRenderTargetView(tx[i], nullptr, R(i)); auto h = vh->GetCPUDescriptorHandleForHeapStart(); h.ptr += i * vs; g_device->CreateShaderResourceView(tx[i], nullptr, h); }
+    for (int run = 0; run < 3; run++)                    // (the last with a frame left out: the vectors stay one frame's)
+    {
+        const int apart = run == 2 ? 2 : 1, step = 24 * apart; const UINT64 nid = run == 0 ? 5 : run == 1 ? 6 : 8, oid = run == 0 ? 4 : run == 1 ? 5 : 6;
+        ID3D12GraphicsCommandList *l = Open(pres, g_presFence); D3D12_RESOURCE_BARRIER b[4];
+        for (int i = 0; i < 4; i++) { b[i] = Transition(tx[i], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET); } l->ResourceBarrier(4, b);
+        for (int i = 0; i < 4; i++)
+        {
+            const int at = 400 + run * 24 - (i & 1 ? step : 0) + (run == 2 ? 24 : 0); const float bg[4] = { .25f, .3f, .3f, 1 }, mv[4] = { -200.0f / W, 0, 1, .1f }, who[4] = { -200.0f / W, 0, 0, .5f };
+            l->ClearRenderTargetView(R(i), i < 2 ? bg : mv, 0, nullptr);
+            if (i < 2) for (int k = 0; k < 40; k++) { const float t = .1f + .8f * ((k * 7) % 11) / 10.0f, c[4] = { t, t, t, 1 }; const D3D12_RECT r = { at, 100 + k * 10, at + 120, 110 + k * 10 }; l->ClearRenderTargetView(R(i), c, 1, &r); const float c2[4] = { 1 - t, t, .5f, 1 }; const D3D12_RECT r2 = { at + (k * 13) % 80, 100 + k * 10, at + (k * 13) % 80 + 30, 110 + k * 10 }; l->ClearRenderTargetView(R(i), c2, 1, &r2);
+                                              const D3D12_RECT s = { (LONG)((k * 97) % W), 0, (LONG)((k * 97) % W + 9), (LONG)H }; if (s.right < at || s.left > at + 120) l->ClearRenderTargetView(R(i), c2, 1, &s); }
+            else { const D3D12_RECT r = { at / 2, 50, at / 2 + 60, 250 }; l->ClearRenderTargetView(R(i), who, 1, &r); }
+        }
+        for (auto &x : b) { x.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET; x.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; } l->ResourceBarrier(4, b);
+        Constants c; memset(&c, 0, sizeof(c)); l->SetDescriptorHeaps(1, &vh); l->SetGraphicsRootSignature(rs); l->SetGraphicsRoot32BitConstants(0, sizeof(c) / 4, &c, 0); for (int i = 1; i < 14; i++) if (i != 9 && i != 8 && i != 10 && i != 13) l->SetGraphicsRootDescriptorTable(i, G(0));
+        l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); if (run) wg.ownId[0] = wg.ownId[1] = 0;
+        wg.RecordOwn(l, G(0), G(2), G(1), G(3), tx[2], nid, oid, 7, false); CHECK(wg.OwnMade(nid, oid)); D3D12_GPU_DESCRIPTOR_HANDLE got = {}; wg.MixFor(nid, 7, got); CHECK(got.ptr != 0);
+        for (auto &x : b) { x.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE; x.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON; } l->ResourceBarrier(4, b);
+        ID3D12Resource *m = wg.mix[wg.mixCur]; D3D12_RESOURCE_BARRIER mb = Transition(m, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE); l->ResourceBarrier(1, &mb);
+        const UINT pitch = (FW * 8 + 255) & ~255u; D3D12_TEXTURE_COPY_LOCATION ds = {}, s = {}; ds.pResource = rb; ds.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; ds.PlacedFootprint.Footprint = { DXGI_FORMAT_R16G16B16A16_FLOAT, FW, FH, 1, pitch }; s.pResource = m; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        l->CopyTextureRegion(&ds, 0, 0, 0, &s, nullptr); std::swap(mb.Transition.StateBefore, mb.Transition.StateAfter); l->ResourceBarrier(1, &mb);
+        const UINT64 v = ++g_presFenceVal; Send(pres, g_presQueue, g_presFence, v); while (g_presFence->GetCompletedValue() < v) Sleep(1); uint8_t *q = nullptr; rb->Map(0, nullptr, (void **)&q);
+        auto half = [](uint16_t h) { const int e = h >> 10 & 31; const float f = e ? ldexpf(1024 + (h & 1023), e - 25) : ldexpf(h & 1023, -24); return h & 32768 ? -f : f; };
+        const int at = (400 + run * 24 + (run == 2 ? 24 : 0)) / 2; int in = 0, off = 0, out = 0, wrong = 0; for (int y = 0; y < (int)FH; y++) for (int x = 0; x < (int)FW; x++) { const uint16_t *p = (const uint16_t *)(q + y * pitch) + 4 * x; const float mx = half(p[0]) * W, my = half(p[1]) * H; const bool who = x >= at && x < at + 60 && y >= 50 && y < 250; (who ? in : out)++; if (who ? fabsf(mx - 24) > 1 || fabsf(my) > 1 || half(p[2]) < 1.5f : fabsf(mx + 200) > .5f || half(p[2]) != 1.0f) (who ? off : wrong)++; }
+        printf("  what moves by itself, %d frame(s) apart: %.1f%% of it off its motion, %d places of the rest changed\n", apart, 100.0 * off / in, wrong); CHECK(off < 0.03 * in && wrong == 0); rb->Unmap(0, nullptr); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
+    }
+    wg.Release();
 }
 static void Find()
 {
@@ -307,7 +347,7 @@ int main()
     gmo::state = 1;
 
     if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
-    if (getenv("FIND_FIRST")) { Play(1); if (atoi(getenv("FIND_FIRST")) > 1) Lens(); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
+    if (getenv("FIND_FIRST")) { Own((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile")); Play(1); if (atoi(getenv("FIND_FIRST")) > 1) Lens(); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
@@ -323,6 +363,7 @@ int main()
     { gmo::EnsureLayer(false); Play(2); Alive("the full layer"); CHECK(!gmo::LayerSmall()); CHECK(layerAt[0] == 1 && layerAt[1] == 0); }
     lag = true; Play(3); lag = false; Alive("the presenter's reads a frame late");
     Play(13); Alive("13 s on: idle slots given back"); int used = 0; for (auto t : g_slotUsed) used += Now() - t < 10.0; printf("  %d slots gone round, %d with textures\n", used, Pre()); CHECK(Pre() <= used);
+    Own((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile"));
     Between((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile"));
     ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 6.0, 60) && ipbrake::on.load()); ipbrake::on = false;
     ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::Second(true, 6.0, 60));

@@ -11,10 +11,10 @@ def sh(*a):
 def build():
     rd = lambda p: open(os.path.join(ROOT, p), encoding='utf-8').read()
     cut = lambda s, n: s[s.index('static const char %s[] = R"HLSL(' % n):].split('R"HLSL(', 1)[1].split(')HLSL"', 1)[0]
-    main = rd('dx/bfi_presenter.cpp'); PASS[0] = 'PSIpPick' in main; CLEAN[0] = 'PSIpClean' in main; SOFT[0] = 'PSIpSoft' in main
+    main = rd('dx/bfi_presenter.cpp'); PASS[0] = 'PSIpPick' in main; CLEAN[0] = 'PSIpClean' in main; SOFT[0] = 'PSIpSoft' in main; NEAR[0] = 'PSIpNear' in main
     # (one target per pass here: the two averages one after the other)
     open(T + '/main.hlsl', 'w').write(cut(main, 'kShader') + (''.join('\nfloat4 PSSoft%s(float4 pos : SV_Position) : SV_Target { return PSIpSoft(pos).%s; }\n' % (x, x.lower()) for x in 'AB') if SOFT[0] else '')); open(T + '/warp.hlsl', 'w').write(cut(rd('dx/bfi_warp.h'), 'kWarpShader'))
-    for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + ((('main', 'PSIpClean'),) if 'PSIpClean' in main else ()) + ((('main', 'PSSoftA'), ('main', 'PSSoftB')) if SOFT[0] else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
+    for f, e in (('main', 'PSMain'),) + ((('main', 'PSIpPick'),) if 'PSIpPick' in main else ()) + ((('main', 'PSIpClean'),) if 'PSIpClean' in main else ()) + ((('main', 'PSSoftA'), ('main', 'PSSoftB')) if SOFT[0] else ()) + ((('main', 'PSIpNear'),) if NEAR[0] else ()) + (('warp', 'PSWarpGame'), ('warp', 'PSWarpHud'), ('warp', 'PSWarpHudLayer'), ('warp', 'PSWarpShade')):
         sh('glslangValidator', '-D', '-V', '-S', 'frag', '-e', e, '--source-entrypoint', e, '--hlsl-offsets', '--stb', 'frag', '0', '--ssb', 'frag', '100', '--scb', 'frag', '200', T + '/%s.hlsl' % f, '-o', T + '/%s.spv' % e)
     open(T + '/v.vert', 'w').write('#version 450\nvoid main(){vec2 u=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);gl_Position=vec4(u*2.0-1.0,0,1);}'); sh('glslangValidator', '-V', T + '/v.vert', '-o', T + '/v.spv')
     vs = os.path.join(ROOT, 'vulkan/shaders'); sh('glslangValidator', '-V', vs + '/gameflow.comp', '-o', T + '/gameflow.spv'); sh('glslangValidator', '-V', vs + '/shademap.comp', '-o', T + '/shademap.spv'); PASS_VK[0] = os.path.exists(vs + '/ippick.comp') and not sh('glslangValidator', '-V', vs + '/ippick.comp', '-o', T + '/ippick.spv'); SOFT[1] = os.path.exists(vs + '/ipsoft.comp') and not sh('glslangValidator', '-V', vs + '/ipsoft.comp', '-o', T + '/ipsoft.spv'); CLEAN[1] = os.path.exists(vs + '/ipclean.comp') and not sh('glslangValidator', '-V', vs + '/ipclean.comp', '-o', T + '/ipclean.spv'); sh('glslangValidator', '-V', '-DOUT_FMT=rgba8', vs + '/bfi.comp', '-o', T + '/bfi.spv')
@@ -34,6 +34,7 @@ PASS = [False]  # 1.0.80 t18: the search in a pass of its own
 PASS_VK = [False]                 # the same in the Vulkan layer (1.0.80 t28)
 CLEAN = [False, False]                        # the search's answer tidied up in a pass of its own (1.0.80 t43)
 SOFT = [False, False]                         # the frames' averages for the search made beforehand (1.0.80 t61)
+NEAR = [False]                                # the nearest things around, for the search (1.0.80 t65)
 KEEP = [False]   # Keep shadows with the object: off as in the presenter, on for the tests that ask for it
 MH = min(270, H // 2); MW = (W * MH + H // 2) // H
 FULL = [float(W), float(H), 0.0, 0.0]; HALF = [W / 2.0, H / 2.0, 0.0, 0.0]
@@ -67,8 +68,10 @@ class DX:
         if interp and BOTH: t[13] = f.oldflow
         if interp and BOTH and PASS[0] and SOFT[0]:
             for r, e in ((11, 'PSSoftA'), (12, 'PSSoftB')): t[r] = dx_pass(e, W // 2, H // 2, c, 0, {k: t[k] for k in (0, 5, 6)}, 1, (0, 17), 'rgb10a2')[0]
+        if interp and BOTH and NEAR[0]: t[2] = dx_pass('PSIpNear', (flow[1] + 7) // 8 * 2, (flow[2] + 7) // 8, c, 0, {3: flow, 13: t[13]}, 1, (0, 17))[0]
         if interp and BOTH and PASS[0]: t[13] = dx_pass('PSIpPick', flow[1], flow[2], c, 0, t, 1, (0, 17))[0]
         if interp and BOTH and PASS[0] and CLEAN[0]: t[13] = dx_pass('PSIpClean', flow[1], flow[2], c, 0, {0: f.cur, 13: t[13]}, 1, (0, 17))[0]
+        t[2] = f.cur
         if KEEP[0]: t[16] = dx_pass('PSWarpShade', MW, MH, blob('4fI', [1 / MW, 1 / MH, 1 / W, 1 / H, (2 if layer else 0) | 256 << 8]), 0, {0: f.cur, 1: flow, 2: f.prev, **({14: layer} if layer else {})}, 1, (0, 15))[0]
         return dx_pass('PSMain', W, H, c, 0, t, 1, (0, 17), 'rgba32f')[0]
 class VK:

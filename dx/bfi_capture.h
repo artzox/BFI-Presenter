@@ -190,11 +190,11 @@ static void More(Frame &f, UINT64 id, int s, float warp, float lag)   // t9: wha
              (unsigned long long)k.Nt, k.sht, (unsigned long long)k.newest, warp, lag);
     f.more = t;
 }
-static void Place(Frame &f)                              // FrameCaptureArea: a lower corner instead of the middle (HUD)
+static void Place(Frame &f)                              // FrameCaptureArea: a corner instead of the middle (HUD, what darkens the edges)
 {
     const int a = g_shared.capArea;
-    if (a == 1) f.pic.x = (f.W - f.pic.w) & ~1u; else if (a == 2) f.pic.x = 0;
-    if (a) f.pic.y = (f.H - f.pic.h) & ~1u;
+    if (a == 1 || a == 3) f.pic.x = (f.W - f.pic.w) & ~1u; else if (a) f.pic.x = 0;
+    if (a > 2) f.pic.y = 0; else if (a) f.pic.y = (f.H - f.pic.h) & ~1u;
 }
 static void Middle(Frame &f, UINT s)                     // the kept part of the picture
 {
