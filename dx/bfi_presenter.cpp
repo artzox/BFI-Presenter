@@ -301,7 +301,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t68"
+#define BFI_ADDON_VERSION "1.0.80-t69"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3276,6 +3276,7 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
     float2 mb = m[0], m1 = m[0], m2 = m[0], done[13];
     int nd = 0;
     float nb = -1.0, eb = -1.0, n1w = -1.0, n2w = -1.0;   // shown in both; in one, with what hides it in the other; in the newer, unexplained
+    float hw = 1e-9, he = 1e9; float2 mg = m[0];          // (t69) the same thing at both ends, by its distance alone
     bool cov = false;                                     // (t65: the one before has something nearer in its place, so it can't show it)
     bool newer = true, hudBy = false, hudNew = false;
     float hudW = -1.0; float2 mh = m[0];
@@ -3312,6 +3313,14 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
         // (its place in the one before under the HUD: nothing says it wasn't there -- as good as shown in both, from the newer alone)
         if (inN && hO && (hudW < 0.0 || a.w > hudW * 1.03)) { hudW = a.w; mh = v; hudNew = true; }
         else if (hN && InPic(qo) && b.z > 0.5 && b.w > -0.5 && !hO && fits && !hudNew && b.w > hudW * 1.03) { hudW = b.w; mh = v; }
+        // (t69: the same thing at both ends, though the vectors there lead a little aside: a limb that bends or turns back. If nothing better is
+        // found it is this, not what is behind it -- the scene showed through a sleeve and a knee. Only with people measured from the
+        // picture, dx/bfi_gamecam11.h: with a game's own vectors it closed the gaps between arm and body)
+        [branch] if (((uint)warpFixMode & 512u) != 0 && !(inN && inO) && okO && !hN && InPic(qn) && a.z > 0.5 && a.w > -0.5 && dw < 0.1 && length((a.xy - v) * g * size) < 0.022 * size.y)
+        {
+            const float e = IpDiff(uv, v, f, g, size), w = min(a.w, b.w);
+            if (w > hw * 1.1 || (w > hw * 0.9 && e < he)) { hw = w; he = e; mg = v; }
+        }
         // (the road rushing at the camera is a good deal nearer a frame later)
         if (inN && inO && dw < (fits ? 0.35 : 0.1))
         {
@@ -3331,6 +3340,11 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
     }
     // beside or under see-through HUD: the nearest thing one frame has clear of it, before what is behind that
     if (hudW > 0.0 && hudW > max(nb, n1w) * 1.03) { nb = -1.0; n1w = hudW; m1 = mh; newer = hudNew; }
+    [branch] if (hw > max(max(nb, n1w), n2w) * 1.1)
+    {
+        if (nb > -0.5 && eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
+        if (he < (nb > -0.5 ? 2.0 * eb + 0.06 : 0.3)) { nb = hw; mb = mg; eb = he; n1w = n2w = -1.0; }
+    }
     if (n1w < -0.5 && n2w > -0.5) { cov = false; n1w = n2w; m1 = m2; newer = true; }
     const bool one = n1w > -0.5;
     if (nb > -0.5 && eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
