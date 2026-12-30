@@ -180,12 +180,11 @@ int main(int argc, char **argv)
             for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, [] { Osd::Draw(d, 0, false, false, 1.0f); });
             char f[64]; snprintf(f, sizeof(f), "out/osd_%d.ppm", n); Save(f, W, H);
         }
-        // Random: every corner comes up, never the middle, and another place for another start
-        int seen = 0, alike = 0; float widest = 0;
-        for (unsigned long long i = 0; i < 400; i++) { const Osd::Place a = Osd::Random(i * 7919), b = Osd::Random(i * 7919 + 1); seen |= 1 << a.corner; widest = std::max(widest, std::max(a.x / 0.2f, a.y * 6.0f)); alike += a.corner == b.corner && std::fabs(a.x - b.x) < 0.005f && std::fabs(a.y - b.y) < 0.005f; }
-        CHECK(seen == 15 && widest <= 1.0f && widest > 0.95f && alike < 8);
+        // Random: every corner comes up, about as often
+        int seen[4] = {}; for (unsigned long long i = 0; i < 4000; i++) seen[Osd::CornerOf(i * 7919)]++;
+        CHECK(std::min({ seen[0], seen[1], seen[2], seen[3] }) > 850);
         W = 1280; H = 720; for (int i = 0; i < 4; i++) Frame(W, H, 0, 0, false, 0, [] { Osd::Draw(d, 4, false, false, 1.0f); });
-        CHECK(Osd::drawnRect[0] >= 0 && Osd::drawnRect[1] >= 0 && Osd::drawnRect[2] <= 1280 && Osd::drawnRect[3] <= 720);
+        CHECK((Osd::drawnRect[0] < 20 || Osd::drawnRect[2] > 1260) && (Osd::drawnRect[1] < 20 || Osd::drawnRect[3] > 700));
         W = w0; H = h0; Run(2);
     }
     // ---- a narrow window

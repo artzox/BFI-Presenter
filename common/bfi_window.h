@@ -566,7 +566,6 @@ static void FillRows(const Status &st, Settings &s)
         const int now = afill::state.load();
         if (!s.enabled) ui::Note("Only with BFI on: the last frame is repeated now.");
         else ui::Note("Now: %s", now == 2 ? "Halfway. The game misses many flashes." : now == 1 ? "Frame warp, only the missing flashes." : "Repeat. The game has a frame for every flash, so nothing extra runs.");
-        if (now < 2 && afill::dear.load() <= 2) ui::Note(afill::dear.load() == 2 ? "Halfway cost the game too many frames here." : "Filling cost the game too many frames here.");
         ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "For Halfway. Checks every place in both frames: cleaner gaps between arms and body. A little more graphics card time.");
     }
     else if (s.frameWarp && s.warpInterp)
@@ -1329,7 +1328,7 @@ static void TabHelp(const Status &st, Settings &s)
     ui::Toggle("Show it", s.osd, kDef.osd, kMain, "Frame rate, lost frames, frame-time graph and load, over the game. ({osd})");
     if (s.osd)
     {
-        ui::Choice("Position", s.osdCorner, kDef.osdCorner, kMain, { "Top left", "Top right", "Bottom left", "Bottom right", "Random" }, "Where the display sits. Random: another place near the corners at each start, to protect an OLED screen.");
+        ui::Choice("Position", s.osdCorner, kDef.osdCorner, kMain, { "Top left", "Top right", "Bottom left", "Bottom right", "Random" }, "Where the display sits. Random: one of the four corners, chosen again at each start, to protect an OLED screen.");
         ui::Toggle("Frame-time graph", s.osdGraph, kDef.osdGraph, kFull, "Shows the time of each frame as a line.");
         ui::Toggle("CPU / GPU load", s.osdLoads, kDef.osdLoads, kFull, "Shows how busy the processor and the graphics card are.");
         ui::Slider("Size", s.osdScale, 0.75f, 2.5f, kDef.osdScale, "%.2f", kFull, "The size of the display.");

@@ -298,7 +298,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t57"
+#define BFI_ADDON_VERSION "1.0.80-t58"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -427,7 +427,7 @@ struct Settings
                               // scale has the other sign
     int   autoReload = 1;     // AutoReloadIni (1.0.77): BFIPresenter.ini edited while the game runs is picked up within a second or two
     int   osd = 0;            // Osd: the in-game on-screen display (common/bfi_osd.h), Ctrl+Shift+F
-    int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 another place at each start (1.0.80 t57)
+    int   osdCorner = 1;      // OsdCorner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 one of the four by chance at each start (1.0.80 t57)
     int   osdGraph = 1;       // OsdGraph: frame-time graph
     int   osdLoads = 1;       // OsdLoads: CPU / GPU load
     float osdScale = 1.0f;    // OsdScale: text size
@@ -8842,8 +8842,8 @@ static DWORD WINAPI PresenterThread(void *)
                     static int n = 0;
                     if (n++ < 100) LOGI("BFI Presenter: missing flashes, Automatic: %s%s (%.0f fps, %d of %.0f flashes without a new frame, GPU %.0f%%)", afill::Name(now),
                                         ev == afill::kStart ? ", as this game's last session ended" : ev == afill::kUp ? ": the game falls short" : ev == afill::kFull ? ": the game holds its rate" :
-                                        ev == afill::kFgOn ? ": frame generation started, judged anew" : ev == afill::kFgOff ? ": frame generation stopped, judged anew" : ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", to see whether the filling costs the game its frames" :
-                                        ev == afill::kKept ? " for now: the game is faster this way" : " again: it made no difference",
+                                        ev == afill::kFgOn ? ": frame generation started, judged anew" : ev == afill::kFgOff ? ": frame generation stopped, judged anew" : ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", for a few seconds: does the game hold its rate without the filling?" :
+                                        ev == afill::kKept ?  ": it does, the filling had held it back" : ": it does not, filled again",
                                         g_status.gameFps, secFrameRepeats, full, g_status.gpuLoad);
                     if (s.learnPerGame && !g_status.fgActive && ev != afill::kTry && ev != afill::kStart && ev != afill::kFgOff) g_learnFill = now;
                 }
