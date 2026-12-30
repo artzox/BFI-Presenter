@@ -48,20 +48,31 @@ static void Written(uint64_t res, const float *f)
     cams[res] = c;
     if (res == bound) { cur = c; have = true; uses++; }
 }
-static bool Mine(device *dev, resource r) { const resource_desc d = dev->get_resource_desc(r); return d.type == resource_type::buffer && d.buffer.size == kBytes; }
-static bool Working() { return g_dx11.load(std::memory_order_relaxed) && g_active.load(std::memory_order_relaxed) && g_shared.frameWarp && g_shared.warpGame && g_shared.gameCam; }
-static void on_map(device *dev, resource r, uint64_t off, uint64_t, map_access access, void **data)
+// Asked of DX11 itself. ReShade's calls that return a structure (get_resource_desc, get_resource_from_view) can't be used from here: ReShade is
+// built with MSVC, this with GCC, and they disagree on where a member function's result goes -- it was written over ReShade's device (t61, t62).
+static bool Mine(resource r)
 {
-    if (access == map_access::read_only || off != 0 || !data || !*data || !Working() || !Mine(dev, r)) return;
+    auto *res = (ID3D11Resource *)r.handle;
+    D3D11_RESOURCE_DIMENSION t = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    if (res) res->GetType(&t);
+    if (t != D3D11_RESOURCE_DIMENSION_BUFFER) return false;
+    D3D11_BUFFER_DESC d = {};
+    ((ID3D11Buffer *)res)->GetDesc(&d);
+    return d.ByteWidth == kBytes;
+}
+static bool Working() { return g_dx11.load(std::memory_order_relaxed) && g_active.load(std::memory_order_relaxed) && g_shared.frameWarp && g_shared.warpGame && g_shared.gameCam; }
+static void on_map(device *, resource r, uint64_t off, uint64_t, map_access access, void **data)
+{
+    if (access == map_access::read_only || off != 0 || !data || !*data || !Working() || !Mine(r)) return;
     for (Slot &s : maps) if (s.res == 0 || s.res == r.handle) { s = { r.handle, (float *)*data }; return; }
 }
 static void on_unmap(device *, resource r)
 {
     for (Slot &s : maps) if (s.res == r.handle && s.res) { float *p = s.p; s = {}; if (p) Written(r.handle, p); return; }
 }
-static bool on_update(device *dev, const void *data, resource r, uint64_t off, uint64_t size)
+static bool on_update(device *, const void *data, resource r, uint64_t off, uint64_t size)
 {
-    if (off == 0 && size >= kBytes && data && Working() && Mine(dev, r)) Written(r.handle, (const float *)data);
+    if (off == 0 && size >= kBytes && data && Working() && Mine(r)) Written(r.handle, (const float *)data);
     return false;
 }
 static bool Immediate(command_list *cmd)
@@ -78,16 +89,22 @@ static void on_push(command_list *cmd, shader_stage stages, pipeline_layout, uin
     auto it = cams.find(b);
     if (it != cams.end()) { cur = it->second; have = true; uses++; }
 }
-static void on_targets(command_list *cmd, uint32_t, const resource_view *, resource_view dsv)
+static void on_targets(command_list *, uint32_t, const resource_view *, resource_view dsv)
 {
     if (!dsv.handle || !Working()) return;
-    device *dev = cmd->get_device();
-    const resource r = dev->get_resource_from_view(dsv);
-    if (!r.handle) return;
-    for (Depth &d : depths) if (d.res.load(std::memory_order_relaxed) == r.handle) { d.n.fetch_add(1, std::memory_order_relaxed); return; }
-    const resource_desc rd = dev->get_resource_desc(r);
-    if (rd.type != resource_type::texture_2d || rd.texture.width != scrW || rd.texture.height != scrH || rd.texture.samples != 1) return;
-    for (Depth &d : depths) { uint64_t none = 0; if (d.res.compare_exchange_strong(none, r.handle)) { d.n.fetch_add(1, std::memory_order_relaxed); return; } }
+    ID3D11Resource *res = nullptr;
+    ((ID3D11View *)dsv.handle)->GetResource(&res);
+    if (!res) return;
+    res->Release();                                       // (the view holds it)
+    const uint64_t r = (uint64_t)res;
+    for (Depth &d : depths) if (d.res.load(std::memory_order_relaxed) == r) { d.n.fetch_add(1, std::memory_order_relaxed); return; }
+    D3D11_RESOURCE_DIMENSION t = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    res->GetType(&t);
+    if (t != D3D11_RESOURCE_DIMENSION_TEXTURE2D) return;
+    D3D11_TEXTURE2D_DESC rd = {};
+    ((ID3D11Texture2D *)res)->GetDesc(&rd);
+    if (rd.Width != scrW || rd.Height != scrH || rd.SampleDesc.Count != 1) return;
+    for (Depth &d : depths) { uint64_t none = 0; if (d.res.compare_exchange_strong(none, r)) { d.n.fetch_add(1, std::memory_order_relaxed); return; } }
 }
 static void Register(bool on)
 {
