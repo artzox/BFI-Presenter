@@ -305,7 +305,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t72"
+#define BFI_ADDON_VERSION "1.0.80-t73"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -3334,7 +3334,17 @@ float4 IpChoose(float2 uv, float2 size, bool layer)
             {
                 if (eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
                 const float e = IpDiff(uv, v, f, g, size);
-                if (a.w > nb * 1.03 ? e < 2.0 * eb + 0.06 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.06 < eb) { nb = a.w; eb = e; mb = v; }
+                bool take = a.w > nb * 1.03 ? e < 2.0 * eb + 0.06 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.06 < eb;
+                // (t73: and the sky always agrees with itself: next to the outline of hair, where the measured motion is a pixel off, it
+                // won, and the hair fell apart in a camera turn. What both frames show along the nearer one's motion is less like the
+                // farther one's place than like each other: it is there)
+                [branch] if (((uint)warpFixMode & 512u) != 0 && (a.w > nb * 1.03 ? !take : take && a.w < nb * 0.97))
+                {
+                    const bool nearer = a.w > nb;
+                    const float en = nearer ? e : eb;
+                    if (IpOther(uv, nearer ? v : mb, nearer ? mb : v, f, g) > 1.25 * en) take = nearer;
+                }
+                if (take) { nb = a.w; eb = e; mb = v; }
             }
         }
         // in one only: something nearer covers its place in the other one, or it is outside the picture there
