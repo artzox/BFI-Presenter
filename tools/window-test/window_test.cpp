@@ -68,7 +68,7 @@ int main(int argc, char **argv)
     CHECK(!ui::g.full);                                     // a new install starts in Simple
     Shot("a_waiting");
     Good();
-    g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpEven = 1; g_shared.hudCapture = 1;
+    g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpEven = 1; g_shared.fillAuto = 0; g_shared.hudAuto = 0; g_shared.hudCapture = 1;
     Sleep(1600); Run(3);
     Shot("b_simple");
     const char *tabs[] = { "Picture", "Frame pacing", "Fill missing frames", "Help" };
@@ -126,6 +126,22 @@ int main(int argc, char **argv)
     Click("Game's motion vectors|Without FG"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 0);
     Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); CHECK(ShowsPart("Prefer less dilation")); Click("Self-tune dilation|Off");
     Click("Less on slow edges|Off##sw"); CHECK(g_shared.warpDilAuto == 1); CHECK(ShowsPart("text|Edge dilation, at most")); Click("Less on slow edges|On##sw");
+    // the HUD: Off, Automatic, By hand
+    Click("Keep the HUD still|Off"); CHECK(g_shared.warpGameHud == 0 && g_shared.hudAuto == 0);
+    Click("Keep the HUD still|Automatic"); CHECK(g_shared.warpGameHud == 1 && g_shared.hudAuto == 1); CHECK(ShowsPart("Show what is held still") && !ShowsPart("Look for it in the picture")); CHECK(!ShowsPart("Try it again"));
+    hauto::off = true; Run(2); CHECK(ShowsPart("Try it again")); Shot("hud_auto_off"); Click("|Try it again"); CHECK(hauto::forget.load()); hauto::off = false; hauto::forget = false; Run(2);
+    Click("Keep the HUD still|By hand"); CHECK(g_shared.warpGameHud == 1 && g_shared.hudAuto == 0);
+    // the defaults tried: the own settings stay in the file and come back
+    {
+        g_shared.warpHalf = 0; g_shared.warpInterp = 1; g_shared.frameWarp = 1; g_shared.fillAuto = 0; g_shared.warpEven = 0; Run(2); if (Shows("|Save")) Click("|Save"); Sleep(600); Run(3);
+        const int gain = (int)(g_shared.gain * 100);
+        Click("Try the default settings|Off##sw"); Run(3); CHECK(g_tryDef); CHECK(g_shared.fillAuto == 1 && g_shared.hudAuto == 1 && g_shared.frameWarp == 1 && g_shared.warpInterp == 0); CHECK((int)(g_shared.gain * 100) == gain);
+        Sleep(600); Run(3); CHECK(Shows("text|All saved for this game")); Shot("try_defaults");
+        g_shared.warpEven = 1; g_shared.hudAuto = 0; Sleep(600); Run(3); CHECK(Shows("text|All saved for this game")); SaveSettings(g_shared);
+        CHECK((int)GetPrivateProfileIntA("BFI", "FrameWarpInterpolate", -1, g_iniPath) == 1 && (int)GetPrivateProfileIntA("BFI", "FrameWarpFillAuto", -1, g_iniPath) == 0);
+        Click("Try the default settings|On##sw"); Run(3); CHECK(!g_tryDef); CHECK(g_shared.fillAuto == 0 && g_shared.warpInterp == 1 && g_shared.warpEven == 0 && g_shared.hudAuto == 0);
+        g_shared.warpInterp = 0; Run(2);
+    }
     CHECK(!ShowsPart("HUD curve")); Click("|+ Adjust the HUD"); CHECK(ShowsPart("HUD curve"));
     CHECK(Now() - g_hudAdjT.load() > 1.0);
     { float x, y; CHECK(Find("HUD curve|slider", x, y)); MX = x + 60; MY = y; Run(2); Run(3, true); CHECK(Now() - g_hudAdjT.load() < 0.3); CHECK(g_shared.hudCurve != 0.0f); MX += 40; Run(2, true); const float v = g_shared.hudCurve;

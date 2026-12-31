@@ -104,6 +104,7 @@ static int Unsaved(const Settings &s)
     for (auto &k : SettingsKeys(s))
     {
         if (k.first == "FrameWarpHudLayerDebug") continue;   // for the session only
+        if (g_tryDef && TryKey(k.first.c_str())) continue;    // never saved while the defaults are tried
         const std::string *b = IniSync::Find(g_iniBase, k.first);
         if (!b || *b != k.second) n++;
     }
@@ -232,6 +233,7 @@ static std::string FillLine(const Status &st, const Settings &s)
     if (s.frameWarp && s.fillAuto)
     {
         Settings e = s; e.fillAuto = 0; e.warpInterp = 0; e.warpEven = 0; e.warpHalf = afill::state.load() == 2;
+        if (s.enabled && afill::state.load() == 0 && afill::none.load()) return st.fgActive && !s.warpGameFg ? "Missing flashes, Automatic: the last frame again (frame generation)" : "Missing flashes, Automatic: the last frame again (no motion vectors)";
         if (afill::state.load() == 0 || !s.enabled) return "Missing flashes, Automatic: none to fill";
         return "Automatic: " + FillLine(st, e);
     }
@@ -330,7 +332,7 @@ static void StatusBox(const Status &st, Settings &s)
         else if (!strcmp(cur.key, "short") && s.gameCap >= 1 && s.gameCap != 6 && s.warpGame && strobe > 1.0)
         {
             Wrapped(ImGui::GetStyle().Colors[ImGuiCol_Text], "The Automatic cap with frame warp holds a steady rate it can keep.");
-            if (ImGui::SmallButton("Use Automatic")) { s.gameCap = 6; s.capFpsAuto = 1; s.capFps = (float)strobe; s.frameWarp = 1; s.fillAuto = 0; s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; }
+            if (ImGui::SmallButton("Use Automatic")) { s.gameCap = 6; s.capFpsAuto = 1; s.capFps = (float)strobe; s.frameWarp = 1; if (!s.fillAuto) { s.warpInterp = 0; s.warpHalf = 0; s.warpEven = 1; } }
         }
         else if (!strcmp(cur.key, "short") && st.gpuLoad >= 97.0 && s.frameWarp && !s.fillAuto && !s.warpInterp && !s.warpHalf && s.warpEven)
         {
@@ -571,13 +573,14 @@ static void FillRows(const Status &st, Settings &s)
         "The last frame, moved to where the motion is now. No added delay. ({warp})",
         "Between the two: half a game frame later than Frame warp, so it guesses half as far. Steadier in quick turns.",
         "A picture drawn between two real frames. Cleanest edges, but one game frame later. ({warp})",
-        "Chosen while you play: Repeat while the game has a frame for every flash, Frame warp when a few are missing, Halfway when many are. With frame generation only the first two." };
-    ui::Choice("Fill them with", v, 0, kMain, { "Repeat", "Frame warp", "Halfway", "Interpolation", "Automatic" }, kHelp[v]);
+        "Chosen while you play: Repeat while the game has a frame for every flash, Frame warp when a few are missing, Halfway when many are. Only where the game gives its motion vectors; without them the last frame is repeated." };
+    ui::Choice("Fill them with", v, 4, kMain, { "Repeat", "Frame warp", "Halfway", "Interpolation", "Automatic" }, kHelp[v]);
     if (v != was) { s.frameWarp = v ? 1 : 0; s.fillAuto = v == 4; if (v && v < 4) { s.warpInterp = v == 3 ? 3 : 0; s.warpHalf = v == 2; } }
     if (s.frameWarp && s.fillAuto)
     {
         const int now = afill::state.load();
         if (!s.enabled) ui::Note("Only with BFI on: the last frame is repeated now.");
+        else if (now == 0 && afill::none.load()) ui::Note(!s.warpGame ? "Now: Repeat. Game's motion vectors is off." : st.fgActive && !s.warpGameFg ? "Now: Repeat. Frame generation is on." : "Now: Repeat. The game gives no motion vectors. Frame warp can still be chosen: it then measures the motion from the picture.");
         else ui::Note("Now: %s", now == 2 ? "Halfway. The game misses many flashes." : now == 1 ? "Frame warp, only the missing flashes." : "Repeat. The game has a frame for every flash, so nothing extra runs.");
         ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "For Halfway. Checks every place in both frames: cleaner gaps between arms and body. A little more graphics card time.");
     }
@@ -984,6 +987,48 @@ static void TabPacing(const Status &st, Settings &s)
     ui::EndSection();
 }
 
+// ---- the HUD (1.1.0 t74)
+static const char *const kHudHelp[3] = {
+    "The HUD moves with the scene on filled flashes.",
+    "The HUD is never moved. Found by itself: what the game hands over, else the game's own drawing, else what stands still in the picture. Known games are set as they were found to work.",
+    "The HUD is never moved. You choose below where it is found." };
+#ifndef BFI_VK
+#ifdef _WIN64
+static double stillhud_lookT() { return gmo::stillhud::lookT.load(); }
+#else
+static double stillhud_lookT() { return -100.0; }
+#endif
+#else
+#ifdef _WIN64
+static double stillhud_lookT() { return gvk::hudLookT.load(); }
+#else
+static double stillhud_lookT() { return -100.0; }
+#endif
+#endif
+static void HudOffRow()
+{
+    if (!hauto::off.load() && !hauto::wrong.load()) return;
+    ui::Warn("Not captured from the game's drawing: the game crashed or froze soon after that began. It is looked for in the picture only.");
+    if (ui::Shown(kMain, false) && ImGui::Button("Try it again")) hauto::forget = true;
+}
+static void HudShowRow(Settings &s)
+{
+    const int was = s.warpLayerDebug;
+#ifndef BFI_VK
+    ui::Toggle("Show what is held still", s.warpLayerDebug, 0, kMain, "Green: captured, laid back on top. Magenta: found by the HUD mask or in the picture. The rest moves with the scene. Off again at the next start.");
+#else
+    ui::Toggle("Show what is held still", s.warpLayerDebug, 0, kMain, "Tints green what is held. The rest moves with the scene. Off again at the next start.");
+#endif
+    if (was && !s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);      // 1.0.68: off is saved at once
+}
+// The defaults of this tab tried without losing one's own settings (TryDefaults)
+static void TryRow(const Settings &s)
+{
+    int on = g_tryDef ? 1 : 0; const int was = on;
+    ui::Toggle("Try the default settings", on, 0, kMain, "Uses this tab's settings as a new user has them, also at the next starts. Yours stay in BFIPresenter.ini and come back when you turn this off. Changes made here meanwhile aren't saved.");
+    if (on) ui::Note("Your own settings on this tab are kept in BFIPresenter.ini and not used now.");
+    if (on != was) { IniWriteInt("TryDefaults", on); ReloadIni(s); }
+}
 static void TabWarp(const Status &st, Settings &s)
 {
     const bool on = s.frameWarp != 0, game = on && s.warpGame;
@@ -1019,6 +1064,7 @@ static void TabWarp(const Status &st, Settings &s)
 #endif
     }
     FillRows(st, s);
+    TryRow(s);
     if (on)
     {
         int v = !s.warpGame ? 0 : s.warpGameFg ? 2 : 1;
@@ -1066,8 +1112,20 @@ static void TabWarp(const Status &st, Settings &s)
     {
 #ifndef BFI_VK
         const int lk = gmo::LayerNow();
-        ui::Toggle("Keep the HUD still", s.warpGameHud, kDef.warpGameHud, kMain, "What belongs to the HUD is never moved.");
-        if (s.warpGameHud)
+        int hv = !s.warpGameHud ? 0 : s.hudAuto ? 1 : 2;
+        const int hw = hv;
+        ui::Choice("Keep the HUD still", hv, 1, kMain, { "Off", "Automatic", "By hand" }, kHudHelp[hv]);
+        if (hv != hw) { s.warpGameHud = hv != 0; if (hv) s.hudAuto = hv == 1; }
+        if (hv == 1)
+        {
+            const bool none = afill::Fills(s) == false;
+            ui::Note("%s", s.hudLayer && lk >= 0 ? (lk <= 2 ? "Now: the game hands its HUD over." : lk == 3 ? "Now: captured, from the frame before and after its HUD." : "Now: captured, the game's own HUD texture.") :
+                           st.warpHud > 0 ? "Now: held by the HUD mask." : none ? "Now: nothing is moved, so there is nothing to hold." :
+                           Now() - stillhud_lookT() < 2.0 ? "Now: looked for in the picture." : "Now: not found yet.");
+            HudOffRow();
+            HudShowRow(s);
+        }
+        else if (hv == 2)
         {
             const bool fgNo = st.fgActive && !s.warpGameFg;
             const char *how = s.hudLayer && lk >= 0 ? (lk <= 2 ? "Now: the game hands its HUD over." : lk == 3 ? "Now: captured, from the frame before and after its HUD." : "Now: captured, the game's own HUD texture.") :
@@ -1083,9 +1141,7 @@ static void TabWarp(const Status &st, Settings &s)
             ui::Toggle("Look for it in the picture", s.hudFind, kDef.hudFind, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held. Takes a moment to notice a new part. Not with frame generation.");
             if (s.hudLayer)
             {
-                const int was = s.warpLayerDebug;
-                ui::Toggle("Show what is held still", s.warpLayerDebug, 0, kMain, "Green: the HUD layer holds it. Magenta: only the HUD mask does. The rest moves with the scene. Off again at the next start.");
-                if (was && !s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);      // 1.0.68: off is saved at once
+                HudShowRow(s);
             }
 #ifdef _WIN64
             if (s.hudLayer && s.hudCapture)
@@ -1126,13 +1182,22 @@ static void TabWarp(const Status &st, Settings &s)
 #endif
         }
 #else
-        ui::Toggle("Keep the HUD still", s.hudCapture, kDef.hudCapture, kMain, "Finds the HUD in the game's own drawing, so it isn't moved with the scene. Turn it on if the HUD shakes with frame warp.");
-        if (s.hudCapture)
+        int hv = s.hudAuto ? 1 : s.hudCapture ? 2 : 0;
+        const int hw = hv;
+        ui::Choice("Keep the HUD still", hv, 1, kMain, { "Off", "Automatic", "By hand" }, kHudHelp[hv]);
+        if (hv != hw) { s.hudAuto = hv == 1; if (hv != 1) s.hudCapture = hv == 2; }
+        if (hv == 1)
+        {
+            const int how = hcv::HowNow();
+            ui::Note("%s", how == 1 ? "Now: captured, from the frame before and after its HUD." : how == 2 ? "Now: captured, the game's own HUD layer." :
+                           !afill::Fills(s) ? "Now: nothing is moved, so there is nothing to hold." : Now() - stillhud_lookT() < 2.0 ? "Now: looked for in the picture." : "Now: not found yet.");
+            HudOffRow();
+            HudShowRow(s);
+        }
+        else if (hv == 2)
         {
             ui::Toggle("Look for it in the picture", s.hudFind, kDef.hudFind, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held. Takes a moment to notice a new part. Not with frame generation.");
-            const int was = s.warpLayerDebug;
-            ui::Toggle("Show what is held still", s.warpLayerDebug, 0, kMain, "Tints green what is held. The rest moves with the scene. Off again at the next start.");
-            if (was && !s.warpLayerDebug) IniWriteInt("FrameWarpHudLayerDebug", 0);      // off is saved at once
+            HudShowRow(s);
             if (st.fgActive && !s.warpGameFg) ui::Note("Frame generation is on: set Game's motion vectors to Always.");
         }
 #endif

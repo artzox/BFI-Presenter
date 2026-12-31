@@ -8,6 +8,9 @@
 // card is full and the rate not far off, the last frame is repeated for a few seconds to see -- after 40 seconds, then less and less often --
 // and only a game that then does hold the full rate stays there. (t54-t57 gave the filling up for good where the game merely was faster
 // without it: Hellraiser, 52 fps against 47, and no fill any more when it fell further.)
+// 1.1.0 t74: only with the game's own motion vectors. Halfway can't be drawn without them, and frame warp from the motion measured from the
+// picture bends what moves by itself: nobody should get that without choosing it. Where a game gives none (or frame generation runs and its
+// vectors aren't used with it) the last frame is repeated, and the filling comes back as it was when they do -- a menu, a load.
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -16,7 +19,8 @@
 
 namespace afill
 {
-enum Event { kNothing, kUp, kDown, kFull, kTry, kKept, kNoGain, kStart, kFgOn, kFgOff };
+enum Event { kNothing, kUp, kDown, kFull, kTry, kKept, kNoGain, kStart, kFgOn, kFgOff, kNoVec, kVec };
+enum Vec { kNone = 0, kOk = 1, kUnusable = -1 };          // the game's motion vectors: none seen, there, seen but not usable
 static std::atomic<int> state{0};                        // 0 repeat, 1 frame warp (only the missing), 2 Halfway
 constexpr int kWin = 10, kShort = 6, kStay = 20, kLight = 8;
 constexpr int kTryAfter = 40, kTryMost = 960, kTrySettle = 3, kTrySecs = 9;    // a try without the filling: when, at most every, its first seconds left out, its length
@@ -27,21 +31,48 @@ static uint64_t good = 0;                                // the last 64 judged s
 static int hn = 0, held = 0, high = 0, since = 0;
 static int back = -1, secs = 0, bad = 0, busy = 0, wait = kTryAfter;   // back: the way of filling to return to while the try lasts (-1: none)
 static bool on = false, fgWas = false;
+constexpr int kVecGone = 5, kVecWait = 60;                // so many seconds without them end the filling; one with unusable ones is tried again after
+static int gone = 0, again = 0, wait2 = 0, nextWait = kVecWait;   // seconds without; how it was filled then; seconds to the next try, and the wait after that
+static std::atomic<bool> none{false};                   // nothing is filled for want of them (the settings window)
 
 static void Go(int to) { state = to; since = hn = held = high = busy = 0; good = 0; back = -1; }
-static void Stop() { Go(0); wait = kTryAfter; on = false; }
+static void Stop() { Go(0); wait = kTryAfter; on = false; gone = again = wait2 = 0; nextWait = kVecWait; none = false; }
 static double Mean() { const int n = std::min(hn, kWin); double a = 0.0; for (int i = 0; i < n; i++) a += hist[i]; return n ? a / n : 0.0; }
 static int Shorts(double full) { int k = 0; for (int i = 0; i < std::min(hn, kWin); i++) k += hist[i] < kHoldRate * full; return k; }
 // Once a second. chosen: Automatic chosen and BFI on. ok: a second to judge by. shown: flashes with a new frame; full: flashes a second.
 // fg: frame generation runs: it makes the frames itself, Halfway stays out of it. fps: the game's rate; gpu: the card's load, below 0 not
 // known; cap: the rate the game is held to. start: how this game's last session ended.
-static Event Tick(bool chosen, bool ok, double shown, double full, double fps, double gpu, double cap, int start, bool fg = false)
+static Event Tick(bool chosen, bool ok, double shown, double full, double fps, double gpu, double cap, int start, bool fg = false, int vec = kOk)
 {
     if (!chosen) { if (on) Stop(); return kNothing; }
     if (!on)
     {
         Stop(); on = true; fgWas = fg;
-        if (start > 0 && !fg) { state = std::min(2, start); return kStart; }
+        if (start > 0 && !fg && vec != kOk) again = std::min(2, start);
+        else if (start > 0 && !fg) { state = std::min(2, start); return kStart; }
+    }
+    // (whether they can be used shows only while something is filled: seen is enough to begin)
+    if (wait2 > 0) wait2--;
+    const bool have = vec == kOk || (vec == kUnusable && state.load() == 0 && back < 0 && wait2 == 0);
+    if (!have)
+    {
+        gone++; hn = busy = 0;
+        if (state.load() > 0 || back > 0)
+        {
+            if (gone < kVecGone) return kNothing;
+            again = back > 0 ? back : state.load();
+            if (vec == kUnusable) { wait2 = nextWait; nextWait = std::min(960, 2 * nextWait); }
+            Go(0); none = true;
+            return kNoVec;
+        }
+        if (gone >= 3) none = true;
+        return kNothing;
+    }
+    gone = 0; none = false;
+    if (again > 0)
+    {
+        const int a = again; again = 0;
+        if (!fg && fg == fgWas) { Go(a); return kVec; }
     }
     if (fg != fgWas)
     {

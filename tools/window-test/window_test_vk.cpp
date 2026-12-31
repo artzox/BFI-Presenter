@@ -62,7 +62,7 @@ int main(int argc, char **argv)
     CHECK(!ui::g.full);
     Shot("vk_a_waiting");
     Good();
-    g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpHalf = 1; g_shared.hudCapture = 1; g_shared.sdrToHdr = 1;
+    g_shared.gameCap = 6; g_shared.capFpsAuto = 1; g_shared.capFps = 60; g_shared.frameWarp = 1; g_shared.warpHalf = 1; g_shared.fillAuto = 0; g_shared.hudAuto = 0; g_shared.hudCapture = 1; g_shared.sdrToHdr = 1;
     Sleep(1600); Run(3);
     const char *tabs[] = { "Picture", "Frame pacing", "Fill missing frames", "Help" };
     for (int full = 0; full < 2; full++)
@@ -96,7 +96,7 @@ int main(int argc, char **argv)
     Click("Graphics card priority|High"); CHECK(g_shared.queuePriority == 1); Click("Graphics card priority|Realtime"); CHECK(g_shared.queuePriority == 2);
     Click("Pace Reflex games at their sleep|On##sw"); CHECK(g_shared.reflexAtSleep == 0); Click("|Undo");
     g_shared.gameCap = 1; g_status.autoCapDown = 1; g_status.fsState = 3; g_status.fsLeadMs = 6.5; CHECK(ShowsPart("6.5 ms before the flash")); Shot("vk_pacing_refresh"); g_shared.gameCap = 6;
-    Click("|Fill missing frames"); Click("Keep the HUD still|On##sw"); CHECK(g_shared.hudCapture == 0); Click("Keep the HUD still|Off##sw"); Click("Show what is held still|Off##sw"); CHECK(g_shared.warpLayerDebug == 1); CHECK(Shows("text|All saved for this game") || true); Click("Show what is held still|On##sw");
+    Click("|Fill missing frames"); Click("Keep the HUD still|Off"); CHECK(g_shared.hudCapture == 0 && g_shared.hudAuto == 0); Click("Keep the HUD still|Automatic"); CHECK(g_shared.hudAuto == 1); Run(2); Shot("hud_auto"); Click("Keep the HUD still|By hand"); CHECK(g_shared.hudCapture == 1 && g_shared.hudAuto == 0); Click("Show what is held still|Off##sw"); CHECK(g_shared.warpLayerDebug == 1); CHECK(Shows("text|All saved for this game") || true); Click("Show what is held still|On##sw");
     Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); Click("Self-tune dilation|Off");
     Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); Click("Game's motion vectors|Without FG");
     // ---- shortcut keys

@@ -85,7 +85,7 @@ static void Use(int k)
     g_shared.gameCap = has('c') ? 0 : kept.gameCap;
     g_shared.autoCap = has('c') ? 0 : kept.autoCap;
     g_shared.frameWarp = has('w') ? 0 : kept.frameWarp;
-    g_shared.hudCapture = has('u') ? 0 : kept.hudCapture;
+    g_shared.hudCapture = has('u') ? 0 : kept.hudCapture; g_shared.hudAuto = has('u') ? 0 : kept.hudAuto;
     g_cfgGen++;                                          // an open settings window takes them over
 }
 static void Report(bool whole)

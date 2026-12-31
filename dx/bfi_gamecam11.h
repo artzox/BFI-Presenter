@@ -195,6 +195,7 @@ static ID3D11Texture2D *mvTex = nullptr; static ID3D11RenderTargetView *mvRtv = 
 static ID3D11Texture2D *depthTex = nullptr; static ID3D11ShaderResourceView *depthSrv = nullptr;
 static ID3D11Texture2D *kindTex = nullptr; static ID3D11ShaderResourceView *kindSrv = nullptr;
 static UINT mvW = 0, mvH = 0; static bool failed = false; static double fedT = -1e9;
+static bool Here() { return fits && g_shared.gameCam; }   // this game's vectors can be made
 static bool Feeding() { return fits && Now() - fedT < 0.5; }
 static Cam last; static bool lastOk = false; static int frames = 0, fed = 0, noCam = 0, noDepth = 0; static double logT = 0.0;
 static void Release()
@@ -322,5 +323,6 @@ static void AtPresent()
 }
 }
 #else
-namespace gcam { static inline void Register(bool) {} static inline void Release() {} static inline void AtPresent() {} static bool Feeding() { return false; } }
+namespace gcam { static inline void Register(bool) {} static inline void Release() {} static inline void AtPresent() {} static bool Here() { return false; }
+static bool Feeding() { return false; } }
 #endif

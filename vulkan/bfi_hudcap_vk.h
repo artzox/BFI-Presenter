@@ -71,13 +71,15 @@ static bool Want()
         // t4: at every start (HudCaptureTargets=1, the default), so the capture can be turned on in the settings window
         // while the game runs -- its targets' use is fixed when they are made, and the game remakes them only on a
         // resolution change. HudCaptureTargets=0 leaves them as the game makes them unless HudCapture is on at the start.
-        want = (g_shared.hudCapTargets || g_shared.hudCapture) ? 1 : 0;
+        want = (g_shared.hudCapTargets || hauto::Cap(g_shared)) ? 1 : 0;
         if (want) LOGI("BFI Presenter: HUD capture: the game's colour targets are made so they can be copied (HudCapture %s)",
-                       g_shared.hudCapture ? "on" : "off for now: it can be turned on in the settings window");
+                       g_shared.hudAuto ? "Automatic" : g_shared.hudCapture ? "on" : "off for now: it can be turned on in the settings window");
     }
     return want == 1;
 }
-static bool On() { return Want() && g_shared.hudCapture && g_shared.frameWarp && g_shared.warpGame; }
+static bool On() { return Want() && hauto::Cap(g_shared) && afill::Fills(g_shared) && g_shared.warpGame; }
+// Where the HUD comes from now (the settings window): 1 the frame before and after it, 2 its own layer, 0 neither
+static int HowNow() { std::lock_guard<std::mutex> l(lk); const double t = Now(); return t - capT < 1.0 ? 1 : t - uiT < 1.0 ? 2 : 0; }
 
 static void OnImage(VkImage im, const VkImageCreateInfo *ci)
 {
@@ -369,7 +371,8 @@ static void AtPresent(VkExtent2D ext)
     scrW = ext.width; scrH = ext.height;
     fresh = false; open = false; frameArea = 0;
     uiFresh = false; uiArea = 0; uiPend.on = false; tf.clear();
-    if (!g_shared.hudCapture) return;
+    if (!hauto::Cap(g_shared) || !afill::Fills(g_shared)) return;
+    if (g_shared.hudAuto && secBefore + secUi > 0) hauto::tried = true;   // (watched: common/bfi_hudauto.h)
     secFrames++;
     const double t = Now();
     if (logT == 0.0) logT = t;
@@ -396,6 +399,7 @@ static void Draw(VkCommandBuffer, uint32_t, bool) {}
 static bool Views(VkImageView *, VkImageView *, bool *) { return false; }
 static bool Imgs(const gvk::Img **, const gvk::Img **) { return false; }
 static void AtPresent(VkExtent2D) {}
+static int HowNow() { return 0; }
 static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass(VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out)
 { return GetDev(Key(d))->CreateRenderPass(d, ci, a, out); }
 static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2(VkDevice d, const VkRenderPassCreateInfo2 *ci, const VkAllocationCallbacks *a, VkRenderPass *out)

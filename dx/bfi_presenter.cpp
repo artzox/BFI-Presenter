@@ -69,11 +69,12 @@
 #include "../common/bfi_evenpause.h"
 #include "../common/bfi_loadpause.h"
 #include "../common/bfi_autofill.h"
+#include "../common/bfi_hudauto.h"
 #include "../common/bfi_tunerest.h"
 #include "../common/bfi_pack.h"
 #include "../common/bfi_keys.h"
 #include "../common/bfi_ui.h"
-namespace gcam { static const float kNone = 1000.0f; static bool Feeding(); }   // dx/bfi_gamecam11.h: no vector here (it moves by itself); vectors being made
+namespace gcam { static const float kNone = 1000.0f; static bool Feeding(); static bool Here(); }   // dx/bfi_gamecam11.h: no vector here (it moves by itself); vectors being made
 #ifdef _WIN64
 namespace slp { static void Tick(double t); }   // Streamline probe (test), defined after InlineHook64
 namespace cin { static void Want(int on); static void Install(); static float EaseFactor(float ms); static void EaseLog(); static void Retry(); }   // FrameWarpInputEase: the controller and mouse, defined before slp
@@ -130,6 +131,7 @@ static bool CaptureHudLess11(ID3D11DeviceContext *ctx, ID3D11Resource *src);    
 static bool CaptureHudFinal11(ID3D11DeviceContext *ctx, ID3D11Resource *src);
 static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, int mode);   // 1.0.80 t70: the game's own HUD texture
 static bool Ui11Covered();
+static int VecNow();                             // 1.1.0 t74: the game's motion vectors (afill::Vec)
 }
 #else
 namespace gmo                                    // 32-bit games: no Streamline, the picture's own motion only
@@ -137,6 +139,7 @@ namespace gmo                                    // 32-bit games: no Streamline,
 static inline void LetGo(UINT) {}
 static inline UINT64 Bytes() { return 0; }
 static inline bool LayerSmall() { return false; }
+static inline int VecNow() { return afill::kNone; }
 static inline void AtPresent(ID3D12GraphicsCommandList *, UINT) {}
 static inline bool CaptureHudLess(ID3D12GraphicsCommandList *, ID3D12Resource *, bool = false) { return false; }
 static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *) { return false; }
@@ -305,7 +308,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.0.80-t73"
+#define BFI_ADDON_VERSION "1.1.0-t74"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -323,7 +326,7 @@ struct Settings
     int   splitSide = 0;      // 0 = the left side without BFI, 1 = the right side
     int   splitPos = 50;      // the seam, percent of the width from the left
     int   splitSeam = 0;      // soft seam width in pixels (0 = hard edge)
-    int   frameWarp = 0;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
+    int   frameWarp = 1;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
                               // along the camera's motion instead of lit again (no frame is held back: no added latency)
     float warpMax = 1.0f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 0.8 from 1.0.45 to 1.0.79)
     int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (30-95)
@@ -341,7 +344,7 @@ struct Settings
                                    // 3 automatic: 1 near the strobe rate, 2 clearly below it (i4)
     int   warpHalf = 0;            // FrameWarpHalfway (1.0.80 t25): between frame warp and interpolation -- half a frame later than Even pacing
     int   hudFind = 0;             // FrameWarpHudFromPicture (1.0.80 t54): a HUD neither given nor captured is found from the picture
-    int   fillAuto = 0;            // FrameWarpFillAuto (1.0.80 t54): Repeat, Frame warp or Halfway, as the game needs (common/bfi_autofill.h)
+    int   fillAuto = 1;            // FrameWarpFillAuto (1.0.80 t54; the default since 1.1.0): Repeat, Frame warp or Halfway, as the game needs (common/bfi_autofill.h)
     int   hudLens = 1;             // FrameWarpHudLens (1.0.80 t46, ini only, DX11): the HUD layer follows a lens in the finished picture (dx/bfi_lens.h)
     int   capArea = 0;             // FrameCaptureArea (1.0.80 t45, ini only): the part a frame capture keeps -- 0 the middle, 1 lower right, 2 lower left, 3 upper right, 4 upper left
     int   warpHalfTurn = 1;        // FrameWarpHalfwayTurn (1.0.80 t34, ini only): later still while the camera turns fast
@@ -405,6 +408,7 @@ struct Settings
     int   hudLayer = 1;       // FrameWarpHudLayer (1.0.59 test, ini only): where the game hands Streamline its HUD (colour and
                               // transparency, or a HUD-less picture in the frame's encoding), the scene under the HUD is moved
                               // and the HUD laid back on top where it was, instead of the HUD mask's pixels shown as rendered
+    int   hudAuto = 1;        // HudAuto (1.1.0 t74): the HUD held still without being set up (common/bfi_hudauto.h); the switches below are for by hand
     int   hudCapture = 0;     // HudCapture (1.0.60, test): the HUD taken from the game's own drawing where it hands over none
     int   hudCaptureIdx = 0;    // HudCaptureIndexedPasses (1.0.72): full-screen passes drawn indexed (3 indices) count as passes (Hellraiser)
     int   hudCaptureAfter = 0;  // HudCaptureAfterHud (1.0.66, test): also what is drawn onto the frame after the HUD texture (the Exodus demo)
@@ -594,9 +598,15 @@ static IniSync::Keys g_iniBase;               // the settings as the file held t
 static const IniSync::Keys *g_iniUse = nullptr;   // while an edited file is taken in: these values instead of the file's
 static bool g_iniLoaded = false;
 static bool g_iniAgain = false;
+// TryDefaults=1 (1.1.0 t74): the settings of the filling and the HUD as a new user has them. What the file holds for them stays in it, and
+// what is changed meanwhile isn't saved.
+static bool g_tryDef = false;
+static bool TryKey(const char *k) { return _strnicmp(k, "FrameWarp", 9) == 0 || _strnicmp(k, "HudCapture", 10) == 0 || _strnicmp(k, "HudAuto", 7) == 0; }
+static bool g_iniFresh = false;                          // no file yet: a new user's defaults (an old file without a key keeps what it was used to)
 static float IniFloat(const char *key, float def)
 {
     if (g_iniUse) if (const std::string *u = IniSync::Find(*g_iniUse, key)) return (float)atof(u->c_str());
+    if (g_tryDef && TryKey(key)) return def;
     char v[64], d[64];
     snprintf(d, sizeof(d), "%g", def);
     GetPrivateProfileStringA("BFI", key, d, v, sizeof(v), g_iniPath);
@@ -605,6 +615,7 @@ static float IniFloat(const char *key, float def)
 static int IniInt(const char *key, int def)
 {
     if (g_iniUse) if (const std::string *u = IniSync::Find(*g_iniUse, key)) return atoi(u->c_str());
+    if (g_tryDef && TryKey(key)) return def;
     return (int)GetPrivateProfileIntA("BFI", key, def, g_iniPath);
 }
 static void IniText(const char *key, const char *def, char *out, DWORD size)
@@ -630,7 +641,7 @@ static void LoadSettings(Settings &s)
     s.splitSide = IniInt("SplitCompareSide", 0) ? 1 : 0;
     s.splitPos = std::max(5, std::min(95, IniInt("SplitComparePosition", 50)));
     s.splitSeam = std::max(0, std::min(400, IniInt("SplitCompareSeamPx", 0)));
-    s.frameWarp = IniInt("FrameWarp", 0) != 0 ? 1 : 0;      // 2 (even pacing, test builds t1-t2) is gone: fill
+    s.frameWarp = IniInt("FrameWarp", g_iniFresh || g_tryDef ? 1 : 0) != 0 ? 1 : 0;      // 2 (even pacing, test builds t1-t2) is gone: fill
     s.warpMax = std::max(0.25f, std::min(1.5f, IniFloat("FrameWarpMaxAhead", 1.0f)));
     s.warpMinRate = std::max(30, std::min(95, IniInt("FrameWarpMinRate", 75)));
     s.warpGame = IniInt("FrameWarpGameMotion", 1) != 0 ? 1 : 0;
@@ -653,6 +664,7 @@ static void LoadSettings(Settings &s)
     s.hudFromDlss = std::max(0, std::min(2, IniInt("FrameWarpHudFromDlss", 1)));   // 2 (1.0.61): also when OptiScaler makes the DLSS call
     s.hudLayer = IniInt("FrameWarpHudLayer", 1) ? 1 : 0;
     s.hudCapture = IniInt("HudCapture", 0) ? 1 : 0;
+    s.hudAuto = IniInt("HudAuto", g_iniFresh || g_tryDef ? 1 : 0) ? 1 : 0;     // (an older version's file: left as it is)
     s.hudCaptureFloat = IniInt("HudCaptureFloat", 0) ? 1 : 0;
     s.hudCaptureAfter = IniInt("HudCaptureAfterHud", 0) ? 1 : 0;
     s.hudCaptureIdx = IniInt("HudCaptureIndexedPasses", 0) ? 1 : 0;
@@ -702,7 +714,7 @@ static void LoadSettings(Settings &s)
     s.warpHalfTurn = IniInt("FrameWarpHalfwayTurn", 1) ? 1 : 0;
     s.hudLens = IniInt("FrameWarpHudLens", 1) ? 1 : 0;
     s.hudFind = IniInt("FrameWarpHudFromPicture", 0) ? 1 : 0;
-    s.fillAuto = IniInt("FrameWarpFillAuto", 0) ? 1 : 0;
+    s.fillAuto = IniInt("FrameWarpFillAuto", g_iniFresh || g_tryDef ? 1 : 0) ? 1 : 0;
     s.capArea = std::max(0, std::min(4, IniInt("FrameCaptureArea", 0)));
     s.warpInterpDebug = IniInt("FrameWarpInterpolateDebug", 0) ? 1 : 0;
     s.autoReload = IniInt("AutoReloadIni", 1) ? 1 : 0;
@@ -939,9 +951,13 @@ static void LoadKeys()
 static void LoadLocked()
 {
     Settings s;
-    if (!g_iniLoaded) MigrateDefaults();
+    if (!g_iniLoaded) { ReadIniKeys(); g_iniFresh = !IniHasKey("Enabled"); MigrateDefaults();   // (Enabled: in every file this add-on has written)
+      }
+    g_tryDef = GetPrivateProfileIntA("BFI", "TryDefaults", 0, g_iniPath) != 0;
+    if (g_tryDef) LOGI("BFI Presenter: TryDefaults=1: the default settings for filling flashes and the HUD are used; yours stay in BFIPresenter.ini");
     LoadSettings(s);
-    if (!g_iniLoaded) UpgradeIni(s);
+    if (!g_iniLoaded && !g_tryDef) UpgradeIni(s);
+    if (!g_iniLoaded) g_iniFresh = false;
     LoadKeys();
     g_iniBase = SettingsKeys(s);
     g_iniLoaded = true;
@@ -1030,6 +1046,7 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     I("FrameWarpGameHud", s.warpGameHud);
     I("FrameWarpHudLayer", s.hudLayer);
     I("HudCapture", s.hudCapture);
+    I("HudAuto", s.hudAuto);
     I("HudCaptureFloat", s.hudCaptureFloat);
     I("HudCaptureAfterHud", s.hudCaptureAfter);
     I("HudCaptureIndexedPasses", s.hudCaptureIdx);
@@ -1163,7 +1180,8 @@ static void SaveSettings(const Settings &s)
 {
     std::lock_guard<std::mutex> l(g_iniMx);
     ReadIniKeys();
-    const IniSync::Keys w = IniSync::ToSave(g_iniBase, SettingsKeys(s), IniHasKey);
+    IniSync::Keys w = IniSync::ToSave(g_iniBase, SettingsKeys(s), IniHasKey);
+    if (g_tryDef) for (size_t i = 0; i < w.size();) if (TryKey(w[i].first.c_str())) w.erase(w.begin() + i); else i++;
     std::string names;
     for (auto &k : w)
     {
@@ -5732,6 +5750,16 @@ static DWORD WINAPI WatchdogThread(void *)
                 lastPresT = t;
             }
         }
+        {
+            // 1.1.0 t74: the HUD capture watched in its first two minutes (common/bfi_hudauto.h)
+            HWND gw0 = g_watchHwnd.load();
+            const double gp = g_presStageT.load();
+            EnterCriticalSection(&g_cfgLock); const bool lost = g_status.deviceLost != 0, fr = g_status.gameFps < 1.0; LeaveCriticalSection(&g_cfgLock);
+            (void)gp;
+            const bool was = hauto::wrong.load();
+            hauto::Tick(t, gw0 && IsWindow(gw0) && IsHungAppWindow(gw0) && fr, lost);
+            if (hauto::wrong.load() && !was) LOGW("BFI Presenter: HUD: the game %s soon after the HUD capture began -- it stays off for this game from the next start on", lost ? "lost its graphics device" : "froze");
+        }
         // The game's window stops responding (Windows' "not responding" test:
         // no message processed for 5 s): log where its thread is, once per hang.
         {
@@ -9076,7 +9104,7 @@ static DWORD WINAPI PresenterThread(void *)
                 if (!chosen) afWaitT = t;
                 const double cap = userCap == 6 ? (double)s.capFps : userCap >= 1 ? full : 0.0;
                 const afill::Event ev = cost::Running() ? afill::kNothing : afill::Tick(chosen && known, !hitchPaused && !lpause::hold.load() && !g_status.vramOver, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap,
-                                                    s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0);
+                                                    s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0, gmo::VecNow());
                 if (ev != afill::kNothing)
                 {
                     const int now = afill::state.load();
@@ -9084,9 +9112,10 @@ static DWORD WINAPI PresenterThread(void *)
                     if (n++ < 100) LOGI("BFI Presenter: missing flashes, Automatic: %s%s (%.0f fps, %d of %.0f flashes without a new frame, GPU %.0f%%)", afill::Name(now),
                                         ev == afill::kStart ? ", as this game's last session ended" : ev == afill::kUp ? ": the game falls short" : ev == afill::kFull ? ": the game holds its rate" :
                                         ev == afill::kFgOn ? ": frame generation started, judged anew" : ev == afill::kFgOff ? ": frame generation stopped, judged anew" : ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", for a few seconds: does the game hold its rate without the filling?" :
+                                        ev == afill::kNoVec ? ": no motion vectors from the game (or frame generation runs), and nothing is filled from the picture alone" : ev == afill::kVec ? ": the game's motion vectors are there" :
                                         ev == afill::kKept ?  ": it does, the filling had held it back" : ": it does not, filled again",
                                         g_status.gameFps, secFrameRepeats, full, g_status.gpuLoad);
-                    if (s.learnPerGame && !g_status.fgActive && ev != afill::kTry && ev != afill::kStart && ev != afill::kFgOff) g_learnFill = now;
+                    if (s.learnPerGame && !g_status.fgActive && ev != afill::kTry && ev != afill::kStart && ev != afill::kFgOff && ev != afill::kNoVec) g_learnFill = now;
                 }
             }
             g_status.warpOn       = !s.frameWarp ? 0 : !warp.ok ? -1 : warpClock.engaged ? 2 : 1;
@@ -13499,6 +13528,16 @@ static DXGI_FORMAT MvView(DXGI_FORMAT f)
 }
 
 static bool HalfOn() { return afill::Half(g_shared) && !g_status.fgActive; }   // 1.0.80 t25: drawn between two frames now and then: the vectors as they are
+// 1.1.0 t74: the game calls its upscaler (it has vectors to give), whether or not they are taken now
+static std::atomic<double> vecSeenT{-100.0};
+static int VecNow()
+{
+    if (!g_shared.warpGame || (g_status.fgActive && !g_shared.warpGameFg)) return afill::kNone;
+#ifdef _WIN64
+    if (gcam::Here()) return afill::kOk;
+#endif
+    return Now() - vecSeenT.load() > 2.0 ? afill::kNone : StateFast() < 0 ? afill::kUnusable : afill::kOk;
+}
 static bool On() { return afill::Fills(g_shared) && g_shared.warpGame != 0 && !lpause::hold.load(); }   // DX11 too since 1.0.58 (direct DLSS calls)
 // With frame generation the game's motion isn't used (FrameWarpGameMotionWithFG=0, the default): its vectors, depth and
 // HUD-less picture aren't copied either (1.0.49: they were, on every upscaler call, for nothing)
@@ -13697,11 +13736,11 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
     if (!l.owns_lock() || capPaused) return false;
     // 1.0.66 t7: HudCaptureAfterHud with the game's HUD texture captured -- also where DLSS's output stands in for a HUD-less
     // picture (the Exodus demo: its copies stopped the moment that began, t6)
-    const bool afterUi = g_shared.hudCaptureAfter && (Now() - uiCapT[0] < 0.1 || Now() - uiCapT[1] < 0.1);
+    const bool afterUi = hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter) && (Now() - uiCapT[0] < 0.1 || Now() - uiCapT[1] < 0.1);
     if (Now() - hudTagT < 1.0 && hudTagSame && !afterUi)
     {
         static int lg = 3;
-        if (g_shared.hudCaptureAfter && lg > 0) { lg--; LOGI("BFI Presenter: HUD capture: the copy before the HUD skipped -- the game's HUD-less picture is used (the HUD texture's last copy %.0f ms ago)", (Now() - std::max(uiCapT[0], uiCapT[1])) * 1000.0); }
+        if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter) && lg > 0) { lg--; LOGI("BFI Presenter: HUD capture: the copy before the HUD skipped -- the game's HUD-less picture is used (the HUD texture's last copy %.0f ms ago)", (Now() - std::max(uiCapT[0], uiCapT[1])) * 1000.0); }
         return false;
     }
     const D3D12_RESOURCE_DESC hd = src->GetDesc();
@@ -14005,6 +14044,7 @@ static void Feed(const Tag *const tg[2], const Consts &consts, void *cmd, int fr
 // Step 1, from the slEvaluateFeature hook (DLSS), before the call goes on.
 static void OnEvaluate(const Base **in, uint32_t n, void *cmd)
 {
+    if (cmd) vecSeenT = Now();
     if (!On() || !g_device || !cmd) return;
     const Tag *tg[2] = {}, *hl = nullptr, *outTag = nullptr, *ui = nullptr;
     if (in && n && n <= 64 && Plaus(in))
@@ -14399,6 +14439,80 @@ static void TuneIdle(bool moving)
     if (logs++ < 40) LOGI("BFI Presenter: frame warp self-tune: no real motion to learn from -- Edge dilation stays at %.1f; the scoring rests for %.0f s", use, r);
     std::lock_guard<std::mutex> l(tuneLk);
     snprintf(tuneText, sizeof(tuneText), "Using %.1f. Waiting for more movement; looks again every %.0f seconds.", use, r);
+}
+// 1.1.0 t74, DX12: how much of the screen the game's HUD texture covers, by 256 points twice a second (as Ui11Cover on DX11). In a game not
+// known here a texture of the scene can look like the HUD's until it is looked into: held still, the whole picture would stand still.
+static float HalfF(uint16_t h) { const int e = h >> 10 & 31; const float v = e ? ldexpf((float)(1024 + (h & 1023)), e - 25) : ldexpf((float)(h & 1023), -24); return h & 32768 ? -v : v; }
+// n: solid, any: not clear, col: with colour -- over 70 %, or nearly everywhere
+static bool Covers(int n, int any, int col) { return n > 180 || any > 220 || col > 220; }
+namespace uicov
+{
+static ID3D12Resource *pts = nullptr, *rb = nullptr; static D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; static DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+static int slot = -1; static double lastT = -10.0; static bool failed = false;
+static std::atomic<bool> covered{false};
+static void Release() { SafeRelease(pts); SafeRelease(rb); slot = -1; fmt = DXGI_FORMAT_UNKNOWN; failed = false; covered = false; }
+static void Look(ID3D12GraphicsCommandList *list, UINT s, ID3D12Resource *t, DXGI_FORMAT f)
+{
+    if (slot == (int)s)                                      // (its list of then is finished: the slot is used again)
+    {
+        slot = -1;
+        void *p = nullptr; const D3D12_RANGE rr = { 0, (SIZE_T)fp.Footprint.RowPitch * 16 }, none = { 0, 0 };
+        if (rb && SUCCEEDED(rb->Map(0, &rr, &p)) && p)
+        {
+            int n = 0, any = 0, col = 0; const bool f16 = ColorView(fmt) == DXGI_FORMAT_R16G16B16A16_FLOAT;
+            for (int y = 0; y < 16; y++)
+                for (int x = 0; x < 16; x++)
+                {
+                    const uint8_t *q = (const uint8_t *)p + fp.Offset + y * fp.Footprint.RowPitch + x * (f16 ? 8 : 4);
+                    float v[4]; for (int k = 0; k < 4; k++) v[k] = f16 ? HalfF(((const uint16_t *)q)[k]) : q[k] / 255.0f;
+                    n += v[3] > 0.5f; any += v[3] > 0.004f; col += std::max(std::max(v[0], v[1]), v[2]) > 0.02f;
+                }
+            rb->Unmap(0, &none);
+            const bool c = Covers(n, any, col);
+            static int logs = 0;
+            if (covered.exchange(c) != c && logs++ < 10)
+                LOGI("BFI Presenter: HUD: of 256 points of the texture taken for the game's HUD %d are solid, %d not clear, %d have colour -- %s", n, any, col, c ? "not used while it covers the screen (a menu, or not a HUD)" : "used again");
+        }
+    }
+    if (!t || slot >= 0 || failed || Now() - lastT < 0.5) return;
+    const D3D12_RESOURCE_DESC td = t->GetDesc();
+    const DXGI_FORMAT v = ColorView(f);
+    if (v != DXGI_FORMAT_R8G8B8A8_UNORM && v != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && v != DXGI_FORMAT_B8G8R8A8_UNORM && v != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB && v != DXGI_FORMAT_R16G16B16A16_FLOAT) return;
+    lastT = Now();
+    if (!pts || fmt != td.Format)
+    {
+        if (pts) { std::lock_guard<std::mutex> l(flowLk); flowRetired.push_back({ pts, Now() }); pts = nullptr; }
+        D3D12_RESOURCE_DESC rd = {}; rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = rd.Height = 16; rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.Format = td.Format; rd.SampleDesc.Count = 1;
+        D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        UINT64 total = 0; g_device->GetCopyableFootprints(&rd, 0, 1, 0, &fp, nullptr, nullptr, &total);
+        bool ok = SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&pts)));
+        if (ok && !rb)
+        {
+            D3D12_RESOURCE_DESC bd = {}; bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 16384; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            hp.Type = D3D12_HEAP_TYPE_READBACK;
+            ok = SUCCEEDED(g_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rb)));
+        }
+        if (!ok) { failed = true; SafeRelease(pts); return; }
+        fmt = td.Format;
+    }
+    D3D12_RESOURCE_BARRIER b[2] = { Transition(t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), Transition(pts, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST) };
+    list->ResourceBarrier(2, b);
+    D3D12_TEXTURE_COPY_LOCATION d = {}, a = {}; d.pResource = pts; a.pResource = t; d.Type = a.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    for (UINT y = 0; y < 16; y++)
+        for (UINT x = 0; x < 16; x++)
+        {
+            const UINT px = (UINT)((2 * x + 1) * td.Width / 32), py = (2 * y + 1) * td.Height / 32;
+            const D3D12_BOX bx = { px, py, 0, px + 1, py + 1, 1 };
+            list->CopyTextureRegion(&d, x, y, 0, &a, &bx);
+        }
+    b[0] = Transition(t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON); b[1] = Transition(pts, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(2, b);
+    a.pResource = pts; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d.PlacedFootprint = fp;
+    list->CopyTextureRegion(&d, 0, 0, 0, &a, nullptr);
+    b[0] = Transition(pts, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    list->ResourceBarrier(1, b);
+    slot = (int)s;
+}
 }
 // Slot s's readback, from when it was last used (its copy list is finished): summed, and every 3 s logged.
 static void TuneHarvest(UINT s)
@@ -14931,7 +15045,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (capPair) { hFrame = cpA; hFrameFmt = ColorView(cpA->GetDesc().Format); }
         const double tc = Now();
         if (capPair) capSeenT = tc;
-        else if (g_shared.hudCapture && tc - capSeenT.load() < 5.0) capMissT = tc;
+        else if (hauto::Cap(g_shared) && tc - capSeenT.load() < 5.0) capMissT = tc;
     }
     // the views for this slot: t5 vectors, t6 depth, t7 HUD mask, t8 the frame, t9 the HUD-less picture, t10 the raw mask before
     D3D12_CPU_DESCRIPTOR_HANDLE sh = srvHeap->GetCPUDescriptorHandleForHeapStart();
@@ -15109,10 +15223,10 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     list->OMSetRenderTargets(1, &rh, FALSE, nullptr);
     list->DrawInstanced(3, 1, 0, 0);
     // 1.0.80 t54: no HUD from the game and none captured: looked for in the picture (dx/bfi_stillhud.h)
-    if (g_shared.warpGameHud && g_shared.hudFind)
+    if (g_shared.warpGameHud && hauto::Look(g_shared))
     {
         bool have = hudMaskOk || capPair || ul != nullptr;
-        { std::lock_guard<std::mutex> l(lk); const double tu = std::max(uiCapT[0], uiCapT[1]); have = have || ((uiCap[0] || uiCap[1]) && (uiSparse.load() ? tu > 0.0 : Now() - tu < 0.1)); }
+        { std::lock_guard<std::mutex> l(lk); const double tu = std::max(uiCapT[0], uiCapT[1]); have = have || (!uicov::covered.load() && (uiCap[0] || uiCap[1]) && (uiSparse.load() ? tu > 0.0 : Now() - tu < 0.1)); }
         ID3D12Resource *const pre = pfx::Peek12();
         ID3D12Resource *const bent = lens12::Tex();      // t55: a lens in ReShade's effects (t54 did not look then: Oblivion with a curved screen)
         const bool look = !have && !g_status.fgActive && !e.reset && (!bent || pre);
@@ -15280,7 +15394,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     int kind = -1;
     // 1.0.66 t6: HudCaptureAfterHud -- with the game's HUD texture captured, it gives the layer (kind 4, 5: bent and scaled as
     // set); the copies only add what is drawn after it, through the HUD mask
-    const bool uiRecent = g_shared.hudCaptureAfter && ((uiCap[0] && Now() - uiCapT[0] < 0.1) || (uiCap[1] && Now() - uiCapT[1] < 0.1));
+    const bool uiRecent = hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter) && ((uiCap[0] && Now() - uiCapT[0] < 0.1) || (uiCap[1] && Now() - uiCapT[1] < 0.1));
     if (capPair && !uiRecent && g_shared.hudLayer && hudState.load() >= 0 && !ul)
     {
         ul = g_stage[s]; ul->AddRef(); ulState = D3D12_RESOURCE_STATE_COMMON; ulFmt = StageFormat(); ulType = 0;
@@ -15305,6 +15419,12 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (uiA) uiA->AddRef();
         if (uiB) uiB->AddRef();
     }
+    if (g_shared.hudAuto && !hauto::game)
+    {
+        uicov::Look(list, s, uiA, uiAF);
+        if (uicov::covered.load()) { if (uiA) uiA->Release(); if (uiB) uiB->Release(); uiA = uiB = nullptr; }
+    }
+    else uicov::covered = false;
     ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = hFrameFmt;
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
     ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
@@ -15328,7 +15448,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         // t6: only the comparison: the HUD's colour stays the finished frame's unless the CRT hand-off draws the CRT after
         // frame warp (t5 took it from the earlier frame too: without the hand-off the moved scene has the CRT and the HUD laid
         // on it didn't -- the CRT's mask left as dots around the moving crosshair and HUD)
-        if (g_shared.hudCaptureAfter)
+        if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter))
             if (ID3D12Resource *pre = pfx::Peek12())
             {
                 preCmp = pre; preCmp->AddRef();
@@ -15374,10 +15494,11 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         if (kind == 4 || kind == 5 || kind == 6)             // 1.0.66: FrameWarpHudCurve, the game's HUD texture bent as the game does
         {
             const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
-            lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
-            lc.bend2[0] = g_shared.hudScaleX; lc.bend2[1] = g_shared.hudScaleY; lc.bend2[2] = g_shared.hudOffX * 0.01f; lc.bend2[3] = g_shared.hudOffY * 0.01f;
-            lc.bend[3] = (kind == 6 && g_shared.hudCaptureAfter) ? 1.0f : 0.0f;
-            lc.bend[2] = (g_shared.hudCurve != 0.0f || g_shared.hudScaleX != 1.0f || g_shared.hudScaleY != 1.0f || g_shared.hudOffX != 0.0f || g_shared.hudOffY != 0.0f) ? 1.0f : 0.0f;
+            const hauto::Bend hb = hauto::BendOf(g_shared);
+            lc.bend[0] = hb.curve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
+            lc.bend2[0] = hb.scaleX; lc.bend2[1] = hb.scaleY; lc.bend2[2] = hb.offX * 0.01f; lc.bend2[3] = hb.offY * 0.01f;
+            lc.bend[3] = (kind == 6 && hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter)) ? 1.0f : 0.0f;
+            lc.bend[2] = hb.on ? 1.0f : 0.0f;
         }
         // 1.0.61 t7: from the HUD capture's scene copy (kinds 0 and 6), all or nothing with a fringe -- the copy and the frame shown
         // aren't the same picture apart from the HUD where the game or ReShade changes the frame after it, and frame - (1 - a) x
@@ -15810,7 +15931,6 @@ static bool CaptureUi11(ID3D11DeviceContext *ctx, ID3D11Resource *src, int mode)
 }
 // How much of the screen it covers, by 256 points twice a second, read when they are ready (never waited for). Over 70 %: a menu that
 // fills the screen, or a texture of the scene taken for the HUD's -- holding all of it still would stop the picture. cap11Lk held
-static float HalfF(uint16_t h) { const int e = h >> 10 & 31; const float v = e ? ldexpf((float)(1024 + (h & 1023)), e - 25) : ldexpf((float)(h & 1023), -24); return h & 32768 ? -v : v; }
 static void Ui11Cover()
 {
     const DXGI_FORMAT cv = ColorView(ui11Desc.Format);
@@ -16088,10 +16208,10 @@ static void AtPresent11(UINT s)
     c1->Draw(3, 0);
     ID3D11ShaderResourceView *none[8] = {};
     c1->PSSetShaderResources(5, 8, none);
-    if (g_shared.warpGameHud && g_shared.hudFind)            // 1.0.80 t54, as on DX12
+    if (g_shared.warpGameHud && hauto::Look(g_shared))       // 1.0.80 t54, as on DX12
     {
         bool have = false;
-        { std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock); have = !cl.owns_lock() || (((hl11Fresh && hf11Fresh) || (ui11Fresh && !ui11Cov.load())) && g_shared.hudLayer && g_shared.hudCapture); }
+        { std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock); have = !cl.owns_lock() || (((hl11Fresh && hf11Fresh) || (ui11Fresh && !ui11Cov.load())) && g_shared.hudLayer && hauto::Cap(g_shared)); }
         ID3D11ShaderResourceView *const bent = lens11::pre ? lens11::Srv(1) : nullptr;
         const bool look = !have && !g_status.fgActive && !e.reset && (!lens11::Any() || bent);
         stillhud::Count(have, look && !stillhud::failed, have ? "given" : g_status.fgActive ? "frame generation runs" : lens11::Any() ? "a lens without the frame before it" : "a camera cut");
@@ -16104,7 +16224,7 @@ static void AtPresent11(UINT s)
         std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock);
         if (cl.owns_lock() && ui11Fresh && ui11Tex) Ui11Cover();
         const bool own = cl.owns_lock() && ui11Fresh && ui11Srv && !ui11Cov.load();
-        if (cl.owns_lock() && (own || (hl11Fresh && hf11Fresh && hlSrv11 && hfSrv11)) && g_shared.hudLayer && g_shared.hudCapture && !FgUnused() &&
+        if (cl.owns_lock() && (own || (hl11Fresh && hf11Fresh && hlSrv11 && hfSrv11)) && g_shared.hudLayer && hauto::Cap(g_shared) && !FgUnused() &&
             Stage11(s) && EnsureLayer() && layerRtv11[0])
         {
             if (!psLayer11 && g_shBlob[kShWarpHudLayer])
@@ -16134,9 +16254,10 @@ static void AtPresent11(UINT s)
                     lc.flags = gc.flags;
                     lc.hMap[0] = ui11How ? -(float)ui11How : 1.0f;          // UiTex
                     const D3D12_RESOURCE_DESC fd = g_stage[s]->GetDesc();
-                    lc.bend[0] = g_shared.hudCurve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
-                    lc.bend2[0] = g_shared.hudScaleX; lc.bend2[1] = g_shared.hudScaleY; lc.bend2[2] = g_shared.hudOffX * 0.01f; lc.bend2[3] = g_shared.hudOffY * 0.01f;
-                    lc.bend[2] = (g_shared.hudCurve != 0.0f || g_shared.hudScaleX != 1.0f || g_shared.hudScaleY != 1.0f || g_shared.hudOffX != 0.0f || g_shared.hudOffY != 0.0f) ? 1.0f : 0.0f;
+                    const hauto::Bend hb = hauto::BendOf(g_shared);
+            lc.bend[0] = hb.curve; lc.bend[1] = fd.Height ? (float)fd.Width / (float)fd.Height : 1.0f;
+                    lc.bend2[0] = hb.scaleX; lc.bend2[1] = hb.scaleY; lc.bend2[2] = hb.offX * 0.01f; lc.bend2[3] = hb.offY * 0.01f;
+                    lc.bend[2] = hb.on ? 1.0f : 0.0f;
                 }
                 ID3D11ShaderResourceView *lz = lens11::Srv(0), *l0 = nullptr;    // t7: the lens (t46)
                 lc.flags = lz ? lc.flags | 536870912u : lc.flags & ~536870912u;
@@ -16157,7 +16278,7 @@ static void AtPresent11(UINT s)
             hl11Fresh = hf11Fresh = false;
         }
         if (cl.owns_lock()) ui11Fresh = false;
-        if (layerR < 0 && g_shared.hudLayer && g_shared.hudCapture) secLay11Skip++;
+        if (layerR < 0 && g_shared.hudLayer && hauto::Cap(g_shared)) secLay11Skip++;
     }
     c1->OMSetRenderTargets(0, nullptr, nullptr);
     mlog::Cam11(g_ctx11, flow11[s], g_frameId + 1, e.reset);   // (this frame's number: SubmitFrame11Core)
@@ -16305,7 +16426,7 @@ static void Release()
         layerW = layerH = 0; layerFmt = DXGI_FORMAT_UNKNOWN; layerViews++;
     }
     SafeRelease(psoLayer); SafeRelease(psoLayerOld); psoLayerFmt = DXGI_FORMAT_UNKNOWN; layerFailed = false;
-    lens12::Release(); stillhud::Release();
+    lens12::Release(); stillhud::Release(); uicov::Release();
     fgs::Release();
     mlog::Release(); TuneRelease(); SafeRelease(psoScore); SafeRelease(rsScore); tuneFailed = false;
     SafeRelease(psoHud); SafeRelease(pso); SafeRelease(rs); SafeRelease(srvHeap); SafeRelease(rtvHeap);
@@ -16473,6 +16594,7 @@ static void OnCreate(int feature, const void *params, Handle *h)
 
 static void OnEval(void *cmd, const Handle *h, const void *params)
 {
+    if (cmd && params) gmo::vecSeenT = Now();
     if (!gmo::On() || !g_device || !cmd || !params || !Plaus(params) || !h || !Plaus(h)) return;
     Feat f = { 0, -1, 0, 0 };
     bool known;
@@ -16568,6 +16690,7 @@ static void OnEval(void *cmd, const Handle *h, const void *params)
 // DX11 games (1.0.58): as OnEval, from a D3D11 call -- the buffers are D3D11 textures, copied on the game's context.
 static void OnEval11(void *ctx, const Handle *h, const void *params)
 {
+    if (ctx && params) gmo::vecSeenT = Now();
     if (!gmo::On() || !g_dx11.load() || !g_dev11 || !ctx || !params || !Plaus(params) || !h || !Plaus(h)) return;
     Feat f = { 0, -1, 0, 0 };
     bool known;
@@ -21015,6 +21138,7 @@ static void UnregisterAll(HMODULE hModule)
 {
     if (g_unregistered) return;
     g_unregistered = true;
+    hauto::Clean();
     if (g_crashHandler) { RemoveVectoredExceptionHandler(g_crashHandler); g_crashHandler = nullptr; }
     reshade::unregister_event<reshade::addon_event::init_device>(on_init_device_outer);
     reshade::unregister_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
@@ -21092,6 +21216,17 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
         strcpy(g_crashPath, g_iniPath);
         if (char *cs = strrchr(g_crashPath, '\\')) cs[1] = '\0';
         strncat(g_crashPath, "BFIPresenter_crash.txt", MAX_PATH - strlen(g_crashPath) - 1);
+        {
+            // 1.1.0 t74: did the game go wrong last time, soon after the HUD capture began (before its record is deleted)
+            char lp[MAX_PATH], me[MAX_PATH] = "";
+            strcpy(lp, g_crashPath);
+            if (char *cs = strrchr(lp, '\\')) cs[1] = '\0';
+            strncat(lp, "BFIPresenter_learned.ini", MAX_PATH - strlen(lp) - 1);
+            GetModuleFileNameA(nullptr, me, MAX_PATH);
+            const char *b = strrchr(me, '\\');
+            hauto::Find(b ? b + 1 : me);
+            hauto::Open(lp, b ? b + 1 : me, g_crashPath);
+        }
         DeleteFileA(g_crashPath);                       // one record per game session
         // Registered LAST: runtimes that use access violations on purpose
         // (Mono in Unity games turns them into NullReferenceExceptions) handle

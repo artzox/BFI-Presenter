@@ -268,7 +268,7 @@ static void Draw11(command_list *cl, bool fullScreen)
     if (tl11.rt == bb11.load()) { if (fullScreen) lastFull11 = 0; return; }
     if (tl11.rt == ui11.load()) { if (tl11.n == 1) UiDraw11(cl); return; }
     if (!tl11.full) return;
-    if (Ui11On()) { cap11 = 0; return; }                         // its HUD is in its own texture: no copies around one
+    if (Ui11On() || !hauto::Has(g_shared, hauto::kPair, 1)) { cap11 = 0; return; }                         // its HUD is in its own texture: no copies around one
     if (cap11.load() == tl11.rt)
     {
         if (fullScreen) cap11 = 0;                              // the next frame's scene
@@ -300,7 +300,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
                 if (recopyLogLeft.load() > 0) { recopyLogLeft--; LOGI("BFI Presenter: HUD capture: frame %u: HUD texture %d (%p) bound again after its copy -- copied again when the game is done with it", presents.load(), k, (void *)r); }
                 return;
             }
-    if (g_shared.hudCaptureFloat && tl.full && FloatHudFmt(r->GetDesc().Format) && g_running.load())
+    if (hauto::Has(g_shared, hauto::kFloat, g_shared.hudCaptureFloat) && tl.full && FloatHudFmt(r->GetDesc().Format) && g_running.load())
     {
         for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) return;
         for (int i = 0; i < 2; i++) if (uiCand[i].load() == r) return;     // already this frame's
@@ -343,7 +343,7 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
     // 1.0.66 t9, HudCaptureAfterHud: the game's last target, the one it copies to the back buffer (the Exodus demo: three in
     // turn) -- copied before the first draw a list makes into it, so what the frame's last list draws there is held too; t6-t8
     // waited for a full-screen pass to mark it, and this game draws those indexed (never taken as full-screen)
-    if (g_shared.hudCaptureAfter && uiPattern.load() && !fullScreen && drawnFrames.load() >= 300 &&
+    if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter) && uiPattern.load() && !fullScreen && drawnFrames.load() >= 300 &&
         (capRes.load() != tl.rt || presents.load() - capAt.load() > 1))
     {
         bool fin = false;
@@ -370,14 +370,15 @@ static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
             // 1.0.66 t6, HudCaptureAfterHud: with the game's HUD texture as well, the copy before is made again where a later
             // list draws into the target -- what is drawn there last (the Exodus demo: 4 icons straight onto the frame, after
             // its HUD texture is blended in) is all the copies differ by, not the HUD texture blended in before it
-            if (g_shared.hudCaptureAfter && uiPattern.load() && capList.load() != cl && frameCaps.load() < 4 && presents.load() - capAt.load() <= 1)
+            if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter) && uiPattern.load() && capList.load() != cl && frameCaps.load() < 4 && presents.load() - capAt.load() <= 1)
             {
                 ID3D12GraphicsCommandList *n = (ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native();
                 if (gmo::CaptureHudLess(n, tl.rt)) { frameCaps++; secCaps++; secAfterUi++; capList = cl; capDraws = 1; capFinalsN = 0; }
             }
         }
     }
-    if ((uiPattern.load() && !g_shared.hudCaptureAfter) || drawnFrames.load() < 300) return;
+    if ((uiPattern.load() && !hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter)) || drawnFrames.load() < 300) return;
+    if (!hauto::Has(g_shared, hauto::kPair, 1)) return;            // 1.1.0 t74: only in games known to need it
     const bool af = uiPattern.load();                             // t8: HudCaptureAfterHud's way here -- counted for the log
     if (fullScreen && idxFull)
     {
@@ -552,7 +553,7 @@ static void Copy(command_list *cl, resource src, resource dst)
                 gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k, uiLastState[k].load());
             }
     }
-    if (On() && g_shared.hudCaptureAfter)                           // 1.0.66 t9: the game's last target, copied to the back buffer
+    if (On() && hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter))                           // 1.0.66 t9: the game's last target, copied to the back buffer
     {
         ID3D12Resource *s0 = (ID3D12Resource *)(uintptr_t)src.handle, *d0 = (ID3D12Resource *)(uintptr_t)dst.handle;
         bool toBB = false;
@@ -567,7 +568,7 @@ static void Copy(command_list *cl, resource src, resource dst)
     // 1.0.67: not with HudCaptureAfterHud -- its copies before the last draws go into the same copy as this scene copy, in the
     // game's last target's format; the two in turn remade it each second, and after 6 in 10 s the HUD capture paused for the
     // session (the Exodus demo, after about 45 minutes: its scene in 16-bit float, its last target in 10-bit)
-    if (g_shared.hudCaptureAfter) return;
+    if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter)) return;
     if (!On() || !uiSceneNext.load() || !uiPattern.load()) return;
     if (gmo::SceneBad()) return;                                     // t36: found not to match the frame   // t25: only in a game that draws into its HUD texture
     ID3D12Resource *s = (ID3D12Resource *)(uintptr_t)src.handle, *d = (ID3D12Resource *)(uintptr_t)dst.handle;
@@ -610,7 +611,7 @@ static bool on_draw_idx(command_list *cl, uint32_t idx, uint32_t inst, uint32_t,
     // indexed triangle with a 380x90 viewport; taken as full-screen in t9-t10, it ended the HUD early or (recorded ahead of
     // the Present) was mistaken for part of it, and the copies after the HUD came from the next frame's scene: the HUD mask
     // covered 96-99% of a moving picture
-    bool full = g_shared.hudCaptureIdx && idx == 3 && inst <= 1;   // t18: only with HudCaptureIndexedPasses (Exodus hung with it)
+    bool full = hauto::Has(g_shared, hauto::kIdx, g_shared.hudCaptureIdx) && idx == 3 && inst <= 1;   // t18: only with HudCaptureIndexedPasses (Exodus hung with it)
     // 1.0.80 t19: by the frame's size, which such a target has (tl.full), not asked from the texture: with the capture switched off in the
     // game the last target was still asked here, long after the game had freed it (a crash in Hellraiser)
     if (full && tl.vpCl == cl) full = tl.vpW >= 0.9f * (float)g_desc.Width && tl.vpH >= 0.9f * (float)g_desc.Height;
@@ -679,6 +680,7 @@ static void AtPresent()
         }
     }
     if (g_running.load()) drawnFrames++;
+    if (g_shared.hudAuto && g_running.load() && secCaps.load() + secUi.load() > 0) hauto::tried = true;   // (watched: common/bfi_hudauto.h)
     frameCaps = 0;
     const double t = Now();
     // 1.0.61: the HUD texture empty for 3 s -- the game's HUD isn't drawn there (Townfall draws into such a texture only in a
@@ -713,7 +715,7 @@ static void AtPresent()
             logs++;
             LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD (%u of them before its last draws, with the HUD texture), %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
                  t - logT, secFrames.load(), secCaps.load(), secAfterUi.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
-            if (g_shared.hudCaptureAfter)
+            if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter))
                 LOGI("BFI Presenter: HUD capture, what's drawn after the HUD texture (test): on%s; last 10 s: %u draws into the game's last target (%d known), %u full-screen passes marked, %u draws after none, %u marks too old, %u past 4 a frame, %u copies refused",
                      uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfFinalSeen.load(), std::min(finalsI.load(), 4), secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
         }
@@ -774,7 +776,8 @@ static void Events(bool on)
 static void Sync()
 {
 #ifdef _WIN64
-    const bool want = g_shared.hudCapture != 0;
+    // 1.1.0 t74, Automatic: in a game not known here only while flashes are filled (following a game's draws costs a little of its time)
+    const bool want = hauto::Cap(g_shared) && (!g_shared.hudAuto || hauto::game || afill::Fills(g_shared));
     if (want == enabled) return;
     if (want)
     {
@@ -787,7 +790,9 @@ static void Sync()
         Events(true);
     }
     enabled = want;
-    LOGI("BFI Presenter: HUD capture %s", want ? "on (the HUD taken from the game's own drawing where it hands over none)" : "off");
+    static int said = 0;
+    if (said++ < 20) LOGI("BFI Presenter: HUD capture %s%s", want ? "on (the HUD taken from the game's own drawing where it hands over none)" : "off",
+                          !want || !g_shared.hudAuto ? "" : hauto::game ? " -- Automatic, as found for this game" : " -- Automatic: the game's own HUD texture only");
 #endif
 }
 static void Register(bool on)
@@ -799,8 +804,14 @@ static void Register(bool on)
     if (on)
     {
         static bool read = false;
-        if (!read) { read = true; enabled = GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
-                     if (enabled) LOGI("BFI Presenter: HUD capture on (HudCapture=1): the frame before its HUD is taken from the game's own drawing"); }
+        if (!read) { read = true; 
+                     // (the settings may not be read yet: straight from the file)
+                     const bool def = GetPrivateProfileIntA("BFI", "TryDefaults", 0, g_iniPath) != 0, hand = !def && GetPrivateProfileIntA("BFI", "HudCapture", 0, g_iniPath) != 0;
+                     char en[8]; const bool fresh = GetPrivateProfileStringA("BFI", "Enabled", "", en, sizeof(en), g_iniPath) == 0;
+                     const bool aut = def || GetPrivateProfileIntA("BFI", "HudAuto", fresh ? 1 : 0, g_iniPath) != 0;
+                     if (hauto::off.load()) LOGW("BFI Presenter: HUD: not captured from this game's drawing: it went wrong soon after the capture began last time (the settings window: Try it again)");
+                     enabled = aut ? hauto::game && !hauto::off.load() : hand;
+                     if (enabled) LOGI("BFI Presenter: HUD capture on (%s): the HUD is taken from the game's own drawing", aut ? "Automatic, as found for this game" : "HudCapture=1"); }
         if (enabled) Events(true);
     }
     else Events(false);

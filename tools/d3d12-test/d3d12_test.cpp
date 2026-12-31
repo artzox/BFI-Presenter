@@ -319,6 +319,9 @@ static void Find()
         gmo::lens12::w.nextT = Now() + 1000; gmo::stillhud::keepSeq = 0; Play(6, false); CHECK(gmo::lens12::Tex() != nullptr);
         printf("  with a lens: %.1f%% of it held, %.3f%% of the rest\n", 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll)); CHECK(hudIn > 0.4 * hudOf); CHECK(hudWrong < 0.01 * hudAll);
     }
+    // 1.1.0 t74: the HUD on Automatic in a game nobody has set up: looked for in the picture without a setting of its own
+    g_shared.hudLens = 0; g_shared.hudFind = 0; g_shared.hudAuto = 1; gmo::stillhud::keepSeq = 0; Play(6, false);
+    printf("  Automatic: %.1f%% of it held, %.3f%% of the rest\n", 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll)); CHECK(hudIn > 0.4 * hudOf); CHECK(hudWrong < 0.01 * hudAll); g_shared.hudAuto = 0;
     find = false; g_shared.hudFind = 0; Play(0.5);
 }
 int main()
@@ -343,7 +346,7 @@ int main()
     { ID3DBlob *was[kShN]; HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); const uint64_t k = ShaderKey(); CHECK(!ShaderBuiltIn(dc, k + 1)); CHECK(ShaderBuiltIn(dc, k)); bool all = true; for (int i = 0; i < kShN; i++) { all = all && g_shBlob[i]; was[i] = g_shBlob[i]; g_shBlob[i] = nullptr; } CHECK(all); for (auto *b : was) if (b) b->Release(); }
 #endif
     { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer, kShLensLook, kShLensBend, kShStill, kShStill + 1 }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
-    g_shared.enabled = 1; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
+    g_shared.enabled = 1; g_shared.fillAuto = 0; g_shared.hudAuto = 0; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
     gmo::state = 1;
 
     if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }

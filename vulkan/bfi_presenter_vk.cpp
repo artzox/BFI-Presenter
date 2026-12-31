@@ -59,17 +59,18 @@
 #include "shaders_spv.h"
 #include "../common/bfi_warpclock.h"
 #include "../common/bfi_autofill.h"
+#include "../common/bfi_hudauto.h"
 #include "../common/bfi_tunerest.h"
 #include "../common/bfi_osdrect.h"
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
 #include "../common/bfi_inlinehook.h"  // x64 inline hooks (DLSS calls for the game's motion; shared with DX)
 struct Swapchain; struct DeviceData;
-namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_t id); static void Tick(double t); static int State(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); static void ScaleTextNow(char *w, size_t n); }
+namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_t id); static void Tick(double t); static int State(); static int VecNow(); static bool Letterboxed(); static void TuneTextNow(char *w, size_t n); static void ScaleTextNow(char *w, size_t n); }
 // 1.0.60: the HUD capture (vulkan/bfi_hudcap_vk.h) -- the copies before and after the game's HUD for the motion pass
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.0.80-t70"
+#define BFI_VERSION "1.1.0-t74"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -319,7 +320,7 @@ struct Settings
     int   osdGraph = 1;       // OsdGraph: frame-time graph
     int   osdLoads = 1;       // OsdLoads: CPU / GPU load
     float osdScale = 1.0f;    // OsdScale: text size
-    int   frameWarp = 0;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
+    int   frameWarp = 1;      // FrameWarp: a strobe cycle without a new game frame shows the last one moved ahead
                               // along the camera's motion instead of lit again (as in the DX add-on, v1.0.41)
     float warpMax = 1.0f;     // FrameWarpMaxAhead: never further ahead than this many game frames (0.25-1.5; 0.8 from 1.0.45 to 1.0.79)
     int   warpMinRate = 75;   // FrameWarpMinRate: only while the game makes at least this percent of the strobe rate (30-95)
@@ -335,12 +336,13 @@ struct Settings
     int   warpInterpSplat = 0;  // FrameWarpInterpolateSplat (1.0.54 test, off by default: better in Uncharted, worse in Oblivion's hair): the newer frame's motion pushed forward to the moment shown
     int   warpInterpBoth = 1;   // FrameWarpInterpolateBoth (1.0.80, as DX): each place checked in both frames, and mixed from both where both show it
     int   warpHalf = 0;         // FrameWarpHalfway (1.0.80, as DX): between frame warp and interpolation -- half a frame later than Even pacing
-    int   fillAuto = 0;         // FrameWarpFillAuto (1.0.80 t54, as DX): Repeat, Frame warp or Halfway, as the game needs (common/bfi_autofill.h)
+    int   fillAuto = 1;         // FrameWarpFillAuto (1.0.80 t54, as DX; the default since 1.1.0): Repeat, Frame warp or Halfway, as the game needs (common/bfi_autofill.h)
     int   hudFind = 1;          // FrameWarpHudFromPicture (1.0.80 t49, ini only): a HUD the capture doesn't find is found from the picture
     int   capArea = 0;          // FrameCaptureArea (1.0.80 t51, as DX, ini only): the part a frame capture keeps -- 0 the middle, 1 lower right, 2 lower left (HUD)
     int   hudLens = 1;          // FrameWarpHudLens (1.0.80 t47, as DX, ini only): what is from before a lens among ReShade's effects follows it
     int   warpHalfTurn = 1;     // FrameWarpHalfwayTurn (1.0.80 t35, as DX, ini only): later still while the camera turns fast
     int   warpInterpDebug = 0;  // FrameWarpInterpolateDebug (1.0.54 test): tint -- magenta from the frame before, yellow searched
+    int   hudAuto = 1;        // HudAuto (1.1.0 t74, as DX): the HUD held still without being set up (common/bfi_hudauto.h)
     int   hudCapture = 0;     // HudCapture (1.0.60 test, as DX): the HUD found from the game's own drawing -- the frame copied
                               // before and after it -- and held still by frame warp (vulkan/bfi_hudcap_vk.h); read at the game's start
     float warpGameScale = 1.0f;   // FrameWarpGameMotionScale (1.0.60, settings window): the game's vectors times this (a game whose
@@ -482,6 +484,8 @@ static int CapPeriod(int cap, int frames, int divisor)
     return cap == 1 ? 1 : cap == 2 ? 2 : cap == 3 ? 4 : cap == 4 ? frames : cap == 5 ? divisor : 0;
 }
 
+// 1.1.0: a new user's file (without Enabled, or TryDefaults=1) has the new defaults; an older version's is left as it is
+static bool NewUser(const std::map<std::string, std::string> &kv) { return !kv.count("enabled") || kv.count("trydefaults:on"); }
 static void LoadSettings(Settings &s, const std::map<std::string, std::string> &kv)
 {
     s.enabled  = KvInt(kv, "Enabled", 1);
@@ -499,7 +503,7 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.splitSeam = std::max(0, std::min(400, KvInt(kv, "SplitCompareSeamPx", 0)));
     s.autoReload = KvInt(kv, "AutoReloadIni", 1) ? 1 : 0;
     s.osd = KvInt(kv, "Osd", 0) ? 1 : 0;
-    s.frameWarp = KvInt(kv, "FrameWarp", 0) != 0 ? 1 : 0;
+    s.frameWarp = KvInt(kv, "FrameWarp", NewUser(kv) ? 1 : 0) != 0 ? 1 : 0;
     s.warpMax = Clamp(KvFloat(kv, "FrameWarpMaxAhead", 1.0f), 0.25f, 1.5f);
     s.warpMinRate = Clamp(KvInt(kv, "FrameWarpMinRate", 75), 30, 95);
     s.warpGame = KvInt(kv, "FrameWarpGameMotion", 1) ? 1 : 0;
@@ -515,10 +519,10 @@ static void LoadSettings(Settings &s, const std::map<std::string, std::string> &
     s.crtHandoff = KvInt(kv, "CrtStandaloneHandoff", 0) ? 1 : 0;
     s.warpInterpSplat = KvInt(kv, "FrameWarpInterpolateSplat", 0) ? 1 : 0;
     s.warpInterpBoth = KvInt(kv, "FrameWarpInterpolateBoth", 1) ? 1 : 0;
-    s.fillAuto = KvInt(kv, "FrameWarpFillAuto", 0) ? 1 : 0;
+    s.fillAuto = KvInt(kv, "FrameWarpFillAuto", NewUser(kv) ? 1 : 0) ? 1 : 0;
     s.warpHalf = KvInt(kv, "FrameWarpHalfway", 0) ? 1 : 0; s.warpHalfTurn = KvInt(kv, "FrameWarpHalfwayTurn", 1) ? 1 : 0; s.hudLens = KvInt(kv, "FrameWarpHudLens", 1) ? 1 : 0; s.hudFind = KvInt(kv, "FrameWarpHudFromPicture", 1) ? 1 : 0; s.capArea = Clamp(KvInt(kv, "FrameCaptureArea", 0), 0, 2);
     s.warpInterpDebug = KvInt(kv, "FrameWarpInterpolateDebug", 0) ? 1 : 0;
-    s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0;
+    s.hudCapture = KvInt(kv, "HudCapture", 0) ? 1 : 0; s.hudAuto = KvInt(kv, "HudAuto", NewUser(kv) ? 1 : 0) ? 1 : 0;
     s.hudCapTargets = KvInt(kv, "HudCaptureTargets", 1) ? 1 : 0;
     s.warpGameScale = Clamp(KvFloat(kv, "FrameWarpGameMotionScale", 1.0f), 0.25f, 2.0f);
     s.warpLayerDebug = KvInt(kv, "FrameWarpHudLayerDebug", 0) ? 1 : 0;
@@ -641,6 +645,25 @@ static IniSync::Keys SettingsKeys(const Settings &s)
     F("SdrHighlightKnee", s.sdrKnee); I("SdrGamma", s.sdrGamma); I("SdrHighlightMethod", s.sdrMethod); F("SdrBoostStart", s.sdrBoostStart); F("SdrBoostRamp", s.sdrBoostRamp); I("SdrBoostSpace", s.sdrBoostSpace); F("SdrBoostColor", s.sdrBoostColor); I("SdrBoostAplLimiter", s.sdrBoostApl); F("SdrGamutExpansion", s.sdrGamut);
     return k;
 }
+// TryDefaults=1 (1.1.0 t74, as DX): the settings of the filling and the HUD as a new user has them; the file's stay in it
+static std::atomic<bool> g_tryDef{false};
+static bool TryKey(const char *k)
+{
+    auto is = [&](const char *p) { for (; *p; p++, k++) if (tolower((unsigned char)*k) != *p) return false; return true; };
+    const char *k0 = k;
+    if (is("framewarp")) return true;
+    k = k0; if (is("hudcapture")) return true;
+    k = k0; return is("hudauto");
+}
+static std::map<std::string, std::string> ReadIniTry()
+{
+    auto kv = ReadIni();
+    g_tryDef = KvInt(kv, "TryDefaults", 0) != 0;
+    if (!g_tryDef) return kv;
+    for (auto it = kv.begin(); it != kv.end();) if (TryKey(it->first.c_str())) it = kv.erase(it); else ++it;
+    kv["trydefaults:on"] = "1";
+    return kv;
+}
 static std::mutex g_iniMx;                    // guards g_iniBase and every read or write of the settings in the ini
 static IniSync::Keys g_iniBase;               // the settings as the file held them when last read or written
 static std::atomic<uint32_t> g_cfgGen{0};     // counts the settings taken from the file (the settings window checks it)
@@ -667,7 +690,8 @@ static void LoadShared()
 {
     std::lock_guard<std::mutex> li(g_iniMx);
     Settings s;
-    const auto kv = ReadIni();
+    const auto kv = ReadIniTry();
+    if (g_tryDef) LOGI("BFI Presenter: TryDefaults=1: the default settings for filling flashes and the HUD are used; yours stay in BFIPresenter.ini");
     LoadSettings(s, kv);
     LoadKeys(kv);
     g_iniBase = SettingsKeys(s);
@@ -686,7 +710,7 @@ static bool KvHas(const std::map<std::string, std::string> &kv, const char *k)
 static void MergeIni()
 {
     std::lock_guard<std::mutex> li(g_iniMx);
-    auto kv = ReadIni();
+    auto kv = ReadIniTry();
     if (kv.empty()) return;
     Settings f, cur;
     LoadSettings(f, kv);
@@ -721,7 +745,8 @@ static void SaveSettings(const Settings &s)
 {
     std::lock_guard<std::mutex> li(g_iniMx);
     const auto kv = ReadIni();
-    const IniSync::Keys w = IniSync::ToSave(g_iniBase, SettingsKeys(s), [&](const char *k) { return KvHas(kv, k); });
+    IniSync::Keys w = IniSync::ToSave(g_iniBase, SettingsKeys(s), [&](const char *k) { return KvHas(kv, k); });
+    if (g_tryDef) for (size_t i = 0; i < w.size();) if (TryKey(w[i].first.c_str())) w.erase(w.begin() + i); else i++;
     if (!w.empty() && !WriteIni(w, false)) { LOGW("BFI Presenter: BFIPresenter.ini couldn't be written"); return; }
     std::string names;
     for (auto &k : w)
@@ -3455,7 +3480,7 @@ static void PresenterThread(Swapchain *sc)
             ipDrawn = true;
             c.warp = -(float)(std::floor((1.0 - (double)ipF) * 256.0 + 0.5) / 256.0);
             c.warpPrevN = 1.0f; c.warpSrc = sc->gSlotDepth[pick] ? 1u : 2u; c.warpLag = 0.0f;
-            if (s.warpLayerDebug && s.hudCapture) c.flags |= 4194304u;   // 1.0.60: what the HUD capture holds, tinted
+            if (s.warpLayerDebug && hauto::Cap(s)) c.flags |= 4194304u;   // 1.0.60: what the HUD capture holds, tinted
             c.warpSnapX = 0.0f; c.warpSnapY = 0.0f;
             c.flags |= 65536u;
             const uint64_t cut = sc->gCutId;
@@ -3477,7 +3502,7 @@ static void PresenterThread(Swapchain *sc)
                 c.warpPrevN = (float)(pickId - warpOld);
                 c.warpSrc = sc->gSlotDepth[pick] ? 1u : 2u;
                 c.warpLag = fgF > 1 ? sc->gSlotLag[pick] : 0.0f;
-                if (s.warpLayerDebug && s.hudCapture) c.flags |= 4194304u;   // 1.0.60: what the HUD capture holds, tinted (FrameWarpHudLayerDebug)
+                if (s.warpLayerDebug && hauto::Cap(s)) c.flags |= 4194304u;   // 1.0.60: what the HUD capture holds, tinted (FrameWarpHudLayerDebug)
                 if (s.warpEase && (fgF > 1 || s.warpEaseNoFg) && s.warpEaseStr > 0.001f)
                     c.flags |= 2048u | ((uint32_t)std::min(255.0f, s.warpEaseStr * 64.0f + 0.5f) << 24);   // moves past the rendered frame ease off (without frame generation: FrameWarpGameMotionEaseNoFG)
             }
@@ -4346,7 +4371,7 @@ static void PresenterThread(Swapchain *sc)
                 const bool chosen = s.enabled && g_shared.fillAuto && g_shared.frameWarp;
                 if (!chosen) afWaitT = t;
                 const double cap = userCap == 6 ? (double)s.capFps : userCap >= 1 ? full : 0.0;
-                const afill::Event ev = cost::Running() ? afill::kNothing : afill::Tick(chosen && known, !hitchPaused, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap, s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0);
+                const afill::Event ev = cost::Running() ? afill::kNothing : afill::Tick(chosen && known, !hitchPaused, std::min(full - secFrameRepeats, g_status.gameFps), full, g_status.gameFps, g_status.gpuLoad, cap, s.learnPerGame ? learnRead.fill : 0, g_status.fgActive != 0, gvk::VecNow());
                 if (ev != afill::kNothing)
                 {
                     const int now = afill::state.load();
@@ -4354,9 +4379,10 @@ static void PresenterThread(Swapchain *sc)
                     if (n++ < 100) LOGI("BFI Presenter: missing flashes, Automatic: %s%s (%.0f fps, %d of %.0f flashes without a new frame, GPU %.0f%%)", afill::Name(now),
                                         ev == afill::kStart ? ", as this game's last session ended" : ev == afill::kUp ? ": the game falls short" : ev == afill::kFull ? ": the game holds its rate" :
                                         ev == afill::kFgOn ? ": frame generation started, judged anew" : ev == afill::kFgOff ? ": frame generation stopped, judged anew" : ev == afill::kDown ? ": only a few are missing" : ev == afill::kTry ? ", for a few seconds: does the game hold its rate without the filling?" :
+                                        ev == afill::kNoVec ? ": no motion vectors from the game (or frame generation runs), and nothing is filled from the picture alone" : ev == afill::kVec ? ": the game's motion vectors are there" :
                                         ev == afill::kKept ?  ": it does, the filling had held it back" : ": it does not, filled again",
                                         g_status.gameFps, secFrameRepeats, full, g_status.gpuLoad);
-                    if (s.learnPerGame && !g_status.fgActive && ev != afill::kTry && ev != afill::kStart && ev != afill::kFgOff) g_learnFill = now;
+                    if (s.learnPerGame && !g_status.fgActive && ev != afill::kTry && ev != afill::kStart && ev != afill::kFgOff && ev != afill::kNoVec) g_learnFill = now;
                 }
             }
             {
@@ -6097,6 +6123,14 @@ static void WinWatchThread(Swapchain *sc)
     {
         for (int i = 0; i < 10 && sc->winRun.load(); i++) SleepShort(0.05);
         if (!sc->winRun.load()) break;
+        // 1.1.0 t74: the HUD capture watched in its first two minutes (common/bfi_hudauto.h)
+        {
+            HWND gw = sc->hwnd ? GetAncestor((HWND)sc->hwnd, GA_ROOT) : nullptr;
+            bool fr; { std::lock_guard<std::mutex> l(g_cfgLock); fr = g_status.gameFps < 1.0; }
+            const bool was = hauto::wrong.load();
+            hauto::Tick(Now(), gw && IsWindow(gw) && IsHungAppWindow(gw) && fr, false);
+            if (hauto::wrong.load() && !was) LOGW("BFI Presenter: HUD: the game froze soon after the HUD capture began -- it stays off for this game from the next start on");
+        }
         // Learned per game: written and read here, every 2 s.
         if (++learnTicks % 4 == 0)
         {
@@ -6344,6 +6378,7 @@ static void NoteLetterbox(bool lb, unsigned w, unsigned h, unsigned fw, unsigned
 }
 
 static bool On() { return afill::Fills(g_shared) && g_shared.warpGame && g_shared.dlssHooks; }
+static std::atomic<double> vecSeenT{-100.0};             // the game called its upscaler (as DX, 1.1.0 t74)
 
 static void FreeImg(DeviceData *d, Img &i)
 {
@@ -6426,6 +6461,7 @@ static void OnCreate(int feature, const void *params, void *h)
 
 static void OnEval(VkCommandBuffer cmd, const void *h, const void *params)
 {
+    if (cmd && params) vecSeenT = Now();
     if (!On() || !cmd || !params || !Plaus(params)) return;
     DeviceData *d = GetDev(Key(cmd));
     if (!d || !d->CmdCopyImage) return;
@@ -6907,6 +6943,7 @@ static void TuneTextNow(char *w, size_t n) { std::lock_guard<std::mutex> l(tuneL
 // scores of the last ones against this frame (the next game frame).
 #include "bfi_lens_vk.h"   // a lens in the finished picture (1.0.80 t47)
 #include "bfi_capture_vk.h"   // frame capture (1.0.80 t51)
+static std::atomic<double> hudLookT{-100.0};                               // looked for in the picture last (the settings window)
 static StillHudVk stillHud;                                                 // 1.0.80 t49
 static Swapchain *stillOf = nullptr, *lastSc = nullptr; static int lastSlot = -1;   // the slot of the present before
 static void LensDrop(DeviceData *d, Swapchain *sc)
@@ -6930,11 +6967,11 @@ static void FindHud(DeviceData *d, Swapchain *sc, uint32_t slot, int before, VkC
         if (said < 40) { said++; LOGI("BFI Presenter: HUD: last %.0f s: captured in %u of %u frames, looked for in the picture in %u", t - t0, cap, frames, looked); }
         frames = cap = looked = 0; t0 = t;
     }
-    if (captured || !g_shared.hudCapture || !g_shared.hudFind || before < 0 || before == (int)slot || stillHud.failed || (stillOf && stillOf != sc)) return;
+    if (captured || !hauto::Cap(g_shared) || !hauto::Look(g_shared) || before < 0 || before == (int)slot || stillHud.failed || (stillOf && stillOf != sc)) return;
     const bool pre = sc->preOk[slot] && sc->preOk[before] && sc->preView[slot] && sc->preView[before];
     if (!pre && (!sc->stageView[slot] || !sc->stageView[before])) return;
     if (!stillHud.Ensure(d, sc->gW, sc->gH)) { if (stillHud.failed) LOGW("BFI Presenter: HUD: not looked for in the picture: its passes could not be made (Vulkan)"); return; }
-    stillOf = sc; looked++;
+    stillOf = sc; looked++; hudLookT = t;
     stillHud.Record(d, cb, slot, pre ? sc->preView[slot] : sc->stageView[slot], pre ? sc->preView[before] : sc->stageView[before], sc->gFlowView[slot],
                     sc->extent.width, sc->extent.height, sc->format == VK_FORMAT_R16G16B16A16_SFLOAT);
 }
@@ -7519,6 +7556,11 @@ static void Tick(double t)
          "not usable %.0f/s", secs, e / secs, u / secs, sd / secs, o / secs, nm / secs, bd / secs);
 }
 static int State() { return state.load(); }
+static int VecNow()
+{
+    if (!g_shared.warpGame || !g_shared.dlssHooks || (std::max(1, g_vkFgFactor.load()) > 1 && !g_shared.warpGameFg)) return afill::kNone;
+    return Now() - vecSeenT.load() > 2.0 ? afill::kNone : State() < 0 ? afill::kUnusable : afill::kOk;
+}
 // No frame warp: a cutscene letterboxed through DLSS (after full-screen output this session, for at most 10 minutes).
 static bool Letterboxed()
 {
@@ -7542,6 +7584,7 @@ static void TuneTextNow(char *w, size_t n) { if (n) w[0] = 0; }
 static void ScaleTextNow(char *w, size_t n) { if (n) w[0] = 0; }
 static void Tick(double) {}
 static int State() { return 0; }
+static int VecNow() { return afill::kNone; }
 static bool Letterboxed() { return false; }
 #endif
 } // namespace gvk
@@ -8735,7 +8778,14 @@ static void InitProcess()
         g_active = enabled;
         if (!g_active) return;                       // no ini: stay silent (no log file)
         if (const char *dmp = getenv("BFI_PRESENTER_DUMP")) g_dumpFrames = atoi(dmp);
+#ifdef _WIN32
+        hauto::FindSelf();
+        const bool capOff = hauto::Open((g_outDir + "BFIPresenter_learned.ini").c_str(), (g_exeName + " (Vulkan)").c_str());
+#endif
         LoadShared();
+#ifdef _WIN32
+        if (capOff && g_shared.hudAuto) LOGW("BFI Presenter: HUD: not captured from this game's drawing: it went wrong soon after the capture began last time (the settings window: Try it again)");
+#endif
         LOGI("BFI Presenter: active in %s (settings: %s%s)", g_exeName.c_str(), g_iniPath.c_str(), haveIni ? "" : ", not found -- defaults");
     });
 }
@@ -9973,6 +10023,7 @@ static void UnregisterReShade()
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) { g_module = hModule; DisableThreadLibraryCalls(hModule); }
+    else if (reason == DLL_PROCESS_DETACH) hauto::Clean();
     return TRUE;
 }
 #endif

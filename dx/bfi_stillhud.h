@@ -5,6 +5,7 @@
 namespace stillhud
 {
 static bool failed = false;
+static std::atomic<double> lookT{-100.0};                   // looked for last (the settings window)
 static unsigned keepSeq = 0; static int cur = 0;             // the Present the kept frame is from; the count written last
 static UINT fW = 0, fH = 0; static DXGI_FORMAT cF = DXGI_FORMAT_UNKNOWN; static UINT cW = 0, cH = 0;
 static uint32_t nAll = 0, nHud = 0, nLook = 0; static double t0 = 0.0; static int said = 0;
@@ -15,6 +16,7 @@ static void Count(bool have, bool looked, const char *why)
     static const char *last = "";
     if (!have && !looked) last = failed ? "it failed" : why;
     nAll++; nHud += have; nLook += looked;
+    if (looked) lookT = t;
     if (t - t0 < 10.0) return;
     if (said < 40) { said++; LOGI("BFI Presenter: HUD: last %.0f s: from the game or captured in %u of %u frames, looked for in the picture in %u%s%s", t - t0, nHud, nAll, nLook, nHud + nLook < nAll ? "; else: " : "", nHud + nLook < nAll ? last : ""); last = ""; }
     nAll = nHud = nLook = 0; t0 = t;
