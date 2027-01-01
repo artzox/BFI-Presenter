@@ -33,6 +33,8 @@ static const Known kGames[] = {
     { "007FirstLight.exe", kTex | kPair, 0, 1, 1, 0, 0 },
     { "Townfall-Win64-Shipping.exe", kTex | kPair, 0, 1, 1, 0, 0 },
     { "Hellraiser-Win64-Shipping.exe", kTex | kPair | kIdx, 0, 1, 1, 0, 0 },
+    // (a frame-sized texture with only the crosshair and solid black shapes that never show as such in it; its HUD is elsewhere: from the picture)
+    { "tlou-i.exe", 0, 0, 1, 1, 0, 0 },                                     // The Last of Us Part I
     { "CONTROLResonant.exe", kTex | kFloat, 0, 1, 1, 0, 0 },
     { "Exodus-Win64-Shipping.exe", kTex | kPair | kAfter, 0.075f, 0.919f, 0.922f, 1.470f, 0.180f },   // (the demo)
 };

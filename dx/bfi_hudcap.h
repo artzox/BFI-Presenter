@@ -373,10 +373,49 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
         if (floatLogLeft.load() > 0) { floatLogLeft--; LOGI("BFI Presenter: HUD capture: frame %u: 16-bit float HUD texture candidate %p bound (HudCaptureFloat)", presents.load(), (void *)r); }
     }
 }
+// 1.1.0 t83, a probe for the log: what one frame draws into targets its size, in the order recorded -- only in a game known here with its HUD
+// not found yet (hauto::what 0)
+struct Seen { ID3D12Resource *r; int fmt, bb; uint32_t full, other; void *list; bool pass; };
+static Seen seenRt[40]; static int seenN = 0, seenLeft = 10; static std::atomic<bool> seenOn{false}; static double seenT = 0.0;
+static void See(command_list *cl, ID3D12Resource *r, int draw)      // draw: -1 bound in a render pass, 0 drawn into, 1 full-screen
+{
+    if (!seenOn.load(std::memory_order_relaxed) || !r) return;
+    std::lock_guard<std::mutex> l(lk);
+    int at = -1;
+    for (int i = seenN - 1; i >= 0 && at < 0; i--) if (seenRt[i].list == (void *)cl) at = i;
+    if (at < 0 || seenRt[at].r != r || (draw == 1 && seenRt[at].other > 0))
+    {
+        if (seenN >= 40) return;
+        at = seenN++;
+        int bb = -1; for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) bb = (int)i;
+        seenRt[at] = { r, (int)r->GetDesc().Format, bb, 0, 0, (void *)cl, false };
+    }
+    if (draw < 0) seenRt[at].pass = true; else if (draw) seenRt[at].full++; else seenRt[at].other++;
+}
+static void SeenFrame()                                          // at the Present
+{
+    if (hauto::what != 0 || !hauto::game || seenLeft <= 0 || !g_running.load()) return;
+    if (!seenOn.load()) { if (drawnFrames.load() > 600 && Now() - seenT > 15.0) { std::lock_guard<std::mutex> l(lk); seenN = 0; seenOn = true; } return; }
+    seenOn = false; seenT = Now(); seenLeft--;
+    std::lock_guard<std::mutex> l(lk);
+    LOGI("BFI Presenter: HUD probe: one frame, targets its size drawn into: %d%s", seenN, seenN >= 40 ? " or more" : "");
+    for (int i = 0; i < seenN; i++)
+    {
+        const Seen &s = seenRt[i];
+        LOGI("BFI Presenter: HUD probe:   %2d list %p: %p format %d%s%s, %u full-screen, then %u other draws", i, s.list, (void *)s.r, s.fmt, s.bb >= 0 ? " (the back buffer)" : "", s.pass ? " (render pass)" : "", s.full, s.other);
+    }
+}
+static void on_pass(command_list *cl, uint32_t count, const render_pass_render_target_desc *rts, const render_pass_depth_stencil_desc *)
+{
+    if (!GameCmdList(cl) || !On() || !seenOn.load(std::memory_order_relaxed)) return;
+    ID3D12Resource *r = (count && rts && rts[0].view.handle) ? hp::ViewRes(rts[0].view.handle) : nullptr;
+    if (FrameSized(r)) { tl.cl = cl; tl.rt = r; tl.full = true; tl.gen = onGen.load(std::memory_order_relaxed); See(cl, r, -1); }
+}
 // a draw into the bound target: full-screen pass (marks it) or the first draw after one (copied before it)
 static void Draw(command_list *cl, bool fullScreen, bool idxFull = false)
 {
     if (!On() || tl.cl != cl || !tl.full || !tl.rt || tl.gen != onGen.load(std::memory_order_relaxed)) return;
+    See(cl, tl.rt, fullScreen ? 1 : 0);
     // t6: never the back buffer (the presenter's own stand-in: overlays such as Steam's draw into it at the Present, and a
     // copy there hung the GPU with t4-t5); the game's full-screen pass into it ends the frame's drawing, and the mark
     for (UINT i = 0; i < g_bufCount; i++)
@@ -563,7 +602,7 @@ static bool on_clear(command_list *cl, resource_view rtv, const float *color, ui
 {
     if (!GameCmdList(cl)) return false;    // 1.0.62: another device's list (e.g. a video player's)
     if (On11()) { if (!rects) Clear11((uint64_t)(uintptr_t)hp::ViewRes(rtv.handle), color); return false; }
-    if (!On()) return false;
+    if (!On() || !hauto::Has(g_shared, hauto::kTex, 1)) return false;    // (t83: a game whose texture isn't its HUD)
     ID3D12Resource *r = hp::ViewRes(rtv.handle);
     bool ours = false;
     for (UINT i = 0; i < g_bufCount; i++) if (g_virt[i] == r) ours = true;
@@ -698,6 +737,7 @@ static void AtPresent()
 {
     Sync();
     if (!enabled) return;
+    SeenFrame();
     // (t4: lastFull is no longer cleared here -- the next frame's lists can be recorded before this Present, and a mark
     // made there was lost: copies on 80-90% of frames in God of War Ragnarok)
     secFrames++;
@@ -797,6 +837,7 @@ static void Events(bool on)
         reshade::register_event<reshade::addon_event::clear_render_target_view>(on_clear);
         reshade::register_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::register_event<reshade::addon_event::copy_texture_region>(on_copy_region);
+        if (hauto::game && hauto::what == 0) reshade::register_event<reshade::addon_event::begin_render_pass>(on_pass);
     }
     else
     {
@@ -810,6 +851,7 @@ static void Events(bool on)
         reshade::unregister_event<reshade::addon_event::clear_render_target_view>(on_clear);
         reshade::unregister_event<reshade::addon_event::copy_resource>(on_copy);
         reshade::unregister_event<reshade::addon_event::copy_texture_region>(on_copy_region);
+        if (hauto::game && hauto::what == 0) reshade::unregister_event<reshade::addon_event::begin_render_pass>(on_pass);
     }
 #else
     (void)on;
@@ -821,6 +863,8 @@ static void Sync()
 #ifdef _WIN64
     // 1.1.0 t74, Automatic: in a game not known here only while flashes are filled (following a game's draws costs a little of its time)
     const bool want = hauto::Cap(g_shared) && (!g_shared.hudAuto || hauto::game || afill::Fills(g_shared));
+    // t83: Automatic switched on in a game whose own texture isn't its HUD: what was taken from it by hand is let go
+    if (enabled && !hauto::Has(g_shared, hauto::kTex, 1) && uiPattern.exchange(false)) for (int i = 0; i < 2; i++) { uiCand[i] = nullptr; uiCopied[i] = nullptr; uiLast[i] = nullptr; uiDrawn[i] = false; uiAgain[i] = false; }
     if (want == enabled) return;
     if (want)
     {

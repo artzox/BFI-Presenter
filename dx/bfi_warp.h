@@ -747,6 +747,24 @@ float4 UiTex(int2 q)
     if ((gHMap.x < 0.0 && gHMap.x > -1.5) || gHMap.x < -2.5) u.a = 1.0 - u.a;
     return u;
 }
+// 1.1.0 t83: solid black in the HUD texture where the frame isn't black: a shape the game uses for something else (The Last of Us Part I,
+// aiming: a black box and disc in the middle of the screen, which held the scene under them still). at: a texel of it, sc: there on the screen
+bool HudUnshown(int2 at, float2 sc)
+{
+    uint w, h, uw, uh;
+    hLess.GetDimensions(w, h); hUi.GetDimensions(uw, uh);
+    [loop] for (int i = 0; i < 9; i++)
+    {
+        const int2 o = int2(i % 3 - 1, i / 3 - 1) * 5;
+        const float4 u = UiTex(clamp(at + o, int2(0, 0), int2(w, h) - 1));
+        [branch] if (u.a > 0.97 && max(max(u.r, u.g), u.b) < 0.006)
+        {
+            const float3 s = hUi.Load(int3(clamp(int2(sc * float2(uw, uh)) + o, int2(0, 0), int2(uw, uh) - 1), 0)).rgb;
+            if (max(max(s.r, s.g), s.b) > 0.3) return true;
+        }
+    }
+    return false;
+}
 float WashAlphaA(int2 q, bool colour)
 {
     uint w, h;
@@ -1041,6 +1059,7 @@ float4 HudLayerOf(float4 pos, int kind)
             [branch] if (HudGlow(ub, ua, kind, (float)lh)) return float4(0.0, 0.0, 0.0, 0.0);
             const float wk = HudWash(ub, ua, kind, us); [branch] if (wk >= 0.0) return WashLayer(wk);
         }
+        [branch] if (kind == 4 && gHMap.x >= 0.0 && HudUnshown(int2(ub * float2(lw, lh)), uv)) return float4(0.0, 0.0, 0.0, 0.0);
         return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)
