@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t83"
+#define BFI_ADDON_VERSION "1.1.0-t84"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5973,6 +5973,8 @@ static IUnknown *ReflexOwnDevice();
 // For the rest of the process: no limit from the presenter, and the game's own limit is
 // taken out too (kept across swap chain changes, which recreate the presenter's state).
 static std::atomic<bool> g_rfxLimitBad{false};
+// 1.1.0 t84: when the game last called its Reflex sleep (0: not watched). See ReflexTick.
+static std::atomic<double> g_rfxSleepT{0.0};
 static std::atomic<int>  g_fgFactNoRfx{1};       // frame generation factor seen from present counts (the overlay greys its limit at 1)
 static int ReflexGameLimitUs();
 
@@ -6515,7 +6517,9 @@ static DWORD WINAPI PresenterThread(void *)
     LeaveCriticalSection(&g_cfgLock);
 
     Settings s;
-    float autoFpsNow = 0.0f;   // 1.0.74: the automatic frame rate cap's rate (0 = not in use)
+    // 1.1.0 t84: kept over a presenter restart, as the rate picked below is -- after the game resized its swap chain the cap ran at the
+    // slider's rate (60) while Automatic went on judging 36 (Riven)
+    static float autoFpsNow = 0.0f;   // 1.0.74: the automatic frame rate cap's rate (0 = not in use)
     float userCapFps = 45.0f;
     EnterCriticalSection(&g_cfgLock);
     s = g_shared;
@@ -9997,7 +10001,20 @@ static DWORD WINAPI PresenterThread(void *)
                 // without Reflex").
                 // (8 s with frame generation on, as its state is kept that long: Alan Wake 2 paused its reports for 3-4 s
                 // after some hitches, and with frame generation still on the cap went to Refresh rate for 5 s.)
-                const bool rfxUse = rsEverT > 0.0 && t - rsEverT < (fgWas ? 8.0 : 3.0) && !g_rfxLimitBad.load();
+                // 1.1.0 t84: a game with Reflex off in its options may go on sending its reports but not call its Reflex sleep (Until
+                // Dawn without frame generation). Only the driver could hold it then, and it counts the presenter's presents: 30 -> 10
+                // fps with every cap. Such a game gets the presenter's own cap.
+                const double sleepT = g_rfxSleepT.load();
+                const bool rfxNoSleep = !fgWas && !fgChanging && sleepT > 0.0 && Now() - sleepT > 2.5;
+                {
+                    static bool was = false;
+                    const bool now = rfxNoSleep && rsEverT > 0.0 && t - rsEverT < 3.0;
+                    if (now != was && (now || sleepT > 0.0))
+                        LOGI("BFI Presenter: Reflex: the game %s", now ? "reports its frames but doesn't call its Reflex sleep (Reflex off in its options) -- the presenter's own cap holds it" :
+                             "calls its Reflex sleep again, or frame generation is on");
+                    was = now;
+                }
+                const bool rfxUse = rsEverT > 0.0 && t - rsEverT < (fgWas ? 8.0 : 3.0) && !g_rfxLimitBad.load() && !rfxNoSleep;
                 // Game frame cap with Reflex's frame limit (CapWithReflex, off by default): in games with
                 // Reflex, a cap below the refresh rate (Half, Quarter, one per strobe cycle, custom) is applied
                 // by the driver where the game starts each frame, instead of holding the game at Present --
@@ -10017,7 +10034,7 @@ static DWORD WINAPI PresenterThread(void *)
                     }
                     else if (!want && reflexCap && !autoDown)
                         LOGI("BFI Presenter: game frame cap: the presenter's own cap%s", g_rfxLimitBad.load() ? " (the game collapsed under Reflex's limit)" :
-                             !rfxUse && s.capReflex ? " (no Reflex reports from the game)" : "");
+                             rfxNoSleep ? " (the game doesn't call its Reflex sleep)" : !rfxUse && s.capReflex ? " (no Reflex reports from the game)" : "");
                     reflexCap = want;
                     if (reflexCap)
                     {
@@ -10044,7 +10061,7 @@ static DWORD WINAPI PresenterThread(void *)
                 {
                     const bool reflexOk = !s.autoCapOwn || fg;
                     if (!autoCapDown) capByReflex = rfxUse && reflexOk;
-                    else if (capByReflex && !reflexOk) capByReflex = false;
+                    else if (capByReflex && (!reflexOk || rfxNoSleep)) capByReflex = false;
                     else if (!capByReflex && reflexOk && rfxUse) capByReflex = true;
                 }
                 // The frame limit for frame generation without Reflex holds the game itself: the presenter's own cap
@@ -17060,9 +17077,9 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
     out = ReflexSecond();
     if (!ReflexApi()) return;
     if (g_rfxLimitBad.load()) limitUs = 0;
-    const int limitAll = limitUs;
+    int limitAll = limitUs;
     // The game's own frames paced in its Reflex sleep call (see hk_NvSleep): nothing for the driver.
-    bool atSleep = false;
+    bool atSleep = false, noSleep = false;
     {
         EnterCriticalSection(&g_cfgLock);
         const bool want = g_shared.reflexAtSleep != 0;
@@ -17098,6 +17115,10 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
             lastCallsT = tn;
         }
         lastCalls = calls;
+        if (!(want && g_sleepHooked == 1)) g_rfxSleepT.store(0.0);
+        else if (sleeping || g_rfxSleepT.load() <= 0.0) g_rfxSleepT.store(Now());
+        // t84: no sleep call, no frame generation: nothing for the driver (it would count the presenter's presents, see rfxNoSleep)
+        noSleep = want && g_sleepHooked == 1 && !sleeping && g_sleepFgFactor.load() <= 1 && !g_status.fgActive;
         // The game's own limit is taken over only without frame generation (Returnal).
         // More than one sleep call per rendered frame (DLSS 5 injectors with frame generation in Onimusha: two):
         // pacing the calls held the game at 15 rendered fps or made frames uneven (3-7 a second not shown), while the
@@ -17139,7 +17160,8 @@ static void ReflexTick(int limitUs, ReflexSecond &out)
         }
         else if (g_sleepLimitUs.load() > 0) g_sleepLimitUs.store(0);
     }
-    if (atSleep) limitUs = 0;
+    if (atSleep || noSleep) limitUs = 0;
+    if (noSleep && !atSleep) limitAll = 0;
     g_rfxWantLimitUs.store(limitUs);
     ReflexWatch();    // 1.0.58-t9: always, to see the game's sleep mode (before: only while a limit was sent)
     ReflexProbe();

@@ -71,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t83"
+#define BFI_VERSION "1.1.0-t84"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -2722,7 +2722,7 @@ static void PresenterThread(Swapchain *sc)
     // strobe cycle while the game can't hold the refresh rate. Back to Refresh after a
     // short try that holds the refresh rate (tries 30 s, 60 s, then every 120 s).
     int capDownSecs = 0, probeSecs = 0, probeGood = 0, userCap = 1;
-    float autoFpsNow = 0.0f, userCapFps = 45.0f;   // 1.0.74: the automatic frame rate cap's rate; the slider's (its ceiling)
+    static float autoFpsNow = 0.0f; float userCapFps = 45.0f;   // 1.0.74: the automatic frame rate cap's rate; the slider's (its ceiling)
     double capSwitchT = -100.0, probeWait = 30.0, capUpT = -100.0;
     bool capProbe = false, fgWas = false, rfxFgKnown = false;   // rfxFgKnown: the Reflex frame counts have agreed for 3 s
     bool kb = false, km = false, kr = false, krs = false, ksp = false, kosd = false, kwarp = false;
