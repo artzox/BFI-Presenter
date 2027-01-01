@@ -310,7 +310,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t78"
+#define BFI_ADDON_VERSION "1.1.0-t79"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -12447,6 +12447,10 @@ struct NvFrameReport
     uint32_t gpuActiveUs, gpuFrameUs;
     uint8_t  rsvd[120];
 };
+// From one time of a frame's report to another, in ms; -1 where one is missing (0) or they can't be one frame's. 1.1.0 t79: Returnal reports
+// frames without the start of their submit, and its end alone was taken for a submit of 57 years: no rate of the automatic cap ever had
+// room again (30 fps with the GPU at 53 %).
+static double RfxSpan(uint64_t from, uint64_t to) { return !from || to < from || to - from > 1000000 ? -1.0 : (to - from) / 1000.0; }
 struct NvLatencyResult { uint32_t version; uint32_t pad0; NvFrameReport r[64]; uint8_t rsvd[32]; };
 static_assert(sizeof(NvSleepParams) == 44 && sizeof(NvSleepStatus) == 136 && sizeof(NvFrameReport) == 240 &&
               sizeof(NvLatencyResult) == 15400, "NvAPI struct layout");
@@ -17171,7 +17175,7 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
     if (lr == 0)
     {
         double a = 0, b = 0, c = 0, g = 0, q = 0, ga = 0, sim = 0, sub = 0;
-        int n = 0, ni = 0;
+        int n = 0, ni = 0, nSim = 0, nSub = 0;
         // 1.0.79 t30: new frames told by their start time, not their number -- the numbers can start again lower (God of War
         // Ragnarok after frame generation was switched off: no report counted any more, "no Reflex in this game")
         UINT64 newest = g_rfxLastReport, newestSim = g_rfxLastSim;
@@ -17180,13 +17184,13 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             if (!r.frameID || !r.simStart || r.simStart <= g_rfxLastSim || r.gpuEnd < r.simStart) continue;
             if (r.gpuEnd - r.simStart > 1000000) continue;                 // not a plausible frame
             a += (r.gpuEnd - r.simStart) / 1000.0;
-            b += r.presentEnd >= r.simStart ? (r.presentEnd - r.simStart) / 1000.0 : 0.0;
-            if (r.inputSample && r.gpuEnd >= r.inputSample) { c += (r.gpuEnd - r.inputSample) / 1000.0; ni++; }
+            b += std::max(0.0, RfxSpan(r.simStart, r.presentEnd));
+            if (RfxSpan(r.inputSample, r.gpuEnd) >= 0.0) { c += (r.gpuEnd - r.inputSample) / 1000.0; ni++; }
             g += r.gpuFrameUs / 1000.0;
             ga += r.gpuActiveUs / 1000.0;
-            q += r.queueEnd >= r.queueStart ? (r.queueEnd - r.queueStart) / 1000.0 : 0.0;
-            sim += r.simEnd >= r.simStart ? (r.simEnd - r.simStart) / 1000.0 : 0.0;
-            sub += r.submitEnd >= r.submitStart ? (r.submitEnd - r.submitStart) / 1000.0 : 0.0;
+            q += std::max(0.0, RfxSpan(r.queueStart, r.queueEnd));
+            { const double d = RfxSpan(r.simStart, r.simEnd); if (d >= 0.0) { sim += d; nSim++; } }
+            { const double d = RfxSpan(r.submitStart, r.submitEnd); if (d >= 0.0) { sub += d; nSub++; } }
             n++;
             if (r.simStart > newestSim) { newestSim = r.simStart; newest = r.frameID; }
         }
@@ -17259,7 +17263,7 @@ static void ReflexNv(int limitUs, int limitAll, bool atSleep, ReflexSecond &out)
             markers = true;
             out.frames = n;
             out.simGpuMs = a / n; out.simPresentMs = b / n; out.gpuFrameMs = g / n; out.queueMs = q / n;
-            out.gpuActiveMs = ga / n; out.simMs = sim / n; out.submitMs = sub / n;
+            out.gpuActiveMs = ga / n; out.simMs = nSim ? sim / nSim : -1.0; out.submitMs = nSub ? sub / nSub : -1.0;
             if (ni) out.inputGpuMs = c / ni;
         }
         // Rendered frames a second, from the game's own frame numbers.

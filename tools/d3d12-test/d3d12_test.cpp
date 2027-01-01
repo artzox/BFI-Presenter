@@ -410,6 +410,7 @@ int main()
     ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::Second(true, 6.0, 60));
     if (getenv("PAIRS_FIRST") == nullptr) Pairs();
     Times();
+    CHECK(RfxSpan(0, 1798812042165100ull) < 0 && RfxSpan(1798812042155100ull, 1798812042165100ull) == 10.0 && RfxSpan(5, 4) < 0 && RfxSpan(1798812042165100ull, 0) < 0);   // t79
     MotionLog();
     Lens();
     Find();
