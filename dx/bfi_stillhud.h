@@ -33,7 +33,7 @@ static ID3D12Resource *count[2] = {}, *kept = nullptr;     // the counts and the
 static ID3D12PipelineState *pso[2] = {};
 // 1.1.0 t88: what rides on the weapon (PSWarpRide0 / 1): what was found at the last two frames, and where it was used last
 static ID3D12Resource *ride[2] = {}; static ID3D12PipelineState *psoRide[2] = {}; static int rideCur = 0; static bool rideOff = false;
-static unsigned rode = 0, rideSeq = 0;
+static unsigned rode = 0, rideSeq = 0; static bool rodeUi = false;   // rodeUi: the HUD texture's newest copy was there for it
 static std::atomic<int> hudPoints{256}; static const int kSmall = 6;   // how much of the HUD texture isn't clear, of 256 points: more than this is a menu, held as before
 static const UINT kSrvRide = 56 * kStage;
 static const UINT kSrv = 40 * kStage, kRtv = kStage + 3 + kLayerN + 7 + 1 + kStage;   // (+ 2, 3: ride's)
@@ -163,7 +163,8 @@ static bool Look(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *frame, ID
         // the game's HUD texture, its newest copy, while it holds no more than an element or two
         ID3D12Resource *ui = nullptr;
         const bool withUi = (hauto::what & hauto::kRideUi) != 0;
-        if (withUi && hudPoints.load() <= kSmall) { std::lock_guard<std::mutex> k(lk); const int n = uiCapT[1] > uiCapT[0] ? 1 : 0; if (uiCap[n] && Now() - uiCapT[n] < 0.1) { ui = uiCap[n]; ui->AddRef(); } }
+        if (withUi && hudPoints.load() <= kSmall) { std::lock_guard<std::mutex> k(lk); const int n = uiCapT[1] > uiCapT[0] ? 1 : 0; if (uiCap[n] && Now() - uiCapT[n] < 0.5)   // (longer than it is held for: after a hitch it still goes with the weapon)
+            { ui = uiCap[n]; ui->AddRef(); } }
         GConsts g = Set(cW, cH, linear, rideSeq == 0 || rideSeq + 1 != seqNow, lens != nullptr); g.hudThr = rideNear; if (withUi) g.hudMode |= 2u;
         const int to = 1 - rideCur;
         D3D12_RESOURCE_BARRIER b[3] = { Transition(flow[s], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -180,7 +181,7 @@ static bool Look(ID3D12GraphicsCommandList *l, UINT s, ID3D12Resource *frame, ID
         l->ResourceBarrier(3, b);
         D3D12_RESOURCE_BARRIER u = {};
         if (ui) { u = Transition(ui, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); l->ResourceBarrier(1, &u); }
-        g.hudMode = ui ? 1u : 0u;
+        rodeUi = ui != nullptr; g.hudMode = ui ? 1u : 0u;
         l->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &g, 0);
         Views(l, s, 1, lens, ui, ride[to], nullptr, nullptr, kSrvRide);
         l->SetPipelineState(psoRide[1]);

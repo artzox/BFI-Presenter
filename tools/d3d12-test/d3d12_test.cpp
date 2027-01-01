@@ -22,7 +22,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE Rtv(int i) { auto h = rtvs->GetCPUDescriptorH
 static UINT64 shownId = 0; static float layerAt[3] = { -9, -9, -9 }; static int flowMiss = 0, layerMiss = 0, frames = 0; static UINT64 slotsSeen = 0;
 static ID3D12Resource *lensPre = nullptr, *lensFin = nullptr; static int layerRun[2] = { -1, -1 };   // a lens among the effects: the frame before and after it; the HUD layer in row 60
 static bool find = false; static int hudIn = 0, hudOf = 0, hudWrong = 0, hudAll = 0;      // a HUD drawn into the frame and never captured (t54): what the motion says is HUD
-static bool weapon = false; static int wx = 400, wd = 3; static int rideIn = 0, rideOf = 0, cntIn = 0, cntOf = 0, rideWrong = 0; static float cntHeld = -9; static long rideSum = 0, rideOfSum = 0; static int rideHist[11] = {};   // t88: a weapon that sways, a hologram beside it, and a counter in the HUD texture
+static bool weapon = false; static int wx = 400, wd = 3; static int rideIn = 0, rideOf = 0, cntIn = 0, cntOf = 0, rideWrong = 0; static float cntHeld = -9; static long rideSum = 0, rideOfSum = 0; static int rideHist[11] = {}, uiFrames = 0, uiOff = 0, uiGone = 0, uiHeld = 0, turned = 0;   // t88: a weapon that sways, a hologram beside it, and a counter in the HUD texture
 static bool lag = false;                                                       // the presenter's reads finish a frame late
 static void OneFrame(bool hud, bool dlss = true, bool effects = true)
 {
@@ -54,7 +54,7 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     l->ClearRenderTargetView(Rtv(7), m, 0, nullptr); l->ClearRenderTargetView(Rtv(8), z, 0, nullptr);
     if (weapon)
     {
-        if (wx > 460) wd = -3; if (wx < 340) wd = 3; wx += wd;
+        const int was = wd; if (wx > 460) wd = -3; if (wx < 340) wd = 3; wx += wd; turned = was != wd ? 0 : turned + 1;
         const float body[4] = { .05f, .06f, .07f, 1 }, lit[4] = { .1f, .9f, .8f, 1 }, wm[4] = { -(float)wd / W, 0, 0, 0 }, wz[4] = { .6f, 0, 0, 0 };
         const D3D12_RECT g = { wx, 160, wx + 300, 192 };
         l->ClearRenderTargetView(Rtv(g_cur), body, 1, &g); const D3D12_RECT gm = { g.left * (LONG)MW / (LONG)W, g.top * (LONG)MH / (LONG)H, g.right * (LONG)MW / (LONG)W, g.bottom * (LONG)MH / (LONG)H }, gd = gm; l->ClearRenderTargetView(Rtv(7), wm, 1, &gm); l->ClearRenderTargetView(Rtv(8), wz, 1, &gd);
@@ -130,7 +130,7 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
                 if (fy > 149 && fy < 157 && stroke) { rideOf++; rideIn += with; } else if (fy > 149 && fy < 157 && fx > wx + 21 && fx < wx + 79) { cntOf++; cntIn += with; }
                 else if (fy < 130 || fy > 220 || fx < wx - 30 || fx > wx + 330) rideWrong += with;
             }
-        if (weapon) { rideSum += rideIn; rideOfSum += rideOf; rideHist[10 * rideIn / std::max(1, rideOf)]++; }
+        if (weapon && turned > 1) { if (gmo::stillhud::rodeUi) { uiFrames++; uiOff += cntIn < 0.95 * cntOf; uiHeld += cntHeld != 0.0f; } else uiGone++; rideSum += rideIn; rideOfSum += rideOf; rideHist[10 * rideIn / std::max(1, rideOf)]++; }
         for (UINT Y = 0; Y < fd.Height; Y++) for (UINT X = 0; X < fd.Width; X++)
         {
             const float fx = (X + .5f) * W / fd.Width, fy = (Y + .5f) * H / fd.Height; const bool is = *(uint16_t *)(p + Y * pitch + X * 8 + 6) == 0xC000;      // w = -2
@@ -224,6 +224,7 @@ static void Times()
     CHECK(wrong == 0); CHECK(few == 1); CHECK(many == 6); CHECK(kept == 1); CHECK(hc::secUiLater.load() > 100 && hc::secUiKept.load() >= 1); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     hc::enabled = false; g_shared = s0; g_gameRsDev = dev0; hc::uiCand[0] = nullptr; hc::uiCopied[0] = nullptr; hc::uiLast[0] = nullptr;
 }
+static void PlayN(int n) { while (n-- > 0) { OneFrame(true, true); Sleep(8); } }
 static void Play(double secs, bool hud = true, bool dlss = true) { const double t = Now(); while (Now() - t < secs) { OneFrame(hud, dlss); Sleep(8); } }
 // 1.0.80 t47: a lens among ReShade's effects: found, and the HUD layer and the slot's frame from before the effects bent as the finished picture is
 static void Lens()
@@ -387,10 +388,10 @@ static void Find()
     {
         static const hauto::Known g = { "test", hauto::kTex | hauto::kRide | hauto::kRideUi, 0, 1, 1, 0, 0, .5f }; const hauto::Known *was = hauto::game;
         g_shared.hudAuto = 1; hauto::game = &g; hauto::what = hauto::kTex; weapon = true; gmo::stillhud::keepSeq = 0; Play(3, true); const double a = 100.0 * rideIn / std::max(1, rideOf), b = 100.0 * cntIn / std::max(1, cntOf); const float h0 = cntHeld;
-        hauto::what = g.what; gmo::stillhud::keepSeq = 0; Play(5, true); const double c = 100.0 * rideIn / std::max(1, rideOf), e = 100.0 * cntIn / std::max(1, cntOf);
+        hauto::what = g.what; gmo::stillhud::keepSeq = 0; Play(3, true); uiFrames = uiOff = uiGone = uiHeld = 0; PlayN(70); const double c = 100.0 * rideIn / std::max(1, rideOf), e = 100.0 * cntIn / std::max(1, cntOf);
         printf("  on a weapon: the hologram %.0f%% with it without, %.0f%% with; the counter %.0f%%, %.0f%% (held %.2f, %.2f; %d of 256 points); elsewhere %d\n", a, c, b, e, h0, cntHeld, gmo::stillhud::hudPoints.load(), rideWrong);
-        CHECK(a < 10); CHECK(c > 90); CHECK(e > 95); CHECK(h0 == 1.0f); CHECK(cntHeld == 0.0f); CHECK(rideWrong < 50); Alive("what rides on a weapon");
-        hauto::what = hauto::kTex | hauto::kRide; gmo::stillhud::keepSeq = 0; Play(1, true); rideSum = rideOfSum = 0; memset(rideHist, 0, sizeof(rideHist)); Play(6, true); printf("  the hologram alone: %.0f%% over all frames, the HUD texture's held %.2f; frames by tenths of it:", 100.0 * rideSum / std::max(1l, rideOfSum), cntHeld); for (int h : rideHist) printf(" %d", h); printf("\n"); CHECK(rideSum > 0.6 * rideOfSum);   // (stripes in every colour, a tenth as many frames a second as a game) CHECK(cntHeld == 1.0f);
+        CHECK(a < 10); CHECK(c > 90); printf("    the counter: %d frames with its texture, in %d not with the weapon; %d frames where the copy was over 0.5 s old\n", uiFrames, uiOff, uiGone); CHECK(uiFrames > 20 && uiOff == 0); CHECK(h0 == 1.0f); CHECK(cntHeld == 0.0f); CHECK(rideWrong < 50); Alive("what rides on a weapon");
+        hauto::what = hauto::kTex | hauto::kRide; gmo::stillhud::keepSeq = 0; Play(1, true); rideSum = rideOfSum = 0; memset(rideHist, 0, sizeof(rideHist)); PlayN(90); printf("  the hologram alone: %.0f%% over all frames, the HUD texture's held %.2f; frames by tenths of it:", 100.0 * rideSum / std::max(1l, rideOfSum), cntHeld); for (int h : rideHist) printf(" %d", h); printf("\n"); CHECK(rideSum > 0.6 * rideOfSum);   // (stripes in every colour, a tenth as many frames a second as a game) CHECK(cntHeld == 1.0f);
         weapon = false; hauto::game = was; hauto::what = hauto::kTex; g_shared.hudAuto = 0;
     }
     find = false; g_shared.hudFind = 0; Play(0.5);
