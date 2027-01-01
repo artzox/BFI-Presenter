@@ -71,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t90"
+#define BFI_VERSION "1.1.0-t91"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -119,7 +119,7 @@ static void SleepUntil(double target)
 // with frame warp and interpolation). Other rates stay on the PC's clock. Returns the time held (s).
 static std::atomic<int> g_fpsCapShiftUs{0};   // move the frame rate cap's release by this much (- earlier), taken once
 static std::atomic<int> g_fpsCapGrid{0};      // steps per strobe cycle the release is placed on (0 = the PC's clock)
-static double FpsCapWait(float fps, Swapchain *g);
+static double FpsCapWait(float fps, Swapchain *sc, bool grid);
 static void SleepShort(double s) { SleepUntil(Now() + s); }
 static std::string g_exeDir;     // with trailing separator
 static std::string g_outDir;     // logs: the folder of BFIPresenter.ini
@@ -1257,6 +1257,7 @@ struct Swapchain
     std::atomic<int>  maxAhead{1};
     std::atomic<bool> autoCapDown{false};       // automatic frame cap: the game gets one frame per strobe cycle
     std::atomic<long long> capWaitUs{0};
+    std::mutex capOne; double fpsNextT = 0.0, fpsPhase = -1.0;      // the caps' schedule (t91)
     std::atomic<int>  capWaits{0}, slotWaits{0}, staged{0};
     std::atomic<double> lastPresentT{0.0};
     bool           firstFrameLogged = false;
@@ -6060,6 +6061,8 @@ static bool CapWaitJit(Swapchain *sc, uint64_t per, int frames, double lead)
 // presenter's refreshes so it stays in step with the strobe.
 static void CapWait(Swapchain *sc, uint64_t per)
 {
+    const double enterT = Now();
+    std::lock_guard<std::mutex> one(sc->capOne);          // t91: presents from several threads, one after the other
     const double waitStart = Now();
     // Automatic frame cap, frame start timing: the game is released a set time before the lit refresh, the time
     // found by trying start times across the strobe cycle (the presenter's per-second block).
@@ -6068,7 +6071,7 @@ static void CapWait(Swapchain *sc, uint64_t per)
         const int fr = sc->strobeFrames.load();
         if (fr >= 2 && per % (uint64_t)fr == 0 && CapWaitJit(sc, per, fr, sc->fsLead.load()))
         {
-            sc->capWaitUs.fetch_add((long long)((Now() - waitStart) * 1e6));
+            sc->capWaitUs.fetch_add((long long)((Now() - enterT) * 1e6));
             sc->capWaits.fetch_add(1);
             return;
         }
@@ -6079,7 +6082,7 @@ static void CapWait(Swapchain *sc, uint64_t per)
         const double lead = sc->lrLead.load();
         if (fr >= 2 && per % (uint64_t)fr == 0 && lead > 0.0 && CapWaitJit(sc, per, fr, lead))
         {
-            sc->capWaitUs.fetch_add((long long)((Now() - waitStart) * 1e6));
+            sc->capWaitUs.fetch_add((long long)((Now() - enterT) * 1e6));
             sc->capWaits.fetch_add(1);
             return;
         }
@@ -6113,7 +6116,7 @@ static void CapWait(Swapchain *sc, uint64_t per)
         if (lead > 0.0 && target > t0 && target - t0 < period) { SleepUntil(target); held = true; }
         LrRecordRelease(sc, held ? pickVb + 0.0005 : 0.0);
     }
-    sc->capWaitUs.fetch_add((long long)((Now() - waitStart) * 1e6));
+    sc->capWaitUs.fetch_add((long long)((Now() - enterT) * 1e6));
     sc->capWaits.fetch_add(1);
 }
 
@@ -7353,7 +7356,7 @@ static void AtPresent(DeviceData *d, Swapchain *sc, uint32_t slot, VkCommandBuff
     sc->gFlowInit[slot] = true;
     {
         const Img *ia = nullptr, *ib = nullptr;
-        const bool two = hud && !hudLayer && hcv::Imgs(&ia, &ib);
+        const bool two = hud && hcv::Imgs(&ia, &ib);   // (t91: the HUD layer too, as both)
         fcap::Record(d, sc, slot, cb, e, gp, two ? ib : nullptr, two ? ia : nullptr);
     }
     if (!e.reset) CamRecord(d, sc, slot, cb);
@@ -7860,7 +7863,7 @@ static VkResult GameFrame(Swapchain *sc, VkQueue queue, uint32_t nWait, const Vk
     if (per && sc->running.load() && !rfxPaced) CapWait(sc, per);
     if (cap == 6 && sc->running.load() && !rfxPaced)
     {
-        const double held = FpsCapWait(capFpsNow, g_vkSleepGrid.load() ? sc : nullptr);
+        const double held = FpsCapWait(capFpsNow, sc, g_vkSleepGrid.load() != 0);
         sc->capWaitUs.fetch_add((long long)(held * 1e6));      // headroom for automatic frames ahead
         sc->capWaits.fetch_add(1);
     }
@@ -8568,9 +8571,14 @@ static void CheckCaller(void *ret)
 
 #include "bfi_hudprobe_vk.h"   // HUD probe (1.0.60 test): "Log how the game draws its HUD"
 #include "bfi_hudcap_vk.h"     // HUD capture (1.0.60 test): the frame before and after the game's HUD
-static double FpsCapWait(float fps, Swapchain *g)
+// t91: one schedule for the swap chain, its presents held one after the other. It was one for each thread: Indiana Jones presents from three in
+// turn, and ran at 47 fps under a 36 fps cap with the GPU full
+static double FpsCapWait(float fps, Swapchain *sc, bool grid)
 {
-    thread_local double nextT = 0.0, phase = -1.0;
+    Swapchain *g = grid ? sc : nullptr;
+    const double enterT = Now();
+    std::lock_guard<std::mutex> one(sc->capOne);
+    double &nextT = sc->fpsNextT, &phase = sc->fpsPhase;
     const double iv = 1.0 / std::max(20.0f, fps);
     const double now = Now();
     if (nextT <= 0.0 || now > nextT + iv || nextT - now > 2.0 * iv) nextT = now;   // start, a hitch, or a changed rate
@@ -8610,11 +8618,10 @@ static double FpsCapWait(float fps, Swapchain *g)
     }
     if (!steps) phase = -1.0;
     g_fpsCapGrid.store(steps);
-    const double t0 = Now();
     while (nextT - Now() > 0.015) SleepSec(0.010);
     SleepUntil(nextT);
     nextT += iv;
-    return Now() - t0;
+    return Now() - enterT;
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueuePresentKHR(VkQueue queue, const VkPresentInfoKHR *pi)

@@ -61,6 +61,21 @@ static UiPend uiPend;
 static Pair uiPairs[2];
 static int uiLast = -1; static bool uiFresh = false; static double uiT = -10.0; static uint64_t uiArea = 0;
 static bool loggedUi = false;
+// t91: how often each of the two is there, over the last presents, and which one the HUD comes from. The two copies went first wherever they were
+// made at all: Indiana Jones got a pair from some other target in every fourth frame (both black in the capture), used for 0.1 s each, and its
+// HUD layer, there in every frame, was never used again.
+static double ratePair = 0.0, rateUi = 0.0; static bool useUi = false, gaveUi = false;
+static void Judge(bool pair, bool ui)
+{
+    ratePair += 0.05 * ((pair ? 1.0 : 0.0) - ratePair); rateUi += 0.05 * ((ui ? 1.0 : 0.0) - rateUi);
+    const bool was = useUi;
+    if (!useUi && rateUi > 0.3 && rateUi > 1.5 * ratePair) useUi = true;
+    else if (useUi && (rateUi < 0.1 || ratePair > 1.2 * rateUi)) useUi = false;
+    static int n = 0;
+    if (useUi != was && ratePair > 0.02 && n++ < 10)
+        LOGI("BFI Presenter: HUD capture: the HUD is taken from %s (the game's own layer is there in %.0f%% of the presents, a frame before and after it in %.0f%%)",
+             useUi ? "the game's own HUD layer" : "the frame before and after it", 100.0 * rateUi, 100.0 * ratePair);
+}
 static double logT = 0.0; static int logs = 0;
 static bool loggedMade = false, loggedSrc = false;
 
@@ -340,16 +355,17 @@ static bool Views(VkImageView *after, VkImageView *before, bool *layer)
     if (!On()) return false;
     std::lock_guard<std::mutex> l(lk);
     const double t = Now();
-    *layer = false;
-    if ((fresh || t - capT < 0.1) && lastPair >= 0 && pairs[lastPair].a.view && pairs[lastPair].b.view)
+    *layer = false; gaveUi = false;
+    const bool uiOk = (uiFresh || t - uiT < 0.1) && uiLast >= 0 && uiPairs[uiLast].a.view;
+    if (!(useUi && uiOk) && (fresh || t - capT < 0.1) && lastPair >= 0 && pairs[lastPair].a.view && pairs[lastPair].b.view)
     {
         *after = pairs[lastPair].a.view; *before = pairs[lastPair].b.view;
         secUsed++;
         return true;
     }
-    if ((uiFresh || t - uiT < 0.1) && uiLast >= 0 && uiPairs[uiLast].a.view)
+    if (uiOk)
     {
-        *after = *before = uiPairs[uiLast].a.view; *layer = true;
+        *after = *before = uiPairs[uiLast].a.view; *layer = true; gaveUi = true;
         secUiUsed++;
         return true;
     }
@@ -359,6 +375,7 @@ static bool Views(VkImageView *after, VkImageView *before, bool *layer)
 static bool Imgs(const gvk::Img **after, const gvk::Img **before)
 {
     std::lock_guard<std::mutex> l(lk);
+    if (gaveUi && uiLast >= 0 && uiPairs[uiLast].a.img) { *after = *before = &uiPairs[uiLast].a; return true; }   // (the layer itself, twice)
     if (lastPair < 0 || !pairs[lastPair].a.img || !pairs[lastPair].b.img) return false;
     *after = &pairs[lastPair].a; *before = &pairs[lastPair].b;
     return true;
@@ -369,6 +386,7 @@ static void AtPresent(VkExtent2D ext)
     if (!Want()) return;
     std::lock_guard<std::mutex> l(lk);
     scrW = ext.width; scrH = ext.height;
+    if (On()) Judge(fresh, uiFresh);
     fresh = false; open = false; frameArea = 0;
     uiFresh = false; uiArea = 0; uiPend.on = false; tf.clear();
     if (!hauto::Cap(g_shared) || !afill::Fills(g_shared)) return;
