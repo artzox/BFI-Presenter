@@ -70,6 +70,35 @@ static UiTimes uiTimes[2];                                     // (the presentin
 static std::atomic<bool> uiOther[2] = { {false}, {false} };
 static std::atomic<DWORD> presentTid{0};
 static std::atomic<uint32_t> secUiLater{0}, secUiKept{0};
+// 1.0.73: is the game's HUD texture redrawn only now and then? Not with frame generation: the presents counted include its generated
+// frames, and the game handles its HUD texture once per rendered frame (Directive 8020 with 3x: 183 of 554 -- taken for Returnal's
+// pattern); a texture cleared empty counts as handled (Oblivion Remastered clears it with nothing in it every other frame out of combat).
+// t78: two windows of 5 s in a row -- frame generation is seen a few seconds after it starts, and its first ones were taken for it
+// (Control Resonant: 81 of 141)
+struct SparseWatch
+{
+    uint32_t fr = 0, rds = 0, frWas = 0, rdWas = 0; int hits = 0, resumeI = 0; double t0 = 0.0, last = 0.0, resumeT[3] = { -100.0, -100.0, -100.0 };
+    bool Frame(double t, bool rd, bool pattern, bool fg)
+    {
+        if (fg) { fr = rds = 0; hits = 0; t0 = t; last = 0.0; for (double &r : resumeT) r = -100.0; return false; }
+        if (pattern)
+        {
+            fr++;
+            if (rd)
+            {
+                rds++;
+                if (last > 0.0 && t - last >= 0.2) { resumeT[resumeI % 3] = t; resumeI++; }
+                last = t;
+            }
+        }
+        if (t0 == 0.0) t0 = t;
+        if (t - t0 < 5.0) return false;
+        const bool resumes = t - std::min(resumeT[0], std::min(resumeT[1], resumeT[2])) <= 30.0;
+        hits = fr >= 100 && rds * 10 < fr * 6 && resumes ? hits + 1 : 0;
+        frWas = fr; rdWas = rds; fr = rds = 0; t0 = t;
+        return hits >= 2;
+    }
+};
 static bool UiLater(int k)                                     // true: it will be left again this frame, not copied now
 {
     if (GetCurrentThreadId() != presentTid.load(std::memory_order_relaxed)) { uiOther[k] = true; return false; }
@@ -682,33 +711,13 @@ static void AtPresent()
         // 1.0.73: how often the game draws into or clears its HUD texture -- in fewer than 60% of frames over 5 s, and again after
         // a pause of 0.2 s or more 3 times in 30 s (its HUD changing now and then, not a menu opened once): its last copy is used
         // until it is drawn again or emptied, for the session
-        static uint32_t wFr = 0, wRd = 0; static double wT = 0.0, lastRd = 0.0, resumeT[3] = { -100.0, -100.0, -100.0 }; static int resumeI = 0;
-        const double tn = Now();
+        static SparseWatch w;
         const bool rd = uiRedrawn.exchange(false);
-        // not with frame generation: the presents counted here include its generated frames, and the game handles its HUD
-        // texture once per rendered frame (Directive 8020 with 3x: 183 of 554 -- taken for Returnal's pattern); a texture
-        // cleared empty counts as handled (Oblivion Remastered clears it with nothing in it every other frame out of combat)
-        if (uiPattern.load() && !g_status.fgActive)
+        if (w.Frame(Now(), rd, uiPattern.load(), g_status.fgActive != 0) && !uiSparseHc.load())
         {
-            wFr++;
-            if (rd)
-            {
-                wRd++;
-                if (lastRd > 0.0 && tn - lastRd >= 0.2) { resumeT[resumeI % 3] = tn; resumeI++; }
-                lastRd = tn;
-            }
-        }
-        if (wT == 0.0) wT = tn;
-        if (tn - wT >= 5.0)
-        {
-            const bool resumes = tn - std::min(resumeT[0], std::min(resumeT[1], resumeT[2])) <= 30.0;
-            if (!uiSparseHc.load() && wFr >= 100 && wRd * 10 < wFr * 6 && resumes)
-            {
-                uiSparseHc = true; gmo::SetUiSparse();
-                LOGI("BFI Presenter: HUD capture: the game redraws its HUD texture in %u of %u frames -- only when its HUD changes: its last copy is used until it draws "
-                     "it again or clears it with nothing in it (it is still what's on screen), for this session", wRd, wFr);
-            }
-            wFr = 0; wRd = 0; wT = tn;
+            uiSparseHc = true; gmo::SetUiSparse();
+            LOGI("BFI Presenter: HUD capture: the game redraws its HUD texture in %u of %u frames -- only when its HUD changes: its last copy is used until it draws "
+                 "it again or clears it with nothing in it (it is still what's on screen), for this session", w.rdWas, w.frWas);
         }
     }
     if (g_running.load()) drawnFrames++;
@@ -748,7 +757,7 @@ static void AtPresent()
             LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD (%u of them before its last draws, with the HUD texture), %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
                  t - logT, secFrames.load(), secCaps.load(), secAfterUi.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
             if (secUiLater.load() > 0)
-                LOGI("BFI Presenter: HUD capture: the game leaves its HUD texture at least %d times a frame: %u copies left out (only the last is used), the frame before's used %u times", std::max(uiTimes[0].expect, uiTimes[1].expect), secUiLater.load(), secUiKept.load());
+                LOGI("BFI Presenter: HUD capture: the game leaves its HUD texture several times a frame: %u copies left out (only the last is used), the frame before's used %u times", secUiLater.load(), secUiKept.load());
             if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter))
                 LOGI("BFI Presenter: HUD capture, what's drawn after the HUD texture (test): on%s; last 10 s: %u draws into the game's last target (%d known), %u full-screen passes marked, %u draws after none, %u marks too old, %u past 4 a frame, %u copies refused",
                      uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfFinalSeen.load(), std::min(finalsI.load(), 4), secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
