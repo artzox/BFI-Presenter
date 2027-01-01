@@ -60,6 +60,7 @@
 #include "../common/bfi_warpclock.h"
 #include "../common/bfi_autofill.h"
 #include "../common/bfi_hudauto.h"
+#include "../common/bfi_caproom.h"
 #include "../common/bfi_tunerest.h"
 #include "../common/bfi_osdrect.h"
    // frame warp: how far ahead each strobe cycle shows its frame (shared with DX)
@@ -70,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t74"
+#define BFI_VERSION "1.1.0-t80"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4558,7 +4559,7 @@ static void PresenterThread(Swapchain *sc)
             {
                 static double autoT = -100.0, upT = -100.0, blockUntil[8] = {}, workEma = 0.0, autoHitchT = -100.0;
                 static int shortSecs = 0, edgeSecs = 0, roomSecs = 0, roomMiss = 0, fails[8] = {}, cur = -1, upFrom = -1;
-                static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, vramT = -100.0;
+                static caproom::Room room8; static double failWork[8] = {}, upWork = 0.0, tryLoad = -1.0, vramT = -100.0;
                 static bool tryVram = false;
                 static unsigned fullBits = 0; static int fullShort = 0;   // 1.0.77 t10: the seconds the GPU was full, the last 4
                 static double needMs[30] = {}, needT[30] = {}; static int needI = 0;   // and what the frames took on the GPU, by its load, the last 30 s
@@ -4602,7 +4603,7 @@ static void PresenterThread(Swapchain *sc)
                     };
                     if (cur < 0 || cur >= nL)
                     {
-                        for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; failWork[i] = 0.0; }
+                        for (int i = 0; i < 8; i++) { blockUntil[i] = 0.0; fails[i] = 0; failWork[i] = 0.0; } room8 = caproom::Room();
                         workEma = 0.0; for (int i = 0; i < 30; i++) needT[i] = -100.0;
                         setRate(nL - 1, "start");
                     }
@@ -4664,6 +4665,8 @@ static void PresenterThread(Swapchain *sc)
                         const double loadMs = g_status.gpuLoad > 0.0 && fps > 0.0 ? g_status.gpuLoad / 100.0 * 1000.0 / fps : -1.0;
                         if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;
+                        const bool clear = caproom::Room::Clear(g_status.gpuLoad, workEma, r);   // 1.1.0 t80 (common/bfi_caproom.h)
+                        room8.Second(cur, fps, r, g_status.gpuLoad);
                         static double unsettledT = -100.0;
                         const bool capturing = t < g_capBusyT.load() + 3.0;   // a frame capture holds the game up: not its rate (as DX)
                         if (fps < 0.5 * r || capturing) unsettledT = t;
@@ -4678,7 +4681,7 @@ static void PresenterThread(Swapchain *sc)
                         const bool farBelow = cur > 0 && ladder[cur - 1] < 0.85 * r;
                         // 1.0.77: and below the top rate only when 10% short (Hellraiser: 34 fps of 36 for 3 s took it to 30 and back up 17 s later, four times
                         // in 4 minutes); game frames skipped still step down below
-                        const double shortF = farBelow && fabs(r - strobe) >= 0.5 ? 0.90 : 0.95;
+                        const double shortF = clear ? 0.88 : farBelow && fabs(r - strobe) >= 0.5 ? 0.90 : 0.95;
                         int under = 0;
                         for (int i = 0; i < std::min(f5n, 4); i++) if (f5[(f5n - 1 - i) % 5] < shortF * r) under++;
                         bool stutter = false;
@@ -4691,10 +4694,10 @@ static void PresenterThread(Swapchain *sc)
                         }
                         const bool settled = t - unsettledT >= 3.0;
                         // t13 (as DX): where the rate below is far (40 -> 30), only under 95% counts and "no time to spare" doesn't step down
-                        const double lsF = farBelow ? shortF : 0.975;
+                        const double lsF = farBelow ? (clear ? 0.975 : shortF) : 0.975;
                         const bool wellShort = under >= 3, med5Short = have >= 5 && fMed < lsF * r,
                                    littleShort = med5Short || (!stutter && have >= 3 && m3 < lsF * r);
-                        shortSecs = (fps >= 0.5 * r && settled && (wellShort || littleShort)) ? 2 : 0;
+                        shortSecs = (fps >= 0.5 * r && settled && (wellShort || room8.LittleShort(littleShort, clear, secFrameSkips))) ? 2 : 0;
                         edgeSecs = (!farBelow && fps >= 0.95 * r && n > 0 && capWaitMs < 0.5) ? edgeSecs + 1 : 0;
                         // 1.0.76 t19: at one game frame per strobe cycle (the top rate: no slack, a late frame is a repeated flash and a skipped
                         // frame) 2 or more missed cycles in 3 of the last 5 s step down too -- the game read 57-60 fps there, so "short of the rate"
@@ -4703,7 +4706,7 @@ static void PresenterThread(Swapchain *sc)
                         const bool atTop = s.enabled && fabs(r - strobe) < 0.5;   // 1.0.76: with BFI off every refresh is a cycle -- a frame shown twice is no missed cycle
                         // t21: at every rate, by game frames never shown (a Vulkan test game at 45: 1-3 skipped a second for 13 s, then it
                             // stepped up to 48 on "room for it"); at the top rate by repeated cycles as before
-                            topMiss = settled && cur > 0 ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
+                            topMiss = settled && cur > 0 && !clear ? (((topMiss << 1) | ((atTop ? secRepU : secFrameSkips) >= 2 ? 1u : 0u)) & 31u) : 0u;
                         const bool topMissed = __builtin_popcount(topMiss) >= 3;
                         if (topMissed) { topMiss = 0; shortSecs = 2; }
                         // 1.0.78 t4: under 10% short with the GPU full is borne for seconds, not for good (the test game's cap test: 33 of 36 fps at 100%
@@ -4755,10 +4758,11 @@ static void PresenterThread(Swapchain *sc)
                             // t19: to the top rate (one game frame per strobe cycle) with 15% to spare (a Vulkan test game: stepped up at 14.5-15.5 ms of
                             // 16.7 and skipped frames for minutes); 5% below it, where a rung has slack
                             const double spareF = fabs(next - strobe) < 0.5 ? 0.85 : 0.95;
-                            const bool fits = work > 0.0 && workEma < spareF * 1000.0 / next && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
-                            const bool ok = fps >= 0.97 * r && fits && secFrameSkips == 0 &&   /* t21: no frame skipped that second */
+                            const bool fits = work > 0.0 && (workEma < spareF * 1000.0 / next || room8.Held(cur + 1, g_status.gpuLoad, workEma, next)) && (failWork[cur + 1] <= 0.0 || t > blockUntil[cur + 1] + 120.0 || workEma < 0.92 * failWork[cur + 1]);
+                            const bool ok = fps >= (clear ? 0.90 : 0.97) * r && fits && (secFrameSkips == 0 || clear) &&   /* t21: no frame skipped that second */
                                                     t >= blockUntil[cur + 1] && !vramShort;
                             if (ok) { roomSecs++; roomMiss = 0; }
+                                else if (clear && fits && fps >= 0.8 * r) {}   // t80: a hitch: not counted, and not against it
                             else if (roomSecs > 0 && ++roomMiss == 1 && fps >= 0.5 * r) {}   // one second off is forgiven
                             else { roomSecs = 0; roomMiss = 0; }
                             // t10: and the heaviest moments of the last 30 s must fit too, not only the average (Hellraiser: 40 tried in a light spot, short 5 s
