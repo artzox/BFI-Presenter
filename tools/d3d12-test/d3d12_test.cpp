@@ -359,6 +359,11 @@ static void Find()
     // 1.1.0 t74: the HUD on Automatic in a game nobody has set up: looked for in the picture without a setting of its own
     g_shared.hudLens = 0; g_shared.hudFind = 0; g_shared.hudAuto = 1; gmo::stillhud::keepSeq = 0; Play(6, false);
     printf("  Automatic: %.1f%% of it held, %.3f%% of the rest\n", 100.0 * hudIn / std::max(1, hudOf), 100.0 * hudWrong / std::max(1, hudAll)); CHECK(hudIn > 0.4 * hudOf); CHECK(hudWrong < 0.01 * hudAll); g_shared.hudAuto = 0;
+    // t87: a HUD texture captured and something standing still that isn't in it (Dead Space's crosshair): only where the game is known for it
+    auto dots = [&](int k) { g_shared.hudAuto = 1; hauto::what = k; gmo::stillhud::keepSeq = 0; Play(1, true); Play(6, true); return 100.0 * hudIn / std::max(1, hudOf); };
+    const double without = dots(hauto::kTex), with = dots(hauto::kTex | hauto::kStill);
+    printf("  beside a captured HUD texture: %.1f%% held without the search, %.1f%% with it, %.3f%% of the rest\n", without, with, 100.0 * hudWrong / std::max(1, hudAll));
+    CHECK(without == 0.0); CHECK(with > 40.0); CHECK(hudWrong < 0.01 * hudAll); CHECK(gmo::LayerNow() == 4); g_shared.hudAuto = 0; hauto::what = hauto::kTex;
     find = false; g_shared.hudFind = 0; Play(0.5);
 }
 int main()

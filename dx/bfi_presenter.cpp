@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t86"
+#define BFI_ADDON_VERSION "1.1.0-t87"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -15283,7 +15283,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         { std::lock_guard<std::mutex> l(lk); const double tu = std::max(uiCapT[0], uiCapT[1]); have = have || (!uicov::covered.load() && (uiCap[0] || uiCap[1]) && (uiSparse.load() ? tu > 0.0 : Now() - tu < 0.1)); }
         ID3D12Resource *const pre = pfx::Peek12();
         ID3D12Resource *const bent = lens12::Tex();      // t55: a lens in ReShade's effects (t54 did not look then: Oblivion with a curved screen)
-        const bool look = !have && !g_status.fgActive && !e.reset && (!bent || pre);
+        const bool look = (!have || (g_shared.hudAuto && (hauto::what & hauto::kStill) != 0)) && !g_status.fgActive && !e.reset && (!bent || pre);
         stillhud::Count(have, look && !stillhud::failed, have ? "given" : g_status.fgActive ? "frame generation runs" : bent ? "a lens without the frame before it" : "a camera cut");
         if (stillhud::Look(list, s, pre ? pre : g_stage[s], bent, (unsigned)tuneSeq, look, linear))
         {

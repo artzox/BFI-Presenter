@@ -18,7 +18,7 @@
 
 namespace hauto
 {
-enum { kTex = 1, kPair = 2, kFloat = 4, kIdx = 8, kAfter = 16, kNoScene = 32 };   // kNoScene (t86): the scene copied before the HUD texture is blended doesn't match the frame: not used
+enum { kTex = 1, kPair = 2, kFloat = 4, kIdx = 8, kAfter = 16, kNoScene = 32, kStill = 64 };   // kStill (t87): besides its HUD texture, what stands still in the picture is looked for too; kNoScene (t86): the scene copied before the HUD texture is blended doesn't match the frame: not used
 struct Known { const char *exe; int what; float curve, scaleX, scaleY, offX, offY; };
 static const Known kGames[] = {
     { "witcher3.exe", kTex, 0, 1, 1, 0, 0 },
@@ -38,6 +38,8 @@ static const Known kGames[] = {
     { "Hellraiser-Win64-Shipping.exe", kTex | kPair | kIdx, 0, 1, 1, 0, 0 },
     // (a frame-sized texture with only the crosshair and solid black shapes that never show as such in it; its HUD is elsewhere: from the picture)
     { "tlou-i.exe", 0, 0, 1, 1, 0, 0 },                                     // The Last of Us Part I
+    // (its ammunition and menus are in the texture, the crosshair isn't: three dots of light on whatever is aimed at, part of the scene)
+    { "Dead Space.exe", kTex | kStill, 0, 1, 1, 0, 0 },
     { "CONTROLResonant.exe", kTex | kFloat, 0, 1, 1, 0, 0 },
     { "Exodus-Win64-Shipping.exe", kTex | kPair | kAfter, 0.075f, 0.919f, 0.922f, 1.470f, 0.180f },   // (the demo)
 };
