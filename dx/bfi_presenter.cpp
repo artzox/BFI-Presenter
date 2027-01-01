@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t80"
+#define BFI_ADDON_VERSION "1.1.0-t81"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -7428,6 +7428,17 @@ static DWORD WINAPI PresenterThread(void *)
                 rawAvg  = avgAt(1.0e9);                        // what the scene would ask for with no ceiling at all
                 static bool firstMeas = true;
                 if (firstMeas) { firstMeas = false; LOGI("BFI Presenter: ABL guard measuring (budget %d nits full-screen, window curve %s)", s.ablBudget, s.ablCurve[0] ? s.ablCurve : "from peak brightness"); }
+                // t81: a picture that gets much darker or brighter, and the guard's ceiling with it: in the log, whose doing it was (Returnal: very dark when hit)
+                {
+                    static double sT = 0.0, sayT = -100.0, sumA = 0.0, saidA = -1.0, saidC = -1.0; static int sumN = 0;
+                    const double tn = Now(); sumA += rawAvg; sumN++;
+                    if (tn - sT >= 0.5)
+                    {
+                        const double a = sumA / sumN, cl = ceilNow; sT = tn; sumA = 0.0; sumN = 0;
+                        const bool other = saidA < 0.0 || a > 1.8 * saidA + 2.0 || a < saidA / 1.8 - 2.0 || cl < 0.6 * saidC || cl > saidC / 0.6;
+                        if (other && tn - sayT >= 2.0) { sayT = tn; saidA = a; saidC = cl; LOGI("BFI Presenter: brightness: the game's picture would light a flash with %.0f nits on average, the ABL guard's ceiling is %.0f of %.0f nits", a, cl, (double)s.peakNits); }
+                    }
+                }
             }
             measFence = 0;
         }
@@ -8520,7 +8531,7 @@ static DWORD WINAPI PresenterThread(void *)
             list->ResourceBarrier(1, &mb);
             measFence = reserve;
         }
-        if (c.warp != 0.0f && !darkOne) gmo::CaptureMoved(list, real[bi], reserve, pick, pickId, c.warp, c.warpLag);   // frame capture (test)
+        if ((c.warp != 0.0f || !g_status.fgActive) && !darkOne) gmo::CaptureMoved(list, real[bi], reserve, pick, pickId, c.warp, c.warpLag);   // frame capture (test)
         br[0] = Transition(real[bi], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
         br[1] = Transition(g_stage[pick], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         list->ResourceBarrier(2, br);
@@ -9632,7 +9643,7 @@ static DWORD WINAPI PresenterThread(void *)
                             // time to spare" doesn't step down (Riven t12: 40 read 37-39 fps for a few seconds, down to 30, back up 15-30 s later,
                             // about once a minute: the swings looked worse than a repeated frame a second, which Even pacing fills)
                             const double lsF = farBelow ? (clear ? 0.975 : shortF) : 0.975;
-                            const bool wellShort = under >= 3,
+                            const bool wellShort = room8.WellShort(under >= 3, clear, workEma, r),
                                        littleShort = (have >= 5 && fMed < lsF * r) || (!stutter && have >= 3 && m3 < lsF * r);
                             shortSecs = (fps >= 0.5 * r && settled && (wellShort || room8.LittleShort(littleShort, clear, secFrameSkips))) ? 2 : 0;
                             edgeSecs = (!farBelow && fps >= 0.95 * r && (n > 0 || sN > 0) && capWaitMs < 0.5) ? edgeSecs + 1 : 0;   // only with waits measured

@@ -389,6 +389,17 @@ int main()
     if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("FIND_FIRST")) { Own((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile")); Play(1); if (atoi(getenv("FIND_FIRST")) > 1) Lens(); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("TIMES_FIRST")) { Play(1); Times(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
+    if (getenv("CAP_FIRST"))                                                 // t81: a frame capture with frame warp at work, and without it
+    {
+        snprintf(g_logPath, sizeof(g_logPath), "BFIPresenter_log.csv"); Play(1);
+        auto files = [] { WIN32_FIND_DATAA fd; int n = 0; HANDLE h = FindFirstFileA("BFICapture_*.bfc", &fd); if (h != INVALID_HANDLE_VALUE) { do n++; while (FindNextFileA(h, &fd)); FindClose(h); } return n; }; const int had = files();   // (an earlier run's)
+        for (int k = 0; k < 2; k++)
+        {
+            g_shared.frameWarp = k ? 0 : 1; Play(1); gmo::fcap::Ask(); gmo::fcap::dueT = Now(); gmo::fcap::movedT = 0.0; const double t = Now(); while (gmo::fcap::busy.load() || Now() - t < 1.5) { Play(0.1); if (Now() - t > 20) break; } CHECK(!gmo::fcap::busy.load());
+            WIN32_FIND_DATAA fd; int n = 0; HANDLE h = FindFirstFileA("BFICapture_*.bfc", &fd); if (h != INVALID_HANDLE_VALUE) { do { n++; if (strstr(fd.cFileName, "_1.bfc")) { char b[3000] = {}; FILE *f = fopen(fd.cFileName, "rb"); fread(b, 1, 2999, f); fclose(f); printf("%s%s", strstr(b, "picture=") ? "picture " : "NO PICTURE ", strstr(b, "vectors=") ? "vectors " : ""); printf("%s%s\n", strstr(b, "hudtex=") ? "hudtex " : "", strstr(b, "hudalpha=") ? "hudalpha" : ""); } } while (FindNextFileA(h, &fd)); FindClose(h); } printf("%d files\n", n); CHECK(n == had + 6 * (k + 1)); Sleep(1100);
+        }
+        Alive("captures made"); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad);
+    }
     if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");

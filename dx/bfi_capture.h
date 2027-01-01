@@ -24,7 +24,7 @@ static void Ask()                                        // the hotkey (presente
 {
     if (busy.load() || dueT.load() > 0.0) return;
     dueT = Now() + 3.0; g_capBusyT = Now() + 12.0;
-    movedT = g_status.fgActive ? dueT.load() : 0.0;
+    movedT = dueT.load();                                // 1.1.0 t81: always: what is put on the screen, beside the game's frames
     MessageBeep(MB_OK);
     LOGI("BFI Presenter: frame capture: starts in 3 s (Ctrl+Shift+G)");
 }
@@ -213,13 +213,30 @@ static void Finish()                                     // all frames kept: wri
     if (h) { SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(h); }
     else { LOGW("BFI Presenter: frame capture: its writer could not be started"); busy = false; }   // (its buffers stay: still being filled)
 }
+// 1.1.0 t81, DX12: the game's own HUD texture as captured last, the whole of it (as on DX11 since t75). In COMMON, lk not needed: the game's
+// present thread makes it anew and lets it go.
+static void HudTex(ID3D12GraphicsCommandList *list, Frame &f)
+{
+    if (!uiCap[0] || f.hb.rb) return;
+    D3D12_RESOURCE_BARRIER b = Transition(uiCap[0], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &b);
+    const bool ok = Copy(list, uiCap[0], f.hb) && Copy(list, uiCap[0], f.ha);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    list->ResourceBarrier(1, &b);
+    const DXGI_FORMAT c = uiCap[0]->GetDesc().Format;
+    if (!ok) { f.hb.w = f.ha.w = 0; SafeRelease(f.ha.rb); return; }   // (hb may be in the list: kept, not written)
+    for (Part *q : { &f.hb, &f.ha }) { q->x = q->y = 0; q->w = q->fp.Footprint.Width; q->h = q->fp.Footprint.Height; }
+    f.tex = true;
+    char t[80]; snprintf(t, sizeof(t), "hudage=%.3f\nhudbgr=%d\n", Now() - uiCapT[0], c == DXGI_FORMAT_B8G8R8A8_UNORM || c == DXGI_FORMAT_B8G8R8A8_TYPELESS || c == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB); f.more += t;
+}
 // Every game Present, before anything else in AtPresent (the frame's copy s in COMMON): with frame generation the picture is kept
 // here; without it, a capture asked for whose frames don't get as far as Record is given up.
 static void Watch(ID3D12GraphicsCommandList *list, UINT s)
 {
     const double due = dueT.load();
     if (due <= 0.0 || Now() < due) return;
-    if (g_status.fgActive && list && s < kStage && g_stage[s] && g_gameFence && (!job || !job->f[0].mv.rb))
+    // (t81: and where nothing came from Record for a second: frame warp off or waiting, no motion from the game -- the pictures alone)
+    if ((g_status.fgActive || Now() > due + 1.0) && list && s < kStage && g_stage[s] && g_gameFence && (!job || !job->f[0].mv.rb))
     {
         if (!Begin()) return;
         Frame &f = job->f[job->n];
@@ -231,6 +248,7 @@ static void Watch(ID3D12GraphicsCommandList *list, UINT s)
         const bool ok = Copy(list, g_stage[s], f.pic);
         std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
         list->ResourceBarrier(1, &b);
+        HudTex(list, f);
         f.fence = g_gameFenceVal + 1;                   // signalled right after this list
         job->n++;
         if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }
@@ -272,6 +290,7 @@ static void Record(ID3D12GraphicsCommandList *list, UINT s, const Entry &e, cons
             if (q->rb) { if (okh) { const float map[4] = { (float)q->fp.Footprint.Width, (float)q->fp.Footprint.Height, 0.0f, 0.0f }; Rect(*q, f.uv, map); } }
         f.more = std::string("mask=") + ((gc.flags & 4u) ? "1" : "0") + "," + std::to_string(gc.hudMode) + "\n";
     }
+    if (!(before && after)) HudTex(list, f);
     f.fence = g_gameFenceVal + 1;                       // signalled right after this list
     job->n++;
     if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }
@@ -398,7 +417,7 @@ static void Moved(ID3D12GraphicsCommandList *list, ID3D12Resource *back, UINT64 
         snprintf(movedJob->base, sizeof(movedJob->base), "%.*sBFICapture_%04u%02u%02u_%02u%02u%02u_moved", (int)(strlen(g_logPath) - strlen("BFIPresenter_log.csv")), g_logPath,
                  lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute, lt.wSecond);
         char t[200];
-        snprintf(t, sizeof(t), "version=%s\nformat=%d\nfg=2\nset=dilation %.2f,contact %d,ahead %.2f\n", BFI_ADDON_VERSION, (int)back->GetDesc().Format, DilateUsed(), g_shared.warpContact, g_shared.warpMaxGameFg);
+        snprintf(t, sizeof(t), "version=%s\nformat=%d\nfg=%d\nset=dilation %.2f,contact %d,ahead %.2f\n", BFI_ADDON_VERSION, (int)back->GetDesc().Format, g_status.fgActive ? 2 : 0, DilateUsed(), g_shared.warpContact, g_shared.warpMaxGameFg);
         movedJob->head = t;
     }
     bool ok = true;

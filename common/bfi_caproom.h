@@ -11,15 +11,23 @@ namespace caproom
 struct Room
 {
     double held[8] = {};                                 // s each rate held with room, this session: it can be held, whatever a lower rate's frames take
-    int little = 0;
+    int little = 0, odd = 0;
     // load: the whole GPU's, %; work: the game's time per frame (GPU and CPU), ms (0 not known); rate: the cap's now
-    static bool Clear(double load, double work, double rate) { return load > 0.0 && (work > 0.0 ? load < 90.0 && work < 0.85 * 1000.0 / rate : load < 70.0); }
+    static bool Clear(double load, double work, double rate) { return load > 0.0 && (work > 0.0 ? load < 90.0 && work < 0.88 * 1000.0 / rate : load < 70.0); }
     bool LittleShort(bool is, bool clear, int skipped)   // a rate read a little low, once a second: whether it steps down
     {
         if (!clear) { little = 0; return is; }
         little = is && skipped < 2 ? little + 1 : std::max(0, little - 2);
         if (little < 30) return false;
         little = 0; return true;
+    }
+    // t81: well short, but the last frames measured at the rate took next to nothing: a menu's or loading screen's, and the level behind it is
+    // still coming in (Returnal: 34 fps with frames of "2.2 ms", 60 -> 36 for 50 s). A real drop is still there after 12 s.
+    bool WellShort(bool is, bool clear, double work, double rate)
+    {
+        if (!is || !clear || work <= 0.0 || work > 0.4 * 1000.0 / rate) { odd = 0; return is; }
+        if (++odd < 12) return false;
+        odd = 0; return true;
     }
     void Second(int k, double fps, double rate, double load) { if (k >= 0 && k < 8 && fps >= 0.97 * rate && load > 0.0 && load < 90.0) held[k] += 1.0; }
     // Up to rate k, held before with room: a GPU given less to do lowers its clocks, and its frames take longer than they would there
