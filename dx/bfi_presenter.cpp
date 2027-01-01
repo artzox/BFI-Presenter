@@ -308,7 +308,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t74"
+#define BFI_ADDON_VERSION "1.1.0-t75"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -16184,7 +16184,8 @@ static void AtPresent11(UINT s)
     {
         std::unique_lock<std::mutex> cl(cap11Lk, std::try_to_lock);
         const bool pair = cl.owns_lock() && hl11Fresh && hf11Fresh;
-        fcap::Record11(g_ctx11, Stage11(s), s, e, gc, (unsigned)(g_frameId + 1), pair ? hl11 : nullptr, pair ? hf11 : nullptr);
+        fcap::Record11(g_ctx11, Stage11(s), s, e, gc, (unsigned)(g_frameId + 1), pair ? hl11 : nullptr, pair ? hf11 : nullptr,
+                       !pair && cl.owns_lock() && ui11Fresh ? ui11Tex : nullptr, ui11How);
     }
     ID3D11DeviceContext1 *c1 = nullptr;
     if (FAILED(g_ctx11->QueryInterface(IID_PPV_ARGS(&c1))) || !c1) return;

@@ -11,7 +11,7 @@ constexpr int kN = 6;
 struct Part { ID3D12Resource *rb = nullptr; D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {}; UINT x = 0, y = 0, w = 0, h = 0, bpp = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
               ID3D11Texture2D *st = nullptr; UINT sx = 0, sy = 0; std::vector<uint8_t> mem;   // DX11: the kept part's rows, w * bpp each
               bool Has() const { return rb || st || !mem.empty(); } };
-struct Frame { Part pic, mv, dp, hb, ha; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; std::string more; };
+struct Frame { Part pic, mv, dp, hb, ha; Entry e; GConsts gc; UINT W = 0, H = 0; float uv[4] = {}; UINT64 fence = 0; unsigned present = 0; double t = 0.0; std::string more; bool tex = false; };   // tex: hb, ha are the colour and the alpha of the game's own HUD texture
 struct Job { Frame f[kN]; int n = 0; ID3D12Fence *fence = nullptr; std::string head; char base[MAX_PATH] = {}; bool moved = false; ID3D11Device *dev11 = nullptr; bool full11 = false; double t11 = 0.0; };
 static std::atomic<double> dueT{0.0};                    // when the capture starts (0 = none asked for)
 static std::atomic<bool> busy{false};
@@ -89,7 +89,7 @@ static bool PackPart(std::vector<uint8_t> &o, Part &p, const char *what, std::st
     const DXGI_FORMAT f = p.fp.Footprint.Format;
     const bool ten = p.bpp == 4 && pic && (f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS), eight = pic && p.bpp == 4 && !ten;
     const bool two32 = !pic && (f == DXGI_FORMAT_R32G32_FLOAT || f == DXGI_FORMAT_R32G32_TYPELESS || p.bpp == 16);
-    const bool depth = what[0] == 'd';
+    const bool depth = what[0] == 'd', alpha = !strcmp(what, "hudalpha");
     const int ch = pic ? 3 : depth ? 1 : 2, by = (depth && p.bpp >= 4) || two32 ? 4 : 2;
     std::vector<uint32_t> v((size_t)p.w * p.h * ch);
     for (UINT y = 0; y < p.h; y++)
@@ -99,6 +99,7 @@ static bool PackPart(std::vector<uint8_t> &o, Part &p, const char *what, std::st
         for (UINT x = 0; x < p.w; x++, row += p.bpp, q += ch)
         {
             if (ten) { uint32_t t; memcpy(&t, row, 4); q[0] = t & 1023u; q[1] = (t >> 10) & 1023u; q[2] = (t >> 20) & 1023u; }
+            else if (alpha) { uint16_t t = row[3]; if (p.bpp >= 8) memcpy(&t, row + 6, 2); q[0] = q[1] = q[2] = t; }
             else if (eight) { q[0] = row[0]; q[1] = row[1]; q[2] = row[2]; }
             else for (int k = 0; k < ch; k++)
             {
@@ -137,7 +138,7 @@ static DWORD WINAPI Write(void *arg)
             h += t; h += f.more;
             std::vector<uint8_t> o;
             if (!PackPart(o, f.pic, "picture", h, true) || (f.mv.Has() && !PackPart(o, f.mv, "vectors", h, false)) || (f.dp.Has() && !PackPart(o, f.dp, "depth", h, false)) ||
-                (f.hb.Has() && !PackPart(o, f.hb, "nohud", h, true)) || (f.ha.Has() && !PackPart(o, f.ha, "withhud", h, true))) break;
+                (f.hb.Has() && !PackPart(o, f.hb, f.tex ? "hudtex" : "nohud", h, true)) || (f.ha.Has() && !PackPart(o, f.ha, f.tex ? "hudalpha" : "withhud", h, true))) break;
             char path[MAX_PATH];
             snprintf(path, sizeof(path), "%s_%d.bfc", j->base, i + 1);
             FILE *fp = fopen(path, "wb");
@@ -350,7 +351,7 @@ static void Watch11()
     GiveUp(g_status.fgActive ? "in a DX11 game it can't be made with frame generation on" : "it needs frame warp on, using the game's own motion (DLSS)");
 }
 // In AtPresent11, on the game's immediate context, before the HUD capture's copies (hudBefore, hudAfter: this frame's, or none) are used up.
-static void Record11(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT s, const Entry &e, const GConsts &gc, unsigned present, ID3D11Texture2D *hudBefore, ID3D11Texture2D *hudAfter)
+static void Record11(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT s, const Entry &e, const GConsts &gc, unsigned present, ID3D11Texture2D *hudBefore, ID3D11Texture2D *hudAfter, ID3D11Texture2D *hudTex, int hudHow)
 {
     const double due = dueT.load();
     if (due <= 0.0 || Now() < due || g_status.fgActive || !stage || !g_dev11 || (job && job->full11)) return;
@@ -367,6 +368,15 @@ static void Record11(ID3D11DeviceContext *ctx, ID3D11Texture2D *stage, UINT s, c
         const float map[4] = { (float)d.Width, (float)d.Height, 0.0f, 0.0f };
         ok = Copy11(ctx, hudBefore, f.hb, f.uv, map, false) && Copy11(ctx, hudAfter, f.ha, f.uv, map, false);
         f.more = "mask=0,0\n";
+    }
+    else if (ok && hudTex)                               // 1.1.0 t75: the game's own HUD texture, the whole of it
+    {
+        D3D11_TEXTURE2D_DESC d = {};
+        hudTex->GetDesc(&d);
+        const float map[4] = { (float)d.Width, (float)d.Height, 0.0f, 0.0f }, all[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+        ok = Copy11(ctx, hudTex, f.hb, all, map, false) && Copy11(ctx, hudTex, f.ha, all, map, false);
+        f.tex = true;
+        char t[40]; snprintf(t, sizeof(t), "hudhow=%d\n", hudHow); f.more = t;
     }
     job->n++;
     if (!ok) { GiveUp("a texture couldn't be read (its format or memory)"); return; }
