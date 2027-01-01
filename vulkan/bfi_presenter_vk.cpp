@@ -71,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t89"
+#define BFI_VERSION "1.1.0-t90"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -2326,6 +2326,15 @@ static void DestroyPresenterRes(DeviceData *d, PresenterRes &R)
 static double g_lastRebuildT = -1.0e9;      // presentation recovery: when the game was last asked to rebuild
 static double g_lastAutoRebuildT = -1.0e9;  // ... automatically
 static double g_rebuildGap = 20.0;          // automatic rebuilds at least this far apart (doubles while they don't help)
+// t90: how long the game's threads were in the presenter's present and acquire calls, for the log line "the game makes 30 of 60"
+static std::atomic<long long> g_inPresentUs{0}, g_inAcquireUs{0};
+struct InCall
+{
+    std::atomic<long long> &a; const double t0 = Now();
+    explicit InCall(std::atomic<long long> &x) : a(x) {}
+    ~InCall() { a.fetch_add((long long)((Now() - t0) * 1e6)); }
+};
+
 static int    g_rebuildMisses = 0;          // automatic rebuilds in a row after which presentation slowed again within a minute
 static std::atomic<int> g_crtReady{0};       // 1.0.57: the CRT hand-off's passes exist for this swap chain (they're made with it)
 static bool   g_crtRebuildAsked = false;    // the swap chain was rebuilt once for a CRT hand-off turned on while the game ran
@@ -2668,9 +2677,15 @@ static void PresenterThread(Swapchain *sc)
     // QueueDarkRefresh (as the DX add-on, 1.0.43): the refresh after the lit one shows the same game frame, so it is drawn
     // and presented right after the lit refresh instead of one vblank later. A stall while it is drawn then has two
     // refreshes of room instead of one, and the lit refresh's pick doesn't move: no added latency.
-    bool pairNext = false, pairWaited = false, pairOff = false;
-    double pairVbT = 0.0, pairLitPresS = 0.0, pairStartT = 0.0, pairRetryT = 0.0, pairDrainT = -10.0;
-    int pairBlocked = 0, pairSeen = 0, pairLogs = 0, pairBadWins = 0, pairRetries = 0, pairDrains = 0;
+    bool pairNext = false, pairWaited = false;
+    // 1.1.0 t90: kept over a swap chain rebuild -- each one (Indiana Jones: 5 in 2 minutes) started the queue again where it had just been found
+    // not to work, with a refresh skipped every half second until it was off again
+    static bool pairOff = false;
+    double pairVbT = 0.0, pairLitPresS = 0.0, pairStartT = 0.0, pairDrainT = -10.0;
+    static double pairRetryT = 0.0;
+    int drainPairs = 0, drainWaits = 0, drainRun = 0;      // pairs, and pairs that waited, since the last skip; skips in a row that changed nothing
+    int pairBlocked = 0, pairSeen = 0, pairLogs = 0, pairBadWins = 0, pairDrains = 0;
+    static int pairRetries = 0;
     int  secQaSkips = 0, secQaPrimes = 0;
     int autoAhead = 1, missSecs = 0, spareSecs = 0;
     double fseRetryT = 0.0; int fseShown = -2;
@@ -2724,7 +2739,8 @@ static void PresenterThread(Swapchain *sc)
     int capDownSecs = 0, probeSecs = 0, probeGood = 0, userCap = 1;
     static float autoFpsNow = 0.0f; float userCapFps = 45.0f;   // 1.0.74: the automatic frame rate cap's rate; the slider's (its ceiling)
     double capSwitchT = -100.0, probeWait = 30.0, capUpT = -100.0;
-    bool capProbe = false, fgWas = false, rfxFgKnown = false;   // rfxFgKnown: the Reflex frame counts have agreed for 3 s
+    bool capProbe = false, fgWas = false; static bool rfxFgKnown = false;   // t90: kept over a rebuild (the automatic frame rate cap went off and started at 60 again after each)
+      // rfxFgKnown: the Reflex frame counts have agreed for 3 s
     bool kb = false, km = false, kr = false, krs = false, ksp = false, kosd = false, kwarp = false;
     // Frame warp (as in the DX add-on): how far ahead each strobe cycle shows its frame, the frame shown before it
     // (kept in the ring), and its GPU time for the timing log.
@@ -2908,6 +2924,8 @@ static void PresenterThread(Swapchain *sc)
                     {
                         tickAt(presents, tw);
                         vb.Wait();
+                        drainRun = tw - pairDrainT < 1.0 && drainPairs >= 15 && drainWaits * 10 >= drainPairs * 8 ? drainRun + 1 : 0;
+                        drainPairs = drainWaits = 0;
                         pairDrainT = Now();
                         if (++pairDrains <= 20)
                             LOGI("BFI Presenter: QueueDarkRefresh: a flip was still pending after the pair -- skipped one vblank "
@@ -4069,7 +4087,17 @@ static void PresenterThread(Swapchain *sc)
                 // The queued present should return at once. Waited: half a refresh, and a quarter longer than the lit one.
                 const double prDur = tPres - tSub;
                 pairWaited = prDur > 0.5 / hzP && prDur - pairLitPresS > 0.25 / hzP;
-                if (hitchPaused) pairSeen = pairBlocked = pairBadWins = 0;
+                drainPairs++; if (pairWaited) drainWaits++;
+                if (hitchPaused) { pairSeen = pairBlocked = pairBadWins = 0; drainRun = 0; }
+                else if (!pairOff && drainRun >= 4)
+                {
+                    // t90: 4 skips in a row, and the next pairs waited all the same: skipping doesn't empty the queue, it only costs a refresh each time
+                    pairOff = true; drainRun = 0;
+                    const int retryS = pairRetries < 4 ? 60 << pairRetries : 0;
+                    pairRetryT = retryS > 0 ? tPres + retryS : 0.0;
+                    LOGI("BFI Presenter: QueueDarkRefresh off for %s: its presents kept waiting after 4 skipped refreshes in a row",
+                         retryS > 0 ? (retryS == 60 ? "1 min" : retryS == 120 ? "2 min" : retryS == 240 ? "4 min" : "8 min") : "this session");
+                }
                 else if (!pairOff && tPres - pairStartT >= 5.0)
                 {
                     pairSeen++;
@@ -4348,7 +4376,7 @@ static void PresenterThread(Swapchain *sc)
             {
                 const double prate = secPresents / (t - secStart);
                 const double hz = vb.modeHz;
-                limitSecs = (s.pacing && hz > 0.0 && prate < 0.985 * hz && prate > 0.5 * hz && secLate < 3) ? limitSecs + 1 : 0;
+                limitSecs = (s.pacing && hz > 0.0 && prate < 0.985 * hz && prate > 0.5 * hz && secLate < 3 && t - pairDrainT > 1.5) ? limitSecs + 1 : 0;   // (t90: not its own skipped refreshes)
                 if (limitSecs == 3 && !limitLogged)
                 {
                     limitLogged = true;
@@ -4798,6 +4826,26 @@ static void PresenterThread(Swapchain *sc)
                             if (roomSecs >= (lighter ? 10 : 15) && peakFits) { upT = t; upFrom = cur; upWork = workEma; tryLoad = -1.0; tryVram = false; setRate(up, "room for it"); }
                         }
                     }
+                }
+            }
+            {
+                // t90: a game well under the strobe rate with the GPU not busy: who holds it (RPCS3 at a steady 30 of 60, the GPU at 28 %)
+                static int lowSecs = 0; static double sayT = -100.0, inP = 0.0, inA = 0.0, frs = 0.0;
+                const double pMs = g_inPresentUs.exchange(0) / 1000.0, aMs = g_inAcquireUs.exchange(0) / 1000.0, fps = g_status.gameFps;
+                const double top = (vb.modeHz > 1.0 ? vb.modeHz : 120.0) / (s.enabled ? std::max(1, s.frames) : 2);
+                const double aim = s.gameCap == 6 && s.capFps > 0.0f ? std::min(top, (double)s.capFps) : top;
+                if (fps >= 5.0 && fps < 0.85 * aim && g_status.gpuLoad > 0.0 && g_status.gpuLoad < 80.0 && !hitchPaused) { lowSecs++; inP += pMs; inA += aMs; frs += fps; }
+                else { lowSecs = 0; inP = inA = frs = 0.0; }
+                if (lowSecs >= 5)
+                {
+                    if (t - sayT >= 30.0)
+                    {
+                        sayT = t;
+                        LOGI("BFI Presenter: the game makes %.0f fps of %.0f with the GPU at %.0f %%: of %.1f ms a frame it spends %.1f ms in the presenter's present and %.1f ms waiting for an image; "
+                             "the rest is the game's own (%s)", frs / lowSecs, aim, g_status.gpuLoad, 1000.0 * lowSecs / frs, inP / frs, inA / frs,
+                             (inP + inA) / frs < 0.15 * 1000.0 * lowSecs / frs ? "a limit in the game or the processor" : "the cap's hold counts as the presenter's");
+                    }
+                    lowSecs = 0; inP = inA = frs = 0.0;
                 }
             }
             if (s.autoAhead && s.maxAhead != 0)
@@ -8406,12 +8454,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_AcquireNextImageKHR(VkDevice device, V
 {
     Swapchain *sc = GetSC(swapchain);
     if (!sc) return GetDev(Key(device))->AcquireNextImageKHR(device, swapchain, timeout, sem, fence, idx);
+    InCall in(g_inAcquireUs);
     return AcquireVirtual(sc, sem, fence, idx);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_AcquireNextImage2KHR(VkDevice device, const VkAcquireNextImageInfoKHR *info, uint32_t *idx)
 {
     Swapchain *sc = GetSC(info->swapchain);
     if (!sc) return GetDev(Key(device))->AcquireNextImage2KHR(device, info, idx);
+    InCall in(g_inAcquireUs);
     return AcquireVirtual(sc, info->semaphore, info->fence, idx);
 }
 static VKAPI_ATTR VkResult VKAPI_CALL Bfi_GetSwapchainStatusKHR(VkDevice device, VkSwapchainKHR swapchain)
@@ -8581,6 +8631,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL Bfi_QueuePresentKHR(VkQueue queue, const V
         if (IsOurQueue(d, queue)) ql.lock();
         return d->QueuePresentKHR(queue, pi);
     }
+    InCall in(g_inPresentUs);
     // No queue lock held here: GameFrame locks around its own submit only (it
     // may wait for the presenter in the frame cap).
     CheckCaller(BFI_RETADDR());
