@@ -25,6 +25,9 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
     {
         if (on) LOGI("BFI Presenter: frame generation: the driver's low latency mode is the game's again (%s)",
                      mode == 0 ? "FrameGenReflexFix=0" : !fg ? "frame generation stopped" : "the game switched it off");
+        // 1.1.0 t89: frame generation stopped after a try that changed nothing: the next time it runs it may do so at another factor, and is
+        // judged anew (Directive 8020: nothing gained at 3x, then a minute at 50 of 60 at 2x before the next try gave 60)
+        if (!fg && state == 3 && tries <= 4) wait = std::min(wait, 3);
         Off();
         if (state != 3 || !fg) state = 0;
         return;
@@ -51,7 +54,7 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
         }
         else
         {
-            const int w = std::min(1800, 120 << std::min(4, tries)); tries++;
+            const int w = tries == 0 ? 30 : std::min(1800, 60 << std::min(5, tries)); tries++;   // (30 s after the first: t89)
             LOGI("BFI Presenter: frame generation: the driver's low latency mode off made no difference (%.0f frames a second, %.0f before) -- "
                  "on again, next try in %d s at the earliest", after, before, w);
             Off(); state = 3; wait = w;
@@ -66,6 +69,8 @@ static void Tick(int mode, bool fg, bool lowLatency, double fps, double target, 
         return;
     }
     const bool held = wait == 0 && fps > 5.0 && target > 0.0 && fps < 0.93 * target && gpuLoad > 0.0 && gpuLoad < 80.0;   // 0.8 until t22: Hellraiser went on at 48-58 of 60 for 2.5 minutes
+    // t89: a second just at the limit doesn't start the count again (Control: 51-57 of 60 for a whole run with the GPU at 72 %)
+    if (!held && slow > 0 && wait == 0 && target > 0.0 && fps < 0.975 * target && gpuLoad > 0.0 && gpuLoad < 85.0) return;
     if (!held) { slow = 0; sum = 0.0; return; }
     sum += fps;
     if (++slow < 5) return;
