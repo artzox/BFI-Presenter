@@ -87,6 +87,7 @@ static bool CaptureHudLess(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, b
 static bool CaptureHudFinal(ID3D12GraphicsCommandList *cl, ID3D12Resource *src);  // and the same target with its HUD (t7)
 static void CaptureMarkers(char *out, size_t n);                                    // t8: where the GPU got to in them
 static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int slot, unsigned before = 0x4);   // t11: the game's own HUD layer (Unreal Engine)
+static void UiKeep(int slot);                                                        // 1.1.0 t77: the copy before stands for this frame's
 static void UiEmpty();                                                              // t13: and that it is empty this frame
 static void SetUiSparse();   // 1.0.73: the game redraws its HUD texture only when it changes (Returnal)
 static void Published(UINT s, UINT64 id);
@@ -146,6 +147,7 @@ static inline bool CaptureHudFinal(ID3D12GraphicsCommandList *, ID3D12Resource *
 static inline void CaptureMarkers(char *out, size_t n) { if (n) out[0] = 0; }
 static inline bool CaptureUi(ID3D12GraphicsCommandList *, ID3D12Resource *, int, unsigned = 0x4) { return false; }
 static inline void UiEmpty() {}
+static inline void UiKeep(int) {}
 static inline void SetUiSparse() {}
 static inline void Published(UINT, UINT64) {}
 static inline int  SlotFor(int, UINT64) { return 0; }
@@ -308,7 +310,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t76"
+#define BFI_ADDON_VERSION "1.1.0-t77"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -13901,6 +13903,12 @@ static bool CaptureUi(ID3D12GraphicsCommandList *cl, ID3D12Resource *src, int sl
     return true;
 }
 
+static void UiKeep(int slot)
+{
+    std::unique_lock<std::mutex> l(lk, std::try_to_lock);
+    if (!l.owns_lock() || slot < 0 || slot > 1 || !uiCap[slot]) return;
+    uiCapFresh = true; uiCapT[slot] = Now(); hudRealT = uiCapT[slot];
+}
 // The game's HUD colour and transparency (type 23) or its transparency alone (69), for the HUD layer (1.0.59): as the
 // HUD-less picture (lk held). Type 69 is preferred where a game tags both (as DLSS frame generation does).
 static void CopyUi(const Tag &t, void *cmd)

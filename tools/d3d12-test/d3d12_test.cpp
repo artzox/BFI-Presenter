@@ -168,6 +168,43 @@ static void Pairs()
     CHECK(wrong == 0); CHECK(none <= 1); CHECK(mb <= 4.01); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
     gmo::capOther = false; { std::lock_guard<std::mutex> k(gmo::lk); gmo::CapPairsGo(false); } gmo::hudCopyT = -10.0; g_device->CreateRenderTargetView(hudTex, nullptr, Rtv(6));
 }
+// 1.1.0 t77: a HUD texture drawn into and left several times a frame (Control Resonant) is copied from the fewest times lately on, by the
+// capture's own event handlers; what is captured has to be the whole frame's HUD whatever the number of times.
+static ID3D12GraphicsCommandList *evList = nullptr;
+static void Times()
+{
+    static uint64_t (*vt[8])(void *); for (auto &f : vt) f = [](void *) -> uint64_t { return 0x1234; }; vt[0] = [](void *) -> uint64_t { return (uint64_t)evList; };
+    struct { void *v; } fake = { vt }; auto *cl = (reshade::api::command_list *)&fake; auto *dev0 = g_gameRsDev.load(); g_gameRsDev = (reshade::api::device *)0x1234;
+    const auto s0 = g_shared; g_shared.hudAuto = 0; g_shared.hudCapture = 1; g_shared.hudCaptureFloat = 1; hc::enabled = true; hc::drawnFrames = 400; const int f0 = (int)hc::drawnFrames; (void)f0;
+    hp::on_init_view(nullptr, { (uint64_t)hudTex }, reshade::api::resource_usage::render_target, {}, { 0x777 });
+    Player wr; Make(wr); int wrong = 0, kept = 0; uint32_t few = 0, many = 0;
+    for (int i = 0; i < 70; i++)
+    {
+        const int n = i == 30 ? 4 : i >= 50 ? 5 + i % 4 : 6; const bool other = i >= 40 && i < 50;
+        const float c = (float)(1 + i % 7) / 8; evList = Open(wr, g_presFence); hc::secUi = 0; gmo::uiCapFresh = false;
+        D3D12_RESOURCE_BARRIER b = Transition(hudTex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET); evList->ResourceBarrier(1, &b); const float none[4] = {}; evList->ClearRenderTargetView(Rtv(6), none, 0, nullptr);
+        auto draw = [&] { for (int k = 0; k < n; k++)
+        {
+            const reshade::api::resource_view v = { 0x777 }; hc::on_bind_rt(cl, 1, &v, {}); hc::on_draw_idx(cl, 6, 1, 0, 0, 0);
+            const float col[4] = { c, 0, 0, 1 }; const D3D12_RECT r = { k * 16, 0, k * 16 + 16, 4 }; evList->ClearRenderTargetView(Rtv(6), col, 1, &r);
+            const reshade::api::resource rs = { (uint64_t)hudTex }; const reshade::api::resource_usage from = reshade::api::resource_usage::render_target, to = reshade::api::resource_usage::shader_resource; hc::on_barrier(cl, 1, &rs, &from, &to);
+        } };
+        if (other) { std::thread t(draw); t.join(); } else draw();
+        std::swap(b.Transition.StateBefore, b.Transition.StateAfter); evList->ResourceBarrier(1, &b); const uint32_t copies = hc::secUi.load();
+        hc::AtPresent(); CHECK(gmo::uiCapFresh.load());
+        CHECK(gmo::uiCap[0] != nullptr); if (!gmo::uiCap[0]) break;
+        D3D12_RESOURCE_BARRIER q = Transition(gmo::uiCap[0], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE); evList->ResourceBarrier(1, &q);
+        D3D12_TEXTURE_COPY_LOCATION d = {}, sl = {}; d.pResource = rb; d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; d.PlacedFootprint.Footprint = { DXGI_FORMAT_R16G16B16A16_FLOAT, 160, 4, 1, 1280 }; sl.pResource = gmo::uiCap[0]; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const D3D12_BOX bx = { 0, 0, 0, 160, 4, 1 }; evList->CopyTextureRegion(&d, 0, 0, 0, &sl, &bx); std::swap(q.Transition.StateBefore, q.Transition.StateAfter); evList->ResourceBarrier(1, &q);
+        Send(wr, g_presQueue, g_presFence, ++g_presFenceVal); WaitFence(g_presFence, g_presFenceVal, g_gameFenceEvent);
+        uint8_t *p = nullptr; rb->Map(0, nullptr, (void **)&p); int good = 0; for (int k = 0; k < 9; k++) { const float h = gmo::HalfF(((uint16_t *)p)[(k * 16 + 8) * 4]); good += std::fabs(h - (k < n ? c : 0.0f)) < 0.002f; } rb->Unmap(0, nullptr);
+        if (i == 30) { kept = copies == 0; } else if (good != 9) { if (!wrong++) printf("  frame %d: %d of 9 as drawn, %u copies of %d\n", i, good, copies, n); }
+        if (i >= 17 && i < 30) few = std::max(few, copies); if (other) many = std::max(many, copies);
+    }
+    printf("a HUD texture left 6 times a frame: %u copies, %u from another thread, %d frames wrong\n", few, many, wrong); fflush(stdout);
+    CHECK(wrong == 0); CHECK(few == 1); CHECK(many == 6); CHECK(kept == 1); CHECK(hc::secUiLater.load() > 100 && hc::secUiKept.load() >= 1); CHECK(g_device->GetDeviceRemovedReason() == S_OK);
+    hc::enabled = false; g_shared = s0; g_gameRsDev = dev0; hc::uiCand[0] = nullptr; hc::uiCopied[0] = nullptr; hc::uiLast[0] = nullptr;
+}
 static void Play(double secs, bool hud = true, bool dlss = true) { const double t = Now(); while (Now() - t < secs) { OneFrame(hud, dlss); Sleep(8); } }
 // 1.0.80 t47: a lens among ReShade's effects: found, and the HUD layer and the slot's frame from before the effects bent as the finished picture is
 static void Lens()
@@ -351,6 +388,7 @@ int main()
 
     if (getenv("LENS_FIRST")) { Play(1); Lens(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("FIND_FIRST")) { Own((PFN_D3DCompile)(void *)GetProcAddress(LoadLibraryA("d3dcompiler_47.dll"), "D3DCompile")); Play(1); if (atoi(getenv("FIND_FIRST")) > 1) Lens(); Find(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
+    if (getenv("TIMES_FIRST")) { Play(1); Times(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("MOTION_FIRST")) { Play(1); MotionLog(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     if (getenv("PAIRS_FIRST")) { Play(1); Pairs(); printf("%d checks, %d failed\n", checks, bad); fflush(stdout); TerminateProcess(GetCurrentProcess(), bad); }
     while (frames < 30 && Now() < 1e12) Play(1); Alive("at work, the game's HUD texture captured");
@@ -371,6 +409,7 @@ int main()
     ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::on.load()); CHECK(ipbrake::Second(true, 6.0, 60) && ipbrake::on.load()); ipbrake::on = false;
     ipbrake::Second(true, 6.0, 60); ipbrake::Second(true, 1.0, 60); ipbrake::Second(true, 6.0, 60); CHECK(!ipbrake::Second(true, 6.0, 60));
     if (getenv("PAIRS_FIRST") == nullptr) Pairs();
+    Times();
     MotionLog();
     Lens();
     Find();

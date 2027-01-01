@@ -61,6 +61,36 @@ static std::atomic<uint32_t> uiCopiedAt[2] = { {0}, {0} };
 static std::atomic<int> uiRecopies{0};                         // this frame
 static std::atomic<bool> uiAgain[2] = { {false}, {false} };    // the candidate is a texture bound again (nothing drawn: not "empty")
 static std::atomic<uint32_t> secUiRecopies{0};
+// 1.1.0 t77: a texture left several times a frame (Control Resonant: 6 to 8, each copy a full screen of 16-bit float) is copied only from
+// the last time on: the fewest times in the 16 frames before. Only where the thread that presents draws it, so that what is recorded last
+// is also the last done and belongs to this frame; anywhere else, and where the number changes, every time as before. Fewer times than
+// expected: the copy before is used for that frame.
+struct UiTimes { int n = 0, copies = 0, hist[16] = {}, at = 0, expect = 0; bool other = false; };
+static UiTimes uiTimes[2];                                     // (the presenting thread's; others only set uiOther)
+static std::atomic<bool> uiOther[2] = { {false}, {false} };
+static std::atomic<DWORD> presentTid{0};
+static std::atomic<uint32_t> secUiLater{0}, secUiKept{0};
+static bool UiLater(int k)                                     // true: it will be left again this frame, not copied now
+{
+    if (GetCurrentThreadId() != presentTid.load(std::memory_order_relaxed)) { uiOther[k] = true; return false; }
+    UiTimes &u = uiTimes[k];
+    u.n++;
+    if (u.n < u.expect && !uiOther[k].load()) { secUiLater++; return true; }
+    u.copies++;
+    return false;
+}
+static void UiTimesEnd()                                       // at the Present
+{
+    presentTid = GetCurrentThreadId();
+    for (int k = 0; k < 2; k++)
+    {
+        UiTimes &u = uiTimes[k];
+        if (u.n > 0 && u.copies == 0) { secUiKept++; gmo::UiKeep(k); }
+        u.hist[u.at] = uiOther[k].exchange(false) ? 0 : u.n; u.at = (u.at + 1) & 15;
+        u.expect = u.hist[0]; for (int v : u.hist) u.expect = std::min(u.expect, v);
+        u.n = u.copies = 0;
+    }
+}
 static std::atomic<int> recopyLogLeft{4};
 // t20: a HUD texture was cleared, and the game's next copy of a frame-sized target not 8-bit is its scene, copied right
 // before the HUD textures are blended over it (Directive 8020: the scene -> a copy, then one pass back into the scene)
@@ -293,7 +323,7 @@ static void on_bind_rt(command_list *cl, uint32_t count, const resource_view *rv
     tl.cl = cl; tl.rt = r; tl.full = FrameSized(r); tl.gen = onGen.load(std::memory_order_relaxed);
     if (tl.full && r && g_running.load())
         for (int k = 0; k < 2; k++)
-            if (uiCopied[k].load() == r && uiCand[k].load() == nullptr && presents.load() - uiCopiedAt[k].load() <= 1 && uiRecopies.load() < 8)
+            if (uiCopied[k].load() == r && uiCand[k].load() == nullptr && presents.load() - uiCopiedAt[k].load() <= 1 && uiRecopies.load() < (uiTimes[k].expect > 1 ? 64 : 8))
             {
                 uiRecopies++; secUiRecopies++;
                 uiCand[k] = r; uiDrawn[k] = false; uiDraws = 0; uiAgain[k] = true;   // its kind (8-bit or float) stays as it was
@@ -469,7 +499,8 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                              "textures, and the HUD texture captured here stays empty. If the HUD isn't held still, set RenoDX's B8G8R8A8_TYPELESS upgrade "
                              "to Off (its Advanced settings, Resource Upgrades; restart the game)"); }
                 }
-                if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
+                if (UiLater(k)) { uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
+                else if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
                 uiRedrawn = true;
                 uiLastState[k] = (uint32_t)to[i]; uiLastAt[k] = presents.load(); uiLast[k] = u;
                 break;
@@ -645,6 +676,7 @@ static void AtPresent()
     if (finNew.exchange(false)) { if (finExec.load()) secFinExec++; else secFinLate++; } else secNoFin++;
     presents++;
     uiCandN = 0; uiRecopies = 0;
+    UiTimesEnd();
     ui11 = 0; ui11Draws = 0; ui11Copies = 0; DropReal11();          // (DX11, t70: this frame's only)
     {
         // 1.0.73: how often the game draws into or clears its HUD texture -- in fewer than 60% of frames over 5 s, and again after
@@ -715,6 +747,8 @@ static void AtPresent()
             logs++;
             LOGI("BFI Presenter: HUD capture: last %.0f s: %u frames, %u copies of the frame before its HUD (%u of them before its last draws, with the HUD texture), %u after it, %u of the game's own HUD layer (%u empty, %u again after more was drawn into it), %u of its scene before that layer",
                  t - logT, secFrames.load(), secCaps.load(), secAfterUi.load(), secFinals.load(), secUi.load(), secUiEmpty.load(), secUiRecopies.load(), secUiScene.load());
+            if (secUiLater.load() > 0)
+                LOGI("BFI Presenter: HUD capture: the game leaves its HUD texture at least %d times a frame: %u copies left out (only the last is used), the frame before's used %u times", std::max(uiTimes[0].expect, uiTimes[1].expect), secUiLater.load(), secUiKept.load());
             if (hauto::Has(g_shared, hauto::kAfter, g_shared.hudCaptureAfter))
                 LOGI("BFI Presenter: HUD capture, what's drawn after the HUD texture (test): on%s; last 10 s: %u draws into the game's last target (%d known), %u full-screen passes marked, %u draws after none, %u marks too old, %u past 4 a frame, %u copies refused",
                      uiPattern.load() ? "" : " (the HUD texture isn't captured now: the usual copies)", secAfFinalSeen.load(), std::min(finalsI.load(), 4), secAfMarks.load(), secAfNoMark.load(), secAfOld.load(), secAfMany.load(), secAfFail.load());
@@ -730,7 +764,7 @@ static void AtPresent()
         gmo::capPairN = 0; gmo::capPairMiss = 0;
 #endif
         secBefExec = secBefLate = secFinExec = secFinLate = secNoBef = secNoFin = 0;
-        secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; logT = t;
+        secFrames = 0; secCaps = 0; secAfterUi = 0; secFinals = 0; secUi = 0; secUiEmpty = 0; secUiRecopies = 0; secUiScene = 0; secUiLater = 0; secUiKept = 0; logT = t;
     }
 }
 
