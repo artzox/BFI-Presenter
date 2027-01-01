@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t87"
+#define BFI_ADDON_VERSION "1.1.0-t88"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -4852,10 +4852,12 @@ static const char *const kShEntry[]  = { "VSMain", "PSMain", "PSMeasure", "PSApl
                                          "PSWarpStill0", "PSWarpStill1",
                                          "PSIpSoft",
                                          "PSWarpMix", "PSIpNear",
-                                         "PSWarpOwnLuma", "PSWarpOwnDown", "PSWarpOwn", "PSWarpOwnMix", "PSWarpOwnEven" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
+                                         "PSWarpOwnLuma", "PSWarpOwnDown", "PSWarpOwn", "PSWarpOwnMix", "PSWarpOwnEven",
+                                         "PSWarpRide0", "PSWarpRide1" };                                           // and the search's answer tidied up (kShader, 1.0.80 t43)
 static const char *const kShTarget[] = { "vs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0",
-                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
-static const int kShN = 34;
+                                         "cs_5_0", "cs_5_0", "cs_5_0", "cs_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0", "ps_5_0" };
+static const int kShN = 36;
+static const int kShRide = 34;                   // what rides on the weapon, two passes (dx/bfi_stillhud.h, 1.1.0 t88)
 static const int kShIpNear = 28;                 // interpolation from both frames: the nearest things around (1.0.80 t65)
 static const int kShOwn = 29;                    // what moves by itself, with vectors made from the camera, five passes (1.0.80 t65)
 static const int kShWarpMix = 27;                // the measured motion mixed into the game's (kWarpShader, 1.0.80 t64)
@@ -14323,9 +14325,9 @@ static bool EnsureGpu()
         D3D12_DESCRIPTOR_HEAP_DESC hd = {};
         // one block of 6 views per staging slot, written at that slot's Present (its previous use is finished then:
         // the game's side waits for the slot's last copy list before reusing it)
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 56 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;   // + 8 per slot: the self-tune's (1.0.76)   // + the HUD layer pass's own (t18)
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 72 * kStage; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;   // + 8 per slot: the self-tune's (1.0.76)   // + the HUD layer pass's own (t18)
         ok = SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&srvHeap)));
-        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN + 7 + 1 + kStage + 2; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the self-tune's (1.0.76)   // + the HUD layers (1.0.59)
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = kStage + 3 + kLayerN + 7 + 1 + kStage + 2 + 2; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;   // + the self-tune's (1.0.76)   // + the HUD layers (1.0.59)
         ok = ok && SUCCEEDED(g_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)));
         srvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         rtvStride = g_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -14522,9 +14524,11 @@ static void Look(ID3D12GraphicsCommandList *list, UINT s, ID3D12Resource *t, DXG
                     n += v[3] > 0.5f; any += v[3] > 0.004f; col += std::max(std::max(v[0], v[1]), v[2]) > 0.02f;
                 }
             rb->Unmap(0, &none);
+            stillhud::hudPoints = any;
             const bool c = Covers(n, any, col);
             static int logs = 0;
-            if (covered.exchange(c) != c && logs++ < 10)
+            if (hauto::game) {}
+            else if (covered.exchange(c) != c && logs++ < 10)
                 LOGI("BFI Presenter: HUD: of 256 points of the texture taken for the game's HUD %d are solid, %d not clear, %d have colour -- %s", n, any, col, c ? "not used while it covers the screen (a menu, or not a HUD)" : "used again");
         }
     }
@@ -15285,7 +15289,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         ID3D12Resource *const bent = lens12::Tex();      // t55: a lens in ReShade's effects (t54 did not look then: Oblivion with a curved screen)
         const bool look = (!have || (g_shared.hudAuto && (hauto::what & hauto::kStill) != 0)) && !g_status.fgActive && !e.reset && (!bent || pre);
         stillhud::Count(have, look && !stillhud::failed, have ? "given" : g_status.fgActive ? "frame generation runs" : bent ? "a lens without the frame before it" : "a camera cut");
-        if (stillhud::Look(list, s, pre ? pre : g_stage[s], bent, (unsigned)tuneSeq, look, linear))
+        if (stillhud::Look(list, s, pre ? pre : g_stage[s], bent, (unsigned)tuneSeq, look, linear, g_shared.hudAuto && !g_status.fgActive && !e.reset && (!bent || pre) ? hauto::Ride() : 0.0f))
         {
             list->SetPipelineState(pso);
             list->SetGraphicsRoot32BitConstants(0, sizeof(GConsts) / 4, &gc, 0);
@@ -15478,7 +15482,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         uicov::Look(list, s, uiA, uiAF);
         if (uicov::covered.load()) { if (uiA) uiA->Release(); if (uiB) uiB->Release(); uiA = uiB = nullptr; }
     }
-    else uicov::covered = false;
+    else { uicov::covered = false; if (g_shared.hudAuto && hauto::Ride() > 0.0f) uicov::Look(list, s, uiA, uiAF); }
     ID3D12Resource *hFrameL = hFrame; DXGI_FORMAT hFrameLF = hFrameFmt;
     ID3D12Resource *uiAl = nullptr; DXGI_FORMAT uiAlF = DXGI_FORMAT_UNKNOWN;   // t20: t10, the second HUD texture's alpha
     ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
@@ -15565,6 +15569,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             const bool lin = cv == DXGI_FORMAT_R16G16B16A16_FLOAT || cv == DXGI_FORMAT_R32G32B32A32_FLOAT || cv == DXGI_FORMAT_R11G11B10_FLOAT;
             lc.flags = lin ? ((lc.flags | 8u) & ~134217728u) : (lc.flags & ~8u);
         }
+        const bool ride = (kind == 4 || kind == 5) && (hauto::what & hauto::kRideUi) != 0 && stillhud::rode == (unsigned)tuneSeq && stillhud::hudPoints.load() <= stillhud::kSmall;   // t88: what is on the weapon isn't held
+        if (ride) { lc.hudMode = 7; lc.hudThr = hauto::Ride(); }
         memcpy(lc.uMap, ulMap, sizeof(lc.uMap));
         if (kind < 3 && hFrame != pfx::Peek12()) lc.flags &= ~536870912u;   // (compared with the finished frame)
         // t18: the layer pass's own views (a block after the slots'): the mask's and the motion's passes recorded above read
@@ -15600,6 +15606,12 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
                 av.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(1, 0, 0, 0);
                 g_device->CreateShaderResourceView(uiAl, &av, at(6));
             }
+            if (ride)
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC wv = sv;
+                wv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; wv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(3, 3, 3, 3);
+                g_device->CreateShaderResourceView(flow[s], &wv, at(5));
+            }
             sv.Format = ColorView(hFrameLF) != DXGI_FORMAT_UNKNOWN ? ColorView(hFrameLF) : StageFormat();
             g_device->CreateShaderResourceView(hFrameL, &sv, at(3));
             sv.Format = hl && ColorView(hlFmt) != DXGI_FORMAT_UNKNOWN ? ColorView(hlFmt) : DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -15610,7 +15622,8 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
             lg.ptr += (UINT64)(8 * kStage + 8 * s) * srvStride;
             list->SetGraphicsRootDescriptorTable(1, lg);
         }
-        D3D12_RESOURCE_BARRIER lb[6]; UINT nl = 0;
+        D3D12_RESOURCE_BARRIER lb[8]; UINT nl = 0;
+        if (ride) lb[nl++] = Transition(flow[s], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const bool pcTr = kind == 6 && preCmp && preCmp != ul && preCmp != hFrameL && preCmp != uiAl && preCmp != hl;
         if (pcTr) lb[nl++] = Transition(preCmp, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -15633,6 +15646,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
         list->RSSetScissorRects(1, &ls);
         list->DrawInstanced(3, 1, 0, 0);
         nl = 0;
+        if (ride) lb[nl++] = Transition(flow[s], D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         lb[nl++] = Transition(hFrameL, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (alTr) lb[nl++] = Transition(uiAl, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         if (pcTr) lb[nl++] = Transition(preCmp, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);

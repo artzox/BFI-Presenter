@@ -18,8 +18,9 @@
 
 namespace hauto
 {
-enum { kTex = 1, kPair = 2, kFloat = 4, kIdx = 8, kAfter = 16, kNoScene = 32, kStill = 64 };   // kStill (t87): besides its HUD texture, what stands still in the picture is looked for too; kNoScene (t86): the scene copied before the HUD texture is blended doesn't match the frame: not used
-struct Known { const char *exe; int what; float curve, scaleX, scaleY, offX, offY; };
+enum { kTex = 1, kPair = 2, kFloat = 4, kIdx = 8, kAfter = 16, kNoScene = 32, kStill = 64, kRide = 128, kRideUi = 256 };   // kStill (t87): besides its HUD texture, what stands still in the picture is looked for too; kNoScene (t86): the scene copied before the HUD texture is blended doesn't match the frame: not used
+// kRide (t88): holograms on the weapon move with it; kRideUi: what its HUD texture holds there too (not where the crosshair is in it); near: the nearness (reversed depth) of a weapon at least
+struct Known { const char *exe; int what; float curve, scaleX, scaleY, offX, offY, near_ = 0.0f; };
 static const Known kGames[] = {
     { "witcher3.exe", kTex, 0, 1, 1, 0, 0 },
     { "OblivionRemastered-Win64-Shipping.exe", kTex, 0, 1, 1, 0, 0 },
@@ -28,7 +29,7 @@ static const Known kGames[] = {
     { "Directive8020-Win64-Shipping.exe", kTex, 0, 1, 1, 0, 0 },
     { "Control_DX12.exe", kTex, 0, 1, 1, 0, 0 },
     { "RiftApart.exe", kTex, 0, 1, 1, 0, 0 },
-    { "TheCallistoProtocol-Win64-Shipping.exe", kTex | kNoScene, 0, 1, 1, 0, 0 },
+    { "TheCallistoProtocol-Win64-Shipping.exe", kTex | kNoScene | kRide, 0, 1, 1, 0, 0, 0.015f },
     { "Returnal-Win64-Shipping.exe", kTex | kNoScene, 0, 1, 1, 0, 0 },
     { "ACU.exe", kTex, 0, 1, 1, 0, 0 },
     { "GoWR.exe", kTex | kPair, 0, 1, 1, 0, 0 },
@@ -39,12 +40,13 @@ static const Known kGames[] = {
     // (a frame-sized texture with only the crosshair and solid black shapes that never show as such in it; its HUD is elsewhere: from the picture)
     { "tlou-i.exe", 0, 0, 1, 1, 0, 0 },                                     // The Last of Us Part I
     // (its ammunition and menus are in the texture, the crosshair isn't: three dots of light on whatever is aimed at, part of the scene)
-    { "Dead Space.exe", kTex | kStill, 0, 1, 1, 0, 0 },
+    { "Dead Space.exe", kTex | kStill | kRide | kRideUi, 0, 1, 1, 0, 0, 0.022f },
     { "CONTROLResonant.exe", kTex | kFloat, 0, 1, 1, 0, 0 },
     { "Exodus-Win64-Shipping.exe", kTex | kPair | kAfter, 0.075f, 0.919f, 0.922f, 1.470f, 0.180f },   // (the demo)
 };
 static int what = kTex;
 static const Known *game = nullptr;
+static float Ride() { return game && (what & kRide) ? game->near_ : 0.0f; }
 static std::atomic<bool> off{false};                     // switched off for this game after it went wrong
 static std::atomic<bool> wrong{false};                   // went wrong in this session
 static std::atomic<bool> tried{false};                   // the capture is at work (set by the capture)

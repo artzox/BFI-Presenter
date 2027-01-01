@@ -936,6 +936,93 @@ float4 PSWarpStill1(float4 pos : SV_Position) : SV_Target
     }
     return float4(0.0, 0.0, 0.0, -2.0);
 }
+// 1.1.0 t88: what rides on the weapon -- a hologram beside it (Callisto's ammunition ring) has no depth and no motion of its own, the game's
+// vectors there are the wall's behind it, and it was torn apart. The nearest thing within 64 px (of 2160) gives the motion it may have;
+// where the picture fits that and not the wall's, counted along that motion, it gets it. gHudThr: how near a weapon is at least.
+// PSWarpRide0: t8 this frame, t9 the one before, t10 the count before, t12 the motion. xy the near thing's motion, z the count, w its nearness.
+float4 PSWarpRide0(float4 pos : SV_Position) : SV_Target
+{
+    static const float2 dir[8] = { float2(1.0, 0.0), float2(0.92388, 0.38268), float2(0.70711, 0.70711), float2(0.38268, 0.92388), float2(0.0, 1.0), float2(-0.38268, 0.92388), float2(-0.70711, 0.70711), float2(-0.92388, 0.38268) };
+    const int2 q = int2(pos.xy);
+    uint fw, fh, mw, mh;
+    hFinal.GetDimensions(fw, fh); hUi.GetDimensions(mw, mh);
+    const float2 size = float2(fw, fh);
+    const int2 s = int2(mw, mh);
+    const float4 g = hUi.Load(int3(q, 0));
+    if (g.w >= gHudThr) return float4(0.0, 0.0, 0.0, 0.0);              // the weapon itself: its own motion is right
+    float4 near = float4(0.0, 0.0, 0.0, 0.0);
+    // (gHudMode & 2: the HUD texture's elements too, which reach further out: Dead Space's, 118 px)
+    [loop] for (int r = 1; r <= ((gHudMode & 2) != 0 ? 8 : 4); r++)
+        [loop] for (int k = 0; k < 16; k++)
+        {
+            const float2 o = dir[(uint)k & 7u] * (k < 8 ? 1.0 : -1.0) * (float)r * (16.0 / 2160.0) * (float)mh;
+            const float4 t = hUi.Load(int3(clamp(q + int2(round(o)), int2(0, 0), s - 1), 0));
+            if (t.z > 0.5 && t.w > near.w) near = t;
+        }
+    if (near.w < gHudThr || near.w < 1.5 * g.w) return float4(0.0, 0.0, 0.0, 0.0);
+    const float4 none = float4(near.xy, 0.0, near.w);
+    const float2 uv = pos.xy * gOutTexel, was0 = uv - near.xy;
+    if (g.w < -0.5 || g.z < 0.5 || any(was0 < 0.0) || any(was0 > 1.0)) return none;
+    float n = (gHudMode & 1) != 0 ? 0.0 : clamp(hPrev.Load(int3(clamp(int2(was0 * float2(s)), int2(0, 0), s - 1), 0)), 0.0, 12.0);
+    const bool was = n >= 3.0;
+    bool hud = false;
+    // (not where the weapon was in front a frame ago: what it uncovers has nothing to compare with)
+    bool bare = false;
+    [loop] for (int b = 0; b < 5; b++) bare = bare || hUi.Load(int3(clamp(int2((uv - g.xy) * float2(s)) + (b == 0 ? int2(0, 0) : int2(round(dir[((uint)b * 2u) & 7u] * ((uint)b > 2u ? -2.0 : 2.0)))), int2(0, 0), s - 1), 0)).w >= gHudThr;
+    [branch] if (!bare && length((g.xy - near.xy) * size) >= 2.0)
+    {
+        const float3 i1 = StillAt(hFinal, uv, size), s1 = StillAt(hLess, uv - g.xy, size), e1 = i1 - s1;
+        const float n1 = length(e1);
+        [branch] if (n1 >= (was ? 0.05 : 0.1))
+        {
+            static const float2 j[5] = { float2(0.0, 0.0), float2(1.5, 0.0), float2(-1.5, 0.0), float2(0.0, 1.5), float2(0.0, -1.5) };
+            [loop] for (int i = 0; i < 5 && !hud; i++)
+            {
+                const float2 u0 = was0 - j[i] / size;
+                const float3 i0 = StillAt(hLess, u0, size), s0 = StillAt(hFinal, u0 + g.xy, size), e0 = i0 - s0, seen = i1 - i0, scene = s1 - s0;
+                const float n0 = length(e0), least = min(n1, n0), m = clamp(dot(seen, scene) / max(dot(scene, scene), 1e-6), 0.0, 0.8);
+                hud = least >= (was ? 0.05 : 0.1) && ((dot(e1, e0) >= 0.75 * n1 * n0 && length(seen - m * scene) <= (was ? 0.5 : 0.3) * least) || length(seen) <= 0.15 * least);
+            }
+        }
+    }
+    return float4(near.xy, hud ? min(n + 2.0, 12.0) : max(n - 1.0, 0.0), near.w);
+}
+// a HUD texture's element on the weapon (Dead Space's ammunition): in the middle of the screen, subtitles and the like stay held
+bool RideZone(float2 uv) { return all(uv > float2(0.1, 0.1)) && all(uv < float2(0.9, 0.8)); }
+// t9 what PSWarpRide0 found, t8 the game's HUD texture (gHudMode 1): written into the motion, holes between its strokes too
+float4 PSWarpRide1(float4 pos : SV_Position) : SV_Target
+{
+    static const int2 o[8] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1) };
+    const int2 q = int2(pos.xy);
+    const float4 r = hLess.Load(int3(q, 0));
+    if (r.w <= 0.0) discard;
+    uint w, h;
+    hLess.GetDimensions(w, h);
+    const int2 s = int2(w, h);
+    bool on = false;
+    const float2 uv = pos.xy * gOutTexel;
+    [branch] if (gHudMode != 0 && RideZone(uv))
+    {
+        uint tw, th;
+        hFinal.GetDimensions(tw, th);
+        float2 ut = uv;
+        [branch] if ((gFlags & 536870912u) != 0) ut += LensAt(uv);
+        [loop] for (int i = -1; i < 16 && !on; i++)
+            on = hFinal.Load(int3(clamp(int2(ut * float2(tw, th)) + (i < 0 ? int2(0, 0) : o[(uint)i & 7u] * (i < 8 ? 2 : 4)), int2(0, 0), int2(tw, th) - 1), 0)).a > 0.004;
+    }
+    [branch] if (!on)
+    {
+        int c = 0;
+        [loop] for (int k = 0; k < 24; k++)
+        {
+            const float d = (k < 8 ? 6.0 : k < 16 ? 12.0 : 20.0) * (((uint)k & 4u) != 0 ? 0.70711 : 1.0) * (float)h / 2160.0;
+            if (hLess.Load(int3(clamp(q + int2(round(float2(o[(uint)k & 7u]) * d)), int2(0, 0), s - 1), 0)).z >= 3.0) c++;
+        }
+        on = c >= 4 || (c >= 2 && r.z >= 3.0);
+    }
+    if (!on) discard;
+    return float4(r.xy, 1.0, r.w);
+}
 float4 HudLayerOf(float4 pos, int kind)
 {
     uint fw, fh;
@@ -1018,6 +1105,13 @@ float4 HudLayerOf(float4 pos, int kind)
     }
     if (kind == 4 || kind == 5)
     {
+        // t88: on the weapon: not held, it moves with it (PSWarpRide1). t10 the motion's nearness
+        [branch] if (gHudMode == 7 && RideZone(us))
+        {
+            uint rw, rh;
+            hPrev.GetDimensions(rw, rh);
+            if (hPrev.Load(int3(clamp(int2(us * float2(rw, rh)), int2(0, 0), int2(rw, rh) - 1), 0)) >= gHudThr) return float4(0.0, 0.0, 0.0, 0.0);
+        }
         // 1.0.60 t11: the game's own HUD layer (Unreal Engine: a texture the frame's size the HUD is drawn into and blended over
         // the scene with) -- its alpha is the HUD's transparency; solid sooner, as for kind 3; its colour from the frame shown
         uint lw, lh, uw, uh;

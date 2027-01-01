@@ -22,6 +22,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE Rtv(int i) { auto h = rtvs->GetCPUDescriptorH
 static UINT64 shownId = 0; static float layerAt[3] = { -9, -9, -9 }; static int flowMiss = 0, layerMiss = 0, frames = 0; static UINT64 slotsSeen = 0;
 static ID3D12Resource *lensPre = nullptr, *lensFin = nullptr; static int layerRun[2] = { -1, -1 };   // a lens among the effects: the frame before and after it; the HUD layer in row 60
 static bool find = false; static int hudIn = 0, hudOf = 0, hudWrong = 0, hudAll = 0;      // a HUD drawn into the frame and never captured (t54): what the motion says is HUD
+static bool weapon = false; static int wx = 400, wd = 3; static int rideIn = 0, rideOf = 0, cntIn = 0, cntOf = 0, rideWrong = 0; static float cntHeld = -9; static long rideSum = 0, rideOfSum = 0; static int rideHist[11] = {};   // t88: a weapon that sways, a hologram beside it, and a counter in the HUD texture
 static bool lag = false;                                                       // the presenter's reads finish a frame late
 static void OneFrame(bool hud, bool dlss = true, bool effects = true)
 {
@@ -51,6 +52,15 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     }
     l->ClearRenderTargetView(Rtv(6), none, 0, nullptr); if (hud) l->ClearRenderTargetView(Rtv(6), bar, 1, &rh);
     l->ClearRenderTargetView(Rtv(7), m, 0, nullptr); l->ClearRenderTargetView(Rtv(8), z, 0, nullptr);
+    if (weapon)
+    {
+        if (wx > 460) wd = -3; if (wx < 340) wd = 3; wx += wd;
+        const float body[4] = { .05f, .06f, .07f, 1 }, lit[4] = { .1f, .9f, .8f, 1 }, wm[4] = { -(float)wd / W, 0, 0, 0 }, wz[4] = { .6f, 0, 0, 0 };
+        const D3D12_RECT g = { wx, 160, wx + 300, 192 };
+        l->ClearRenderTargetView(Rtv(g_cur), body, 1, &g); const D3D12_RECT gm = { g.left * (LONG)MW / (LONG)W, g.top * (LONG)MH / (LONG)H, g.right * (LONG)MW / (LONG)W, g.bottom * (LONG)MH / (LONG)H }, gd = gm; l->ClearRenderTargetView(Rtv(7), wm, 1, &gm); l->ClearRenderTargetView(Rtv(8), wz, 1, &gd);
+        for (int k = 0; k < 10; k++) { const D3D12_RECT q = { wx + 200 + k * 9, 148, wx + 204 + k * 9, 158 }; l->ClearRenderTargetView(Rtv(g_cur), lit, 1, &q); }
+        const D3D12_RECT q = { wx + 20, 148, wx + 80, 158 }; l->ClearRenderTargetView(Rtv(g_cur), lit, 1, &q); if (hud) l->ClearRenderTargetView(Rtv(6), lit, 1, &q);
+    }
     for (auto &t : b) std::swap(t.Transition.StateBefore, t.Transition.StateAfter);
     std::swap(b[1].Transition.StateBefore, b[1].Transition.StateAfter); D3D12_RESOURCE_BARRIER keep[3] = { b[0], b[2], b[3] }; l->ResourceBarrier(3, keep);   // the HUD texture is still a target at its capture
     if (dlss)
@@ -111,7 +121,16 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     if (find && fl)
     {
         WaitFence(g_presFence, v, g_gameFenceEvent); uint8_t *p = nullptr; rb->Map(0, nullptr, (void **)&p); p += 2 << 20; const D3D12_RESOURCE_DESC fd = fl->GetDesc(); const UINT pitch = ((UINT)fd.Width * 8 + 255) & ~255u;
-        hudIn = hudOf = hudWrong = hudAll = 0;
+        hudIn = hudOf = hudWrong = hudAll = 0; rideIn = rideOf = cntIn = cntOf = rideWrong = 0;
+        if (weapon)
+            for (UINT Y = 0; Y < fd.Height; Y++) for (UINT X = 0; X < fd.Width; X++)
+            {
+                const float fx = (X + .5f) * W / fd.Width, fy = (Y + .5f) * H / fd.Height; const float mx = gmo::HalfF(*(uint16_t *)(p + Y * pitch + X * 8)) * W; const bool with = fabsf(mx - (float)wd) < 0.6f;
+                const int k = (int)(fx - wx - 200) / 9; const bool stroke = fx > wx + 200 && k < 10 && fx - wx - 200 - k * 9 < 4;
+                if (fy > 149 && fy < 157 && stroke) { rideOf++; rideIn += with; } else if (fy > 149 && fy < 157 && fx > wx + 21 && fx < wx + 79) { cntOf++; cntIn += with; }
+                else if (fy < 130 || fy > 220 || fx < wx - 30 || fx > wx + 330) rideWrong += with;
+            }
+        if (weapon) { rideSum += rideIn; rideOfSum += rideOf; rideHist[10 * rideIn / std::max(1, rideOf)]++; }
         for (UINT Y = 0; Y < fd.Height; Y++) for (UINT X = 0; X < fd.Width; X++)
         {
             const float fx = (X + .5f) * W / fd.Width, fy = (Y + .5f) * H / fd.Height; const bool is = *(uint16_t *)(p + Y * pitch + X * 8 + 6) == 0xC000;      // w = -2
@@ -124,7 +143,7 @@ static void OneFrame(bool hud, bool dlss = true, bool effects = true)
     {
         WaitFence(g_presFence, v, g_gameFenceEvent); uint8_t *p = nullptr; D3D12_RANGE none0 = { 0, 0 }; rb->Map(0, nullptr, (void **)&p); const UINT bpp = la->GetDesc().Format == DXGI_FORMAT_R16_FLOAT ? 2 : 8, pitch = (W * bpp + 255) & ~255u;
         auto at = [&](int X, int Y) { uint16_t hv = *(uint16_t *)(p + Y * pitch + X * bpp + (bpp == 8 ? 6 : 0)); return hv == 0x3C00 ? 1.0f : hv == 0 ? 0.0f : -5.0f; };
-        layerAt[0] = at(140, 60); layerAt[1] = at(600, 60); layerAt[2] = at(243, 60); layerRun[0] = layerRun[1] = -1; for (int X = 0; X < (int)W; X++) if (at(X, 60) == 1.0f) { if (layerRun[0] < 0) layerRun[0] = X; layerRun[1] = X; } rb->Unmap(0, &none0);
+        layerAt[0] = at(140, 60); layerAt[1] = at(600, 60); layerAt[2] = at(243, 60); if (weapon) cntHeld = at(wx + 50, 153); layerRun[0] = layerRun[1] = -1; for (int X = 0; X < (int)W; X++) if (at(X, 60) == 1.0f) { if (layerRun[0] < 0) layerRun[0] = X; layerRun[1] = X; } rb->Unmap(0, &none0);
     }
 }
 // 1.0.80 t20: the HUD capture where the next frame is drawn before this one's copies are read (frame generation's plugin presents): both copies read
@@ -364,6 +383,16 @@ static void Find()
     const double without = dots(hauto::kTex), with = dots(hauto::kTex | hauto::kStill);
     printf("  beside a captured HUD texture: %.1f%% held without the search, %.1f%% with it, %.3f%% of the rest\n", without, with, 100.0 * hudWrong / std::max(1, hudAll));
     CHECK(without == 0.0); CHECK(with > 40.0); CHECK(hudWrong < 0.01 * hudAll); CHECK(gmo::LayerNow() == 4); g_shared.hudAuto = 0; hauto::what = hauto::kTex;
+    // t88: a hologram beside a weapon that sways, and a counter of its HUD texture over it: both move with the weapon
+    {
+        static const hauto::Known g = { "test", hauto::kTex | hauto::kRide | hauto::kRideUi, 0, 1, 1, 0, 0, .5f }; const hauto::Known *was = hauto::game;
+        g_shared.hudAuto = 1; hauto::game = &g; hauto::what = hauto::kTex; weapon = true; gmo::stillhud::keepSeq = 0; Play(3, true); const double a = 100.0 * rideIn / std::max(1, rideOf), b = 100.0 * cntIn / std::max(1, cntOf); const float h0 = cntHeld;
+        hauto::what = g.what; gmo::stillhud::keepSeq = 0; Play(5, true); const double c = 100.0 * rideIn / std::max(1, rideOf), e = 100.0 * cntIn / std::max(1, cntOf);
+        printf("  on a weapon: the hologram %.0f%% with it without, %.0f%% with; the counter %.0f%%, %.0f%% (held %.2f, %.2f; %d of 256 points); elsewhere %d\n", a, c, b, e, h0, cntHeld, gmo::stillhud::hudPoints.load(), rideWrong);
+        CHECK(a < 10); CHECK(c > 90); CHECK(e > 95); CHECK(h0 == 1.0f); CHECK(cntHeld == 0.0f); CHECK(rideWrong < 50); Alive("what rides on a weapon");
+        hauto::what = hauto::kTex | hauto::kRide; gmo::stillhud::keepSeq = 0; Play(1, true); rideSum = rideOfSum = 0; memset(rideHist, 0, sizeof(rideHist)); Play(6, true); printf("  the hologram alone: %.0f%% over all frames, the HUD texture's held %.2f; frames by tenths of it:", 100.0 * rideSum / std::max(1l, rideOfSum), cntHeld); for (int h : rideHist) printf(" %d", h); printf("\n"); CHECK(rideSum > 0.6 * rideOfSum);   // (stripes in every colour, a tenth as many frames a second as a game) CHECK(cntHeld == 1.0f);
+        weapon = false; hauto::game = was; hauto::what = hauto::kTex; g_shared.hudAuto = 0;
+    }
     find = false; g_shared.hudFind = 0; Play(0.5);
 }
 int main()
@@ -387,7 +416,7 @@ int main()
 #ifdef SHADERS_IN
     { ID3DBlob *was[kShN]; HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); const uint64_t k = ShaderKey(); CHECK(!ShaderBuiltIn(dc, k + 1)); CHECK(ShaderBuiltIn(dc, k)); bool all = true; for (int i = 0; i < kShN; i++) { all = all && g_shBlob[i]; was[i] = g_shBlob[i]; g_shBlob[i] = nullptr; } CHECK(all); for (auto *b : was) if (b) b->Release(); }
 #endif
-    { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer, kShLensLook, kShLensBend, kShStill, kShStill + 1 }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
+    { HMODULE dc = LoadLibraryA("d3dcompiler_47.dll"); auto f = (PFN_D3DCompile)(void *)GetProcAddress(dc, "D3DCompile"); for (int i : { 0, (int)kShRide, (int)kShRide + 1, (int)kShWarpGame, (int)kShWarpHud, (int)kShWarpHudLayer, kShLensLook, kShLensBend, kShStill, kShStill + 1 }) CHECK(Compile(f, kShEntry[i], kShTarget[i], &g_shBlob[i])); g_shDone = 1; }
     g_shared.enabled = 1; g_shared.fillAuto = 0; g_shared.hudAuto = 0; g_shared.frameWarp = 1; g_shared.warpGame = 1; g_shared.warpInterp = 0; g_shared.hudFromDlss = 0; g_status.warpOn = 2; g_status.managed = 1; g_active = true; g_running = true; g_lastPresentT = 0.0;
     gmo::state = 1;
 
