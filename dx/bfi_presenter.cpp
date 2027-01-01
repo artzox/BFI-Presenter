@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t81"
+#define BFI_ADDON_VERSION "1.1.0-t82"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -9598,7 +9598,7 @@ static DWORD WINAPI PresenterThread(void *)
                         if (t - rsLastT < 3.0 && rsLast.frames > 0 && fps >= 0.9 * r) work = std::max(work, loadMs);
                         if (loadMs > 0.0 && fps >= 0.9 * r) { needMs[needI] = loadMs; needT[needI] = t; needI = (needI + 1) % 30; }
                         if (work > 0.0 && fps >= 0.9 * r) workEma = workEma > 0.0 ? 0.7 * workEma + 0.3 * work : work;   // not loads or hitches
-                        const bool clear = caproom::Room::Clear(g_status.gpuLoad, workEma, r);   // 1.1.0 t80 (common/bfi_caproom.h)
+                        const bool clear = caproom::Room::Clear(g_status.gpuLoad, g_status.gpuLoad < 40.0 && t - rsLastT >= 3.0 ? 0.0 : workEma, r);   // 1.1.0 t80 (common/bfi_caproom.h)
                         room8.Second(cur, fps, r, g_status.gpuLoad);
                             // down: short of the rate for 2 s (not a load: above half of it), or 3 s with under 0.5 ms to spare
                             // t4: not in the 5 s after a load or a hitch either (Oblivion: 28.8 fps of 40 just after one dropped it to 30)
@@ -9670,6 +9670,16 @@ static DWORD WINAPI PresenterThread(void *)
                         static unsigned signBits = 0;
                         signBits = settled ? (((signBits << 1) | ((fps < 0.96 * r || secFrameSkips >= 2) ? 1u : 0u)) & 31u) : 0u;
                         const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
+                        // t82: well short with clear room, at 1 frame ahead: 2 is tried before a lower rate. At 1 the game waits for each frame to be picked up, and
+                        // one that takes longer than a strobe cycle then lands on every second flash (Returnal: 30.0 fps at 36 and at 40, its frames 18-22 ms,
+                        // the GPU at 57-71 %). The cap stepped down after 4 s, before frames ahead had its 5.
+                        if (cur > 0 && shortSecs >= 2 && wellShort && clear && s.autoAhead && s.maxAhead != 0 && autoAhead == 1)
+                        {
+                            autoAhead = 2; missSecs = 0; spareSecs = 0; shortSecs = 0; edgeSecs = 0; f5n = 0; unsettledT = t;
+                            aheadLocked = aheadDropT >= 0.0 && t - aheadDropT < 60.0;
+                            LOGI("BFI Presenter: automatic frames ahead: 2 (%.1f of %.0f fps with room to spare: tried before a lower cap; GPU %.0f %%, its frames %.1f ms)%s", fps, r, g_status.gpuLoad, workEma,
+                                 aheadLocked ? " -- staying at 2 for this session" : "");
+                        }
                         if (!autop::HoldsCap(cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull), g_status.gpuLoad) && cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                             {
                                 int k = cur - 1;

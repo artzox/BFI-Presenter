@@ -71,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t81"
+#define BFI_VERSION "1.1.0-t82"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -4721,6 +4721,16 @@ static void PresenterThread(Swapchain *sc)
                         static unsigned signBits = 0;
                         signBits = settled ? (((signBits << 1) | ((fps < 0.96 * r || secFrameSkips >= 2) ? 1u : 0u)) & 31u) : 0u;
                         const bool gpuFull = !farBelow && __builtin_popcount(fullBits) >= 3 && __builtin_popcount(signBits) >= 2;
+                        // t82: well short with clear room, at 1 frame ahead: 2 is tried before a lower rate. At 1 the game waits for each frame to be picked up, and
+                        // one that takes longer than a strobe cycle then lands on every second flash (Returnal: 30.0 fps at 36 and at 40, its frames 18-22 ms,
+                        // the GPU at 57-71 %). The cap stepped down after 4 s, before frames ahead had its 5.
+                        if (cur > 0 && shortSecs >= 2 && wellShort && clear && s.autoAhead && s.maxAhead != 0 && autoAhead == 1)
+                        {
+                            autoAhead = 2; missSecs = 0; spareSecs = 0; shortSecs = 0; edgeSecs = 0; f5n = 0; unsettledT = t;
+                            aheadLocked = aheadDropT >= 0.0 && t - aheadDropT < 60.0;
+                            LOGI("BFI Presenter: automatic frames ahead: 2 (%.1f of %.0f fps with room to spare: tried before a lower cap; GPU %.0f %%, its frames %.1f ms)%s", fps, r, g_status.gpuLoad, workEma,
+                                 aheadLocked ? " -- staying at 2 for this session" : "");
+                        }
                         if (cur > 0 && (shortSecs >= 2 || edgeSecs >= 3 || gpuFull))
                         {
                             int k = cur - 1;
