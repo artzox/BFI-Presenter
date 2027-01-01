@@ -71,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t84"
+#define BFI_VERSION "1.1.0-t85"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -6142,7 +6142,7 @@ static void WinWatchThread(Swapchain *sc)
             HWND gw = sc->hwnd ? GetAncestor((HWND)sc->hwnd, GA_ROOT) : nullptr;
             bool fr; { std::lock_guard<std::mutex> l(g_cfgLock); fr = g_status.gameFps < 1.0; }
             const bool was = hauto::wrong.load();
-            hauto::Tick(Now(), gw && IsWindow(gw) && IsHungAppWindow(gw) && fr, false);
+            hauto::Tick(Now(), gw && IsWindow(gw) && IsHungAppWindow(gw), fr, false);
             if (hauto::wrong.load() && !was) LOGW("BFI Presenter: HUD: the game froze soon after the HUD capture began -- it stays off for this game from the next start on");
         }
         // Learned per game: written and read here, every 2 s.

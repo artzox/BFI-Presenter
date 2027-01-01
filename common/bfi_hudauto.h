@@ -7,6 +7,9 @@
 //   A texture that covers most of the screen isn't used while it does.
 //   A crash, a lost graphics device or a frozen game in the capture's first two minutes switches it off for that game from the next start
 //   on (kept in BFIPresenter_learned.ini). A game that only ends early, with nothing seen going wrong, has to do so three times in a row.
+//   (t85: a game being closed stops drawing first and may raise a fault on its way out, one it handles itself may come at any time, and a
+//   load can take long with the window not answering -- Riven's HUD was switched off by one of these. A fault counts when the frames end
+//   with it, a freeze from 30 s on; frames that end quietly count for nothing.)
 #pragma once
 #include <windows.h>
 #include <atomic>
@@ -71,8 +74,9 @@ template <class S> static bool Has(const S &s, int k, int hand) { return s.hudAu
 static char file[MAX_PATH] = "", sect[MAX_PATH] = "";
 static char crash[MAX_PATH] = "";                          // the crash record a fault of the game's leaves (dx: BFIPresenter_crash.txt); empty: none kept
 static double t0 = -1.0;                                 // the capture at work since
-static bool mark = false;                                // "HudCaptureTrying" is in the file
-constexpr double kWatch = 120.0; constexpr int kStrikes = 3;
+static bool mark = false;                                // this session counts as a try in the file
+static bool quiet = false; static double quietT = 0.0, hungT = -1.0, beatT = -100.0; static long long aliveAt = 0; static int base = 0;
+constexpr double kWatch = 120.0, kFreeze = 30.0, kHungStrike = 10.0; constexpr int kStrikes = 3;
 static void Put(const char *k, int v)
 {
     char b[16]; snprintf(b, sizeof(b), "%d", v);
@@ -81,29 +85,50 @@ static void Put(const char *k, int v)
 static int Get(const char *k) { return file[0] ? (int)GetPrivateProfileIntA(sect, k, 0, file) : 0; }
 // Once, before the capture starts. Returns whether it is switched off, for the log
 static long long Clock(const FILETIME &f) { return (long long)(((unsigned long long)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10000000ull - 11644473600ull); }
+static long long Wall() { FILETIME f; GetSystemTimeAsFileTime(&f); return Clock(f); }
+static bool Fault(long long since)                       // a fault of the game's was recorded at or after that time
+{
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    return crash[0] && GetFileAttributesExA(crash, GetFileExInfoStandard, &d) && Clock(d.ftLastWriteTime) >= since;
+}
 static bool Open(const char *path, const char *section, const char *crashFile = "")
 {
     snprintf(crash, sizeof(crash), "%s", crashFile);
     snprintf(file, sizeof(file), "%s", path); snprintf(sect, sizeof(sect), "%s", section);
-    // (ended in the capture's first two minutes: with a fault on record since it began, or for the third time in a row)
-    WIN32_FILE_ATTRIBUTE_DATA d;
-    const int n = Get("HudCaptureTrying");
-    const bool fault = n > 0 && crash[0] && GetFileAttributesExA(crash, GetFileExInfoStandard, &d) && Clock(d.ftLastWriteTime) >= (long long)Get("HudCaptureSince");
-    if (n >= kStrikes || fault) { Put("HudCaptureOff", 1); Put("HudCaptureTrying", 0); }
-    off = Get("HudCaptureOff") != 0;
+    // (ended in the capture's first two minutes: with a fault on record as its last frames came, or for the third time in a row)
+    const int n = Get("HudCaptureTries");
+    const bool fault = n > 0 && Fault((long long)Get("HudCaptureAlive") - 2);
+    if (n >= kStrikes || fault) { Put("HudCaptureBad", 1); Put("HudCaptureTries", 0); }
+    base = Get("HudCaptureTries");
+    off = Get("HudCaptureBad") != 0;
     return off.load();
 }
-static void Wrong() { if (mark && !wrong.exchange(true)) { Put("HudCaptureOff", 1); Put("HudCaptureTrying", 0); mark = false; } }
+static void Mark(bool on) { if (on == mark) return; mark = on; Put("HudCaptureTries", on ? base + 1 : base); }
+static void Wrong() { if (t0 >= 0.0 && !wrong.exchange(true)) { Put("HudCaptureBad", 1); Put("HudCaptureTries", 0); mark = false; } }
 // The game closes in the usual way (its swap chain let go, the add-on unloaded): nothing was wrong
-static void Clean() { if (mark) { mark = false; Put("HudCaptureTrying", 0); } }
-// Every half second or so. frozen: the game's window doesn't answer and no new frame comes; lost: the graphics device is gone
-static void Tick(double t, bool frozen, bool lost)
+static void Clean() { if (mark) { mark = false; base = 0; Put("HudCaptureTries", 0); } }
+// Every half second or so. hung: the game's window doesn't answer; still: no new frame comes; lost: the graphics device is gone
+static void Tick(double t, bool hung, bool still, bool lost)
 {
-    if (forget.exchange(false)) { Put("HudCaptureOff", 0); Put("HudCaptureTrying", 0); mark = false; t0 = -1.0; off = false; wrong = false; }
+    if (forget.exchange(false)) { Put("HudCaptureBad", 0); Put("HudCaptureTries", 0); mark = false; base = 0; t0 = -1.0; off = false; wrong = false; }
     if (!file[0] || off.load() || wrong.load() || !tried.load()) return;
-    if (t0 < 0.0) { t0 = t; mark = true; FILETIME f; GetSystemTimeAsFileTime(&f); Put("HudCaptureSince", (int)Clock(f)); Put("HudCaptureTrying", Get("HudCaptureTrying") + 1); }
-    if (!mark) return;
-    if (frozen || lost) { Wrong(); return; }
-    if (t - t0 > kWatch) { mark = false; Put("HudCaptureTrying", 0); }
+    if (t0 < 0.0) { t0 = t; quiet = false; hungT = -1.0; beatT = -100.0; Mark(true); }
+    if (t0 > 1e17) return;                               // the two minutes are over
+    if (lost) { Wrong(); return; }
+    if (still)
+    {
+        if (!quiet) { quiet = true; quietT = t; hungT = -1.0; }
+        if (hung) { if (hungT < 0.0) hungT = t; } else hungT = -1.0;
+        // frames that end with a fault: a crash, also with the game's own crash window still up
+        if (mark && hungT < 0.0 && t - quietT >= 1.0) { if (Fault(aliveAt - 1)) { Wrong(); return; } Mark(false); }
+        if (hungT >= 0.0 && t - hungT >= kFreeze) { Wrong(); return; }
+        if (hungT >= 0.0) Mark(t - hungT >= kHungStrike);          // ended by hand while it hangs: one of the three
+        return;
+    }
+    quiet = false; hungT = -1.0;
+    aliveAt = Wall();
+    if (t - t0 > kWatch) { Mark(false); base = 0; Put("HudCaptureTries", 0); t0 = 1e18; return; }
+    Mark(true);
+    if (t - beatT >= 5.0) { beatT = t; Put("HudCaptureAlive", (int)aliveAt); }
 }
 }

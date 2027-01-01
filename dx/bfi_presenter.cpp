@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t84"
+#define BFI_ADDON_VERSION "1.1.0-t85"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5760,7 +5760,7 @@ static DWORD WINAPI WatchdogThread(void *)
             EnterCriticalSection(&g_cfgLock); const bool lost = g_status.deviceLost != 0, fr = g_status.gameFps < 1.0; LeaveCriticalSection(&g_cfgLock);
             (void)gp;
             const bool was = hauto::wrong.load();
-            hauto::Tick(t, gw0 && IsWindow(gw0) && IsHungAppWindow(gw0) && fr, lost);
+            hauto::Tick(t, gw0 && IsWindow(gw0) && IsHungAppWindow(gw0), fr, lost);
             if (hauto::wrong.load() && !was) LOGW("BFI Presenter: HUD: the game %s soon after the HUD capture began -- it stays off for this game from the next start on", lost ? "lost its graphics device" : "froze");
         }
         // The game's window stops responding (Windows' "not responding" test:
