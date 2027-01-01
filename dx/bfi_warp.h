@@ -774,6 +774,19 @@ float WashAlpha(float2 uv, float2 off, int kind)
     }
     return saturate(a);
 }
+// 1.1.0 t76: a faint wide glow around HUD (kinds 4, 5: Assassin's Creed Unity's map while enemies are near), up to 6 %, changing by
+// next to nothing from pixel to pixel: held, a large part of the scene round the map stood still, and came and went with the glow. It moves
+// with the scene instead, where nobody sees it move. The soft edge of text or an icon has something solid, or a steeper step, close by.
+bool HudGlow(float2 uv, float a, int kind, float h)
+{
+    if (a > 0.06) return false;
+    static const float2 o[8] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1), float2(-1, -1), float2(1, 1), float2(1, -1), float2(-1, 1) };
+    const float k = max(h / 2160.0, 0.5);
+    bool r = true;
+    [loop] for (int i = 0; i < 8 && r; i++)
+        if (abs(WashAlpha(uv, o[i] * 3.0 * k, kind) - a) > 0.018 || abs(WashAlpha(uv, o[i] * 10.0 * k, kind) - a) > 0.06) r = false;
+    return r;
+}
 // 1 where nothing is taken from the light, 0 all of it; below 0: no such rim here. The scene moves under it, and is made as dark
 // as this place is (t8: in linear light, as strong as the game made it -- its scene copy against its frame, kind 6; t7 divided
 // the coded values, which is right for SDR only: in HDR10 the moved flashes had another brightness toward the edges).
@@ -1023,7 +1036,11 @@ float4 HudLayerOf(float4 pos, int kind)
                 }
             if (an <= 0.02) return float4(0.0, 0.0, 0.0, 0.0);
         }
-        else { const float wk = HudWash(ub, ua, kind, us); [branch] if (wk >= 0.0) return WashLayer(wk); }
+        else
+        {
+            [branch] if (HudGlow(ub, ua, kind, (float)lh)) return float4(0.0, 0.0, 0.0, 0.0);
+            const float wk = HudWash(ub, ua, kind, us); [branch] if (wk >= 0.0) return WashLayer(wk);
+        }
         return float4(max(shown, 0.0), 1.0);
     }
     if (kind == 3)
