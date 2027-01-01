@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t85"
+#define BFI_ADDON_VERSION "1.1.0-t86"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -13761,7 +13761,7 @@ static bool CapPaused() { return capPaused; }
 // t36: the scene copy taken for the HUD (t20) found not to match the frame -- the mask compared with it covered most of the
 // picture again and again (Returnal: 90-100%; the copy isn't the scene its HUD is blended over): no longer taken this session
 static std::atomic<bool> sceneBad{false};
-static bool SceneBad() { return sceneBad.load(); }
+static bool SceneBad() { return sceneBad.load() || (hauto::what & hauto::kNoScene) != 0; }
 static bool CapRemade()                                   // lk held; true = paused now
 {
     static double t0 = -100.0; static int n = 0;
@@ -15484,7 +15484,7 @@ static void AtPresent(ID3D12GraphicsCommandList *list, UINT s)
     ID3D12Resource *preCmp = nullptr; DXGI_FORMAT preCmpF = DXGI_FORMAT_UNKNOWN; // 1.0.71: kind 6's comparison frame (t5 rg, t6 b)
     bool capLess = false;
     { std::lock_guard<std::mutex> l(lk); capLess = hudFromCap && capFresh && hl == cpB; }
-    if (kind < 0 && !genFrame && uiA && g_shared.hudLayer && !ul && hl && capLess && !sceneBad.load() && ColorView(hlFmt) == ColorView(StageFormat()))
+    if (kind < 0 && !genFrame && uiA && g_shared.hudLayer && !ul && hl && capLess && !SceneBad() && ColorView(hlFmt) == ColorView(StageFormat()))
     {
         // t20: the game's HUD textures' alpha (the larger of the two) and its own scene copied right before it blends them over
         // it (t9 the HUD-less picture, in the frame's encoding) -- the HUD as it was blended: frame - (1 - a) x scene, as with
@@ -15818,6 +15818,14 @@ static void HudBad(double pct)
         if (logged++ < 5)
             LOGI("BFI Presenter: frame warp, the game's own motion: the HUD mask covers %.0f%% of the frame -- with the HUD capture that is "
                  "what the game drew over it with its HUD (kept as it is)", pct);
+        // 1.1.0 t86: in Automatic the first time is enough. All of the game's HUD is in its texture, so what else differs from the scene copy is
+        // no HUD: The Callisto Protocol changes the whole picture after the copy while aiming, and 53-61 % of it was held still
+        if (hudCapScene && g_shared.hudAuto && pct >= 10.0 && !sceneBad.load())
+        {
+            sceneBad = true;
+            LOGI("BFI Presenter: HUD capture: the game's scene copy doesn't match the frame shown (%.0f%% of it differs, the HUD is in its own texture) -- "
+                 "not used this session; the HUD texture's transparency with colour from the frame instead", pct);
+        }
         if (hudCapScene && pct > 80.0 && !sceneBad.load())
         {
             // t36: a fade or a menu does this now and then; 5 times in a minute is a scene copy that doesn't match

@@ -18,7 +18,7 @@
 
 namespace hauto
 {
-enum { kTex = 1, kPair = 2, kFloat = 4, kIdx = 8, kAfter = 16 };
+enum { kTex = 1, kPair = 2, kFloat = 4, kIdx = 8, kAfter = 16, kNoScene = 32 };   // kNoScene (t86): the scene copied before the HUD texture is blended doesn't match the frame: not used
 struct Known { const char *exe; int what; float curve, scaleX, scaleY, offX, offY; };
 static const Known kGames[] = {
     { "witcher3.exe", kTex, 0, 1, 1, 0, 0 },
@@ -28,8 +28,8 @@ static const Known kGames[] = {
     { "Directive8020-Win64-Shipping.exe", kTex, 0, 1, 1, 0, 0 },
     { "Control_DX12.exe", kTex, 0, 1, 1, 0, 0 },
     { "RiftApart.exe", kTex, 0, 1, 1, 0, 0 },
-    { "TheCallistoProtocol-Win64-Shipping.exe", kTex, 0, 1, 1, 0, 0 },
-    { "Returnal-Win64-Shipping.exe", kTex, 0, 1, 1, 0, 0 },
+    { "TheCallistoProtocol-Win64-Shipping.exe", kTex | kNoScene, 0, 1, 1, 0, 0 },
+    { "Returnal-Win64-Shipping.exe", kTex | kNoScene, 0, 1, 1, 0, 0 },
     { "ACU.exe", kTex, 0, 1, 1, 0, 0 },
     { "GoWR.exe", kTex | kPair, 0, 1, 1, 0, 0 },
     { "GoW.exe", kTex | kPair, 0, 1, 1, 0, 0 },
