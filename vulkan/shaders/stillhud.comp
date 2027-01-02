@@ -1,0 +1,52 @@
+#version 450
+// A HUD the capture (bfi_hudcap_vk.h) did not find, found from the picture (1.0.80 t49; vulkan/bfi_stillhud_vk.h): marked in the motion as
+// the capture's is. A see-through HUD is not the same in two frames, so "does it stand still" doesn't tell it. This does: by the scene's
+// motion this place should look as it did in the frame before, that step back, and that frame's as the newer one does a step on. Under a HUD
+// both are off, the same way, and what changed here is what the scene behind should have changed by, let through by one share.
+// In one frame a gap beside the player, a reflection or a repeating pattern look like that too, but not again and again in the same place of
+// the screen (measured on captures of three games): each place is counted, up 2 when it looks so and down 1 when it doesn't, and from 5 on it
+// is HUD. PASS 0 counts, PASS 1 marks the motion: HUD, and two texels round it.
+// t53: a place whose step lands on something that moves another way isn't judged at all, and keeps its count: beside a character the camera
+// follows that step lands on him, and bright lines there read as HUD again and again (God of War: 0.94 % of the picture, now 0.04 %).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D cur;           // this frame and the one before, linear, clamped
+layout(set = 0, binding = 1) uniform sampler2D before;
+layout(set = 0, binding = 2, rgba16f) uniform image2D flow;   // this frame's motion (gameflow.comp)
+layout(set = 0, binding = 3, r32ui) uniform uimage2D count;
+layout(push_constant) uniform P { uint flags; uint first; vec2 size; } pc;   // flags 1 linear (scRGB); first 1: nothing counted yet; size: the frame's
+vec3 Tone(vec3 c) { c = max(c, 0.0); return (pc.flags & 1u) != 0u ? sqrt(c / (1.0 + c)) : c; }
+bool Same(vec2 uv, vec2 own, ivec2 s)                         // what is there moves as this place does
+{
+    vec4 o = imageLoad(flow, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1));
+    return o.z >= 0.5 && length(o.xy * pc.size - own) <= 0.25 * length(own) + 2.0;
+}
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy), s = imageSize(flow);
+    if (any(greaterThanEqual(q, s))) return;
+    vec4 g = imageLoad(flow, q);
+    if (g.w < -0.5) return;
+#if PASS == 0
+    uint n = pc.first != 0u ? 0u : imageLoad(count, q).r;
+    bool was = n >= 5u;                                      // known: kept more easily
+    vec2 uv = (vec2(q) + 0.5) / vec2(s), a = uv - g.xy, b = uv + g.xy;
+    // (nothing to go by where the scene stands still, or it comes from outside the picture: as it was)
+    vec2 own = g.xy * pc.size;
+    if (g.z >= 0.5 && length(own) >= 2.0 && Same(a, own, s) && Same(b, own, s) && all(greaterThanEqual(min(a, b), vec2(0.0))) && all(lessThanEqual(max(a, b), vec2(1.0))))
+    {
+        vec3 i1 = Tone(textureLod(cur, uv, 0.0).rgb), i0 = Tone(textureLod(before, uv, 0.0).rgb);
+        vec3 s1 = Tone(textureLod(before, a, 0.0).rgb), s0 = Tone(textureLod(cur, b, 0.0).rgb);
+        vec3 e1 = i1 - s1, e0 = i0 - s0, seen = i1 - i0, scene = s1 - s0;
+        float n1 = length(e1), n0 = length(e0), least = min(n1, n0);
+        float k = clamp(dot(seen, scene) / max(dot(scene, scene), 1e-6), 0.0, 0.8);    // the share let through
+        bool hud = least >= (was ? 0.05 : 0.1) && dot(e1, e0) >= 0.75 * n1 * n0 && length(seen - k * scene) <= (was ? 0.4 : 0.25) * least;
+        n = hud ? min(n + 2u, 12u) : n > 0u ? n - 1u : 0u;
+    }
+    imageStore(count, q, uvec4(n));
+#else
+    const ivec2 o[12] = ivec2[12](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(-1, 1), ivec2(1, -1), ivec2(-1, -1), ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2));
+    uint own = imageLoad(count, q).r; int n = 0;
+    if (own < 5u) for (int i = 0; i < 12; i++) if (imageLoad(count, clamp(q + o[i], ivec2(0), s - 1)).r >= 5u) n++;
+    if (own >= 5u || n >= 2) imageStore(flow, q, vec4(0.0, 0.0, 0.0, -1.0));      // (one alone beside it is a speck, not a HUD)
+#endif
+}

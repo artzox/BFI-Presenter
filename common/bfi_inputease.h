@@ -67,7 +67,7 @@ static UINT WINAPI hk_GRIB(PRAWINPUT data, PUINT size, UINT hs)
     }
     return n;
 }
-// t7: the right stick (the camera) counts as held only while it isn't being pulled back -- 0.25 below its highest in the
+// t7: the right stick (the camera) counts as held only while it isn't being pulled back -- well below its highest in the
 // last 100 ms is letting go, before it is back in the middle -- and flicking it the other way is a reversal. t9: one of these
 // for XInput and one for a DualSense read directly. Sticks from -1 to 1.
 struct StickTrack
@@ -80,7 +80,7 @@ struct StickTrack
         hT[hI] = now; hM[hI] = mr; hI = (hI + 1) % 16;
         double peak = 0.0;
         for (int i = 0; i < 16; i++) if (now - hT[i] < 0.1 && hM[i] > peak) peak = hM[i];
-        const bool releasing = mr < peak - 0.25;
+        const bool releasing = mr < peak - 0.25 && mr < peak * 0.5;   // 1.0.80 t22: and below half of it -- easing a turn isn't letting go
         if (fabs(rx) >= 0.4)
         {
             const int sg = rx > 0 ? 1 : -1;
@@ -243,18 +243,34 @@ static void Install()
 // FrameWarpInputEase: 1 while a stick is held or the mouse moves (and for 20 ms after), then falling off with the time
 // constant given -- the game's camera slows on its own after that, and moving a filled flash at the old speed overshoots
 static std::atomic<long> g_easeN{0}, g_easeLess{0}, g_easeNone{0}, g_easeUnknown{0}; static std::atomic<double> g_easeSum{0.0};
+// 1.0.80 t22: only the moment of letting go. It used to stay at nothing for as long as the sticks rested (up to 3 s): with
+// the picture still moving (a camera that follows, the character walking on, a cutscene) every flash in between repeated the
+// frame, and the movement came back in one jump (Hellraiser: a quarter of the flashes while playing). Now it falls for 2.5
+// times `ms` (150 ms by default) -- by then the game's own frames show the camera slowing -- and comes back over as long again.
+static double EaseCurve(double idle, double t)
+{
+    if (idle <= 0.0) return 1.0;
+    const double hold = 2.5 * t;
+    if (idle <= hold) return exp(-idle / t);
+    const double low = exp(-2.5);
+    return std::min(1.0, low + (1.0 - low) * (idle - hold) / hold);
+}
+// ... and it never comes back faster than from nothing to full in 100 ms
+static double EaseRise(double f, double last, double dt) { return dt >= 0.0 && dt < 0.25 ? std::min(f, last + dt / 0.1) : f; }
 static float EaseFactor(float ms)
 {
+    static double lastT = -1.0, lastF = 1.0;
+    auto Out = [&](double f, double t) { f = EaseRise(f, lastF, t - lastT); lastT = t; lastF = f; return f; };
     g_easeN.fetch_add(1);
     if (!g_anyInput.load()) { g_easeNone.fetch_add(1); return 1.0f; }   // no input read yet: nothing known
     const double now = Now();
     // t7: the stick flicked the other way: no move past the frame for 100 ms (the old direction would overshoot hardest)
-    if (now - g_reverseT.load() < 0.1) { g_easeLess.fetch_add(1); return 0.0f; }
+    if (now - g_reverseT.load() < 0.1) { g_easeLess.fetch_add(1); Out(0.0, now); return 0.0f; }
     const double idle = now - g_activeT.load() - 0.020;
     // t8: no stick held or mouse moved for 3 s: the input used isn't one this reads (The Witcher 3: the mouse touched once,
     // its controller not read, every flash eased to nothing) -- left alone
     if (idle > 3.0) { g_easeUnknown.fetch_add(1); g_easeSum.store(g_easeSum.load() + 1.0); return 1.0f; }
-    const float f = idle <= 0.0 ? 1.0f : (float)exp(-idle / (ms / 1000.0));
+    const float f = (float)Out(EaseCurve(idle, ms / 1000.0), now);
     if (f < 0.99f) g_easeLess.fetch_add(1);
     g_easeSum.store(g_easeSum.load() + f);
     return f;

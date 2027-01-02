@@ -1,0 +1,36 @@
+#version 450
+// Interpolation from both frames: the nearest thing in and around each 8 x 8 of the motion's places, of the newer frame (left half) and the
+// one before (right half), for the search (ippick.comp, NearAt; as dx/bfi_presenter.cpp, PSIpNear, 1.0.80 t65). In a fast turn a chimney or
+// a pole passes over the sky many of its own widths in one frame: no step of the search met it, and it was gone from the picture between.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 1) uniform sampler2D flowNew;
+layout(set = 0, binding = 3) uniform sampler2D flowOld;
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image2D dst;
+const int kNearCell = 8;
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 to = q;
+    if (any(greaterThanEqual(q, imageSize(dst)))) return;
+    const ivec2 s = textureSize(flowNew, 0);
+    const int cw = (s.x + kNearCell - 1) / kNearCell;
+    const bool old = q.x >= cw;
+    if (old) q.x -= cw;
+    // (four places a read)
+    vec4 b = vec4(-1.0); ivec4 bx = ivec4(0), by = ivec4(0);
+    const vec2 inv = 1.0 / vec2(s);
+    for (int y = -kNearCell; y < 2 * kNearCell; y += 2)
+        for (int x = -kNearCell; x < 2 * kNearCell; x += 2)
+        {
+            const ivec2 at = q * kNearCell + ivec2(x, y);
+            const vec2 u = (vec2(at) + 1.0) * inv;
+            vec4 a; if (old) a = textureGather(flowOld, u, 3); else a = textureGather(flowNew, u, 3);
+            const bvec4 more = greaterThan(a, b);
+            b = mix(b, a, more); bx = mix(bx, at.xxxx, more); by = mix(by, at.yyyy, more);
+        }
+    int k = b.y > b.x ? 1 : 0; if (b.z > b[k]) k = 2; if (b.w > b[k]) k = 3;
+    const ivec2 o[4] = ivec2[4](ivec2(0, 1), ivec2(1, 1), ivec2(1, 0), ivec2(0, 0));
+    const ivec2 i = clamp(ivec2(bx[k], by[k]) + o[k], ivec2(0), s - 1);
+    vec4 r; if (old) r = texelFetch(flowOld, i, 0); else r = texelFetch(flowNew, i, 0);
+    imageStore(dst, to, r.z > 0.5 ? r : vec4(0.0, 0.0, 0.0, -1.0));
+}

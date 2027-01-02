@@ -47,6 +47,7 @@ struct WarpClock
     double   rate = 0.0;         // game frames per strobe cycle (0 = not known yet)
     int      repeats = 0;        // cycles in a row without a new frame
     bool     engaged = false;
+    double   low = 0.0;          // 1.0.80 t25: how far behind the newest frame it may go (below 0: Halfway, where that can be drawn)
     double   hint = 0.0, hintUntil = 0.0;   // 1.0.74: a rate just set by the automatic frame rate cap, used before it can be measured
 
     void Reset()
@@ -122,8 +123,8 @@ struct WarpClock
             // new rate is used until it has been measured
             const double r = (now < hintUntil && hint > 0.0) ? hint : locked ? std::floor(rate + 0.5) : rate;
             double a = ahead + r - step;
-            a *= locked ? 0.9 : 0.99;                      // settles back toward the frames as rendered (measuring errors)
-            if (a < 0.0) a = 0.0;
+            a *= locked || a < 0.0 ? 0.9 : 0.99;           // settles back toward the frames as rendered (measuring errors)
+            if (a < low) a = low;
             if (a > maxAhead) a = maxAhead;
             if (!isNew && a < ahead) a = ahead;            // no step backward on a cycle without a new frame
             ahead = a;
@@ -140,3 +141,48 @@ struct WarpClock
         return ahead;
     }
 };
+
+// 1.0.80 t25, Halfway (FrameWarpHalfway): every flash shown half a game frame later than Even pacing would. The part of the time between two
+// frames that comes out before the newest one is then drawn between the two (nothing guessed), and past it the newest is moved half a frame
+// at most instead of a whole one. On recorded camera movement (Hellraiser, Oblivion, 36-48 fps) that left a quarter of frame warp's misses
+// for 11-14 ms. Near the strobe rate there is nothing to gain, so it goes back to the frames as rendered, slowly, without a jump.
+// t29: at half the strobe rate (30 fps at a 60 Hz strobe) every other flash fell on the frame as rendered and the ones between half way to
+// it: whatever wasn't perfect half way came and went 30 times a second (Oblivion: flicker at 30, none at 36). There it is 3/4 of a frame
+// later: both flashes are drawn between two frames, at 1/4 and 3/4, equally far from a rendered one. And when the clock stops for a moment
+// (a hitch, the rate too low) the place is kept for 3 s: sliding out and in again was a jolt of its own.
+// t34: past the newest frame the move goes on at the speed of the last one, and nothing in it tells of a stop: a camera that stops from one
+// frame to the next was shown up to half a step too far and came back (Exodus at 40 fps: 195 pixels; 12 times a minute). The faster it
+// turns, the further. So while it turns fast every flash is up to 0.4 of a frame later still, nearly all of them between two frames, and it goes back
+// slowly afterwards. On six recorded sessions: 4-13 such steps back a minute became 0-2, for 4 ms more on average (up to 10 in a turn).
+static inline double HalfTurn(double px)                     // px: the camera's step per game frame, in pixels of a 4K picture
+{ return px <= 20.0 ? 0.0 : px >= 50.0 ? 1.0 : (px - 20.0) / 30.0; }
+struct HalfLater
+{
+    double back = 0.0;                                       // how much later, in game frames
+    double to = 0.0;
+    double turn = 0.0;                                       // of it, for a fast camera (t34)
+    int    atHalf = 0, off = 0;                              // cycles in a row at half the strobe rate; with the clock stopped
+    double At(bool on, bool engaged, double rate, double ahead, double fast = 0.0)   // once per strobe cycle: the place shown, from the newest frame (below 0: before it)
+    {
+        const bool q = to > 0.6;
+        if (!on) { to = 0.0; atHalf = off = 0; }
+        else if (engaged)
+        {
+            off = 0;
+            atHalf = std::fabs(rate - 0.5) < (q ? 0.03 : 0.015) ? (atHalf < 60 ? atHalf + 1 : 60) : atHalf > 0 ? atHalf - (q ? 1 : 2) : 0;
+            const bool half = q ? atHalf > 0 : atHalf >= 60;
+            to = rate > 0.0 && rate < (back > 0.25 ? 0.985 : 0.95) ? (half ? 0.75 : 0.5) : 0.0;
+        }
+        else if (++off > 180) { to = 0.0; atHalf = 0; }
+        back = back < to ? std::fmin(to, back + 0.01) : std::fmax(to, back - 0.01);
+        const double tt = to > 0.4 && to < 0.6 && engaged ? 0.4 * fast : 0.0;   // (at half the strobe rate every flash is between two frames already)
+        turn = turn < tt ? std::fmin(tt, turn + 0.1) : std::fmax(tt, turn - 0.01);
+        const double a = std::fmax(ahead - back - turn, -1.0 + 1.0 / 64.0);
+        return std::fabs(a) < 1.0 / 64.0 ? 0.0 : a;
+    }
+};
+
+// t29: how low the game may go at the automatic cap (game frames per strobe cycle; the clock stops 0.05 below). It was 0.45 with the lowest
+// step at 0.5: Oblivion at 19-26 fps went in and out of frame warp for 30 s. Halfway moves nothing further than half a frame, so it goes on
+// down to 15 fps of 60; frame warp alone to 20.
+static inline double WarpAutoFloor(bool halfway) { return halfway ? 0.30 : 0.38; }

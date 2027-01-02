@@ -3,6 +3,7 @@
 // game's settings, without RTSS and without opening ReShade's menu. Drawn into the game's frame (it is strobed with
 // it). Include after <imgui.h> and <windows.h>.
 #pragma once
+#include "bfi_keys.h"
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,10 @@ struct OsdData
     bool   bfiOn = true;
     double relFlashMs = -1.0;  // game released -> lit flash (average), -1 = not measured
     int    warpOn = 0;         // frame warp: 0 off, 1 waiting (frame rate outside its range), 2 at work, -1 unavailable
+    int    warpWait = 0;       // frame warp waits (common/bfi_loadpause.h): 1 a level loads, 2 no room for it
+    bool   evenPaused = false; // Even pacing paused: the graphics card is full (common/bfi_evenpause.h)
+    int    fillAuto = -1;      // Fill them with: Automatic is chosen: 0 the last frame again now, 1 frame warp, 2 Halfway; -1 not chosen (1.0.80 t56)
+    int    half = 0;           // Halfway: 1 chosen, but aside (the game has a frame for nearly every flash), 2 at work; 0 not
     int    ipNow = 0;          // frame interpolation: 1 only the missing frames, 2 even pacing (one frame behind); 0 not now
     int    ipCan = 0;          // 1: frame interpolation can run (ready for the first missing frame)
     int    ipBetween = 0;      // per second: strobe cycles it drew between two frames
@@ -125,7 +130,41 @@ inline int GpuLoad()
     return pct;
 }
 
-// corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+// Position "Random" (1.0.80 t57, against OLED burn-in): one of the four corners by chance, chosen once at each start of the game
+inline int CornerOf(unsigned long long z) { z += 0x9E3779B97F4A7C15ull; z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; return (int)((z ^ (z >> 31)) >> 62); }
+inline int RandomCorner()
+{
+    static const int c = [] { LARGE_INTEGER q; QueryPerformanceCounter(&q); FILETIME f; GetSystemTimeAsFileTime(&f); return CornerOf((unsigned long long)q.QuadPart ^ ((unsigned long long)f.dwLowDateTime << 24) ^ GetCurrentProcessId()); }();
+    return c;
+}
+
+// corner: 0 top left, 1 top right, 2 bottom left, 3 bottom right, 4 one of them by chance at each start.
+#ifndef BFI_OSD_RECT_DECLARED                    // ReShade's own display (clock, frame rate ...), as drawnRect
+inline float rsRect[4] = {};
+inline std::atomic<double> rsT{0.0};
+#endif
+// Where it is (1.0.80 t60): from the overlay event, after ReShade has drawn it. Its lines are in a window called "OSD": opened once more, nothing
+// written. Only where its settings say it is always shown (with ReShade's window open the frame from before both is known), and with its own
+// flags, so nothing appears where ReShade left it out for a message of its own. get: ReShade's get_config_value for [OVERLAY], or -1.
+template <class G> inline void NoteReShade(double now, G get)
+{
+    static double t0 = -10.0;
+    static bool shown = false;
+    if (now - t0 > 1.0) { t0 = now; shown = get("ShowClock") == 1 || get("ShowFPS") == 1 || get("ShowFrameTime") == 1 || get("ShowPresetName") == 1; }
+    if (!shown) { rsT.store(0.0); return; }
+    if (ImGui::Begin("OSD", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        const float w = ImGui::GetWindowWidth(), h = ImGui::GetWindowHeight();
+        ImVec2 p(0.0f, 0.0f);                      // (returned through a hidden pointer, see below)
+        typedef ImVec2 *(*PosMsvc)(ImVec2 *);
+        reinterpret_cast<PosMsvc>(imgui_function_table_instance()->GetCursorScreenPos)(&p);
+        const float x0 = p.x - ImGui::GetCursorPosX(), y0 = p.y - ImGui::GetCursorPosY();
+        rsRect[0] = x0 - 4.0f; rsRect[1] = y0 - 4.0f; rsRect[2] = x0 + w + 4.0f; rsRect[3] = y0 + h + 4.0f;
+        rsT.store(w > 32.0f && h > 12.0f ? now : 0.0);
+    }
+    ImGui::End();
+}
 #ifndef BFI_OSD_RECT_DECLARED                    // (the Vulkan layer declares these before it includes this file)
 inline float drawnRect[4] = {};                 // the OSD's window on the frame, pixels (left, top, right, bottom)
 inline std::atomic<double> drawnT{0.0};         // when it was last drawn (OsdData::now)
@@ -134,6 +173,7 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
 {
     const ImGuiIO &io = ImGui::GetIO();
     const float pad = 12.0f;
+    if (corner >= 4) corner = RandomCorner();
     const ImVec2 pos(corner & 1 ? io.DisplaySize.x - pad : pad, corner & 2 ? io.DisplaySize.y - pad : pad);
     ImGui::SetNextWindowPos(pos, ImGuiCond_Always, ImVec2(corner & 1 ? 1.0f : 0.0f, corner & 2 ? 1.0f : 0.0f));
     ImGui::SetNextWindowBgAlpha(0.55f);
@@ -161,15 +201,22 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
                        d.repeated, g_totRep.load(), d.missed, g_totMiss.load());
     if (d.paused) { ImGui::SameLine(); ImGui::TextColored(kBad, "  BFI paused"); }
     // frame warp: how many of the second's strobe cycles were shown moved ahead (the repeated ones among them are filled)
-    if (d.ipNow > 0)
+    // 1.0.80 t56: Halfway by its own name, and what Automatic uses now
+    const char *const by = d.fillAuto >= 0 ? " (Automatic)" : "";
+    if (d.fillAuto == 0 && d.warpOn <= 0) ImGui::TextColored(kGood, "repeat%s: a missing frame shows the last one again", by);
+    else if (d.ipNow > 0)
     {
         ImGui::TextColored(kGood, "frame interpolation: %d of %.0f cycles drawn between frames", d.ipBetween, cycles);
         ImGui::TextDisabled("  %s, one frame behind", d.ipNow == 2 ? "even pacing" : "only the missing frames");
     }
-    else if (d.warpOn == 2) ImGui::TextColored(kGood, "frame warp: %d of %.0f cycles moved (%.2f frames ahead)", d.warped, cycles, d.warpAhead);
+    else if (d.warpOn == 2 && d.half == 2) ImGui::TextColored(kGood, "halfway%s: %d of %.0f cycles drawn between frames", by, d.warped, cycles);
+    else if (d.warpOn == 2 && d.half == 1) ImGui::TextDisabled("halfway%s: ready (the game has a frame for nearly every cycle)", by);
+    else if (d.warpOn == 2) ImGui::TextColored(kGood, "frame warp%s: %d of %.0f cycles moved (%.2f frames ahead)", by, d.warped, cycles, d.warpAhead);
     else if (d.warpOn == 1 && d.ipCan) ImGui::TextDisabled("frame interpolation: ready (for the first missing frame)");
-    else if (d.warpOn == 1) ImGui::TextDisabled("frame warp: waiting (frame rate outside its range)");
+    else if (d.warpOn == 1) ImGui::TextDisabled("%s%s: waiting (frame rate outside its range)", d.half ? "halfway" : "frame warp", by);
     else if (d.warpOn < 0) ImGui::TextColored(kBad, "frame warp: not available");
+    if (d.warpWait) ImGui::TextColored(kWarn, d.warpWait == 2 ? "Frame warp off: no room in the video memory, lower the game's textures" : "Frame warp waits while a level loads");
+    if (d.evenPaused) ImGui::TextColored(kWarn, "Even pacing paused: the graphics card is full, lower the game's settings");
     if (d.warpOn > 0 && d.warpSrc >= 0)
         ImGui::TextDisabled("  motion: %s%s", d.warpSrc == 1 ? "the game's motion vectors + depth" : d.warpSrc == 2 ? "the game's motion vectors"
                                                                                                 : "measured from the picture",
@@ -177,7 +224,8 @@ inline void Draw(const OsdData &d, int corner, bool graph, bool loads, float sca
     {
         const double since = g_totSince.load();
         const int el = since > 0.0 && d.now > since ? (int)(d.now - since) : 0;
-        ImGui::TextDisabled("(totals for %d:%02d:%02d, Ctrl+Shift+Z resets)", el / 3600, el / 60 % 60, el % 60);
+        const int z = keys::combo[keys::OsdReset].load();
+        ImGui::TextDisabled(z ? "(totals for %d:%02d:%02d, %s resets)" : "(totals for %d:%02d:%02d)", el / 3600, el / 60 % 60, el % 60, keys::Name(z).c_str());
     }
     // 1.0.57: Queue one refresh ahead named after it -- why release to flash goes up a refresh (automatic: when it came on)
     const char *qa = d.queueAhead == 2 ? ", queue one ahead (automatic)" : d.queueAhead == 1 ? ", queue one ahead" : "";

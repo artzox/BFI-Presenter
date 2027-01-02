@@ -1,0 +1,464 @@
+#version 450
+// Interpolation from both frames, the search (as dx/bfi_presenter.cpp, PSIpPick / IpChoose, 1.0.80): a pass at the game motion's size, once per
+// moment shown, read by the BFI pass (bfi_shade.glsl, IpBoth). dst: xy = the motion, z = 0 both frames, 1 the newer, 2 the one before,
+// 3 as rendered (1.25 / 2.25: a guess), w = with one frame alone, how much its shade is off there; 8 on top of z: something here may stand still.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;        // the newer frame, linear, clamped
+layout(set = 0, binding = 1) uniform sampler2D flowNew;    // its motion from the game (gameflow.comp, the vectors as they are)
+layout(set = 0, binding = 2) uniform sampler2D srcPrev;    // the frame before
+layout(set = 0, binding = 3) uniform sampler2D flowOld;    // and its motion
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 5) uniform sampler2D softNew;    // the two frames' averages (ipsoft.comp, t61)
+layout(set = 0, binding = 6) uniform sampler2D softOld;
+layout(set = 0, binding = 9) uniform sampler2D nearest;    // the nearest things around, in both (ipnear.comp, t65)
+layout(push_constant) uniform P
+{
+    float warp;      // -(1 - f): the newer frame moved back to the moment shown
+    uint  flags;     // 1 the frames are linear (scRGB), 2 HDR10 (PQ), 4 FrameWarpContactEdges (the search's fit)
+    uint  pad0, pad1;
+} pc;
+vec4 GameFlow(vec2 uv)
+{
+    const ivec2 s = textureSize(flowNew, 0);
+    return texelFetch(flowNew, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+}
+bool HudAt(vec2 uv, vec2 size) { return GameFlow(uv).w < -0.5; }   // (the HUD's mask is in the motion here; it stands where it stood)
+vec2 gIpBest = vec2(0.0), gIpBack = vec2(0.0), gIpFront = vec2(0.0);
+void SearchStart(vec2 uv, vec2 size)                       // as WarpShiftGame: where the search starts
+{
+    const float L = pc.warp;
+    vec2 m[3];
+    m[0] = GameFlow(uv).xy; m[1] = GameFlow(uv - m[0] * L).xy; m[2] = GameFlow(uv - m[1] * L).xy;
+    vec2 best = vec2(0.0), backOwn = vec2(0.0), front = vec2(0.0);
+    float bestNear = -1.0, backNear = 2.0, frontNear = -1.0, bestFit = 1e9;
+    for (int i = 0; i < 3; i++)
+    {
+        const vec4 g = GameFlow(uv - m[i] * L);
+        if (g.z < 0.5) continue;
+        const float tol = (pc.flags & 4u) != 0u ? max(2.0, 0.15 * length(m[i] * L * size)) : 2.0, fit = length((g.xy - m[i]) * L * size);
+        if (fit < tol && (g.w > bestNear * 1.03 || (g.w > bestNear * 0.97 && fit < bestFit))) { bestNear = g.w; best = m[i]; bestFit = fit; }
+        if (g.w < backNear) { backNear = g.w; backOwn = g.xy; }
+        if (g.w > frontNear) { frontNear = g.w; front = g.xy; }
+    }
+    gIpBest = bestNear < 0.0 ? backOwn : best; gIpBack = backOwn; gIpFront = front;
+}
+// Interpolation from both frames (1.0.80 t15, warpFixMode & 256; t13 = the motion made for the frame before). The picture between two
+// frames has things only one of them shows, and at each end of a move something else is hidden. So each motion this pixel could have is
+// checked at both ends: is that thing really there, in the newer frame and in the one before? Shown in both: the two pictures mixed by
+// time (what doesn't follow the vectors, a shadow or a reflection, fades over instead of jumping). In one: from that one. In neither (a
+// small gap between arm and body with the scene racing past behind it): what the gap itself shows in one of the frames. Before, what
+// the newer frame hid was taken from the frame before unseen -- in such a gap that was another piece of the arm.
+vec4 OldFlow(vec2 uv)
+{
+    const ivec2 s = textureSize(flowOld, 0);
+    return texelFetch(flowOld, clamp(ivec2(uv * vec2(s)), ivec2(0), s - 1), 0);
+}
+bool InPic(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
+// (t65) the nearest thing in and around that part of the picture
+vec4 NearAt(bool old, vec2 uv)
+{
+    const ivec2 s = textureSize(flowNew, 0), c = (s + 7) / 8, q = clamp(ivec2(uv * vec2(s)) / 8, ivec2(0), c - 1);
+    return texelFetch(nearest, ivec2(q.x + (old ? c.x : 0), q.y), 0);
+}
+// How much the two frames differ along a motion, over a small area (the parts of the picture smaller than it cancel out).
+vec3 IpTone(vec3 c) { return (pc.flags & 1u) != 0u ? max(c, 0.0) / (1.0 + max(c, 0.0)) : c; }
+// (t61, as DX: averaged once for each frame, ipsoft.comp, not again for every comparison)
+float IpDiff(vec2 uv, vec2 m, float f, float g, vec2 size)
+{
+    const vec3 s = abs(textureLod(softNew, uv + m * g, 0).rgb - textureLod(softOld, uv - m * f, 0).rgb);
+    return max(max(s.r, s.g), s.b);
+}
+// 1.0.80 t39: the same over a wider area, for choosing between motions where the vectors don't go with the picture (as DX)
+float IpArea(vec2 uv, vec2 m, float f, float g, vec2 size)
+{
+    const vec2 r = 9.0 * size.y / 1080.0 / size;
+    float s = IpDiff(uv, m, f, g, size);
+    for (int i = 0; i < 8; i++)
+        s += IpDiff(uv + (i < 4 ? vec2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y) : 1.6 * vec2(i == 4 ? r.x : i == 5 ? -r.x : 0.0, i == 6 ? r.y : i == 7 ? -r.y : 0.0)), m, f, g, size);
+    return s / 9.0;
+}
+// 1.0.80 t65: what the two frames show along a motion, against what each of them has along another one: how far off the nearer of those is
+float IpOther(vec2 uv, vec2 m, vec2 m0, float f, float g)
+{
+    const vec3 x = 0.5 * (textureLod(softNew, uv + m * g, 0).rgb + textureLod(softOld, uv - m * f, 0).rgb);
+    const vec3 a = abs(x - textureLod(softNew, uv + m0 * g, 0).rgb), b = abs(x - textureLod(softOld, uv - m0 * f, 0).rgb);
+    return min(max(max(a.r, a.g), a.b), max(max(b.r, b.g), b.b));
+}
+// 1.0.80 t24: and around it? Water and hills look alike in a small spot along any motion now and then: it takes a surface's worth.
+bool IpAlike(vec2 uv, vec2 m, float f, float g, vec2 size, float lim)
+{
+    const vec2 r = 9.0 * size.y / 1080.0 / size;
+    int ok = 0;
+    for (int i = 0; i < 8; i++)
+        ok += IpDiff(uv + (i < 4 ? vec2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y) : 2.0 * vec2(i == 4 ? r.x : i == 5 ? -r.x : 0.0, i == 6 ? r.y : i == 7 ? -r.y : 0.0)), m, f, g, size) < lim ? 1 : 0;
+    return ok >= 6;
+}
+vec3 IpMean(bool newer, vec2 uv, vec2 size)
+{
+    const vec2 r = 4.0 * size.y / 1080.0 / size;
+    vec3 s = vec3(0.0, 0.0, 0.0);
+    for (int i = 0; i < 4; i++)
+    {
+        const vec2 o = vec2((i & 1) != 0 ? r.x : -r.x, (i & 2) != 0 ? r.y : -r.y);
+        if (newer) s += textureLod(src, uv + o, 0).rgb; else s += textureLod(srcPrev, uv + o, 0).rgb;
+    }
+    return s * 0.25;
+}
+// 1.0.80 t24: is something clearly nearer beside this place? The soft edge of hair and a face reaches some pixels past where the game's depth
+// says they end: taken for background it came out as a second, faint outline out in the scene (Oblivion).
+bool IpRim(bool newer, vec2 q, vec2 size)
+{
+    const vec2 r = 3.0 * size.y / 1080.0 / size;
+    vec4 o; if (newer) o = GameFlow(q); else o = OldFlow(q);
+    for (int i = 0; i < 8; i++)
+    {
+        const vec2 u = q + (i < 4 ? 1.0 : 2.0) * vec2((i & 3) == 0 ? r.x : (i & 3) == 1 ? -r.x : 0.0, (i & 3) == 2 ? r.y : (i & 3) == 3 ? -r.y : 0.0);
+        vec4 a; if (newer) a = GameFlow(u); else a = OldFlow(u);
+        if (a.z > 0.5 && a.w > o.w * 1.25 && length((a.xy - o.xy) * size) > 3.0) return true;
+    }
+    return false;
+}
+// 1.0.80 t18: a pass of its own (PSIpPick), at the motion's size and once per moment shown: x, y = the motion, z = 0 both frames, 1 the
+// newer, 2 the one before, 3 as rendered. In the picture's own shader (t15 to t17) it ran for every pixel of every refresh, and the shader
+// had grown so large that even a flash as rendered took 0.41 ms instead of 0.25; in a fast turn a flash took 7 ms.
+vec4 IpChoose(vec2 uv, vec2 size)
+{
+    const vec2 inv = 1.0 / size, cp = uv * size;
+    const float f = 1.0 + pc.warp, g = -pc.warp;                // the moment shown: f after the frame before, g before the newer one
+    // 1.0.80 t17, first the cheap way: most of the picture is one surface, or several moving as one -- the motions around lie on a plane, so
+    // do the distances, and both frames show the thing there. Then nothing has to be searched. (t16 searched wherever the motions around
+    // differed at all -- in a camera turn that is the whole picture: 4.5 to 9 ms a flash at 4K instead of 1.7, and the game at 22 fps.)
+    vec4 ring[8];
+    vec2 ro[8];
+    for (int k = 0; k < 8; k++)
+    {
+        const float a = float(k) * 0.7853982;
+        ro[k] = vec2(cos(a), sin(a)) * ((k & 1) != 0 ? 0.011 : 0.022) * size.y * inv;
+        ring[k] = GameFlow(uv + ro[k]);
+    }
+    const vec4 mid = GameFlow(uv);
+    bool smooth_ = mid.z > 0.5 && mid.w > -0.5;
+    for (int k4 = 0; k4 < 4; k4++)
+    {
+        const vec4 u = ring[k4], v = ring[k4 + 4], d2 = u + v - 2.0 * mid;
+        if (min(u.z, v.z) < 0.5 || min(u.w, v.w) < -0.5 || length(d2.xy * size) > 1.0 + 0.02 * length(mid.xy * size) || abs(d2.w) > 0.06 * mid.w) smooth_ = false;
+    }
+    // t65: something nearer that passes over here, by the map of the nearest things around both places this one leads to
+    vec2 mt[2];
+    mt[0] = gIpBest; mt[1] = gIpBest;
+    for (int kt = 0; kt < 2; kt++)
+    {
+        const vec4 a = NearAt(kt == 1, kt == 0 ? uv + gIpBest * g : uv - gIpBest * f);
+        if (a.w > mid.w * 1.1 && length((a.xy - gIpBest) * size) > 3.0)
+        {
+            const vec4 b = GameFlow(uv + a.xy * g);     // (is it here at that moment?)
+            vec4 b2; if (kt == 0) b2 = b; else b2 = OldFlow(uv - a.xy * f);
+            if (b2.z > 0.5 && b2.w > mid.w * 1.1 && length((b2.xy - a.xy) * size) < max(4.0, 0.15 * length(a.xy * size))) { mt[kt] = b2.xy; smooth_ = false; }
+        }
+    }
+    if (smooth_)
+    {
+        const vec2 v = gIpBest, qn = uv + v * g, qo = uv - v * f;
+        if (InPic(qn) && InPic(qo))
+        {
+            const vec4 a = GameFlow(qn), b = OldFlow(qo);
+            const float dw = abs(a.w - b.w) / max(max(a.w, b.w), 1e-6);
+            if (a.z > 0.5 && a.w > -0.5 && abs(a.w - mid.w) < 0.1 * mid.w && length((a.xy - v) * g * size) < max(1.5, 0.08 * length(v * size) * g) &&
+                         b.z > 0.5 && b.w > -0.5 && dw < 0.1)
+            {
+                // (a shadow or a reflection moves over it: the search below looks into that)
+                const vec3 df = abs(IpTone(textureLod(src, qn, 0).rgb) - IpTone(textureLod(srcPrev, qo, 0).rgb));
+                const float dm = max(max(df.r, df.g), df.b);
+                // (t26: and the soft edge of what is in front, in one of them)
+                if (dm > 0.01 && length(v * size) > 8.0)
+                {
+                    const bool rn = IpRim(true, qn, size), rb = IpRim(false, qo, size);
+                    if (rn != rb) return vec4(v, rn ? 2.0 : 1.0, 0.5);
+                }
+                if (dm < 0.04 || IpDiff(uv, v, f, g, size) <= 0.03) return vec4(v, 0.0, 1.0);
+            }
+        }
+    }
+    vec2 m[15];
+    m[0] = gIpBest; m[1] = gIpBack; m[2] = gIpFront;
+    // what is farthest and nearest around, in both frames (a gap narrower than a step: every step of the search lands on the arm)
+    float far = 2.0, near = -1.0;
+    m[3] = m[4] = m[0];
+    vec2 gap = vec2(0.0, 0.0), lo = m[0], hi = m[0];
+    for (int k1 = 0; k1 < 8; k1++)
+    {
+        const vec4 n0 = ring[k1], n1 = OldFlow(uv + ro[k1]);
+        m[5 + k1] = m[0];
+        if (n0.z > 0.5 && n0.w > -0.5) { m[5 + k1] = n0.xy; if (n0.w < far) { far = n0.w; m[3] = n0.xy; gap = ro[k1]; } if (n0.w > near) { near = n0.w; m[4] = n0.xy; } }
+        if (n1.z > 0.5 && n1.w > -0.5) { if (n1.w < far) { far = n1.w; m[3] = n1.xy; gap = vec2(0.0, 0.0); } if (n1.w > near) { near = n1.w; m[4] = n1.xy; } }
+        lo = min(lo, min(m[5 + k1], m[4])); hi = max(hi, max(m[5 + k1], m[4]));
+    }
+    // 1.0.80 t16: where several motions meet (an arm, a running leg), every one found around is tried, and each is first led to the place it
+    // comes from: a limb turns, so its motion isn't the same from one pixel to the next, and a search from this pixel alone often missed it.
+    const int count = !smooth_ && length((hi - lo) * size) > 1.5 ? 13 : 5;
+    m[13] = mt[0]; m[14] = mt[1];
+    const float same = 0.5 + 0.01 * length(m[0] * size);
+    vec2 mb = m[0], m1 = m[0], m2 = m[0], done[13];
+    int nd = 0;
+    float nb = -1.0, eb = -1.0, n1w = -1.0, n2w = -1.0;   // shown in both; in one, with what hides it in the other; in the newer, unexplained
+    bool cov = false;                                     // (t65: the one before has something nearer in its place, so it can't show it)
+    bool newer = true, hudBy = false, hudNew = false;
+    float hudW = -1.0; vec2 mh = m[0];
+    for (int i = 0; i < count + 2; i++)
+    {
+        vec2 v = m[i == 0 ? 0 : i < 3 ? 12 + i : i - 2];
+        bool seen = false;                                // (t17: one of these already? most found around are)
+        for (int j = 0; j < nd; j++) if (length((done[j] - v) * size) < same) { seen = true; break; }
+        if (seen) continue;
+        vec4 a = GameFlow(uv + v * g);
+        for (int r = 0; r < (count > 5 ? 3 : 1); r++)
+        {
+            if (a.z < 0.5 || a.w < -0.5 || length((a.xy - v) * g * size) < 0.5) break;
+            const vec4 a2 = GameFlow(uv + a.xy * g);
+            if (a2.z < 0.5 || a2.w < -0.5 || length((a2.xy - a.xy) * g * size) >= length((a.xy - v) * g * size)) break;
+            v = a.xy; a = a2;
+        }
+        for (int j2 = 0; j2 < nd; j2++) if (length((done[j2] - v) * size) < same) { seen = true; break; }
+        if (seen) continue;
+        if (nd >= 7) break;                               // (never more than this, however wild the motion: the cost has a ceiling)
+        done[nd++] = v;
+        const vec2 qn = uv + v * g, qo = uv - v * f;
+        const vec4 b = OldFlow(qo);
+        const float px = length(v * size), tn = max(1.5, 0.08 * px * g), to = max(2.0, 0.45 * px * f);
+        // (the frame before's vectors are for the step before: where the newer frame has the thing, its distance tells it -- a camera
+        // coming to a stop has other vectors there)
+        const float dw = abs(a.w - b.w) / max(max(a.w, b.w), 1e-6);
+        const bool fits = length((b.xy - v) * f * size) < to;
+        bool inN = InPic(qn) && a.z > 0.5 && a.w > -0.5 && length((a.xy - v) * g * size) < tn, okO = InPic(qo) && b.z > 0.5 && b.w > -0.5;
+        const bool hN = HudAt(qn, size), hO = HudAt(qo, size);
+        hudBy = hudBy || hN || hO;
+        inN = inN && !hN; okO = okO && !hO;
+        const bool inO = okO && ((inN && dw < 0.1) || fits);
+        // (its place in the one before under the HUD: nothing says it wasn't there -- as good as shown in both, from the newer alone)
+        if (inN && hO && (hudW < 0.0 || a.w > hudW * 1.03)) { hudW = a.w; mh = v; hudNew = true; }
+        else if (hN && InPic(qo) && b.z > 0.5 && b.w > -0.5 && !hO && fits && !hudNew && b.w > hudW * 1.03) { hudW = b.w; mh = v; }
+        // (the road rushing at the camera is a good deal nearer a frame later)
+        if (inN && inO && dw < (fits ? 0.35 : 0.1))
+        {
+            // the nearest shown in both -- if the two pictures agree along it about as well as along the best of the others
+            if (nb < 0.0) { nb = a.w; mb = v; }
+            else
+            {
+                if (eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
+                const float e = IpDiff(uv, v, f, g, size);
+                if (a.w > nb * 1.03 ? e < 2.0 * eb + 0.06 : a.w > nb * 0.97 ? e < eb : 2.0 * e + 0.06 < eb) { nb = a.w; eb = e; mb = v; }
+            }
+        }
+        // in one only: something nearer covers its place in the other one, or it is outside the picture there
+        else if (inN && (!InPic(qo) || !okO || b.w > a.w * 1.03)) { if (a.w > n1w * 1.03 || !newer) { n1w = a.w; m1 = v; newer = true; cov = okO && InPic(qo) && length((a.xy - v) * g * size) < 1.5; } }
+        else if (inN) { if (a.w > n2w * 1.03) { n2w = a.w; m2 = v; } }
+        else if (inO && !(n1w > -0.5 && newer) && (!InPic(qn) || a.w > b.w * 1.03 || a.w < -0.5)) { if (b.w > n1w * 1.03) { n1w = b.w; m1 = v; newer = false; } }
+    }
+    // beside or under see-through HUD: the nearest thing one frame has clear of it, before what is behind that
+    if (hudW > 0.0 && hudW > max(nb, n1w) * 1.03) { nb = -1.0; n1w = hudW; m1 = mh; newer = hudNew; }
+    if (n1w < -0.5 && n2w > -0.5) { cov = false; n1w = n2w; m1 = m2; newer = true; }
+    const bool one = n1w > -0.5;
+    if (nb > -0.5 && eb < 0.0) eb = IpDiff(uv, mb, f, g, size);
+    if (nb > -0.5 && !(one && newer && n1w > nb * 1.15 && (count == 5 || eb > 0.04 || cov)))
+    {
+        // Something that doesn't go with the vectors (a shadow under a car, a reflection): the two pictures differ there. If they agree
+        // clearly better along with what is in front, or standing still, it goes that way.
+        const float e = eb;
+        if (e > 0.03 && (count == 5 || nb < near * 0.97 || e > 0.08))   // (not on the thing in front itself: its own folds and edges aren't shadows)
+        {
+            vec2 alt[3] = vec2[3](m[2], m[4], vec2(0.0, 0.0));
+            // (t41: not the same one twice, and only one that is no worse right here)
+            const vec2 mb0 = mb;
+            float eb2 = -1.0;
+            for (int k2 = 0; k2 < 3; k2++)
+            {
+                const vec2 v = alt[k2];
+                if (length((v - mb0) * size) < same || (k2 == 1 && length((v - alt[0]) * size) < same) || IpDiff(uv, v, f, g, size) > e) continue;
+                // (t65: and shows something like what is there in one of them. In front of an open sky the sky agrees with itself standing still:
+                // a spire, chimneys and thin branches were taken out of the picture)
+                if (IpOther(uv, v, mb0, f, g) > 2.5 * e) continue;
+                if (eb2 < 0.0) eb2 = 0.6 * IpArea(uv, mb0, f, g, size);
+                const float e2 = IpArea(uv, v, f, g, size);
+                if (e2 < eb2) { eb2 = e2; mb = v; }
+            }
+        }
+        // t24: they still differ, and one of them is beside something nearer, the other clear of it: that one alone
+        if (e > 0.03 && length(mb * size) > 8.0)
+        {
+            const bool rn = IpRim(true, uv + mb * g, size), rb = IpRim(false, uv - mb * f, size);
+            if (rn != rb) return vec4(mb, rn ? 2.0 : 1.0, 0.5);
+        }
+        return vec4(mb, 0.0, 0.5);
+    }
+    else if (one)
+    {
+        const vec2 at = cp + (newer ? m1 * g : -m1 * f) * size;
+        // One frame alone can't be checked against the other -- but if both show the same thing along with what is in front, or standing
+        // still, and this is something else, it isn't what belongs here (the lit road shown in the shadow right under a car)
+        const vec2 alt1[3] = vec2[3](m[2], m[4], vec2(0.0, 0.0));
+        float e1 = 0.02; int k1 = -1;
+        for (int k3 = 0; k3 < 3; k3++) { const float e2 = IpDiff(uv, alt1[k3], f, g, size); if (e2 < e1 && IpAlike(uv, alt1[k3], f, g, size, 0.02)) { e1 = e2; k1 = k3; } }
+        if (k1 >= 0)
+        {
+            const vec2 ma = alt1[k1];
+            const vec3 s = mix(textureLod(srcPrev, uv - ma * f, 0).rgb, textureLod(src, uv + ma * g, 0).rgb, f), df = abs(IpTone(s) - IpTone(IpMean(newer, at * inv, size)));
+            // (t65: a shadow lies on what is there. Something much farther there is only the open sky, seen beside a chimney)
+            if (GameFlow(uv + ma * g).w > 0.6 * n1w && max(max(df.r, df.g), df.b) > 0.06) return vec4(ma, 0.0, 0.5);
+        }
+        return vec4(m1, newer ? 1.0 : 2.0, 0.5);
+    }
+    else
+    {
+    vec2 ma0 = m[0]; float ea = 1e9;                    // the motion the two pictures agree on best, whatever the vectors say
+    if (count > 5)
+    {
+        for (int i2 = 0; i2 < nd; i2++)
+        {
+            const vec2 v = done[i2];
+            if (!InPic(uv + v * g) || !InPic(uv - v * f) || HudAt(uv + v * g, size) || HudAt(uv - v * f, size) ) continue;
+            const float ev = IpDiff(uv, v, f, g, size);
+            if (ev < ea) { ea = ev; ma0 = v; }
+        }
+    }
+    // in neither, by the vectors (where an arm meets the body, their edges a pixel or two off): what the two pictures agree on
+    if (ea < 0.02) return vec4(ma0, 0.0, 0.25);
+    {
+        // in neither: along with what is in front, the gap is in the same place of it -- where one of the frames shows the scene there
+        const vec2 qn = uv + m[4] * g, qo = uv - m[4] * f;
+        const vec4 a = GameFlow(qn), b = OldFlow(qo);
+        const bool sn = a.z > 0.5 && a.w > -0.5 && a.w < near * 0.97 && InPic(qn), so = b.z > 0.5 && b.w > -0.5 && b.w < near * 0.97 && InPic(qo);
+        if (sn && (g < f || !so)) return vec4(m[4], 1.0, 0.0);
+        if (so) return vec4(m[4], 2.0, 0.0);
+        if (hudBy) return vec4(0.0, 0.0, 3.0, 0.0);     // the scene here is under the HUD in both: as rendered
+        return g >= 0.25 ? vec4(gap / g, 1.0, 0.0) : vec4(-gap / f, 2.0, 0.0);
+    }
+    }
+}
+// 1.0.80 t26: where only one frame has the place (the screen's edge, beside something nearer) it is as bright as it was in that frame. A game
+// that darkens the corners of its picture gives it another shade there than next to it, where both are mixed, and that line jumped from
+// flash to flash along two sides of the screen and beside the sword (Oblivion). How much the two frames differ along this motion is
+// measured nearby, where both show the scene: the newer less the one before (HDR10), or how many times as bright less one.
+bool IpBeside(vec2 uv, vec2 v0, float w0, float f, float g, vec2 size, out float d)
+{
+    d = 0.0;
+    // (the motion there: a camera that turns and tilts moves the corner another way than the middle)
+    const vec4 l = GameFlow(uv);
+    const vec2 v = l.xy;
+    if (l.z < 0.5 || l.w < -0.5 || l.w > w0 * 1.5 || length((v - v0) * size) > 4.0 + 0.4 * length(v0 * size)) return false;
+    const vec2 qn = uv + v * g, qo = uv - v * f;
+    if (!InPic(qn) || !InPic(qo)) return false;
+    const vec4 a = GameFlow(qn), b = OldFlow(qo);
+    if (a.z < 0.5 || a.w < -0.5 || b.z < 0.5 || b.w < -0.5 || abs(a.w - b.w) > 0.12 * max(a.w, b.w) || length((a.xy - v) * size) > 2.0 + 0.12 * length(v * size)) return false;
+    if (HudAt(qn, size) || HudAt(qo, size)) return false;
+    // (nor beside something nearer: its soft edge would be measured with it)
+    const vec2 far = 8.0 * size.y / 1080.0 / size;
+    for (int i = 0; i < 4; i++)
+    {
+        const vec2 o = vec2((i & 1) != 0 ? far.x : -far.x, (i & 2) != 0 ? far.y : -far.y);
+        if (GameFlow(qn + o).w > a.w * 1.25 || OldFlow(qo + o).w > b.w * 1.25) return false;
+    }
+    const vec3 k = vec3(0.25, 0.65, 0.1);
+    const float x = dot(IpMean(true, qn, size), k), y = dot(IpMean(false, qo, size), k);
+    d = (pc.flags & 2u) != 0u ? x - y : x / max(y, 1e-4) - 1.0;
+    return abs(d) < 0.15;
+}
+float IpShade(vec2 uv, vec2 v, bool newer, vec2 size)
+{
+    const float f = 1.0 + pc.warp, g = -pc.warp;
+    const vec2 q = newer ? uv - v * f : uv + v * g, d = clamp(q, 0.012, 0.988) - q;
+    const bool edge = (d.x != 0.0 || d.y != 0.0);
+    const float px = max(length(v * size), 1.0);
+    // at the screen's edge just inside it, and along it; elsewhere (or if that is covered) to both sides along the motion, out past what is in front
+    const vec2 along = v * size / px / size * size.y, t = abs(d.x * size.x) > abs(d.y * size.y) ? vec2(0.0, 1.0) : vec2(size.y / size.x, 0.0);
+    const float step_[5] = float[5](0.03, 0.06, 0.1, 0.16, 0.25);
+    vec4 o0; if (newer) o0 = GameFlow(uv + v * g); else o0 = OldFlow(uv - v * f);
+    float r[5]; int n = 0;
+    r[0] = r[1] = r[2] = r[3] = r[4] = 0.0;
+    for (int i = edge ? -1 : 9; i < 19 && n < 5; i++)
+    {
+        const bool e = i < 9;
+        const int k = e ? i : i - 9;
+        const vec2 o = k < 0 ? vec2(0.0, 0.0) : (e ? t : along) * step_[k / 2] * ((k & 1) != 0 ? 1.0 : -1.0);
+        float x;
+        if (IpBeside(uv + (e ? d : vec2(0.0, 0.0)) + o, v, o0.w, f, g, size, x)) r[n++] = x;
+    }
+    if (n < 1) return 0.0;
+    // the one in the middle of them, with those near it (one may have met something else passing)
+    float best = 1e9, mid = 0.0, sum = 0.0, m = 0.0;
+    for (int a = 0; a < n; a++) { float l = 0.0; for (int b = 0; b < n; b++) l += abs(r[a] - r[b]); if (l < best) { best = l; mid = r[a]; } }
+    for (int c = 0; c < n; c++) { const float w = clamp(2.0 - abs(r[c] - mid) / 0.006, 0.0, 1.0) / (1.0 + float(c)); sum += r[c] * w; m += w; }
+    return sum / max(m, 1e-3);
+}
+// t26: and a place right beside something nearer is read a few pixels further from it (see IpRim): its soft edge was left behind as a thin
+// line beside a sword, out where it had been.
+vec2 IpOff(bool newer, vec2 q, vec2 v, vec2 size)
+{
+    const vec2 r = 3.0 * size.y / 1080.0 / size;
+    vec4 o; if (newer) o = GameFlow(q); else o = OldFlow(q);
+    if (o.z < 0.5 || o.w < -0.5) return vec2(0.0, 0.0);
+    // (t65: or it has just reached that nearer thing itself, which moves another way: between the two a gap opened that neither leads to.
+    // Then what is behind, and moves as this does, is on the other side)
+    const float away = length((o.xy - v) * size);
+    bool on = false;
+    if (away > 3.0)
+    {
+        vec4 k = o;
+        for (int j = 0; j < 16; j++)
+        {
+            const float an = float(j & 7) * 0.7853982; const vec2 u = q + vec2(cos(an), sin(an)) * r * (j < 8 ? 1.0 : 2.0);
+            vec4 a; if (newer) a = GameFlow(u); else a = OldFlow(u);
+            if (a.z > 0.5 && a.w > -0.5 && a.w * 1.25 < k.w && length((a.xy - v) * size) < 0.5 * away) { k = a; on = true; }
+        }
+        if (on) o = k;
+    }
+    vec2 s = vec2(0.0, 0.0);
+    for (int i = 0; i < 16; i++)
+    {
+        const float an = float(i & 7) * 0.7853982; const vec2 u = vec2(cos(an), sin(an));
+        vec4 a; if (newer) a = GameFlow(q + u * r * (i < 8 ? 1.0 : 2.0)); else a = OldFlow(q + u * r * (i < 8 ? 1.0 : 2.0));
+        if (a.z > 0.5 && a.w > o.w * 1.25 && length((a.xy - o.xy) * size) > 3.0) s -= u;
+    }
+    if (dot(s, s) < 0.25) return vec2(0.0, 0.0);
+    const vec2 to = q + normalize(s) * r * 2.0;
+    vec4 b; if (newer) b = GameFlow(to); else b = OldFlow(to);
+    vec2 off = vec2(0.0, 0.0);
+    if (InPic(to) && b.z > 0.5 && b.w > -0.5 && abs(b.w - o.w) <= 0.1 * o.w) { if (!IpRim(newer, to + normalize(s) * r * 2.0, size)) off = to - q; }   // (not in a narrow gap)
+    return off;
+}
+
+// t61 (as DX): may something here stand still on the screen (HUD)? None of the frame's pixels under this place the same in both: no, and the
+// picture needn't ask for each of its pixels (bfi_shade.glsl, IpHud). Marked for sure where a place isn't one or 2 x 2 pixels of the frame.
+bool IpMayStand(vec2 at, vec2 msz, vec2 size)
+{
+    const vec2 k = size / msz, uv = at / msz;
+    if (any(greaterThan(abs(k - 2.0), vec2(0.001))) && any(greaterThan(abs(k - 1.0), vec2(0.001)))) return true;
+    if (GameFlow(uv).w < -0.5) return true;
+    const vec2 u = uv + 0.25 / size;
+    const vec4 r = textureGather(src, u, 0), g = textureGather(src, u, 1);
+    vec4 tol = vec4(0.0017);
+    if ((pc.flags & 1u) != 0u) tol = 0.0021 * (0.1 + max(max(r, g), textureGather(src, u, 2)));
+    return any(lessThanEqual(max(abs(r - textureGather(srcPrev, u, 0)), abs(g - textureGather(srcPrev, u, 1))), tol));
+}
+void main()
+{
+    const ivec2 q = ivec2(gl_GlobalInvocationID.xy), sz = imageSize(dst);
+    if (any(greaterThanEqual(q, sz))) return;
+    const vec2 uv = (vec2(q) + 0.5) / vec2(sz), size = vec2(textureSize(src, 0));
+    if (GameFlow(uv).w < -0.5) { imageStore(dst, q, vec4(0.0, 0.0, 11.0, 0.0)); return; }   // HUD: held as rendered
+    SearchStart(uv, size);
+    vec4 p = IpChoose(uv, size);
+    if (p.z > 0.5 && p.z < 2.5)
+    {
+        if (p.w < 0.1) p.z += 0.25;
+        p.w = IpShade(uv, p.xy, p.z < 1.5, size);
+        const float f = 1.0 + pc.warp, g = -pc.warp;
+        if (length(p.xy * size) > 8.0 && fract(p.z) < 0.1)
+        {
+            const bool nw = p.z < 1.5;
+            const vec2 o = IpOff(nw, nw ? uv + p.xy * g : uv - p.xy * f, p.xy, size);
+            if ((nw ? g : f) > 0.02) p.xy += nw ? o / g : -o / f;
+        }
+    }
+    if (IpMayStand(vec2(q) + 0.5, vec2(sz), size)) p.z += 8.0;
+    imageStore(dst, q, p);
+}

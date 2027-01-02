@@ -18,3 +18,7 @@ What to expect (whole-picture motion, the only mode since 1.0.41): HUD and cross
 pixels off by more than 16/255 half a frame ahead: about 6%, without torn edges (33% when the frame is repeated
 instead). Test builds t1-t2 also had motion per 8x8 and 4x4 block (about 5% and 4% here), dropped because it tore
 the picture in games.
+
+`tiles.py`: a tiled room with the camera turning in it (1.0.80), where every tile looks like the next. In an empty folder: `tiles.py make 60`, run
+`warp_test.exe` or `vk_warp_test` there, then `tiles.py check 60`. Motion off by 31 pixels on average before 1.0.80 and 4.6 now (turning 60 pixels a
+frame at 1080p), 74 and 9.9 at 130.

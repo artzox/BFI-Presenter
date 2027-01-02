@@ -48,7 +48,7 @@ static void Ask() { asked = true; }
 static void Parts(Settings &b, const Settings &a)
 {
     b.gameCap = a.gameCap; b.autoCap = a.autoCap; b.maxAhead = a.maxAhead; b.autoAhead = a.autoAhead; b.frameWarp = a.frameWarp;
-    b.crtHandoff = a.crtHandoff; b.warpGameHud = a.warpGameHud; b.hudLayer = a.hudLayer; b.hudCapture = a.hudCapture; b.enabled = a.enabled; b.rfxOwnPace = a.rfxOwnPace;
+    b.crtHandoff = a.crtHandoff; b.warpGameHud = a.warpGameHud; b.hudLayer = a.hudLayer; b.hudCapture = a.hudCapture; b.hudAuto = a.hudAuto; b.enabled = a.enabled; b.rfxOwnPace = a.rfxOwnPace;
 }
 static void Use(int k)
 {

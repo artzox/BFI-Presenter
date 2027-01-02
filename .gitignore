@@ -10,6 +10,8 @@
 *.lib
 *.pdb
 *.exe
+*.res
+dx/bfi_shaders.bin
 manager/tested_games.inc
 dist/
 
@@ -34,3 +36,4 @@ tools/test-game/build/
 
 # tools/picture-test
 tools/picture-test/__pycache__/
+tools/warp-test/*.mask

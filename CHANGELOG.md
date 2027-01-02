@@ -7,6 +7,45 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [1.1.0] — 2027-01-02 (Manager 1.3.27)
+
+**Happy New Year! One of the biggest updates yet: missing frames fill themselves and the HUD stays still, both without any setting up, and the settings window is new.**
+
+New settings files start with the automatic settings. A file from an older version keeps what you had: turn on **Try the default settings** (Fill missing frames) to compare, or choose **Automatic** yourself.
+
+- **[DX] [Vulkan] New: missing flashes filled automatically.** **Fill them with: Automatic** (`FrameWarpFillAuto`): repeats the last frame while the game has one for every flash, moves it (frame warp) when a few are missing, and uses Halfway when many are. It works in games that hand over their motion vectors (DLSS games); elsewhere it repeats the last frame, and frame warp can still be chosen by hand.
+- **[DX] [Vulkan] New: Halfway.** `FrameWarpHalfway`, between frame warp and interpolation: every flash comes half a game frame later, and in return no picture is guessed further ahead than half a frame. Quick turns are steadier and a stop snaps back less.
+- **[DX] [Vulkan] New: the HUD held still automatically.** **Keep the HUD still: Automatic** (`HudAuto`) uses what the game hands over, else the game's own HUD texture, else what stands still in the picture. Games known to need something special are set up already. If a game crashes or freezes soon after the capture began, it is switched off for that game and the window offers to try again.
+- **[DX] [Vulkan] New settings window.** The same in both versions: four tabs, **Simple** with the settings most people need and a line of help for each, **Full** with all of them, a status box that says what is happening, what limits the game and what to do about it, a reset beside everything you changed, and **Undo**.
+- **[DX] [Vulkan] Shortcut keys can be changed.** Under **Help**, for all games, or for one game in its `BFIPresenter.ini` (`KeyBfi=Ctrl+Shift+B` and so on).
+- **[DX] [Vulkan] New defaults.** Gain 0.8 (0.5 before), **Furthest ahead** 1.0 (0.8 before), and for new settings files the two Automatic choices above.
+- **[DX] [Vulkan] Interpolation draws from both frames.** `FrameWarpInterpolateBoth` (**Draw from both frames**, on by default): each place is taken from the frame that shows it, so gaps between an arm and the body, hair, thin things and shadows look cleaner, and the HUD stays out of it. It costs a little more graphics card time and goes back to the simple way for a while if that gets too much.
+- **[DX] Filling costs less.** A moved flash takes about half the graphics card time it did, and frame warp much less video memory where the HUD comes from the game's own texture (47 instead of 189 MB for it at 4K).
+- **[DX] Frame warp leaves the game its video memory.** `FrameWarpLoadPause`: it waits while a level loads with the memory full, and comes back only when there is room. The window says how much is missing. **Ignore low video memory** turns the waiting off.
+- **[DX] Even pacing pauses while the graphics card is full.** `FrameWarpEvenPause`: only the missing flashes are filled then, if that brings frames back.
+- **[DX] [Vulkan] The automatic frame rate cap is harder to mislead.** Hitches no longer lower the rate while the game has clear room, it waits longer after a load, and it keeps its rate when the game changes its resolution. In DirectX it tries 2 frames ahead before a lower rate (Returnal made 30 fps at the 36 and 40 fps rates).
+- **[DX] Until Dawn no longer held at 10 fps without frame generation.** The driver's Reflex limit isn't used in games that don't call their Reflex sleep; the presenter's own cap holds them. The game now runs with good frame pacing with **Fill them with: Automatic** and Lowest latency, also with DLSS 5 neural rendering.
+- **[DX] [Vulkan] Frame generation held back by Reflex is freed more reliably.** A first try that changed nothing is repeated after 30 seconds and whenever frame generation starts again (Directive 8020: 48 to 60 fps). Where it helped once, it is switched at once in the next session.
+- **[DX] Frame warp with frame generation: no doubled outlines.** The generated frames use the motion of the right rendered frame, told by the picture, and the HUD layer works on them too. For games where **Game's motion vectors** is on **Always**.
+- **[DX] HUD capture: fewer things held by mistake.** Scene parts no longer stand still in strips or patches, a wide glow around the HUD moves with the scene, aiming no longer holds most of the picture (The Callisto Protocol, Returnal), and black shapes that never show are ignored (The Last of Us Part I).
+- **[DX] HUD parts beside the HUD texture.** Dead Space's crosshair is held still, and its counter and The Callisto Protocol's ammunition ring, shown on the weapon, move with the weapon. Better than before, not perfect yet.
+- **[DX] DirectX 11 games: the HUD taken from the game's own HUD texture**, as in DirectX 12.
+- **[DX] [Vulkan] HUD under a lens effect.** Where a shader bends the finished picture, the held HUD follows it; it lay up to 27 pixels beside the HUD shown.
+- **[DX] [Vulkan] ReShade's clock and frame rate, and its window, stay still on filled flashes.** So do a game's menus.
+- **[DX] Assassin's Creed Unity: motion for characters and camera.** The game has no motion vectors, so they are made from its depth and camera, and what moves by itself is measured from the picture. The layout of the game's camera data comes from [TheWeaklessOne](https://github.com/TheWeaklessOne)'s ac-unity-dlss, thank you!
+- **[DX] No waiting for shaders at the first start.** They are ready inside the add-on.
+- **[DX] Fix: Resident Evil 4 stopped at its start in SDR.** With REFramework and Steam's overlay, the presenter's switch to HDR10 and the overlay called each other without end. It could happen in any SDR game with 10-bit colour and the same combination.
+- **[DX] Fix: crash in God of War (2018) at the start with another DLSS add-on.**
+- **[DX] DirectX 9: the game no longer waits for the graphics card at every frame.** `DX9Wait=1` brings the old way back.
+- **[Vulkan] Frame rate caps hold games that present from several threads.** Indiana Jones ran at 47 fps under a 36 fps cap.
+- **[Vulkan] Games no longer get stuck at a low rate.** **Queue the dark refresh** could restart over and over, and its own pauses were taken for a frame limiter (inFAMOUS in RPCS3 stayed at 30 fps, now 60).
+- **[Vulkan] The HUD is taken from the game's own HUD layer where it has one** (Indiana Jones), and looked for in the picture elsewhere.
+- **[Vulkan] Rebuild the swap chain now.** A button beside **Rebuild the swap chain by itself** (was **Recover automatically**), the same as Ctrl+Shift+O.
+- **[DX] [Vulkan] On-screen display:** shows how missing flashes are filled, and **Random** puts it in another corner at each start, to protect an OLED screen.
+- **[DX] [Vulkan] For bug reports:** frame capture (Ctrl+Shift+G) also in DirectX 11 games with DLSS and in Vulkan games.
+- **[Manager] 1.3.27:** the tested games list of this release.
+- **[Docs]** Settings guide: the new window with pictures of every tab, where to find each setting, and the new names. Example ini. Tested games: HUD results with Automatic, Assassin's Creed Unity, Resident Evil 4, Indiana Jones, Until Dawn, Directive 8020, The Last of Us Part I, Dead Space, The Callisto Protocol, Returnal (with RenoDX, leave its B8G8R8A8_TYPELESS upgrade on: turned off, as advised before, the picture goes dark at low health).
+
 ## [1.0.79] — 2026-12-24
 
 **Merry Christmas! Games that NVIDIA Reflex held back run faster, DLSS frame generation works in more of them, and frame warp's edges are cleaner.**

@@ -108,14 +108,14 @@ int main()
     printf("shaders compiled\n"); fflush(stdout);
 
     // the presenter's root signature
-    D3D12_DESCRIPTOR_RANGE range[5] = {};
-    D3D12_ROOT_PARAMETER params[6] = {};
+    D3D12_DESCRIPTOR_RANGE range[6] = {};
+    D3D12_ROOT_PARAMETER params[7] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.Num32BitValues = sizeof(Constants) / 4;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 6; i++)   // (the last: t5-t16, read only by features not tested here)
     {
-        range[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range[i].NumDescriptors = 1; range[i].BaseShaderRegister = (UINT)i;
+        range[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range[i].NumDescriptors = i < 5 ? 1 : 12; range[i].BaseShaderRegister = (UINT)i;
         params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1 + i].DescriptorTable.NumDescriptorRanges = 1; params[1 + i].DescriptorTable.pDescriptorRanges = &range[i];
         params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
@@ -124,7 +124,7 @@ int main()
     samp.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     samp.AddressU = samp.AddressV = samp.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     samp.MaxLOD = D3D12_FLOAT32_MAX; samp.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    D3D12_ROOT_SIGNATURE_DESC rsd = {}; rsd.NumParameters = 6; rsd.pParameters = params; rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &samp;
+    D3D12_ROOT_SIGNATURE_DESC rsd = {}; rsd.NumParameters = 7; rsd.pParameters = params; rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &samp;
     ID3DBlob *rsb = nullptr, *rse = nullptr; ID3D12RootSignature *rs = nullptr;
     CHECK(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse));
     CHECK(dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(), IID_PPV_ARGS(&rs)));
@@ -156,7 +156,7 @@ int main()
     Upload(stage[1], "f1.rgba", W, H);
 
     WarpGpu warp;
-    if (!warp.Init(dev, rs, vs, pw, srvHeap, kStage, W, H)) { printf("warp.Init failed\n"); return 1; }
+    if (!warp.Init(dev, rs, vs, pw, srvHeap, kStage, W, H, nullptr, nullptr, Comp(compile, kWarpShader, sizeof(kWarpShader) - 1, "PSWarpCam", "ps_5_0"))) { printf("warp.Init failed\n"); return 1; }
     printf("warp levels: "); for (int l = 0; l < WarpGpu::kLevels; l++) printf("%ux%u ", warp.w[l], warp.h[l]); printf("\n"); fflush(stdout);
 
     auto srvOf = [&](UINT i) { D3D12_GPU_DESCRIPTOR_HANDLE g = srvHeap->GetGPUDescriptorHandleForHeapStart(); g.ptr += (UINT64)i * ss; return g; };
@@ -177,13 +177,14 @@ int main()
         if (c.warp != 0.0f) { b = WarpGpu::Tr(stage[0], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); L->ResourceBarrier(1, &b); }
         L->SetDescriptorHeaps(1, &srvHeap);
         L->SetGraphicsRootSignature(rs);
+        L->SetGraphicsRootDescriptorTable(6, srvOf(0));
         L->SetPipelineState(pso);
         L->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0);
         L->SetGraphicsRootDescriptorTable(1, srvOf(pick));
         L->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         bool touched = false;
         if (pickId != warp.id[warp.cur]) { warp.RecordLuma(L, srvOf(pick), pickId, pickT, false); touched = true; }
-        if (c.warp != 0.0f && (warp.flowNew != pickId || warp.flowOld != old)) { warp.RecordFlow(L); touched = true; printf("pass %d: motion measured\n", pass); }
+        if (c.warp != 0.0f && (warp.flowNew != pickId || warp.flowOld != old)) { warp.RecordFlow(L, true); touched = true; printf("pass %d: motion measured\n", pass); }
         if (touched) { L->SetPipelineState(pso); L->SetGraphicsRoot32BitConstants(0, sizeof(Constants) / 4, &c, 0); L->SetGraphicsRootDescriptorTable(1, srvOf(pick)); }
         L->SetGraphicsRootDescriptorTable(4, warp.FlowSrv());
         L->SetGraphicsRootDescriptorTable(5, srvOf(c.warp != 0.0f ? 0u : pick));

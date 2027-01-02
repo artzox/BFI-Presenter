@@ -182,6 +182,17 @@ bool StillIn(ivec2 q, vec2 size)
     // (as DX: no 5-of-8 shortcut since 1.0.46 -- a clear sky stood still with a tree's outline against it; and since
     // 1.0.47 a flat area only where it is exactly the same around it, as a HUD is -- patches of soft clouds were held)
     vec3 a0 = StillCur(q);
+    {   // (as DX, t64: the motion asked first, it settles most)
+        vec2 c = vec2(q) + 0.5;
+        vec4 f = (pc.warpSrc & 255u) != 0u ? textureLod(gameFlow, c / size, 0.0) : textureLod(flowTex, c / size, 0.0);
+        vec2 step = f.xy * size * ((pc.warpSrc & 255u) != 0u ? min(f.z, 1.0) * pc.warpPrevN : f.z);
+        if (dot(step, step) >= 2.25)
+        {
+            vec3 d = abs(a0 - StillPrevAt((c - step) / size));
+            float lim = (pc.flags & 1024u) != 0u ? 0.04 * (0.1 + max(max(a0.r, a0.g), a0.b)) : 0.04;
+            if (!(max(max(d.r, d.g), d.b) > lim)) return false;
+        }
+    }
     float lc = (pc.flags & 1024u) != 0u ? 0.06 * (0.1 + max(max(a0.r, a0.g), a0.b)) : 0.03;
     int n = 0;
     float con = 0.0;
@@ -202,14 +213,7 @@ bool StillIn(ivec2 q, vec2 size)
                 ivec2 nq = clamp(q + ivec2(x, y), ivec2(0), isz - 1);
                 if (any(notEqual(StillCur(nq), StillPrev(nq)))) return false;
             }
-    vec2 c = vec2(q) + 0.5;
-    vec4 f = (pc.warpSrc & 255u) != 0u ? textureLod(gameFlow, c / size, 0.0) : textureLod(flowTex, c / size, 0.0);
-    vec2 step = f.xy * size * ((pc.warpSrc & 255u) != 0u ? min(f.z, 1.0) * pc.warpPrevN : f.z);
-    if (dot(step, step) < 2.25) return true;
-    vec3 a = StillCur(q);
-    vec3 d = abs(a - StillPrevAt((c - step) / size));
-    float lim = (pc.flags & 1024u) != 0u ? 0.04 * (0.1 + max(max(a.r, a.g), a.b)) : 0.04;
-    return max(max(d.r, d.g), d.b) > lim;
+    return true;
 }
 bool Still(ivec2 q, vec2 size)
 {
@@ -248,11 +252,143 @@ bool RsWindow(vec2 p, float reach)
     }
     return false;
 }
-bool InOsd(vec2 p)
+bool InOsd(vec2 p)                                        // common/bfi_osdrect.h
 {
-    if (pc.osdB == 0u) return false;
-    vec2 a = vec2(float(pc.osdA & 0xFFFFu), float(pc.osdA >> 16)), b = vec2(float(pc.osdB & 0xFFFFu), float(pc.osdB >> 16));
-    return all(greaterThanEqual(p, a)) && all(lessThan(p, b));
+    uvec4 r = uvec4(pc.osdA & 2047u, pc.osdA >> 11 & 2047u, pc.osdB & 2047u, pc.osdB >> 11 & 2047u) * 4u;
+    if (r.z != 0u && all(greaterThanEqual(p, vec2(r.xy))) && all(lessThan(p, vec2(r.zw)))) return true;
+    uint w = (pc.osdB >> 22) * 8u;                        // ReShade's own display: from a corner so far in
+    if (w == 0u) return false;
+    vec2 size = vec2(textureSize(src, 0)), q = vec2((pc.osdA & 4194304u) != 0u ? size.x - p.x : p.x, (pc.osdA & 8388608u) != 0u ? size.y - p.y : p.y);
+    return q.x <= float(w) && q.y <= float((pc.osdA >> 24) * 8u);
+}
+// ---- 1.0.80, interpolation from both frames (warpSrc & 16384; as DX, IpBoth): ippick.comp has found where each place's thing is in the two
+// frames; here the picture is taken from them, both mixed by time or the one that shows it.
+vec3 PicCR(sampler2D t, vec2 p, vec2 inv)
+{
+    vec2 tc = floor(p - 0.5) + 0.5, f = p - tc;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    vec2 t0 = (tc - 1.0) * inv, t3 = (tc + 2.0) * inv, t12 = (tc + w2 / w12) * inv;
+    // (without its four corners, worth 1 % at most)
+    vec3 c = textureLod(t, vec2(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y) + textureLod(t, vec2(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y) +
+             textureLod(t, t12, 0.0).rgb * (w12.x * w12.y) + textureLod(t, vec2(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y) +
+             textureLod(t, vec2(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+    return c / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
+}
+// A menu, or anything else that stands still in both frames, here and all around: 0 no, 1 the same but nothing to see there, 2 the same
+int SameAt(vec2 p, vec2 size)
+{
+    ivec2 q = ivec2(p), top = ivec2(size) - 1;
+    float k = size.y / 1080.0;
+    vec3 lo = vec3(1e9), hi = vec3(-1e9);
+    for (int i = 0; i < 17; i++)
+    {
+        int s = i <= 8 ? int(3.0 * k + 0.5) : int(10.0 * k + 0.5), j = (i - 1) & 7;
+        ivec2 o = i == 0 ? ivec2(0) : ivec2(j == 0 || j == 1 || j == 7 ? s : j >= 3 && j <= 5 ? -s : 0, j >= 1 && j <= 3 ? s : j >= 5 ? -s : 0);
+        ivec2 t = clamp(q + o, ivec2(0), top);
+        vec3 a = texelFetch(src, t, 0).rgb, d = abs(a - texelFetch(srcPrev, t, 0).rgb);
+        if (max(max(d.r, d.g), d.b) > ((pc.flags & 1024u) != 0u ? 0.012 * (0.05 + max(max(a.r, a.g), a.b)) : 0.0025)) return 0;
+        lo = min(lo, a); hi = max(hi, a);
+    }
+    hi -= lo;
+    return max(max(hi.r, hi.g), hi.b) > ((pc.flags & 1024u) != 0u ? 0.03 * (0.05 + max(max(lo.r, lo.g), lo.b)) : 0.02) ? 2 : 1;
+}
+bool MenuFrom(vec2 cp, vec2 p, vec2 size)                  // nothing to see here, but something else that stands still would be drawn
+{
+    vec3 a = texelFetch(src, ivec2(cp), 0).rgb, d = abs(a - textureLod(srcLin, clamp(p / size, 0.0, 1.0), 0.0).rgb);
+    return max(max(d.r, d.g), d.b) > ((pc.flags & 1024u) != 0u ? 0.03 * (0.05 + max(max(a.r, a.g), a.b)) : 0.008) && SameAt(p, size) > 0;
+}
+bool MenuHere(vec2 cp, vec2 p, vec2 size) { int a = SameAt(cp, size); return a == 2 || (a == 1 && MenuFrom(cp, p, size)); }
+// t42 (as DX): one decision at odds with all those around it was drawn as a speck, and each of them as a hard block
+vec4 IpAnswer(ivec2 q) { vec4 t = texelFetch(ipFlow, q, 0); if (t.z > 7.5) t.z -= 8.0; return t; }   // (t61: 8 on top: something here may stand still)
+bool IpSame(vec4 a, vec4 b, vec2 size) { return floor(a.z) == floor(b.z) && length((a.xy - b.xy) * size) < size.y / 1080.0; }
+// t44 (as DX): false where what it would be taken from is HUD -- something that stands still on the screen while the scene moves
+// t45: a light test of its own, as DX
+bool IpHud(vec2 p, vec2 m, vec2 size)
+{
+    vec2 q = clamp(p, vec2(0.5), size - 0.5);
+    if (texelFetch(ipFlow, ivec2(q * vec2(textureSize(ipFlow, 0)) / size), 0).z < 7.5) return false;   // t61: the search noted that nothing does
+    if (GameFlowRaw(q / size).w < -0.5) return true;       // t49: the HUD capture's (it stands where it stood: for the frame before too)
+    ivec2 i = ivec2(q);
+    gStillPre = (pc.flags & 16384u) != 0u;
+    vec3 a = StillCur(i);
+    float tol = (pc.flags & 1024u) != 0u ? 0.002 * (0.1 + max(max(a.r, a.g), a.b)) : 0.0016;
+    bool r = false;
+    if (all(lessThanEqual(abs(a - StillPrev(i)), vec3(tol))))
+    {
+        vec3 d = abs(a - StillPrevAt((q - m) / size)), e = abs(a - StillCur(ivec2(clamp(q + m, vec2(0.5), size - 0.5))));
+        float lim = (pc.flags & 1024u) != 0u ? 0.04 * (0.1 + max(max(a.r, a.g), a.b)) : 0.04;
+        if (min(max(max(d.r, d.g), d.b), max(max(e.r, e.g), e.b)) > lim)
+        {
+            const ivec2 o[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+            for (int n = 0; n < 4 && !r; n++) { ivec2 j = clamp(i + o[n], ivec2(0), ivec2(size) - 1); if (all(lessThanEqual(abs(StillCur(j) - StillPrev(j)), vec3(tol)))) r = true; }
+        }
+    }
+    gStillPre = false;
+    return r;
+}
+vec3 IpPic(bool newer, vec2 p, vec2 inv)
+{
+    // t60 (as DX): under ReShade's window the scene comes from the frame without it, as in a moved flash
+    if (RsWindow(p, 2.0)) return newer ? textureLod(preCur, p * inv, 0.0).rgb : textureLod(prePrev, p * inv, 0.0).rgb;
+    return newer ? PicCR(srcLin, p, inv) : PicCR(srcPrev, p, inv);
+}
+// (t61, as DX: what fetches the picture stands here once, and IpBoth calls it from one place)
+bool IpTake(vec4 p, vec2 cp, vec2 size, out vec3 c)
+{
+    const float f = 1.0 + pc.warp, g = -pc.warp;
+    const bool older = p.z > 1.5, moves = length(p.xy * size) > 1.5;
+    c = vec3(0.0);
+    float w = 0.0;
+    for (int k = 0; k < 2; k++)                            // the newer frame, the one before
+    {
+        // (Keep shadows with the object goes by the newer frame)
+        if (k == 0 ? older : (p.z > 0.5 && !older) || (w > 0.0 && (pc.warpSrc & 8192u) != 0u)) continue;
+        const vec2 q = k == 0 ? cp + p.xy * g * size : cp - p.xy * f * size;
+        if (InOsd(q)) continue;                            // t59: nor from the BFI OSD
+        if (moves) { if (IpHud(q, p.xy * size, size)) continue; }
+        const float a = k == 0 ? f : g;
+        c += IpPic(k == 0, q, 1.0 / size) * a; w += a;
+    }
+    if (w <= 0.0) return false;
+    c /= w;
+    if (p.z > 0.5)                                         // one frame alone: as bright as the mix beside it
+        c = pc.outType == 2u ? max(c + (older ? f : -(1.0 - f)) * p.w, 0.0) : c * (older ? 1.0 + f * p.w : (1.0 + f * p.w) / (1.0 + p.w));
+    return true;
+}
+bool IpBoth(vec2 cp, vec2 size, out vec3 c)
+{
+    c = vec3(0.0);
+    float f = 1.0 + pc.warp, g = -pc.warp;
+    ivec2 is = textureSize(ipFlow, 0);
+    vec4 p = IpAnswer(clamp(ivec2(cp / size * vec2(is)), ivec2(0), is - 1));
+    if (p.z > 2.5) return false;
+    vec2 q = cp / size * vec2(is) - 0.5, t2 = fract(q);
+    ivec2 q0 = ivec2(floor(q)), hi = is - 1;
+    vec2 pn = cp + p.xy * g * size, po = cp - p.xy * f * size;
+    int a = SameAt(cp, size);
+    if (a == 2 || (a == 1 && ((p.z < 1.5 && MenuFrom(cp, pn, size)) || ((p.z < 0.5 || p.z > 1.5) && MenuFrom(cp, po, size))))) return false;
+    bool older = p.z > 1.5;
+    gSrcPos = older ? po : pn;
+    // (ipclean.comp has replaced the ones at odds with their neighbours; mixed between the four nearest where they differ)
+    ivec2 nr = ivec2(t2.x < 0.5 ? 0 : 1, t2.y < 0.5 ? 0 : 1);
+    vec4 e[4]; float wt[4]; float sum = 0.0;
+    e[0] = p; wt[0] = (nr.x != 0 ? t2.x : 1.0 - t2.x) * (nr.y != 0 ? t2.y : 1.0 - t2.y);
+    for (int j = 1; j < 4; j++)
+    {
+        ivec2 o = ivec2(nr.x ^ (j & 1), nr.y ^ (j >> 1));
+        wt[j] = (o.x != 0 ? t2.x : 1.0 - t2.x) * (o.y != 0 ? t2.y : 1.0 - t2.y);
+        e[j] = IpAnswer(clamp(q0 + o, ivec2(0), hi));
+        if (IpSame(e[j], p, size)) { wt[0] += wt[j]; wt[j] = 0.0; }
+        else if (e[j].z > 2.5 || wt[j] <= 0.02) wt[j] = 0.0;
+    }
+    c = vec3(0.0);
+    for (int n = 0; n < 4; n++)
+        if (wt[n] > 0.0) { vec3 t; if (IpTake(e[n], cp, size, t)) { c += t * wt[n]; sum += wt[n]; } }
+    if (sum < 0.02) return false;                         // the scene here is under the HUD wherever it could come from: as rendered
+    c /= sum;
+    gFromPrev = older;
+    if ((pc.flags & 262144u) != 0u && p.z > 0.5) c = mix(c, fract(p.z) > 0.1 ? vec3(1.0, 1.0, 0.0) : older ? vec3(1.0, 0.0, 1.0) : vec3(0.0, 1.0, 1.0), 0.5);
+    return true;
 }
 bool FetchWarped(vec2 fc, out vec3 c)
 {
@@ -260,6 +396,13 @@ bool FetchWarped(vec2 fc, out vec3 c)
     vec2 size = vec2(textureSize(src, 0));
     vec2 inv = 1.0 / size;
     if (RsWindow(fc, 0.0)) return false;                  // ReShade's window: as rendered
+    if ((pc.flags & 65536u) != 0u && (pc.warpSrc & 16384u) != 0u)
+    {
+        // t49: the HUD capture's HUD as rendered, as in a moved flash below -- a see-through one is never the same in two frames, so only
+        // the capture knows it (it was drawn from both frames, moved with the scene behind it)
+        if (InOsd(fc) || GameFlowRaw(fc * inv).w < -0.5 || Still(ivec2(fc), size)) return false;
+        return IpBoth(fc, size, c);
+    }
     vec2 d = WarpShift(fc * inv) * size;
     if ((pc.flags & 8192u) != 0u) d = EdgeFade(fc, d, size);
     if (pc.warpSnapX > 0.0) d.x = round(d.x / pc.warpSnapX) * pc.warpSnapX;
@@ -271,6 +414,7 @@ bool FetchWarped(vec2 fc, out vec3 c)
     if ((pc.flags & 4096u) != 0u) p = EdgeMirror(p, size);
     if (InOsd(p)) return false;                           // and nothing moved is taken from it
     p = clamp(p, vec2(0.5), size - 0.5);
+    if (MenuHere(fc, p, size)) return false;              // 1.0.80 (as DX): a menu
     // 1.0.60, the HUD capture (as DX's HUD mask): the game's motion marks its HUD (w = -1) -- a HUD pixel is never moved,
     // and no moved pixel is taken from the HUD
     if ((pc.warpSrc & 255u) != 0u && (GameFlow(fc * inv).w < -0.5 || GameFlow(p * inv).w < -0.5)) return false;

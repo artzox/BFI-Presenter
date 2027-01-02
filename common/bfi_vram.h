@@ -24,7 +24,7 @@ typedef LONG (APIENTRY *PFN_Query)(KmtQueryVideoMemoryInfo *);
 
 // The first call finds the GPU; *unavailable (if given) is set true once when that fails, for the caller to log.
 // Afterwards only the kernel query runs. Called from one helper thread.
-inline bool Query(double &use, double &budget, bool *unavailable = nullptr)
+inline bool Query(double &use, double &budget, bool *unavailable = nullptr, double *sys = nullptr)   // sys: what it has in system memory
 {
     static PFN_Query query = nullptr; static UINT adapter = 0; static bool tried = false;
     if (!tried)
@@ -65,6 +65,12 @@ inline bool Query(double &use, double &budget, bool *unavailable = nullptr)
     mi.MemorySegmentGroup = 0;
     if (query(&mi) != 0) return false;
     use = mi.CurrentUsage / 1048576.0; budget = mi.Budget / 1048576.0;
+    if (sys)
+    {
+        KmtQueryVideoMemoryInfo ms = {};
+        ms.hAdapter = adapter; ms.MemorySegmentGroup = 1;
+        *sys = query(&ms) == 0 ? ms.CurrentUsage / 1048576.0 : -1.0;
+    }
     return true;
 }
 }

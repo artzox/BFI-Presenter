@@ -136,7 +136,7 @@ static void Wait(HANDLE timer)                           // in the game's Reflex
 static double NextLead(double leadMs, double idleMs, double heldMs, bool capped)
 {
     if (idleMs > 0.8 && heldMs > 0.3 && !capped) leadMs += std::min(3.0, 0.5 * idleMs + 0.3);
-    else if (idleMs < 0.3) leadMs -= idleMs < 0.05 ? 2.0 : 0.5;
+    else if (idleMs < 0.3) leadMs -= leadMs > 25.0 ? 2.0 : idleMs < 0.1 ? 1.0 : 0.5;
     return std::max(1.0, std::min(60.0, leadMs));
 }
 // Once a second, presenter thread: whether it can be used, then what it goes by.
@@ -181,7 +181,7 @@ static void Decide(bool want, const char *whyNot)
     why.store(!want ? whyNot : bad.load() ? "given up in this game, see the log" : !gameOn ? "the game's Reflex is off" : "no latency markers from the game");
     on.store(use);
 }
-static void Learn(const ReflexSecond &r, double gameFps)
+static void Learn(const ReflexSecond &r, double gameFps, double load)   // load: the card, %, -1 not known
 {
     static double logT = 0.0;
     const int n = waits.exchange(0);
@@ -191,7 +191,11 @@ static void Learn(const ReflexSecond &r, double gameFps)
     // t29: the reports' GPU frame time can be too short (God of War Ragnarok: 11.7 ms at 47.7 fps, shorter than its GPU's 19.7 ms of
     // work): the idle time read 0, the lead went down to 1 ms and the GPU ran dry (34 fps instead of 48)
     const double frameMs = std::max(r.gpuFrameMs, gameFps > 5.0 ? 1000.0 / gameFps : 0.0);
-    const double idle = std::max(0.0, frameMs - r.gpuActiveMs);
+    // 1.0.80 t35: what is left of a frame after the game's work isn't idle time: the presenter works on the card too, and other programs. Taken
+    // for it (1-3 ms a frame with the card 99.9% busy) the lead crept up to its limit within a minute or two, 60 ms, and every frame was started
+    // far too early: up to 45 ms more from a frame's start to its end, for no frame more. The card's load tells the two apart.
+    const double left = std::max(0.0, frameMs - r.gpuActiveMs);
+    const double idle = load > 0.0 ? std::min(left, std::max(0.0, 100.0 - load) / 100.0 * frameMs) : left;
     if (gpuS.load() <= 0.0)
     {
         leadS.store(std::max(4.0, std::min(30.0, r.simGpuMs - r.gpuActiveMs + idle)) / 1000.0);

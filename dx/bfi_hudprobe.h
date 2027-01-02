@@ -213,7 +213,7 @@ static void Dump(double at)
         for (auto &e : fl.second) if (Full(e.tgt) || (e.kind == 6 || e.kind == 8 ? Full((int)e.a) : false)) { touches = true; break; }
         if (!touches) continue;
         if (++shown > 12) { LOGI("BFI Presenter: HUD probe: (more lists left out)"); break; }
-        std::string line;
+        std::string line, last; int again = 0;
         char b[160], tn[40], sn[40];
         size_t i = 0;
         const auto &ev = fl.second;
@@ -224,9 +224,10 @@ static void Dump(double at)
             if (e.kind == 2 || e.kind == 3 || e.kind == 4 || e.kind == 9)
             {
                 // a run of draws into the same target
-                size_t j = i; uint32_t mn = UINT_MAX, mx = 0, inst = 0, nd = 0, full3 = 0;
+                size_t j = i; uint32_t mn = UINT_MAX, mx = 0, inst = 0, nd = 0, full3 = 0, ind = 0, disp = 0;
                 while (j < ev.size() && (ev[j].kind == 2 || ev[j].kind == 3 || ev[j].kind == 4 || ev[j].kind == 9) && ev[j].tgt == e.tgt)
                 {
+                    if (ev[j].kind == 9) disp++; if (ev[j].kind == 4) ind++;
                     mn = std::min(mn, ev[j].a); mx = std::max(mx, ev[j].a); inst = std::max(inst, ev[j].b); nd++;
                     if (ev[j].kind == 2 && (ev[j].a == 3 || ev[j].a == 4 || ev[j].a == 6) && ev[j].b <= 1) full3++;
                     j++;
@@ -235,7 +236,10 @@ static void Dump(double at)
                 if (!Full(e.tgt) && e.tgt >= 0) { i = j; continue; }      // draws into smaller targets: left out
                 snprintf(b, sizeof(b), " | %u %s%s %u-%u x%u%s%s", nd, e.kind == 3 ? "draws idx" : e.kind == 4 ? "indirect" : e.kind == 9 ? "dispatch" : "draws",
                          "", mn, mx, inst, full3 ? (std::string(" (") + std::to_string(full3) + " full-screen-like)").c_str() : "", "");
+                if (again) line += " (x" + std::to_string(again + 1) + ")";
+                again = 0; last.clear();
                 line += b;
+                if (disp + ind) line += " (" + std::to_string(ind) + " indirect draws, " + std::to_string(disp) + " indirect dispatches)";
                 i = j;
                 continue;
             }
@@ -243,11 +247,15 @@ static void Dump(double at)
             else if (e.kind == 7) { if (e.a == vpW && e.b == vpH) { i++; continue; } vpW = e.a; vpH = e.b; snprintf(b, sizeof(b), " | vp %ux%u", e.a, e.b); }
             else if (e.kind == 5) { TgtName(e.tgt, tn, sizeof(tn)); snprintf(b, sizeof(b), " | clear %s", tn); }
             else { TgtName((int)e.a, sn, sizeof(sn)); TgtName(e.tgt, tn, sizeof(tn)); snprintf(b, sizeof(b), " | %s %s -> %s", e.kind == 6 ? "copy" : "copy region", sn, tn); }
+            // t69: the same step many times over (small textures copied, targets with no name) once, with how often
+            if (e.kind != 7 && last == b) { again++; i++; continue; }
+            if (again) line += " (x" + std::to_string(again + 1) + ")";
+            again = 0; last = e.kind == 7 ? "" : b;
             line += b;
             i++;
         }
-        // in pieces (the log line is capped)
-        for (size_t at2 = 0, part = 0; at2 < line.size() && part < 8; at2 += 380, part++)
+        // in pieces (the log line is capped; 1.0.80 t69: 8 of them left out the very end of a DX11 frame, where the HUD is)
+        for (size_t at2 = 0, part = 0; at2 < line.size() && part < 40; at2 += 380, part++)
             LOGI("BFI Presenter: HUD probe: list #%d%s%s", fl.first, part ? " (cont.)" : ":", line.substr(at2, 380).c_str());
     }
     if (!shown) LOGI("BFI Presenter: HUD probe: no list touched the back buffer or a texture its size");
