@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t94"
+#define BFI_ADDON_VERSION "1.1.0-t95"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5867,7 +5867,19 @@ static void *DirectSlot(void **vt, int idx)
     for (int i = 0; i < n; i++)
         if (cache[i].vt == vt && cache[i].idx == idx) { void *f = cache[i].fn; LeaveCriticalSection(&cs); return f; }
     void *pr = PristineVtableEntry(vt, idx);
+    // REFramework gives the game's swap chain a vtable of its own, a copy in plain memory with our hooks in it: there is no
+    // file to read it from, and our own hook was taken for DXGI's function (Resident Evil 4). DXGI's own table of that
+    // class is the one the hooks were put in.
+    if (!pr && g_hookedVtbl) pr = PristineVtableEntry(g_hookedVtbl, idx);
     if (!pr) pr = vt[idx];
+    // Still our own hook: what it found below it, which may be DXGI's function with an overlay's jump in its first bytes
+    {
+        HMODULE self = nullptr, pm = nullptr;
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&PristineVtableEntry, &self);
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)pr, &pm);
+        void *below = idx == VT_SetColorSpace1 ? (void *)o_SetCS1 : idx == VT_SetFullscreenState ? (void *)o_SetFS : idx == VT_GetFullscreenState ? (void *)o_GetFSt : nullptr;
+        if (self && pm == self && below) pr = below;
+    }
     char why[96];
     void *u = MakeUnhookedEntry(pr, why, sizeof(why));
     if (idx == VT_SetColorSpace1) LOGI("BFI Presenter: direct SetColorSpace1: %s%s", why, u ? "" : " -- overlay hooks stay in the path");
@@ -18765,11 +18777,21 @@ static HMONITOR OutputMonitor(IDXGIOutput *o)
 // display: the presenter needs windowed (borderless) mode. The game is told
 // what it asked for.
 BFI_TLS(int, t_inFsCs);      // re-entry from hooks below ours (Steam) goes straight to DXGI
-struct FsCsDepth { FsCsDepth() { t_inFsCs++; } ~FsCsDepth() { t_inFsCs--; } };
+BFI_TLS(int, t_fsCsBack);    // how often a hook below ours has called back within one call: without an end, neither returned
+                             // (Resident Evil 4 with REFramework and Steam's overlay)
+struct FsCsDepth { FsCsDepth() { if (!t_inFsCs++) t_fsCsBack = 0; } ~FsCsDepth() { t_inFsCs--; } };
+static bool FsCsLoop(const char *what)
+{
+    if (++t_fsCsBack <= 8) return false;
+    static std::atomic<int> n{0};
+    if (n++ < 3) LOGW("BFI Presenter: %s: an overlay's hook keeps calling back -- ended here", what);
+    return true;
+}
 static HRESULT STDMETHODCALLTYPE hk_SetFS(IDXGISwapChain *sc, BOOL fs, IDXGIOutput *target)
 {
     if (t_inFsCs)
     {
+        if (FsCsLoop("SetFullscreenState")) return S_OK;
         PFN_SetFS f = (PFN_SetFS)DirectSlot(*(void ***)sc, VT_SetFullscreenState);
         return (f == &hk_SetFS ? o_SetFS : f)(sc, fs, target);      // never back into this hook
     }
@@ -18795,6 +18817,7 @@ static HRESULT STDMETHODCALLTYPE hk_GetFSt(IDXGISwapChain *sc, BOOL *fs, IDXGIOu
 {
     if (t_inFsCs)
     {
+        if (FsCsLoop("GetFullscreenState")) { if (fs) *fs = FALSE; if (target) *target = nullptr; return S_OK; }
         PFN_GetFS2 f = (PFN_GetFS2)DirectSlot(*(void ***)sc, VT_GetFullscreenState);
         return (f == &hk_GetFSt ? o_GetFSt : f)(sc, fs, target);
     }
@@ -18808,6 +18831,7 @@ static HRESULT STDMETHODCALLTYPE hk_SetCS1(IDXGISwapChain3 *sc, DXGI_COLOR_SPACE
 {
     if (t_inFsCs)
     {
+        if (FsCsLoop("SetColorSpace1")) return S_OK;
         PFN_SetCS1 f = (PFN_SetCS1)DirectSlot(*(void ***)sc, VT_SetColorSpace1);
         return (f == &hk_SetCS1 ? o_SetCS1 : f)(sc, cs);
     }
