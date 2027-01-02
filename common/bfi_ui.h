@@ -59,6 +59,7 @@ struct State
     bool vis = false, noteOpen = false;
     float x0 = 0.0f, w = 0.0f, ctlX = 0.0f, ctlW = 0.0f, resetX = 0.0f;
     const char *help = nullptr;
+    const char *off = nullptr;                   // the rows that follow don't apply now: why (see Only)
     std::string (*expand)(const char *) = nullptr;   // fills the shortcut keys into a text ("{warp}")
 };
 static State g;
@@ -150,9 +151,45 @@ static inline bool Shown(bool full, bool changed)
 static inline void RowGap() { if (!g.full) ImGui::Dummy(ImVec2(0.0f, Em() * 0.15f)); }
 
 // ---------------------------------------------------------------- rows
-// Name and place for the control. Then the control(s), then RowEnd.
-static inline bool RowBegin(const char *label, bool full, bool changed)
+// Settings that don't apply now. Full shows them greyed out with the reason in place of the control, so nothing looks
+// missing; Simple leaves them out. Only o(applies, "why not"); around the rows; of several inside one another the outer counts.
+struct Only
 {
+    const char *was;
+    Only(bool applies, const char *why) : was(g.off) { if (!g.off && !applies) g.off = why; }
+    ~Only() { g.off = was; }
+    Only(const Only &) = delete;
+    Only &operator=(const Only &) = delete;
+};
+static inline void OffRow(const char *label, const char *help)
+{
+    g.vis = false;
+    if (!g.full || g.secShut) { if (g.secShut) SecHeader(); return; }
+    SecHeader();
+    const float em = Em(), x0 = ImGui::GetCursorPosX(), w = Avail().x, labelW = std::max(em * 9.0f, std::min(em * 19.0f, w * 0.40f));
+    const char *cut = strstr(label, "##");
+    ImGui::BeginGroup();
+    ImGui::PushStyleColor(ImGuiCol_Text, Dim());
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushTextWrapPos(x0 + labelW - em * 0.4f);
+    ImGui::TextUnformatted(label, cut);
+    ImGui::PopTextWrapPos();
+    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::SetCursorPosX(x0 + labelW);
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(g.off);
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+    ImGui::SameLine(0.0f, 0.0f); ImGui::SetCursorPosX(x0 + w - 1.0f); ImGui::Dummy(ImVec2(1.0f, 1.0f));
+    ImGui::EndGroup();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) g.at = label;
+    if (g.at == label) { g.helpHead = std::string(label, cut ? (size_t)(cut - label) : strlen(label)); g.helpText = Expand(help); }
+}
+// Name and place for the control. Then the control(s), then RowEnd.
+static inline bool RowBegin(const char *label, bool full, bool changed, const char *help = nullptr)
+{
+    if (g.off) { OffRow(label, help); return false; }
     if (!Shown(full, changed)) return false;
     RowGap();
     ImGui::PushID(label);
@@ -216,7 +253,7 @@ static inline bool Toggle(const char *label, int &v, int def, bool full, const c
 {
     const int was = v;
     const bool ch = (v != 0) != (def != 0);
-    if (!RowBegin(label, full, ch)) return false;
+    if (!RowBegin(label, full, ch, help)) return false;
     PushOn(v != 0);
     if (idle) ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * 0.55f);
     if (ImGui::Button(v ? "On##sw" : "Off##sw", ImVec2(Em() * 3.6f, 0.0f))) v = v ? 0 : 1;
@@ -258,7 +295,7 @@ static inline bool Choice(const char *label, int &v, int def, bool full, std::in
 {
     const int was = v;
     const bool ch = v != def;
-    if (!RowBegin(label, full, ch)) return false;
+    if (!RowBegin(label, full, ch, help)) return false;
     Segments("seg", v, names.begin(), (int)names.size());
     if (RowEnd(label, help, ch)) v = def;
     return v != was;
@@ -267,7 +304,7 @@ static inline bool Slider(const char *label, float &v, float lo, float hi, float
 {
     const float was = v;
     const bool ch = std::fabs(v - def) > 0.0005f;
-    if (!RowBegin(label, full, ch)) return false;
+    if (!RowBegin(label, full, ch, help)) return false;
     ImGui::SetNextItemWidth(g.ctlW);
     if (ImGui::SliderFloat("##v", &v, lo, hi, fmt) && step > 0.0f) v = std::round(v / step) * step;
     if (RowEnd(label, help, ch)) v = def;
@@ -277,7 +314,7 @@ static inline bool SliderI(const char *label, int &v, int lo, int hi, int def, c
 {
     const int was = v;
     const bool ch = v != def;
-    if (!RowBegin(label, full, ch)) return false;
+    if (!RowBegin(label, full, ch, help)) return false;
     ImGui::SetNextItemWidth(g.ctlW);
     ImGui::SliderInt("##v", &v, lo, hi, fmt);
     if (RowEnd(label, help, ch)) v = def;

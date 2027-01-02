@@ -71,7 +71,7 @@ namespace gvk { static float CamSpeed(const uint64_t *slotIds, int slot, uint64_
 namespace gvk { struct Img; namespace fcap { static void Ask(); static void End(); } }   // the frame capture (vulkan/bfi_capture_vk.h)
 namespace hcv { static bool Imgs(const gvk::Img **after, const gvk::Img **before); static bool Views(VkImageView *after, VkImageView *before, bool *layer); static void AtPresent(VkExtent2D ext); }
 
-#define BFI_VERSION "1.1.0-t91"
+#define BFI_VERSION "1.1.0-t92"
 #include <atomic>
 // ReShade's own window open (as DX 1.0.49): only then is frame warp's still test run on the finished frames as well
 static std::atomic<bool> g_rsOverlayOpen{false};
@@ -2338,6 +2338,7 @@ struct InCall
 
 static int    g_rebuildMisses = 0;          // automatic rebuilds in a row after which presentation slowed again within a minute
 static std::atomic<int> g_crtReady{0};       // 1.0.57: the CRT hand-off's passes exist for this swap chain (they're made with it)
+static std::atomic<bool> g_rebuildAsk{false}; // the window's "Rebuild the swap chain now"
 static bool   g_crtRebuildAsked = false;    // the swap chain was rebuilt once for a CRT hand-off turned on while the game ran
 
 // The game's video memory use and budget, in MB (common/bfi_vram.h: the kernel, D3DKMT).
@@ -4270,6 +4271,7 @@ static void PresenterThread(Swapchain *sc)
             if (kNow && !kRebuild && t - g_lastRebuildT > 1.0) { rebuildReq = true; LOGI("BFI Presenter: rebuilding the swap chain (asked for)"); }
             kRebuild = kNow;
         }
+        if (g_rebuildAsk.exchange(false) && t - g_lastRebuildT > 1.0 && !rebuildReq) { rebuildReq = true; LOGI("BFI Presenter: rebuilding the swap chain (asked for in the window)"); }
         if (t - slowSecT >= 1.0)
         {
             slowSecT = t;

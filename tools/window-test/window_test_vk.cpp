@@ -24,6 +24,14 @@ static bool NoteSF(const char *l, float *v, float a, float b, const char *f, ImG
 static bool Find(const std::string &t, float &x, float &y) { hits.clear(); Run(1); for (auto &h : hits) if (h.t == t || (t[0] == '|' && h.t.size() > t.size() && h.t.compare(h.t.size() - t.size(), t.size(), t) == 0)) { x = h.x; y = h.y; return true; } return false; }
 static bool Shows(const std::string &t) { float x, y; return Find(t, x, y); }
 static bool ShowsPart(const std::string &t) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.find(t) != std::string::npos) return true; return false; }
+// A row with its control (Full shows the ones that don't apply as grey text with the reason)
+static bool Live(const std::string &row) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, row.size() + 1, row + "|") == 0) return true; return false; }
+static bool Grey(const std::string &row, const std::string &why)
+{
+    hits.clear(); Run(1);
+    for (size_t i = 0; i + 1 < hits.size(); i++) if (hits[i].t == "text|" + row && hits[i + 1].t.find("text|" + why) == 0) return true;
+    return false;
+}
 static bool Click(const std::string &t)
 {
     float x, y;
@@ -92,7 +100,7 @@ int main(int argc, char **argv)
       CHECK(a && b); Click(la); CHECK(window::tab == window::Pacing); Click(lb); CHECK(window::tab == window::Warp); }
     // ---- the other tabs
     Click("|Picture"); Click("Method|BFI"); CHECK(g_shared.method == 0); Click("Method|Variable MPRT"); Click("Output|HDR10"); CHECK(g_shared.output == 2); Click("Output|Auto"); CHECK(g_shared.output == -1);
-    Click("|Frame pacing"); CHECK(ShowsPart("Exclusive fullscreen")); CHECK(!ShowsPart("Show overlays")); Click("Recover by itself|On##sw"); CHECK(g_shared.vkAutoRecover == 0); Click("|Undo"); CHECK(g_shared.vkAutoRecover == 1);
+    Click("|Frame pacing"); CHECK(ShowsPart("Exclusive fullscreen")); CHECK(!ShowsPart("Show overlays")); CHECK(!g_rebuildAsk.load()); Click("|Rebuild the swap chain now"); CHECK(g_rebuildAsk.exchange(false)); Shot("vk_presenter"); Click("Rebuild the swap chain by itself|On##sw"); CHECK(g_shared.vkAutoRecover == 0); Click("|Undo"); CHECK(g_shared.vkAutoRecover == 1);
     Click("Graphics card priority|High"); CHECK(g_shared.queuePriority == 1); Click("Graphics card priority|Realtime"); CHECK(g_shared.queuePriority == 2);
     Click("Pace Reflex games at their sleep|On##sw"); CHECK(g_shared.reflexAtSleep == 0); Click("|Undo");
     g_shared.gameCap = 1; g_status.autoCapDown = 1; g_status.fsState = 3; g_status.fsLeadMs = 6.5; CHECK(ShowsPart("6.5 ms before the flash")); Shot("vk_pacing_refresh"); g_shared.gameCap = 6;

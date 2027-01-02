@@ -553,8 +553,13 @@ static void CapRows(const Status &st, Settings &s)
             ui::Warn("Above the strobe rate (%.0f Hz): frames beyond %.0f a second are never shown.", strobe, strobe);
         if (st.fgActive) ui::Note("Stands aside while frame generation is on: capped as at Refresh rate.");
     }
-    if (s.gameCap == 5)
-        ui::SliderI("Refreshes per game frame", s.capDivisor, 1, 8, kDef.capDivisor, "%d", kMain, "A new game frame every this many refreshes. 3 at 120 Hz: 40 fps.");
+    else
+    {
+        ui::Only o(false, "only with the cap on Automatic or Fixed");
+        ui::Slider("Frame rate", s.capFps, 20.0f, 240.0f, kDef.capFps, "%.0f fps", kMain, "Fixed: the frame rate the game is held to. Automatic: the highest it goes (At most).", 1.0f);
+    }
+    { ui::Only o(s.gameCap == 5, "only with the cap on Custom");
+      ui::SliderI("Refreshes per game frame", s.capDivisor, 1, 8, kDef.capDivisor, "%d", kMain, "A new game frame every this many refreshes. 3 at 120 Hz: 40 fps."); }
     const int per = CapPeriod(s.gameCap, s.frames, s.capDivisor);
     if (per >= 2 && st.fgActive && st.rfxLimitUs <= 0)
         ui::Warn("Frame generation with a cap below the refresh rate: half its frames never reach the screen and the delay doubles. Use Refresh rate.");
@@ -631,7 +636,24 @@ static void FillRows(const Status &st, Settings &s)
         else if (st.fgActive && s.warpGameFg && s.warpMaxGameFg < 0.5f)
             ui::Note("Moved by %.2f of a frame at most, so gaps are hardly filled: Furthest ahead with FG sets it.", s.warpMaxGameFg);
     }
+    // What the choice above leaves out
+    if (!s.frameWarp || s.fillAuto || (!s.warpInterp && (s.warpHalf || !s.warpGame)))
+    {
+        ui::Only o(false, !s.frameWarp ? "not with Repeat" : s.fillAuto ? "chosen by Automatic" : s.warpHalf ? "not with Halfway" : "needs the game's motion vectors");
+        int none = 0;
+        ui::Choice("Which flashes", none, 0, kMain, { "Only missing", "Even pacing" }, "Only the flashes without a new frame, or every flash at its point in time (Even pacing). For Frame warp and Interpolation.");
+    }
+    if (!s.frameWarp || (!s.fillAuto && !s.warpInterp && !s.warpHalf))
+    {
+        ui::Only o(false, "only with Halfway, Interpolation or Automatic");
+        ui::Toggle("Draw from both frames", s.warpInterpBoth, kDef.warpInterpBoth, kFull, "Checks every place in both frames: cleaner gaps between arms and body, and shadows that stay put. A little more graphics card time.");
+    }
 #ifndef BFI_VK
+    if (!(s.frameWarp && !s.fillAuto && !s.warpInterp && !s.warpHalf && s.warpGame && s.warpEven && s.gameCap != 6))
+    {
+        ui::Only o(false, s.gameCap == 6 ? "not with the cap on Automatic or Fixed" : "only with Frame warp and Even pacing");
+        ui::Toggle("Pause it when the card is full", s.warpEvenPause, kDef.warpEvenPause, kFull, "While the graphics card is full and the game falls short, only the missing flashes are filled, if that brings frames back.");
+    }
     MemoryRow(s);
 #endif
 }
@@ -639,12 +661,13 @@ static void FillRows(const Status &st, Settings &s)
 // 1.0.80 t16: FrameWarpLoadPause the other way round -- the switch says what it lets you do.
 static void MemoryRow(Settings &s)
 {
-    if (!s.frameWarp || !s.warpGame || g_dx11.load()) return;
-    if (lpause::hold.load() && lpause::noRoom.load())
+    ui::Only o(s.frameWarp && s.warpGame && !g_dx11.load(), !s.frameWarp ? "not with Repeat" : g_dx11.load() ? "not in DirectX 11" : "needs the game's motion vectors");
+    if (ui::g.off) {}
+    else if (lpause::hold.load() && lpause::noRoom.load())
         ui::Warn("Off for now: it needs %.0f MB of video memory and %.0f MB are free. Lower the game's textures one step.", lpause::missing.load(), lpause::spare.load());
     else if (lpause::hold.load()) ui::Warn("Waiting while a level loads, to leave the game its video memory (%.0f MB free now). Back once the game runs steadily for 4 seconds.", lpause::spare.load());
     int any = s.warpLoadPause ? 0 : 1;
-    const bool held = lpause::hold.load();
+    const bool held = !ui::g.off && lpause::hold.load();
     if (ui::Toggle("Ignore low video memory", any, 0, held ? kMain : kFull, "Frame warp and interpolation then never wait for video memory. For testing, or a game that copes with it. "
                    "The game can drop to a fraction of its frame rate and stay there until its settings are lowered or it is restarted."))
         s.warpLoadPause = any ? 0 : 1;
@@ -678,17 +701,18 @@ static void TabPicture(const Status &st, Settings &s)
         ui::SliderI("Frames per cycle", s.frames, 2, 8, kDef.frames, "%d", kMain, h);
         ui::Slider("Gain vs blur", s.gain, 0.3f, 1.0f, kDef.gain, "%.2f", kMain, "Lower: sharper motion. Higher: a brighter picture. 0.5 leaves the lit frame as it is.");
         ui::Slider("Dark frame floor", s.dfloor, 0.0f, 0.5f, kDef.dfloor, "%.2f", kFull, "Light left in the dark frames. Helps against flicker, costs sharpness.");
-        if (s.method == 0)
         {
+            ui::Only a(s.method == 0, "only with the BFI method");
             ui::Toggle("Highlight roll-off", s.rolloff, kDef.rolloff, kFull, "Eases bright areas in instead of clipping them. BFI method only.");
-            if (s.rolloff) ui::Slider("Roll-off knee", s.knee, 0.5f, 0.95f, kDef.knee, "%.2f", kFull,
+            ui::Only b(s.rolloff != 0, "needs Highlight roll-off");
+            ui::Slider("Roll-off knee", s.knee, 0.5f, 0.95f, kDef.knee, "%.2f", kFull,
                                       "Where the easing starts. Lower: earlier and gentler. Lower it a little if bright skies or lamps look flat.");
         }
         ui::Toggle("Sine BFI", s.sine, kDef.sine, kFull, "Brightness rises and falls in a soft wave instead of a hard on and off. Softer flicker, a little more blur. "
                                                          "Mostly for 3 or more frames per cycle.");
-        if (s.frames > 2 || s.invert)
-            ui::Toggle("Invert cycle", s.invert, kDef.invert, kFull, "Lit, lit, dark instead of lit, dark, dark. Brighter and less flicker, but less sharp.",
-                       s.frames > 2 ? nullptr : "(needs 3 frames per cycle or more)");
+        { ui::Only o(s.frames > 2 || s.invert, "needs 3 or more frames per cycle");
+          ui::Toggle("Invert cycle", s.invert, kDef.invert, kFull, "Lit, lit, dark instead of lit, dark, dark. Brighter and less flicker, but less sharp.",
+                       s.frames > 2 ? nullptr : "(needs 3 frames per cycle or more)"); }
     }
     ui::EndSection();
 
@@ -698,8 +722,8 @@ static void TabPicture(const Status &st, Settings &s)
         if (s.peakNits < 100.0f)
             ui::Warn("Below 100 nits the lit refresh can't reach SDR white: the picture is darker than with BFI off, and highlights are flattened. Only for a dim display.");
         ui::Toggle("ABL guard", s.ablGuard, kDef.ablGuard, kMain, "Keeps bright scenes steady, within what the panel can hold. HDR only.");
-        if (s.ablGuard)
         {
+            ui::Only a(s.ablGuard != 0, "needs ABL guard");
             ui::SliderI("Panel budget", s.ablBudget, 50, 1500, kDef.ablBudget, "%d nits", kMain, "From the same review: the 100 % window. Lower it if bright scenes still darken.");
             if (s.ablBudget < 100) ui::Warn("Below 100 nits bright scenes are cut hard. Only if your panel really holds this little on a full white screen.");
             ui::Toggle("Count by brightest channel", s.ablColor, kDef.ablColor, kFull,
@@ -709,7 +733,7 @@ static void TabPicture(const Status &st, Settings &s)
 #else
             const double after = st.litAvg;
 #endif
-            if (after >= 0.0) ui::Line(kFull, "The scene asks for %.0f nits on average, %.0f after the ceiling. Ceiling now: %.0f nits.", st.rawAvg, after, st.ceilInUse);
+            if (s.ablGuard && after >= 0.0) ui::Line(kFull, "The scene asks for %.0f nits on average, %.0f after the ceiling. Ceiling now: %.0f nits.", st.rawAvg, after, st.ceilInUse);
         }
         int out = s.output + 1;
         const int was = out;
@@ -721,8 +745,8 @@ static void TabPicture(const Status &st, Settings &s)
     // SDR to HDR: the presenter's own swap chain (DX11, DX9, OpenGL), or a DX12 game's real buffers.
     ui::Section("SDR games as HDR10");
     if (s.output >= 0) ui::Line(kMain, "Only with Output: Auto.");
-    else
     {
+        ui::Only a(s.output < 0, "only with Output: Auto");
 #ifndef BFI_VK
         const bool dx12Game = st.managed && !g_dx11.load(), up = g_hdrUp.load();
 #else
@@ -731,17 +755,18 @@ static void TabPicture(const Status &st, Settings &s)
         ui::Toggle("Present as HDR10", s.sdrToHdr, kDef.sdrToHdr, kMain, dx12Game
                    ? "Gives SDR games the brightness BFI needs. Applies when the game resizes: change its resolution or display mode once, or restart it. 8-bit games only."
                    : "Gives SDR games the brightness BFI needs. Applies when the game next creates its window.", up ? "in use" : nullptr);
-        if (GetModuleHandleA("AutoHDR.addon64") || GetModuleHandleA("AutoHDR.addon32") || GetModuleHandleA("AutoHDR.addon"))
+        if (ui::g.vis && (GetModuleHandleA("AutoHDR.addon64") || GetModuleHandleA("AutoHDR.addon32") || GetModuleHandleA("AutoHDR.addon")))
             ui::Warn("The AutoHDR add-on is loaded: it turns the game into HDR and its effect converts the picture. This one then stays off. Use one or the other.");
-        if (s.sdrToHdr)
         {
+            ui::Only b(s.sdrToHdr != 0, "needs Present as HDR10");
             ui::Slider("SDR white", s.sdrWhite, 80.0f, 600.0f, kDef.sdrWhite, "%.0f nits", kMain, "How bright white is. Raise it if the picture is dim. Windows' own slider: 80 + 4 x its value.");
             ui::Slider("Highlights expand to", s.sdrHiNits, 0.0f, 2000.0f, kDef.sdrHiNits, "%.0f nits", kFull, "How bright the brightest parts of an SDR game become. 0: no stretching.");
-            if (s.sdrMethod != 2) ui::Slider("Expansion starts at", s.sdrKnee, 0.3f, 0.95f, kDef.sdrKnee, "%.2f", kFull, "Below this level the picture is unchanged. Above it, the brightest parts stretch.");
+            { ui::Only o(s.sdrMethod != 2, "not with RenoFX");
+              ui::Slider("Expansion starts at", s.sdrKnee, 0.3f, 0.95f, kDef.sdrKnee, "%.2f", kFull, "Below this level the picture is unchanged. Above it, the brightest parts stretch."); }
             ui::Choice("Highlights stretched by", s.sdrMethod, kDef.sdrMethod, kFull, { "Channel", "Luminance", "RenoFX" },
                        "Channel also brightens strong colours. Luminance stretches mostly near-white highlights. RenoFX is the HDR Boost by ShortFuse (MIT).");
-            if (s.sdrMethod == 2)
             {
+                ui::Only c(s.sdrMethod == 2, "only with Highlights stretched by: RenoFX");
                 ui::Slider("Boost start", s.sdrBoostStart, 0.001f, 0.99f, kDef.sdrBoostStart, "%.3f", kFull, "Where the boost begins. Lower affects more of the picture, higher only the brightest parts.");
                 ui::Slider("Ramp intensity", s.sdrBoostRamp, 0.25f, 4.0f, kDef.sdrBoostRamp, "%.2f", kFull, "How steeply the boost rises from its start to the peak.");
                 ui::Choice("Boost working space", s.sdrBoostSpace, kDef.sdrBoostSpace, kFull, { "LMS", "Brightness" }, "LMS is the RenoFX default. Brightness keeps the colour balance.");
@@ -759,8 +784,8 @@ static void TabPicture(const Status &st, Settings &s)
 
     ui::Section("Split comparison");
     ui::Toggle("Split screen", s.split, kDef.split, kMain, "One half without BFI, at the same brightness, to see what BFI does. ({split})");
-    if (s.split)
     {
+        ui::Only a(s.split != 0, "needs Split screen");
         ui::Choice("Without BFI", s.splitSide, kDef.splitSide, kFull, { "Left", "Right" }, "Which half is shown without BFI.");
         ui::SliderI("Seam position", s.splitPos, 5, 95, kDef.splitPos, "%d %%", kFull, "Where the two halves meet, in % of the screen width.");
         ui::SliderI("Seam softness##split", s.splitSeam, 0, 400, kDef.splitSeam, "%d px", kFull, "Blends the two halves over this many pixels. 0: a hard line.");
@@ -769,27 +794,32 @@ static void TabPicture(const Status &st, Settings &s)
 
     ui::Section("Rolling scan");
     ui::Toggle("Rolling scan", s.rolling, kDef.rolling, kFull, "Lights the screen in bands from the top down, like a CRT beam. Less flicker, but a step can show in fast pans. ({roll})");
-    if (s.rolling)
     {
+        ui::Only a(s.rolling != 0, "needs Rolling scan");
         ui::Slider("Phosphor decay", s.rollDecay, 0.0f, 1.0f, kDef.rollDecay, "%.2f", kFull, "Each row fades out over this long, like CRT phosphor. Longer: smoother, but more blur. 0.2-0.4 is a good start.");
-        if (s.rollDecay <= 0.0f) ui::Slider("Seam softness##roll", s.rollSeam, 0.0f, 0.3f, kDef.rollSeam, "%.2f", kFull, "Blends the zone where two bands meet. Hides the edge, but blurs it in motion.");
+        { ui::Only o(s.rollDecay <= 0.0f, "only with Phosphor decay at 0");
+          ui::Slider("Seam softness##roll", s.rollSeam, 0.0f, 0.3f, kDef.rollSeam, "%.2f", kFull, "Blends the zone where two bands meet. Hides the edge, but blurs it in motion."); }
     }
     ui::EndSection();
 
     ui::Section("LCD monitors");
     ui::Toggle("Prevent image retention", s.lcdSwap, kDef.lcdSwap, kFull, "For LCD monitors, not needed on OLED. Swaps the lit and dark refresh now and then, so the panel keeps no ghost of the picture.");
-    if (s.lcdSwap)
     {
+        ui::Only a(s.lcdSwap != 0, "needs Prevent image retention");
         if (s.frames % 2) ui::Note("Odd frames per cycle: the lit refresh already alternates, nothing to do.");
         ui::Choice("Mode", s.lcdGradual, kDef.lcdGradual, kFull, { "Immediate", "Gradual" }, "Immediate: a short fade and shift every few seconds. Best at 120 Hz. Gradual: a slow drift, best at 240 Hz and up.");
-        if (s.lcdGradual)
+        if (s.lcdGradual && (s.sine || s.invert || s.rolling)) ui::Note("Sine BFI, Invert cycle or Rolling scan is on: Immediate is used.");
         {
-            if (s.sine || s.invert || s.rolling) ui::Note("Sine BFI, Invert cycle or Rolling scan is on: Immediate is used.");
-            if (s.frames == 2) ui::SliderI("Hold", s.lcdHoldSec, 0, 600, kDef.lcdHoldSec, "%d s", kFull, "How long the picture is held sharp between drifts. 0: it drifts all the time.");
-            if (s.frames == 2 && s.lcdHoldSec > 0) ui::SliderI("Drift", s.lcdDriftSec, 2, 60, kDef.lcdDriftSec, "%d s", kFull, "How long one drift to the other refresh takes.");
-            else ui::SliderI("Full drift", s.lcdGradSec, 20, 1200, kDef.lcdGradSec, "%d s", kFull, "How long the lit part takes to drift through the whole cycle.");
+            ui::Only b(!s.lcdGradual, "only with Mode: Immediate");
+            ui::SliderI("Between swaps", s.lcdSwapSec, 1, 300, kDef.lcdSwapSec, "%d s", kFull, "How often the lit and dark refreshes swap places.");
         }
-        else ui::SliderI("Between swaps", s.lcdSwapSec, 1, 300, kDef.lcdSwapSec, "%d s", kFull, "How often the lit and dark refreshes swap places.");
+        {
+            ui::Only b(s.lcdGradual != 0, "only with Mode: Gradual");
+            const bool drift = s.frames == 2 && s.lcdHoldSec > 0;
+            { ui::Only c(s.frames == 2, "only with 2 frames per cycle"); ui::SliderI("Hold", s.lcdHoldSec, 0, 600, kDef.lcdHoldSec, "%d s", kFull, "How long the picture is held sharp between drifts. 0: it drifts all the time."); }
+            { ui::Only c(drift, "only with a Hold, at 2 frames per cycle"); ui::SliderI("Drift", s.lcdDriftSec, 2, 60, kDef.lcdDriftSec, "%d s", kFull, "How long one drift to the other refresh takes."); }
+            { ui::Only c(!drift, "not with a Hold"); ui::SliderI("Full drift", s.lcdGradSec, 20, 1200, kDef.lcdGradSec, "%d s", kFull, "How long the lit part takes to drift through the whole cycle."); }
+        }
     }
     ui::EndSection();
 }
@@ -804,12 +834,12 @@ static void TabPacing(const Status &st, Settings &s)
     ui::Section("Frame rate");
     CapRows(st, s);
 #ifndef BFI_VK
-    if (s.gameCap == 6)
-        ui::Toggle("Hold with Reflex's limit", s.capFpsReflex, kDef.capFpsReflex, kFull, "Games with Reflex are held by Reflex's own limit, usually much quicker to respond. Turn it off if motion stutters.",
-                   !s.capFpsReflex ? nullptr : st.rfxLimitUs > 0 ? "in use" : st.rfxGameUses ? "not in use" : kNoRfx);
+    { ui::Only o(s.gameCap == 6, "only with the cap on Automatic or Fixed");
+      ui::Toggle("Hold with Reflex's limit", s.capFpsReflex, kDef.capFpsReflex, kFull, "Games with Reflex are held by Reflex's own limit, usually much quicker to respond. Turn it off if motion stutters.",
+                   !s.capFpsReflex ? nullptr : st.rfxLimitUs > 0 ? "in use" : st.rfxGameUses ? "not in use" : kNoRfx); }
 #endif
-    if (s.gameCap == 1)
     {
+        ui::Only a(s.gameCap == 1, "only at the Refresh rate cap");
 #ifndef BFI_VK
         const char *ac = !s.autoCap ? nullptr : st.rfxLimitUs > 0 ? "in use: Reflex's limit" : st.fgLimitUs > 0 ? "the limit for frame generation holds the game" :
                          st.feLimitUs > 0 ? "in use: held at the frame start" : st.fgActive && !st.rfxGameUses ? "frame generation without Reflex: at Refresh rate" :
@@ -819,8 +849,8 @@ static void TabPacing(const Status &st, Settings &s)
                          st.autoCapProbe ? "trying Refresh rate" : st.autoCapDown ? "in use" : "at Refresh rate";
 #endif
         ui::Toggle("Automatic frame cap", s.autoCap, kDef.autoCap, kFull, "When the game can't hold the refresh rate, the cap drops to one game frame per flash, and goes back up when there is room.", ac);
-        if (s.autoCap)
         {
+            ui::Only b(s.autoCap != 0, "needs Automatic frame cap");
 #ifndef BFI_VK
             const bool rfxPaces = st.rfxGameUses && (!s.autoCapOwn || st.fgActive);
             ui::Toggle("Own cap without FG", s.autoCapOwn, kDef.autoCapOwn, kFull, "Games with Reflex: the presenter's own cap while frame generation is off, and Reflex's limit while it is on.",
@@ -844,8 +874,8 @@ static void TabPacing(const Status &st, Settings &s)
             ui::Toggle("Remember per game", s.learnPerGame, kDef.learnPerGame, kFull, "Starts the next session with the cap and frame start found for this game. Help > Settings file forgets it.");
         }
     }
-    if (per >= 2)
     {
+        ui::Only a(per >= 2, "only with Half, Quarter, One per cycle or Custom");
         static const char *const kLr[] = { "off (needs Wait for vblank)", "measuring", "in use", "at its limit: frames finish too close to the refresh" };
         ui::Toggle("Just-in-time release", s.capJit, kDef.capJit, kFull, "Lets each game frame start just in time for its flash. No repeats at Half, and fresher frames.", s.capJit ? kLr[st.lrState & 3] : nullptr);
         if (s.capJit && st.lrState >= 2)
@@ -859,23 +889,24 @@ static void TabPacing(const Status &st, Settings &s)
 
     ui::Section("Order and delay");
     PacingRow(s);
-    if (s.pacingMode == 0)
-        ui::Toggle("Catch up after a hitch", s.smoothCatchUp, kDef.smoothCatchUp, kFull, "On: skips one frame to get back to the lowest delay after a hitch, which shows as a second small stutter.");
+    { ui::Only o(s.pacingMode == 0, "only with Smooth");
+      ui::Toggle("Catch up after a hitch", s.smoothCatchUp, kDef.smoothCatchUp, kFull, "On: skips one frame to get back to the lowest delay after a hitch, which shows as a second small stutter."); }
     {
         char b[48];
         snprintf(b, sizeof(b), "%d in use", st.aheadInUse);
         ui::Toggle("Automatic frames ahead", s.autoAhead, kDef.autoAhead, kFull, "How many frames the game may prepare in advance: 1, or 2 while it falls short.", s.autoAhead ? b : nullptr);
-        if (!s.autoAhead) ui::SliderI("Max frames ahead", s.maxAhead, 0, 3, kDef.maxAhead, "%d", kFull, "More frames ahead: steadier, but more delay. 0: no limit.");
+        { ui::Only o(!s.autoAhead, "set by Automatic frames ahead");
+          ui::SliderI("Max frames ahead", s.maxAhead, 0, 3, kDef.maxAhead, "%d", kFull, "More frames ahead: steadier, but more delay. 0: no limit."); }
     }
-    if (s.gameCap == 1)
     {
+        ui::Only a(s.gameCap == 1, "only at the Refresh rate cap");
         static const char *const kLr[] = { "off (needs Wait for vblank and Lowest latency)", "measuring", "in use", "at its limit: frames finish too close to the refresh" };
         const bool idle = st.rfxLimitUs > 0;
         ui::Toggle("Later release", s.laterRelease, kDef.laterRelease, kFull, "The game starts each frame later, so input is fresher: up to about 5 ms less delay in light games.",
                    idle ? "not used: Reflex's limit paces this game" : s.laterRelease ? kLr[st.lrState & 3] : nullptr, idle);
     }
-    if ((s.gameCap == 1 && s.laterRelease) || (per >= 2 && s.capJit))
-        ui::Slider("Safety margin", s.laterReleaseMs, 0.5f, 5.0f, kDef.laterReleaseMs, "%.1f ms", kFull, "How long before its flash a frame should be ready. Widened by itself when frames come late.");
+    { ui::Only o((s.gameCap == 1 && s.laterRelease) || (per >= 2 && s.capJit), "needs Later release or Just-in-time release");
+      ui::Slider("Safety margin", s.laterReleaseMs, 0.5f, 5.0f, kDef.laterReleaseMs, "%.1f ms", kFull, "How long before its flash a frame should be ready. Widened by itself when frames come late."); }
     ui::EndSection();
 
     ui::Section("Reflex and frame generation");
@@ -916,8 +947,8 @@ static void TabPacing(const Status &st, Settings &s)
                    "When Reflex holds frame generation back, the driver's low latency mode is switched off while it runs, and on again if that doesn't help.",
                    !s.fgReflexFix ? nullptr : st.fgActive ? kTry[std::max(0, std::min(3, fgr::state.load()))] : "no frame generation now");
 #ifndef BFI_VK
-        if (s.gameCap == 1)
         {
+            ui::Only a(s.gameCap == 1, "only at the Refresh rate cap");
             const bool idle = st.rfxGameUses || (!st.fgActive && g_fgFactNoRfx.load() <= 1 && st.fgLimitUs <= 0);
             char fl[80] = "";
             if (st.rfxGameUses) snprintf(fl, sizeof(fl), "not used: the game has Reflex");
@@ -932,7 +963,8 @@ static void TabPacing(const Status &st, Settings &s)
 
     ui::Section("Loading and hitches");
     ui::Toggle("Hitch guard", s.hitchGuard, kDef.hitchGuard, kFull, "Pauses BFI during loading and missed refreshes, at the same brightness.", st.hitchPaused ? "BFI is paused now" : nullptr);
-    if (s.hitchGuard) ui::SliderI("Loading: no new frame for", s.hitchGapMs, 150, 5000, kDef.hitchGapMs, "%d ms", kFull, "Counts as loading when the game shows no new frame for this long.");
+    { ui::Only o(s.hitchGuard != 0, "needs Hitch guard");
+      ui::SliderI("Loading: no new frame for", s.hitchGapMs, 150, 5000, kDef.hitchGapMs, "%d ms", kFull, "Counts as loading when the game shows no new frame for this long."); }
     ui::EndSection();
 
     ui::Section("Presenter");
@@ -981,7 +1013,9 @@ static void TabPacing(const Status &st, Settings &s)
         if (st.queueInfo[0]) ui::Note("Now: %s.", st.queueInfo);
         ui::Toggle("Exclusive fullscreen", s.vkExclusive, kDef.vkExclusive, kFull, "Keeps overlays and menus from disturbing the flashes. Needs a window that covers the screen. Applies at the next start.",
                    st.fseState < 0 ? nullptr : st.fseState ? "in use" : "not now: another window, or not full screen");
-        ui::Toggle("Recover by itself", s.vkAutoRecover, kDef.vkAutoRecover, kFull, "When a window over the game has upset the flashes for 3 seconds, the presenter starts again. A short pause. By hand: {vk}.");
+        ui::Toggle("Rebuild the swap chain by itself", s.vkAutoRecover, kDef.vkAutoRecover, kFull, "When a window over the game has upset the flashes for 5 seconds, the swap chain is built anew and the presenter starts again. A short pause.");
+        if (ui::Buttons(kFull, { "Rebuild the swap chain now" }) == 0) g_rebuildAsk.store(true);
+        if (ui::g.vis) ui::Note("%s", ui::Expand("The same as {vk}: for flashes that don't settle after an overlay, a menu or Alt+Tab. A short pause.").c_str());
 #endif
     }
     ui::EndSection();
@@ -1065,7 +1099,7 @@ static void TabWarp(const Status &st, Settings &s)
     }
     FillRows(st, s);
     TryRow(s);
-    if (on)
+    ui::Only repeat(on, "not with Repeat");
     {
         int v = !s.warpGame ? 0 : s.warpGameFg ? 2 : 1;
         const int was = v;
@@ -1075,32 +1109,34 @@ static void TabWarp(const Status &st, Settings &s)
             "Used with frame generation too. Edges can double there." };
         ui::Choice("Game's motion vectors", v, 1, kMain, { "Off", "Without FG", "Always" }, kH[v]);
         if (v != was) { s.warpGame = v ? 1 : 0; s.warpGameFg = v == 2 ? 1 : 0; }
-        if (moving)
         {
+            ui::Only a(moving, "not with Interpolation");
             ui::Slider("Furthest ahead", s.warpMax, 0.25f, 1.5f, kDef.warpMax, "%.2f frames", kFull, "A frame is never moved further than this. Lower: fewer errors, but gaps are only partly filled.");
             char h[220];
             const double sh = StrobeHz(st, s);
             if (sh > 1.0) snprintf(h, sizeof(h), "Frame warp works from this share of the strobe rate: %.0f fps here. A lower frame rate cap goes before it.", s.warpMinRate * sh / 100.0);
             else snprintf(h, sizeof(h), "Frame warp works from this share of the strobe rate. A lower frame rate cap goes before it.");
             ui::SliderI("Only from", s.warpMinRate, 30, 95, kDef.warpMinRate, "%d %%", kFull, h);
-            if (game)
             {
+                ui::Only b(game, "needs the game's motion vectors");
                 ui::Toggle("Ease off with the motion", s.warpEaseNoFg, kDef.warpEaseNoFg, kFull,
                            "A moved flash follows how the motion changes: moved less as the camera stops, so it doesn't overshoot, and more as it gets going.",
                            st.fgActive ? "always on with frame generation" : nullptr);
-                if (s.warpEaseNoFg || st.fgActive)
-                    ui::Slider("Ease off strength", s.warpEaseStr, 0.0f, 3.0f, kDef.warpEaseStr, "%.2f", kFull, "How closely a moved flash follows a change in the motion. 1 is recommended. Lower it if a steady turn shakes.");
+                { ui::Only o(s.warpEaseNoFg || st.fgActive, "needs Ease off with the motion");
+                  ui::Slider("Ease off strength", s.warpEaseStr, 0.0f, 3.0f, kDef.warpEaseStr, "%.2f", kFull, "How closely a moved flash follows a change in the motion. 1 is recommended. Lower it if a steady turn shakes."); }
             }
             ui::Toggle("Ease off on input release", s.warpInputEase, kDef.warpInputEase, kFull, "Also eases off the moment you let go of the controller or mouse.");
-            if (s.warpInputEase) ui::Slider("How quickly", s.warpInputEaseMs, 20.0f, 300.0f, kDef.warpInputEaseMs, "%.0f ms", kFull, "How long the move takes to fade after you let go. Shorter: less overshoot.");
-            if (game && s.warpGameFg)
-                ui::Slider("Furthest ahead with FG", s.warpMaxGameFg, 0.1f, 1.5f, kDef.warpMaxGameFg, "%.2f frames", kFull, "The same limit while frame generation is on. Further out it overshoots and snaps back.");
+            { ui::Only o(s.warpInputEase != 0, "needs Ease off on input release");
+              ui::Slider("How quickly", s.warpInputEaseMs, 20.0f, 300.0f, kDef.warpInputEaseMs, "%.0f ms", kFull, "How long the move takes to fade after you let go. Shorter: less overshoot."); }
+            { ui::Only o(game && s.warpGameFg, "only with Game's motion vectors on Always");
+              ui::Slider("Furthest ahead with FG", s.warpMaxGameFg, 0.1f, 1.5f, kDef.warpMaxGameFg, "%.2f frames", kFull, "The same limit while frame generation is on. Further out it overshoots and snaps back."); }
         }
         ui::Toggle("Pause in letterboxed scenes", s.warpPauseLb, kDef.warpPauseLb, kFull, "No frame warp in letterboxed cutscenes, where quick cuts have no motion to follow.");
     }
     ui::EndSection();
-    if (!on)
+    if (!on && !ui::g.full)
     {
+        ui::Only live(true, nullptr); ui::g.off = nullptr;      // still on: it can be turned off here
         ui::Section("CRT-Standalone");
         if (s.crtHandoff) ui::Toggle("Apply it after frame warp", s.crtHandoff, kDef.crtHandoff, kFull, "Only used with frame warp on.");
         ui::EndSection();
@@ -1108,15 +1144,16 @@ static void TabWarp(const Status &st, Settings &s)
     }
 
     ui::Section("HUD");
-    if (game)
+    if (on && !game) ui::Line(kFull, "The HUD options need the game's motion vectors.");
     {
+        ui::Only a(game, "needs the game's motion vectors");
 #ifndef BFI_VK
         const int lk = gmo::LayerNow();
         int hv = !s.warpGameHud ? 0 : s.hudAuto ? 1 : 2;
         const int hw = hv;
         ui::Choice("Keep the HUD still", hv, 1, kMain, { "Off", "Automatic", "By hand" }, kHudHelp[hv]);
         if (hv != hw) { s.warpGameHud = hv != 0; if (hv) s.hudAuto = hv == 1; }
-        if (hv == 1)
+        if (game && hv == 1)
         {
             const bool none = afill::Fills(s) == false;
             ui::Note("%s", s.hudLayer && lk >= 0 ? (lk <= 2 ? "Now: the game hands its HUD over." : lk == 3 ? "Now: captured, from the frame before and after its HUD." : "Now: captured, the game's own HUD texture.") :
@@ -1125,7 +1162,7 @@ static void TabWarp(const Status &st, Settings &s)
             HudOffRow();
             HudShowRow(s);
         }
-        else if (hv == 2)
+        else if (game && hv == 2)
         {
             const bool fgNo = st.fgActive && !s.warpGameFg;
             const char *how = s.hudLayer && lk >= 0 ? (lk <= 2 ? "Now: the game hands its HUD over." : lk == 3 ? "Now: captured, from the frame before and after its HUD." : "Now: captured, the game's own HUD texture.") :
@@ -1181,12 +1218,35 @@ static void TabWarp(const Status &st, Settings &s)
             }
 #endif
         }
+        // What the choice above leaves out
+        if (!game || hv != 2 || !s.hudLayer || !s.hudCapture)
+        {
+            int none = 0;
+            if (!game || hv == 0) { ui::Only o(false, "not with Keep the HUD still: Off"); ui::Toggle("Show what is held still", none, 0, kMain, "Tints what is held still."); }
+            const bool hand = game && hv == 2;
+            ui::Only o(hand, "only with Keep the HUD still: By hand");
+#ifdef _WIN64
+            { ui::Only p(hand && s.hudLayer, "needs Lay the HUD back on top"); if (ui::g.off) ui::Toggle("Capture the HUD", none, 0, kMain, "Finds the HUD in the game's own drawing."); }
+#endif
+            if (!hand)
+            {
+                ui::Toggle("Look for it in the picture", none, 0, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held.");
+                ui::Toggle("Lay the HUD back on top", none, 0, kFull, "The scene moves under the HUD and the HUD is laid back on top, see-through parts included.");
+            }
+#ifdef _WIN64
+            ui::Only q(false, "needs Capture the HUD");
+            ui::Toggle("Also 16-bit float HUD", none, 0, kFull, "For games that draw their HUD into a 16-bit float texture, e.g. Control Resonant. Can crash other games.");
+            ui::Toggle("Full-screen passes, indexed", none, 0, kFull, "For games where the capture finds nothing, e.g. Hellraiser.");
+            ui::Toggle("Also what's drawn after it", none, 0, kFull, "For HUD parts the game draws last, straight onto the picture.");
+            ui::Toggle("Adjust the HUD", none, 0, kFull, "Curve, scale and move, for a HUD that is shown in another place than it is drawn, like in a visor.");
+#endif
+        }
 #else
         int hv = s.hudAuto ? 1 : s.hudCapture ? 2 : 0;
         const int hw = hv;
         ui::Choice("Keep the HUD still", hv, 1, kMain, { "Off", "Automatic", "By hand" }, kHudHelp[hv]);
         if (hv != hw) { s.hudAuto = hv == 1; if (hv != 1) s.hudCapture = hv == 2; }
-        if (hv == 1)
+        if (game && hv == 1)
         {
             const int how = hcv::HowNow();
             ui::Note("%s", how == 1 ? "Now: captured, from the frame before and after its HUD." : how == 2 ? "Now: captured, the game's own HUD layer." :
@@ -1194,15 +1254,22 @@ static void TabWarp(const Status &st, Settings &s)
             HudOffRow();
             HudShowRow(s);
         }
-        else if (hv == 2)
+        else if (game && hv == 2)
         {
             ui::Toggle("Look for it in the picture", s.hudFind, kDef.hudFind, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held. Takes a moment to notice a new part. Not with frame generation.");
             HudShowRow(s);
             if (st.fgActive && !s.warpGameFg) ui::Note("Frame generation is on: set Game's motion vectors to Always.");
         }
+        // What the choice above leaves out
+        if (!game || hv != 2)
+        {
+            int none = 0;
+            if (!game || hv == 0) { ui::Only o(false, "not with Keep the HUD still: Off"); ui::Toggle("Show what is held still", none, 0, kMain, "Tints what is held still."); }
+            ui::Only o(false, "only with Keep the HUD still: By hand");
+            ui::Toggle("Look for it in the picture", none, 0, kMain, "Where no HUD is given or captured: what stands still while the scene moves is held.");
+        }
 #endif
     }
-    else ui::Line(kFull, "The HUD options need the game's motion vectors.");
     ui::Toggle("Find it before effects", s.warpStillPre, kDef.warpStillPre, kFull, "Looks for the HUD before ReShade's effects, so a CRT shader's glow doesn't break it up.");
 #ifdef _WIN64
 #ifndef BFI_VK
@@ -1210,7 +1277,8 @@ static void TabWarp(const Status &st, Settings &s)
 #else
     namespace probe = vhp;
 #endif
-    if (probe::Running()) ui::Line(kFull, "Logging how the game draws its HUD ...");
+    if (!on) {}
+    else if (probe::Running()) ui::Line(kFull, "Logging how the game draws its HUD ...");
     else if (ui::Buttons(kFull, { probe::Done() > 0 ? "Log how the game draws its HUD (logged)" : "Log how the game draws its HUD" }) == 0) probe::Start();
 #endif
     ui::EndSection();
@@ -1220,8 +1288,8 @@ static void TabWarp(const Status &st, Settings &s)
         // "at most": with Less on slow edges the value is the most an edge gets
         const char *dl = game && s.warpDilAuto ? "Edge dilation, at most##dil" : "Edge dilation##dil";
         ui::Slider(dl, s.warpDilate, 0.0f, kDilMax, kDef.warpDilate, "%.1f", kMain, "Too low: a thin outline stays behind. Too high: a halo. 1-3 fits most games. Halfway and Interpolation use at most 2.", 0.5f);
-        if (game)
         {
+            ui::Only a(game, "needs the game's motion vectors");
             char b[64] = "";
             if (s.warpDilAuto) snprintf(b, sizeof(b), "frames moved up to %.2f lately", (double)g_dilAhead.load());
             ui::Toggle("Less on slow edges", s.warpDilAuto, kDef.warpDilAuto, kFull,
@@ -1235,11 +1303,12 @@ static void TabWarp(const Status &st, Settings &s)
                 gm::TuneTextNow(tt, sizeof(tt));
                 ui::Note("%s", tt[0] ? tt : "No moving edges measured yet.");
             }
-            if (s.warpTune == 2)
-                ui::Slider("Prefer less dilation", s.warpTuneLean, 0.0f, 2.0f, kDef.warpTuneLean, "%.1f texels", kFull, "Uses this much less than the best value found, because too much shows more than too little.", 0.5f);
+            { ui::Only o(s.warpTune == 2, "only with Self-tune dilation: Adjust");
+              ui::Slider("Prefer less dilation", s.warpTuneLean, 0.0f, 2.0f, kDef.warpTuneLean, "%.1f texels", kFull, "Uses this much less than the best value found, because too much shows more than too little.", 0.5f); }
             ui::Toggle("Keep shadows with the object", s.warpShade, kDef.warpShade, kMain, "Only where a shadow flickers behind a car or a character. Costs graphics card time.");
             ui::Toggle("Keep contact edges", s.warpContact, kDef.warpContact, kFull, "Where a car or a foot meets the ground, the ground no longer drags the lower outline along.");
-            if (s.warpContact) ui::Toggle("Show contact edges", s.warpVecDebug, 0, kFull, "Tints ground that is kept in place in magenta. Only for looking.");
+            { ui::Only o(s.warpContact != 0, "needs Keep contact edges");
+              ui::Toggle("Show contact edges", s.warpVecDebug, 0, kFull, "Tints ground that is kept in place in magenta. Only for looking."); }
 #ifndef BFI_VK
             ui::Toggle("Smooth moved edges", s.warpSmooth, kDef.warpSmooth, kFull, "Softens the hard, stepped outline around things on moved flashes.");
 #endif
@@ -1248,8 +1317,8 @@ static void TabWarp(const Status &st, Settings &s)
     ui::EndSection();
 
     ui::Section("Motion");
-    if (game)
     {
+        ui::Only a(game, "needs the game's motion vectors");
         ui::Slider("Motion vector scale", s.warpGameScale, 0.25f, 2.0f, kDef.warpGameScale, "%.3f", kFull, "Leave at 1. Change it only if moved flashes overshoot or fall short in every scene.");
         ui::Toggle("Check the vector scale", s.warpScaleChk, kDef.warpScaleChk, kFull, "Measures which scale fits this game and shows the result. Changes nothing on screen.");
         if (s.warpScaleChk)
@@ -1259,10 +1328,11 @@ static void TabWarp(const Status &st, Settings &s)
             ui::Note("%s", tt[0] ? tt : "Measuring: move or turn the camera.");
         }
         ui::Toggle("Measured where it's wrong", s.warpMeasFix, kDef.warpMeasFix, kFull, "Only for games where the character stutters while the scene moves smoothly. Uses the measured motion there.");
-        if (s.warpMeasFix) ui::Toggle("Show where it is used", s.warpVecDebug, 0, kFull, "Orange: the measured motion is used. Yellow: the two disagree, and the game's is kept. Only for looking.");
+        { ui::Only o(s.warpMeasFix != 0, "needs Measured where it's wrong");
+          ui::Toggle("Show where it is used", s.warpVecDebug, 0, kFull, "Orange: the measured motion is used. Yellow: the two disagree, and the game's is kept. Only for looking."); }
     }
-    if (moving)
     {
+        ui::Only a(moving, "not with Interpolation");
         ui::Toggle("Whole pixels", s.warpWholePx, kDef.warpWholePx, kFull, "Moved flashes stay as sharp as the original, but fine detail steps by whole pixels.");
         ui::Slider("Snap moves across", s.warpSnapX, 0.0f, 16.0f, kDef.warpSnapX, s.warpSnapX > 0.0f ? "%.2f px" : "off", kFull, "With a CRT shader: set it to the width of the mask, so the mask stays in place. 0: off.");
         ui::Slider("Snap moves up and down", s.warpSnapY, 0.0f, 16.0f, kDef.warpSnapY, s.warpSnapY > 0.0f ? "%.2f px" : "off", kFull, "With a CRT shader: set it to the scanline width, so the scanlines don't break up. 0: off.");
@@ -1279,6 +1349,7 @@ static void TabWarp(const Status &st, Settings &s)
     ui::EndSection();
 
     ui::Section("CRT-Standalone");
+    if (s.crtHandoff) ui::g.off = nullptr;      // on: it can always be turned off
     {
 #ifndef BFI_VK
         const int cs = s.crtHandoff ? crt::StateNow() : 0;
@@ -1404,13 +1475,13 @@ static void TabHelp(const Status &st, Settings &s)
 
     ui::Section("On-screen display");
     ui::Toggle("Show it", s.osd, kDef.osd, kMain, "Frame rate, lost frames, frame-time graph and load, over the game. ({osd})");
-    if (s.osd)
     {
+        ui::Only a(s.osd != 0, "needs the on-screen display");
         ui::Choice("Position", s.osdCorner, kDef.osdCorner, kMain, { "Top left", "Top right", "Bottom left", "Bottom right", "Random" }, "Where the display sits. Random: one of the four corners, chosen again at each start, to protect an OLED screen.");
         ui::Toggle("Frame-time graph", s.osdGraph, kDef.osdGraph, kFull, "Shows the time of each frame as a line.");
         ui::Toggle("CPU / GPU load", s.osdLoads, kDef.osdLoads, kFull, "Shows how busy the processor and the graphics card are.");
         ui::Slider("Size", s.osdScale, 0.75f, 2.5f, kDef.osdScale, "%.2f", kFull, "The size of the display.");
-        if (ui::Buttons(kFull, { "Reset totals" }) == 0) Osd::ResetTotals(Now());
+        if (s.osd && ui::Buttons(kFull, { "Reset totals" }) == 0) Osd::ResetTotals(Now());
     }
     ui::EndSection();
 
