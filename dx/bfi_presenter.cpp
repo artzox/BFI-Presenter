@@ -311,7 +311,7 @@ struct PsoJob
 static std::shared_ptr<PsoJob> StartPsos(ID3D12RootSignature *root, ID3DBlob *vs, ID3DBlob *cbs[kBlobN], int first, DXGI_FORMAT mainFmt, DXGI_FORMAT passFmt);
 }
 
-#define BFI_ADDON_VERSION "1.1.0-t93"
+#define BFI_ADDON_VERSION "1.1.0-t94"
 
 // ---------------------------------------------------------------- settings
 struct Settings
@@ -5870,6 +5870,7 @@ static void *DirectSlot(void **vt, int idx)
     if (!pr) pr = vt[idx];
     char why[96];
     void *u = MakeUnhookedEntry(pr, why, sizeof(why));
+    if (idx == VT_SetColorSpace1) LOGI("BFI Presenter: direct SetColorSpace1: %s%s", why, u ? "" : " -- overlay hooks stay in the path");
     if (!u) u = pr;
     if (n < 48) cache[n++] = { vt, idx, u };
     LeaveCriticalSection(&cs);
@@ -12320,6 +12321,7 @@ struct InlineHookLift
 static int InsnLength(const BYTE *p, int *ripDisp)
 {
     *ripDisp = -1;
+    if (p[0] == 0xF3 && p[1] == 0x0F && p[2] == 0x1E && (p[3] == 0xFA || p[3] == 0xFB)) return 4;      // endbr64 / endbr32
     int i = 0;
     bool opsize = false, rexw = false;
     while (p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3) { if (p[i] == 0x66) opsize = true; i++; }
@@ -17650,6 +17652,16 @@ static DXGI_FORMAT Hdr12ResizeFormat(IDXGISwapChain *sc, DXGI_FORMAT f)
     return (on && sdr8) ? DXGI_FORMAT_R10G10B10A2_UNORM : f;
 }
 
+// The presenter's own SetColorSpace1, straight to DXGI like its Present and ResizeBuffers1: in Resident Evil 4, Steam's hook
+// of it called into the window from the game's resize and never came back, so the game hung at its start. With ShowOverlays
+// the hooks stay in the path: the overlays learn there that the picture is HDR.
+static HRESULT OwnSetCS1(IDXGISwapChain3 *sc, DXGI_COLOR_SPACE_TYPE cs)
+{
+    OwnCall own;
+    if (!g_shared.bypassResizeHooks || g_shared.showOverlays) return o_SetCS1(sc, cs);
+    return ((PFN_SetCS1)DirectSlot(*(void ***)sc, VT_SetColorSpace1))(sc, cs);
+}
+
 // After a real resize: ST.2084 on the HDR10 buffers, or the game's own colour space again when the conversion ended.
 static void Hdr12ApplyColorSpace(IDXGISwapChain *sc, bool wasOn)
 {
@@ -17660,13 +17672,13 @@ static void Hdr12ApplyColorSpace(IDXGISwapChain *sc, bool wasOn)
     OwnCall own;
     if (g_hdrUp.load())
     {
-        const HRESULT hr = o_SetCS1(s3, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        const HRESULT hr = OwnSetCS1(s3, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
         LOGI("BFI Presenter: SDR to HDR: real buffers set to HDR10 (0x%08lX)", (unsigned long)hr);
     }
     else if (wasOn)
     {
         const int cs = g_cs12.load();
-        o_SetCS1(s3, cs >= 0 ? (DXGI_COLOR_SPACE_TYPE)cs : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        OwnSetCS1(s3, cs >= 0 ? (DXGI_COLOR_SPACE_TYPE)cs : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
     }
 }
 
@@ -18816,8 +18828,7 @@ static HRESULT STDMETHODCALLTYPE hk_SetCS1(IDXGISwapChain3 *sc, DXGI_COLOR_SPACE
                 g_stageFmt = DXGI_FORMAT_R10G10B10A2_UNORM;
                 if (!was)
                 {
-                    OwnCall own;
-                    o_SetCS1(sc, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    OwnSetCS1(sc, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
                     LOGI("BFI Presenter: SDR to HDR on -- the game set the SDR colour space on its 10-bit buffers");
                 }
                 return S_OK;
