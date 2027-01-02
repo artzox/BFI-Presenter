@@ -101,7 +101,7 @@ Also tested and working with the standard setup above. Their notes weren't recor
 | Game | Notes |
 | --- | --- |
 | Ashen | Standard setup |
-| Assassin's Creed Unity | Standard setup. With RenoDX DLSS (`renodx-dlss.addon64`) it can freeze on a black screen while starting: end it in Task Manager and start it again. If it keeps happening, take that add-on out, start the game once, then put it back |
+| Assassin's Creed Unity | Standard setup. v1.1.0: recommended **Fill them with: Automatic** and **Keep the HUD still: Automatic**. The game has no motion vectors, so the presenter makes them from its depth and camera: filled flashes now follow the characters as well as the camera, and the HUD stays still. Small errors remain: shoes can flicker, clouds can show a streak, and markers placed in the world move a little. With RenoDX DLSS (`renodx-dlss.addon64`) it can freeze on a black screen while starting: end it in Task Manager and start it again. If it keeps happening, take that add-on out, start the game once, then put it back |
 | Blade of Darkness (2021 remaster) | Standard setup |
 | Blair Witch | Standard setup |
 | Castlevania: Belmont's Curse (demo) | Standard setup |
@@ -189,6 +189,7 @@ How the HUD is kept still on filled and in-between flashes, with the game's own 
 | Exodus (demo) (v1.0.66) | Steady with its HUD curve, scale and move set and **Also what's drawn after it** on; the crosshair and in-scene markers move with the scene | The game's HUD texture, bent and scaled onto the screen, and what it draws after it |
 | Control: Resonant (v1.0.65) | Steady with **Also 16-bit float HUD** on, prompts and button hints included (v1.0.65; before, they doubled), except a faint blue glow beside the button hints | The game's 16-bit float HUD texture, copied again after each later pass into it |
 | Returnal (v1.0.73) | Works: its HUD held still, also where the game redraws it only now and then. With RenoDX, leave its **B8G8R8A8_TYPELESS** resource upgrade on ([notes](#returnal)). Prompts placed in the world move with the scene | The game's HUD texture |
+| Assassin's Creed Unity (DX11) (v1.1.0) | Steady; markers placed in the world still move a little | The game's HUD texture |
 | God of War (2018) (DX11) | Works; see-through parts held as rendered | The frame before and after the HUD |
 | Indiana Jones and the Great Circle (Vulkan) | Steady, with and without frame generation (v1.1.0) | The game's own HUD layer |
 | DriveClub-PC (Vulkan) | Only the speedometer and route arrow (the rest of its HUD is blended into the picture before the capture sees it) | The frame before and after the HUD passes |

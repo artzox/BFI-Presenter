@@ -44,7 +44,7 @@ New settings files start with the automatic settings. A file from an older versi
 - **[DX] [Vulkan] On-screen display:** shows how missing flashes are filled, and **Random** puts it in another corner at each start, to protect an OLED screen.
 - **[DX] [Vulkan] For bug reports:** frame capture (Ctrl+Shift+G) also in DirectX 11 games with DLSS and in Vulkan games.
 - **[Manager] 1.3.27:** the tested games list of this release.
-- **[Docs]** Settings guide: the new window with pictures of every tab, where to find each setting, and the new names. Example ini. Tested games: HUD results with Automatic, Resident Evil 4, Indiana Jones, Until Dawn, Directive 8020, The Last of Us Part I, Dead Space, The Callisto Protocol, Returnal (with RenoDX, leave its B8G8R8A8_TYPELESS upgrade on: turned off, as advised before, the picture goes dark at low health).
+- **[Docs]** Settings guide: the new window with pictures of every tab, where to find each setting, and the new names. Example ini. Tested games: HUD results with Automatic, Assassin's Creed Unity, Resident Evil 4, Indiana Jones, Until Dawn, Directive 8020, The Last of Us Part I, Dead Space, The Callisto Protocol, Returnal (with RenoDX, leave its B8G8R8A8_TYPELESS upgrade on: turned off, as advised before, the picture goes dark at low health).
 
 ## [1.0.79] — 2026-12-24
 
