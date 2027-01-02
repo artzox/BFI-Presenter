@@ -84,6 +84,7 @@ Every game below was tested on an RTX 5080 with a Sony A95L at a fixed 120 Hz, w
 | Legacy of Kain: Soul Reaver 1 & 2 Remastered | Working (OpenGL) | — | v1.0.3 | With DLSS 5: Half + Lowest latency. Without: Refresh + Lowest latency + Later release (Smooth stutters more) |
 | Heretic II | Working (OpenGL, 32-bit) | — | v1.0.3 | `BFIPresenter.addon32` |
 | DOOM 3: BFG Edition | Working (OpenGL, 32-bit) | — | v1.0.4 | `BFIPresenter.addon32`; NVIDIA profile: Vulkan/OpenGL present method = Prefer layered on DXGI swapchain (else about 30 fps) |
+| The Curse of Monkey Island Remastered | Working (OpenGL) | — | v1.1.0 | The game is `bin\scummvm.exe`; the .exe in the main folder is only its launcher. ReShade as `opengl32.dll` and `BFIPresenter.addon64` go into `bin`. NVIDIA profile **for `scummvm.exe`**: Vulkan/OpenGL present method = Prefer layered on DXGI swapchain, else BFI runs but can't be seen ([notes](#opengl-games-v103)) |
 | Clive Barker's Undying | Working (DX11 via dgVoodoo, 32-bit) | — | v1.0.3 | `BFIPresenter.addon32`; G-SYNC off for the game (Fixed refresh + VSync Force on), or Queue one refresh ahead |
 | DARQ | Working (DX11, 32-bit) | — | v1.0.18 | `BFIPresenter.addon32`; v1.0.18 or newer (the game makes a second swap chain at start); ReShade's overlay may react late to the mouse and keyboard in this game, with or without the presenter |
 | RPCS3 | Working (Vulkan) | — | — | Vulkan layer; `BFIPresenter.ini` next to the emulator's .exe. RPCS3 presents each frame twice (the overlay shows 120 for 60 fps). Killzone 2: automatic frame cap. inFamous (44–60 fps): Half, which stops the automatic cap switching between 30 and 60; v1.1.0 no longer gets stuck at 30 fps there. Realtime GPU priority isn't used: RPCS3 uses the compute queue family itself (v1.0.29) |
@@ -599,6 +600,7 @@ How the HUD is kept still on filled and in-between flashes, with the game's own 
 - **Legacy of Kain: Soul Reaver 1 & 2 Remastered:** works together with the DLSS 5 add-ons, which lower the frame rate well below 120. With DLSS 5 use Half + Lowest latency; without it the game holds 120, so use Refresh + Lowest latency + Later release. Frame pacing Smooth stutters more in this game.
 - **Heretic II** (32-bit): works with `BFIPresenter.addon32`.
 - **DOOM 3: BFG Edition** (32-bit): the presenter's presents blocked for 30–45 ms and held the game at about 30 fps until the game's NVIDIA profile had *Vulkan/OpenGL present method* set to *Prefer layered on DXGI swapchain* (the Manager sets it when installing). Runs at full rate after that.
+- **BFI says it is running, but nothing changes on the screen:** the same NVIDIA setting is missing, or it was made for the wrong .exe (a launcher instead of the game). Without it the driver can show the game's own picture over the presenter's. Seen in The Curse of Monkey Island Remastered.
 
 ### DARQ
 
