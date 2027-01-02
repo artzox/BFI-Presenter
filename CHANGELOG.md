@@ -9,15 +9,26 @@ Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply 
 
 ## [1.1.0] — 2027-01-02 (Manager 1.3.27)
 
-**Happy New Year! One of the biggest updates yet: missing frames fill themselves and the HUD stays still, both without any setting up, and the settings window is new.**
+**Happy New Year! One of the biggest updates yet: a completely new settings window, missing frames that fill themselves, and a HUD that stays still without any setting up.**
+
+### A new settings window
+
+Rebuilt from the ground up, and the same in DirectX and Vulkan games. The [settings guide](https://github.com/artzox/BFI-Presenter/blob/main/docs/settings-guide.md#the-settings-window) shows every tab with pictures.
+
+- **[DX] [Vulkan] Simple and Full.** **Simple** shows the settings most people need, each with a line of help under it, and opens the rest of a section with one click. **Full** shows all of them and explains the one you point at. The choice is kept for all games.
+- **[DX] [Vulkan] A status box at the top.** Whether the flashes are on time, the frame rate, the graphics card's load, the delay, how missing flashes are filled and what limits the game. When something is wrong it says what, often with a button that fixes it, and a click on a line opens the settings it is about.
+- **[DX] [Vulkan] Four clear tabs:** **Picture**, **Frame pacing**, **Fill missing frames** and **Help**. Settings that can't be used at the moment aren't shown, and many have shorter, clearer names.
+- **[DX] [Vulkan] Undo, and a reset beside everything you changed.** The bottom line says how many changes aren't saved yet, with **Reload ini**, **Undo** and **Save** next to it.
+- **[DX] [Vulkan] Shortcut keys can be changed.** Under **Help**: click a key and press the new one. It counts for all games; for one game only, set it in its `BFIPresenter.ini` (`KeyBfi=Ctrl+Shift+B` and so on).
+- **[DX] [Vulkan] Help in one place.** The guide, the videos, the tested games, the on-screen display, and everything for a bug report: mark a moment, timing log, cost test, log folder.
+
+### Filling missing frames, the HUD and everything else
 
 New settings files start with the automatic settings. A file from an older version keeps what you had: turn on **Try the default settings** (Fill missing frames) to compare, or choose **Automatic** yourself.
 
 - **[DX] [Vulkan] New: missing flashes filled automatically.** **Fill them with: Automatic** (`FrameWarpFillAuto`): repeats the last frame while the game has one for every flash, moves it (frame warp) when a few are missing, and uses Halfway when many are. It works in games that hand over their motion vectors (DLSS games); elsewhere it repeats the last frame, and frame warp can still be chosen by hand.
 - **[DX] [Vulkan] New: Halfway.** `FrameWarpHalfway`, between frame warp and interpolation: every flash comes half a game frame later, and in return no picture is guessed further ahead than half a frame. Quick turns are steadier and a stop snaps back less.
 - **[DX] [Vulkan] New: the HUD held still automatically.** **Keep the HUD still: Automatic** (`HudAuto`) uses what the game hands over, else the game's own HUD texture, else what stands still in the picture. Games known to need something special are set up already. If a game crashes or freezes soon after the capture began, it is switched off for that game and the window offers to try again.
-- **[DX] [Vulkan] New settings window.** The same in both versions: four tabs, **Simple** with the settings most people need and a line of help for each, **Full** with all of them, a status box that says what is happening, what limits the game and what to do about it, a reset beside everything you changed, and **Undo**.
-- **[DX] [Vulkan] Shortcut keys can be changed.** Under **Help**, for all games, or for one game in its `BFIPresenter.ini` (`KeyBfi=Ctrl+Shift+B` and so on).
 - **[DX] [Vulkan] New defaults.** Gain 0.8 (0.5 before), **Furthest ahead** 1.0 (0.8 before), and for new settings files the two Automatic choices above.
 - **[DX] [Vulkan] Interpolation draws from both frames.** `FrameWarpInterpolateBoth` (**Draw from both frames**, on by default): each place is taken from the frame that shows it, so gaps between an arm and the body, hair, thin things and shadows look cleaner, and the HUD stays out of it. It costs a little more graphics card time and goes back to the simple way for a while if that gets too much.
 - **[DX] Filling costs less.** A moved flash takes about half the graphics card time it did, and frame warp much less video memory where the HUD comes from the game's own texture (47 instead of 189 MB for it at 4K).
