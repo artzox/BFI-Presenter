@@ -1536,7 +1536,7 @@ static void Draw()
         const float w = ui::TextW("Simple") + ui::TextW("Full") + ui::TextW("BFI off") + pad * 3.0f + em;
         ImGui::AlignTextToFramePadding();
         #ifndef BFI_VK
-        ImGui::TextUnformatted("BFI Presenter " BFI_ADDON_VERSION);
+        ImGui::TextUnformatted("BFI Presenter v" BFI_ADDON_VERSION);      // the Manager reads the add-on's version from this text: keep "BFI Presenter v"
 #else
         ImGui::TextUnformatted("BFI Presenter " BFI_VERSION " Vulkan");
 #endif

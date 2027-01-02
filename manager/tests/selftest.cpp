@@ -86,6 +86,7 @@ int wmain(int argc, wchar_t **argv)
     Source src = SourceFromFolder(rel);
     printf("source dx=%s vk=%s\n", src.dxVersion.c_str(), src.vkVersion.c_str());
     CHECK(!src.dxDir.empty() && !src.vkDir.empty() && !src.dxVersion.empty(), "release folder recognised");
+    CHECK(isdigit((unsigned char)src.dxVersion[0]) && src.dxVersion == src.vkVersion, "the release's versions read from its files (add-on %s, layer %s)", src.dxVersion.c_str(), src.vkVersion.c_str());
 
     // install, update, revert, remove
     std::string e = InstallOrUpdate(*wf, src);
