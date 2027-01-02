@@ -563,9 +563,8 @@ static void on_barrier(command_list *cl, uint32_t count, const resource *res, co
                     // texture the capture copies stays empty (Returnal: its HUD moved with the scene, and the scene copy held all of it)
                     static bool renoChecked = false;
                     if (!renoChecked) { renoChecked = true; if (RenoDxLoaded())
-                        LOGW("BFI Presenter: HUD capture: RenoDX is loaded -- with its resource upgrades on, the game draws into RenoDX's own copies of its "
-                             "textures, and the HUD texture captured here stays empty. If the HUD isn't held still, set RenoDX's B8G8R8A8_TYPELESS upgrade "
-                             "to Off (its Advanced settings, Resource Upgrades; restart the game)"); }
+                        LOGW("BFI Presenter: HUD capture: RenoDX is loaded -- where its resource upgrades have the game draw into RenoDX's own copies of its "
+                             "textures, the HUD texture captured here can stay empty. The HUD is then looked for in the picture (Keep the HUD still: Automatic)"); }
                 }
                 if (UiLater(k)) { uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
                 else if (gmo::CaptureUi((ID3D12GraphicsCommandList *)(uintptr_t)cl->get_native(), u, k)) { secUi++; uiCopied[k] = u; uiCopiedAt[k] = presents.load(); }
