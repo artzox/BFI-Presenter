@@ -24,14 +24,6 @@ static bool NoteSF(const char *l, float *v, float a, float b, const char *f, ImG
 static bool Find(const std::string &t, float &x, float &y) { hits.clear(); Run(1); for (auto &h : hits) if (h.t == t || (t[0] == '|' && h.t.size() > t.size() && h.t.compare(h.t.size() - t.size(), t.size(), t) == 0)) { x = h.x; y = h.y; return true; } return false; }
 static bool Shows(const std::string &t) { float x, y; return Find(t, x, y); }
 static bool ShowsPart(const std::string &t) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.find(t) != std::string::npos) return true; return false; }
-// A row with its control (Full shows the ones that don't apply as grey text with the reason)
-static bool Live(const std::string &row) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, row.size() + 1, row + "|") == 0) return true; return false; }
-static bool Grey(const std::string &row, const std::string &why)
-{
-    hits.clear(); Run(1);
-    for (size_t i = 0; i + 1 < hits.size(); i++) if (hits[i].t == "text|" + row && hits[i + 1].t.find("text|" + why) == 0) return true;
-    return false;
-}
 static bool Click(const std::string &t)
 {
     float x, y;

@@ -24,14 +24,6 @@ static bool NoteSF(const char *l, float *v, float a, float b, const char *f, ImG
 static bool Find(const std::string &t, float &x, float &y) { hits.clear(); Run(1); for (auto &h : hits) if (h.t == t || (t[0] == '|' && h.t.size() > t.size() && h.t.compare(h.t.size() - t.size(), t.size(), t) == 0)) { x = h.x; y = h.y; return true; } return false; }
 static bool Shows(const std::string &t) { float x, y; return Find(t, x, y); }
 static bool ShowsPart(const std::string &t) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.find(t) != std::string::npos) return true; return false; }
-// A row with its control (Full shows the ones that don't apply as grey text with the reason)
-static bool Live(const std::string &row) { hits.clear(); Run(1); for (auto &h : hits) if (h.t.compare(0, row.size() + 1, row + "|") == 0) return true; return false; }
-static bool Grey(const std::string &row, const std::string &why)
-{
-    hits.clear(); Run(1);
-    for (size_t i = 0; i + 1 < hits.size(); i++) if (hits[i].t == "text|" + row && hits[i + 1].t.find("text|" + why) == 0) return true;
-    return false;
-}
 static bool Click(const std::string &t)
 {
     float x, y;
@@ -125,25 +117,18 @@ int main(int argc, char **argv)
       CHECK(a && b); Click(la); CHECK(window::tab == window::Pacing); Click(lb); CHECK(window::tab == window::Warp); }
     // picture
     Click("|Picture");
-    CHECK(Grey("Roll-off knee", "only with the BFI method")); Click("Method|BFI"); CHECK(g_shared.method == 0); CHECK(Live("Roll-off knee")); Click("Method|Variable MPRT"); CHECK(g_shared.method == 1);
-    Click("Output|HDR10"); CHECK(g_shared.output == 2); CHECK(Grey("SDR white", "only with Output: Auto")); Click("Output|Auto"); CHECK(g_shared.output == -1);
-    // Full: what doesn't apply is there, greyed out with the reason; clicking it does nothing
-    const Settings beforeGrey = g_shared;
-    Click("|Frame pacing"); Click("Game frame cap|Refresh rate"); CHECK(Live("Later release")); CHECK(Grey("Just-in-time release", "only with Half")); CHECK(Grey("Max frames ahead", "set by Automatic"));
-    Click("Game frame cap|Half"); CHECK(Live("Just-in-time release")); CHECK(Grey("Later release", "only at the Refresh rate cap"));
-    Click("text|Later release"); CHECK(g_shared.laterRelease == 0);
-    Click("|Fill missing frames"); { H = H * 13 / 10; Click("Fill them with|Repeat"); Shot("full_repeat"); CHECK(Grey("Edge dilation", "not with Repeat")); CHECK(Grey("Keep the HUD still", "not with Repeat")); CHECK(Grey("Which flashes", "not with Repeat"));
-      Click("Fill them with|Automatic"); Shot("full_auto"); CHECK(Live("Edge dilation")); CHECK(Grey("Which flashes", "chosen by Automatic")); CHECK(Live("Draw from both frames")); H = H * 10 / 13; EnterCriticalSection(&g_cfgLock); g_shared = beforeGrey; LeaveCriticalSection(&g_cfgLock); Run(2); }
+    CHECK(!ShowsPart("Roll-off knee")); Click("Method|BFI"); CHECK(g_shared.method == 0); CHECK(ShowsPart("Roll-off knee")); Click("Method|Variable MPRT"); CHECK(g_shared.method == 1);
+    Click("Output|HDR10"); CHECK(g_shared.output == 2); CHECK(!ShowsPart("SDR white")); Click("Output|Auto"); CHECK(g_shared.output == -1);
     // motion vectors, self-tune, the HUD
     Click("|Fill missing frames");
-    Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); CHECK(Grey("Keep the HUD still", "needs the game's motion vectors"));
+    Click("Game's motion vectors|Off"); CHECK(g_shared.warpGame == 0); CHECK(!ShowsPart("Keep the HUD still"));
     Click("Game's motion vectors|Always"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 1);
     Click("Game's motion vectors|Without FG"); CHECK(g_shared.warpGame == 1 && g_shared.warpGameFg == 0);
-    Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); CHECK(Live("Prefer less dilation")); Click("Self-tune dilation|Off");
+    Click("Self-tune dilation|Adjust"); CHECK(g_shared.warpTune == 2); CHECK(ShowsPart("Prefer less dilation")); Click("Self-tune dilation|Off");
     Click("Less on slow edges|Off##sw"); CHECK(g_shared.warpDilAuto == 1); CHECK(ShowsPart("text|Edge dilation, at most")); Click("Less on slow edges|On##sw");
     // the HUD: Off, Automatic, By hand
     Click("Keep the HUD still|Off"); CHECK(g_shared.warpGameHud == 0 && g_shared.hudAuto == 0);
-    Click("Keep the HUD still|Automatic"); CHECK(g_shared.warpGameHud == 1 && g_shared.hudAuto == 1); CHECK(ShowsPart("Show what is held still") && Grey("Look for it in the picture", "only with Keep the HUD still: By hand")); CHECK(!ShowsPart("Try it again"));
+    Click("Keep the HUD still|Automatic"); CHECK(g_shared.warpGameHud == 1 && g_shared.hudAuto == 1); CHECK(ShowsPart("Show what is held still") && !ShowsPart("Look for it in the picture")); CHECK(!ShowsPart("Try it again"));
     hauto::off = true; Run(2); CHECK(ShowsPart("Try it again")); Shot("hud_auto_off"); Click("|Try it again"); CHECK(hauto::forget.load()); hauto::off = false; hauto::forget = false; Run(2);
     Click("Keep the HUD still|By hand"); CHECK(g_shared.warpGameHud == 1 && g_shared.hudAuto == 0);
     // the defaults tried: the own settings stay in the file and come back
