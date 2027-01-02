@@ -188,7 +188,11 @@ struct App {
     bool refDone = false;                  // guarded by lock
     std::string refErr, refTag;            // guarded by lock
     std::vector<std::wstring> refPending;
-    // install question (NVIDIA settings)
+    // CRT-Standalone / Film-Standalone: downloaded by the worker, then fxThen goes on with the install
+    bool fxDone = false;                   // guarded by lock
+    std::string fxErr;                     // guarded by lock
+    std::function<void(const std::string &)> fxThen;   // gets the download's error text, or ""
+    // install question (NVIDIA settings, shaders)
     std::vector<std::wstring> instPending;
     bool openInstall = false;
     // online / anti-cheat warning before installing
@@ -220,7 +224,7 @@ struct Job {
     std::string title;
     std::vector<std::wstring> roots;
     size_t next = 0;
-    int ok = 0, fail = 0, nvFail = 0;
+    int ok = 0, fail = 0, nvFail = 0, fxOk = 0, fxFail = 0;
     std::string firstErr, nvErr, note, current;
     std::function<std::string(Game &, Job &)> fn;      // "" = done, else the error
     std::function<void(Job &)> finish;                 // after the last game (or Cancel)
@@ -461,6 +465,22 @@ static void StartREFramework(const std::vector<std::wstring> &roots)
     });
 }
 
+static void StartEffects(int mask, std::function<void(const std::string &)> then)
+{
+    if (g_app.busy) return;
+    JoinWorker();
+    g_app.busy = true;
+    g_app.fxThen = std::move(then);
+    SetBusy("Getting the shaders...");
+    g_app.worker = std::thread([mask] {
+        std::string e = EnsureEffects(mask, SetBusy);
+        std::lock_guard<std::mutex> l(g_app.lock);
+        g_app.fxErr = e;
+        g_app.fxDone = true;
+        g_app.busy = false;
+    });
+}
+
 // getRelease false: only look (a folder picked by hand stays in use; a new Manager is still offered).
 static void StartFetch(bool getRelease = true)
 {
@@ -489,6 +509,7 @@ static void StartFetch(bool getRelease = true)
                     g_app.busyText = p;
                 });
         }
+        CheckEffectVersions();
         std::lock_guard<std::mutex> l(g_app.lock);
         g_app.fetched = s;
         g_app.remoteTag = rr.tag;
@@ -590,6 +611,13 @@ static void PollWorker()
                      });
         }
         g_app.rsPending.clear();
+    }
+    if (g_app.fxDone)
+    {
+        g_app.fxDone = false;
+        auto then = std::move(g_app.fxThen);
+        g_app.fxThen = nullptr;
+        if (then) then(g_app.fxErr);
     }
     if (g_app.refDone)
     {
@@ -1741,15 +1769,23 @@ static std::string BatchSkip(const Game &g)
 
 static bool IsGlAddon(const Game &g) { return (g.apis & ApiGL) && (g.route == Route::Addon64 || g.route == Route::Addon32); }
 
+static std::string EffectNames(int mask)
+{
+    std::string n;
+    for (int i = 0; i < kEffects; i++) if (mask & (1 << i)) n += (n.empty() ? "" : " and ") + std::string(kEffect[i].name);
+    return n;
+}
+
 // Install or update, then (if chosen) set G-SYNC off / Vertical Sync Force on in each game's NVIDIA profile,
 // and for OpenGL games the Vulkan/OpenGL present method to Prefer layered on DXGI swapchain.
-static void RunInstall(const std::vector<Game *> &list, bool nvGsync, bool nvVsync, bool nvGl, bool rsVk = false, bool nvPower = false)
+static void RunInstall(const std::vector<Game *> &list, bool nvGsync, bool nvVsync, bool nvGl, bool rsVk = false, bool nvPower = false,
+                       int fxMask = 0, const std::string &fxErr = "")
 {
     std::vector<std::wstring> roots;
     for (auto *g : list) roots.push_back(g->root);
     std::string one = list.size() == 1 ? list[0]->name : "";
     StartJob("Installing BFI Presenter in " + std::to_string(roots.size()) + " games...", roots,
-             [nvGsync, nvVsync, nvGl, rsVk, nvPower](Game &g, Job &j) {
+             [nvGsync, nvVsync, nvGl, rsVk, nvPower, fxMask](Game &g, Job &j) {
                  std::string e = InstallOrUpdate(g, g_app.src);
                  if (!e.empty()) return e;
                  // Vulkan games: ReShade's Vulkan layer for the settings window, unless the tested list says the game
@@ -1757,6 +1793,12 @@ static void RunInstall(const std::vector<Game *> &list, bool nvGsync, bool nvVsy
                  if (rsVk && g.route == Route::Vulkan && g_app.vk.reshadeLayer && !g.reshadeVkIni &&
                      g.tested.find("without ReShade") == std::string::npos)
                      SetReShadeVulkan(g, true, nullptr);
+                 if (fxMask)
+                 {
+                     const std::string fe = InstallEffects(g, fxMask);
+                     if (fe.empty()) j.fxOk++;
+                     else { j.fxFail++; if (j.note.empty()) j.note = g.name + ": " + fe; }
+                 }
                  const bool gl = nvGl && IsGlAddon(g);
                  if (g_app.nvOk && (nvGsync || nvVsync || gl || nvPower))
                  {
@@ -1766,7 +1808,7 @@ static void RunInstall(const std::vector<Game *> &list, bool nvGsync, bool nvVsy
                  }
                  return std::string();
              },
-             [one, nvGsync, nvVsync, nvGl, nvPower](Job &j) {
+             [one, nvGsync, nvVsync, nvGl, nvPower, fxMask, fxErr](Job &j) {
                  g_app.vk = DetectVulkanLayer();
                  std::string m = (!one.empty() && j.ok == 1) ? "Installed in " + one + "." : JobSummary(j, "Installed or updated");
                  if (!one.empty() && j.fail) m = "Failed: " + j.firstErr;
@@ -1774,7 +1816,12 @@ static void RunInstall(const std::vector<Game *> &list, bool nvGsync, bool nvVsy
                  else if (j.ok && (nvGsync || nvVsync || nvPower) && g_app.nvOk)
                      m += std::string(" NVIDIA:") + (nvGsync ? " G-SYNC off" : "") + (nvVsync ? " VSync force on" : "") +
                           (nvPower ? " power: prefer maximum performance" : "") + (nvGl ? " (OpenGL: present layered on DXGI)" : "") + ".";
-                 g_app.SetMsg(m, j.fail || j.nvFail);
+                 if (j.fxOk)
+                     m += " " + EffectNames(fxMask) + " added" + (j.fxFail ? " in " + std::to_string(j.fxOk) + (j.fxOk == 1 ? " game" : " games") : std::string()) +
+                          ": turn " + (fxMask == 3 ? "them" : "it") + " on in ReShade's list in the game (Home key).";
+                 if (j.fxFail) m += " Shaders not added in " + std::to_string(j.fxFail) + (j.fxFail == 1 ? " game. " : " games. ") + j.note;
+                 if (!fxErr.empty()) m += " Shaders not added. " + fxErr;
+                 g_app.SetMsg(m, j.fail || j.nvFail || j.fxFail || !fxErr.empty());
                  if (j.nvFail && NvNeedsAdmin(j.nvErr)) g_app.needAdmin = true;
              });
 }
@@ -1870,7 +1917,7 @@ static void DrawRiskQuestion()
 static void RequestInstallNow(const std::vector<Game *> &list)
 {
     if (list.empty()) return;
-    bool ask = g_app.nvOk && LoadSetting(L"NvAskOnInstall", L"1") == L"1";
+    bool ask = LoadSetting(L"NvAskOnInstall", L"1") == L"1";
     if (ask)
     {
         g_app.instPending.clear();
@@ -1886,8 +1933,8 @@ static void RequestInstallNow(const std::vector<Game *> &list)
 
 static void DrawInstallQuestion()
 {
-    static bool open = false;
-    if (g_app.openInstall) { g_app.openInstall = false; ImGui::OpenPopup("Install BFI Presenter"); open = true; }
+    static bool open = false, asked = false;
+    if (g_app.openInstall) { asked = true; g_app.openInstall = false; ImGui::OpenPopup("Install BFI Presenter"); open = true; }
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(ImGui::GetFontSize() * 34, 0), ImGuiCond_Appearing);
     if (!ImGui::BeginPopupModal("Install BFI Presenter", &open, ImGuiWindowFlags_NoSavedSettings)) return;
@@ -1897,7 +1944,6 @@ static void DrawInstallQuestion()
     if (list.size() == 1) ImGui::TextWrapped("Install BFI Presenter in %s.", list[0]->name.c_str());
     else ImGui::TextWrapped("Install or update BFI Presenter in %d games.", (int)list.size());
     ImGui::Spacing();
-    ImGui::TextUnformatted("Also change these NVIDIA settings in the game's profile:");
     static bool gs = true, vs = true, gl = true, pw = true, askAgain = true, init = false;
     if (!init)
     {
@@ -1910,6 +1956,16 @@ static void DrawInstallQuestion()
     bool anyGl = false, anyVk = false;
     for (auto *g : list) { if (IsGlAddon(*g)) anyGl = true; if (g->route == Route::Vulkan && !g->reshadeVkIni) anyVk = true; }
     static bool rsVk = true;
+    // the shaders: never ticked from the last time; only an older copy in the one game is offered as an update
+    static bool fx[kEffects] = {};
+    if (asked)
+    {
+        asked = false;
+        for (int i = 0; i < kEffects; i++) fx[i] = list.size() == 1 && EffectOutdated(*list[0], i);
+    }
+    if (g_app.nvOk)
+    {
+    ImGui::TextUnformatted("Also change these NVIDIA settings in the game's profile:");
     ImGui::Checkbox("G-SYNC off for the game (fixed 120 Hz)", &gs);
     Tooltip("With G-SYNC on, VRR can take over from the presenter's steady presents and the strobe flickers or drops "
             "below 120 Hz (Control, Undying). Same as NVIDIA Profile Inspector: G-SYNC = Force off.");
@@ -1924,6 +1980,7 @@ static void DrawInstallQuestion()
         Tooltip("Older OpenGL games (Need for Speed: Porsche Unleashed, DOOM 3 BFG) block the presenter -- it runs at 20-30 fps -- "
                 "until their NVIDIA profile has Vulkan/OpenGL present method = Prefer layered on DXGI swapchain.");
     }
+    }
     if (anyVk && g_app.vk.reshadeLayer)
     {
         ImGui::Checkbox("Vulkan games: turn on ReShade (the BFI Presenter settings window in the game)", &rsVk);
@@ -1931,19 +1988,59 @@ static void DrawInstallQuestion()
                 "changed in BFIPresenter.ini (picked up while the game runs) and with the hotkeys. Skipped for games the "
                 "tested list runs without ReShade (DOOM Eternal).");
     }
+    int fxGames = 0;
+    for (auto *g : list) if (g->route != Route::Vulkan || g->reshadeVkIni || (rsVk && g_app.vk.reshadeLayer)) fxGames++;
+    int fxMask = 0;
+    if (fxGames)
+    {
+        ImGui::Spacing();
+        ImGui::TextUnformatted("Also add to ReShade (downloaded from GitHub):");
+        for (int i = 0; i < kEffects; i++)
+        {
+            const Game *one = list.size() == 1 ? list[0] : nullptr;
+            const std::string now = LatestEffect(i);
+            std::string l = std::string(kEffect[i].name) + ": " + kEffect[i].what;
+            if (one && !one->fx[i].path.empty())
+                l = std::string(kEffect[i].name) + ": " + (one->fx[i].version == "?" ? "a copy is there" : "v" + one->fx[i].version + " is there") +
+                    (EffectOutdated(*one, i) ? ", update to v" + now : "");
+            ImGui::Checkbox((l + "###fx" + std::to_string(i)).c_str(), &fx[i]);
+            if (fx[i]) fxMask |= 1 << i;
+            Tooltip(i == 0 ? "A ReShade shader by the maker of BFI Presenter. It is copied into ReShade's shader folder and not switched on: tick it in "
+                             "ReShade's list in the game (Home key). Your presets and settings stay; a file it replaces is backed up."
+                           : "A ReShade shader by the maker of BFI Presenter, for use alone or together with CRT-Standalone. Copied and not switched on: "
+                             "tick it in ReShade's list in the game (Home key). Your presets and settings stay; a file it replaces is backed up.");
+        }
+    }
     ImGui::Spacing();
     ImGui::Checkbox("Ask every time", &askAgain);
-    Tooltip("Off: the choices above are used for every install without asking. Turn it back on under Libraries...");
+    Tooltip("Off: the NVIDIA choices above are used for every install without asking, and shaders are added from the game's own page "
+            "(Shaders). Turn it back on under Libraries...");
     ImGui::Separator();
-    if (ImGui::Button("Install"))
+    ImGui::BeginDisabled(fxMask && g_app.busy);            // (the download waits for the one running)
+    const bool go = ImGui::Button("Install");
+    ImGui::EndDisabled();
+    if (go)
     {
-        SaveSetting(L"NvGsyncOff", gs ? L"1" : L"0");
-        SaveSetting(L"NvVsyncOn", vs ? L"1" : L"0");
-        SaveSetting(L"NvPowerMax", pw ? L"1" : L"0");
-        if (anyGl) SaveSetting(L"NvGlLayered", gl ? L"1" : L"0");
+        if (g_app.nvOk)
+        {
+            SaveSetting(L"NvGsyncOff", gs ? L"1" : L"0");
+            SaveSetting(L"NvVsyncOn", vs ? L"1" : L"0");
+            SaveSetting(L"NvPowerMax", pw ? L"1" : L"0");
+        }
+        if (g_app.nvOk && anyGl) SaveSetting(L"NvGlLayered", gl ? L"1" : L"0");
         SaveSetting(L"NvAskOnInstall", askAgain ? L"1" : L"0");
         ImGui::CloseCurrentPopup();
-        RunInstall(list, gs, vs, anyGl && gl, anyVk && g_app.vk.reshadeLayer && rsVk, pw);
+        const bool nv = g_app.nvOk, a = nv && gs, b = nv && vs, c = nv && anyGl && gl, d = anyVk && g_app.vk.reshadeLayer && rsVk, e = nv && pw;
+        if (!fxMask) RunInstall(list, a, b, c, d, e);
+        else
+        {
+            const std::vector<std::wstring> roots = g_app.instPending;
+            StartEffects(fxMask, [roots, a, b, c, d, e, fxMask](const std::string &err) {
+                std::vector<Game *> l;
+                for (auto &r : roots) for (auto &g : g_app.games) if (g.root == r) l.push_back(&g);
+                if (!l.empty()) RunInstall(l, a, b, c, d, e, err.empty() ? fxMask : 0, err);   // (without the shaders if GitHub can't be reached)
+            });
+        }
     }
     ImGui::SameLine();
     if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
@@ -2460,6 +2557,47 @@ static void DrawDetail(HWND)
                           : "Downloads ReShade with add-on support from reshade.me and puts it next to the game's exe "
                             "(dxgi.dll; d3d9.dll or opengl32.dll for those games; ReShade64.dll next to OptiScaler).");
     }
+    // the CRT and film shaders
+    if (EffectsPossible(g))
+    {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(kGrey, "Shaders"); ImGui::SameLine(lab);
+        for (int i = 0; i < kEffects; i++)
+        {
+            if (i) { ImGui::Dummy(ImVec2(lab - ImGui::GetStyle().ItemSpacing.x, 0)); ImGui::SameLine(lab); }
+            const bool have = !g.fx[i].path.empty(), old = EffectOutdated(g, i);
+            ImGui::AlignTextToFramePadding();
+            if (have) ImGui::Text("%s %s", kEffect[i].name, g.fx[i].version == "?" ? "(version unknown)" : ("v" + g.fx[i].version).c_str());
+            else ImGui::TextColored(kGrey, "%s: not installed", kEffect[i].name);
+            const std::string id = "##fx" + std::to_string(i);
+            const std::wstring root = g.root;
+            bool gone = false;
+            ImGui::BeginDisabled(g_app.busy);
+            if (!have || old)
+            {
+                ImGui::SameLine();
+                if (ImGui::SmallButton(((have ? "Update to v" + LatestEffect(i) : std::string("Add")) + id).c_str()))
+                    StartEffects(1 << i, [root, i](const std::string &err) {
+                        for (auto &x : g_app.games)
+                            if (x.root == root)
+                            {
+                                const std::string e = err.empty() ? InstallEffects(x, 1 << i) : err;
+                                g_app.SetMsg(e.empty() ? std::string(kEffect[i].name) + " v" + x.fx[i].version + " is in " + x.name +
+                                                         ". Turn it on in ReShade's list in the game (Home key)." : e, !e.empty());
+                                break;
+                            }
+                    });
+                Tooltip("Downloaded from GitHub and copied into ReShade's shader folder. Presets and settings stay; a replaced file is backed up (Undo last change).");
+            }
+            if (have)
+            {
+                ImGui::SameLine();
+                if (ImGui::SmallButton(("Remove" + id).c_str())) { DoAction(std::string(kEffect[i].name) + " removed from " + g.name, RemoveEffect(g, i)); gone = true; }
+            }
+            ImGui::EndDisabled();
+            if (gone) break;
+        }
+    }
     // REFramework: RE Engine games only
     if (g.reEngine && UsesReShadeRoute(g.route))
     {
@@ -2593,7 +2731,7 @@ static void DrawLibraries(HWND hwnd)
                 "against their app id). More reliable than reading the executable, for example for games that load Vulkan or "
                 "Direct3D 12 at run time. Results are cached for a month; the first scan of a large library takes a few minutes.");
         bool ask = LoadSetting(L"NvAskOnInstall", L"1") == L"1";
-        if (ImGui::Checkbox("Ask about G-SYNC and Vertical Sync when installing", &ask)) SaveSetting(L"NvAskOnInstall", ask ? L"1" : L"0");
+        if (ImGui::Checkbox("Ask about NVIDIA settings and shaders when installing", &ask)) SaveSetting(L"NvAskOnInstall", ask ? L"1" : L"0");
         Tooltip("Before each install, asks whether to set the game's NVIDIA profile to G-SYNC off and Vertical Sync on. "
                 "Off: the last choices are used without asking.");
     }

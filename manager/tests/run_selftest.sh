@@ -45,6 +45,13 @@ printf '#include <windows.h>\nint main(){ if (GetTickCount()==1) LoadLibraryA("d
 printf '#include <windows.h>\n#include <GL/gl.h>\nBOOL WINAPI DllMain(HINSTANCE a, DWORD b, LPVOID c){ if (b == 99) glFlush(); return TRUE; }\n' > "$B/gldll.c"; x86_64-w64-mingw32-gcc -shared "$B/gldll.c" -o "$B/gldll.dll" -lopengl32
 mk "GlDllGame" d3dstr_64.exe GlDllGame.exe; cp "$B/gldll.dll" "$G/GlDllGame/helper_gl.dll"
 mk OldUnity ggl_32.exe OldUnity.exe; mkdir -p "$G/OldUnity/OldUnity_Data/Managed"
+# a launcher named like the game that starts bin/scummvm.exe; one whose renderer is a DLL next to it and that names a tool
+printf '#include <stdio.h>\nint main(){ puts("bin/scummvm.exe"); puts("bin/ffmpeg.exe"); return 0; }\n' > "$B/launch.c"; x86_64-w64-mingw32-gcc "$B/launch.c" -o "$B/launch_64.exe"
+mk "Island Remastered" launch_64.exe "Island Remastered HD.exe"; mkdir -p "$G/Island Remastered/bin"; cp "$B/vkstr_64.exe" "$G/Island Remastered/bin/scummvm.exe"; cp "$B/SDL3.dll" "$G/Island Remastered/bin/"
+printf '#include <stdio.h>\nint main(){ puts("viewer.exe"); return 0; }\n' > "$B/names.c"; x86_64-w64-mingw32-gcc "$B/names.c" -o "$B/names_64.exe"
+mk DllRenderer names_64.exe DllRenderer.exe; cp "$B/gldll.dll" "$G/DllRenderer/render.dll"; cp "$B/g11_64.exe" "$G/DllRenderer/viewer.exe"
+mk UsedLauncher launch_64.exe UsedLauncher.exe; mkdir -p "$G/UsedLauncher/bin"; cp "$B/vkstr_64.exe" "$G/UsedLauncher/bin/scummvm.exe"; cp "$B/rs_64.dll" "$G/UsedLauncher/dxgi.dll"
+mk FxGame g11_64.exe FxGame.exe; cp "$B/rs_64.dll" "$G/FxGame/dxgi.dll"
 mk ShaderGame g11_64.exe ShaderGame.exe; cp "$B/rs_64.dll" "$G/ShaderGame/dxgi.dll"
 printf '[GENERAL]\r\nEffectSearchPaths=.\\fx\\Shaders\\**,.\\other\r\nPresetPath=.\\MyPreset.ini\r\n' > "$G/ShaderGame/ReShade.ini"
 printf 'Techniques=CRT@CRT-Standalone.fx\r\nTechniqueSorting=CRT@CRT-Standalone.fx\r\n\r\n[CRT-Standalone.fx]\r\nfoo=1\r\n' > "$G/ShaderGame/MyPreset.ini"

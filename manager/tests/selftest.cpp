@@ -237,6 +237,63 @@ int wmain(int argc, wchar_t **argv)
         Source none = SourceFromFolder(games);
         CHECK(!none.shaderFile.empty() && none.shaderVersion == src.shaderVersion, "a release without the shader gets the built-in one (v%s)", none.shaderVersion.c_str());
     }
+    // a launcher that starts the real game
+    {
+        Game *il = Find(all, "Island Remastered"), *dr = Find(all, "DllRenderer"), *ul = Find(all, "UsedLauncher");
+        CHECK(il && il->exe.find(L"bin\\scummvm.exe") != std::wstring::npos && il->exes.size() == 2, "launcher: bin\\scummvm.exe, which it names, is the game");
+        CHECK(il && il->apis == ApiGL && il->route == Route::Addon64, "ScummVM: OpenGL (%s)", il ? ApiText(il->apis).c_str() : "-");
+        if (il) e = InstallReShade(*il, "9.9.8");
+        CHECK(il && e.empty() && il->reshadeDll.path.find(L"bin\\opengl32.dll") != std::wstring::npos, "ScummVM: ReShade as bin\\opengl32.dll (%s)", e.c_str());
+        CHECK(dr && dr->exe.find(L"DllRenderer.exe") != std::wstring::npos, "a game whose renderer is a DLL next to it isn't taken for a launcher");
+        CHECK(ul && ul->exe.find(L"UsedLauncher.exe") != std::wstring::npos, "a launcher with ReShade next to it stays as it was set up");
+    }
+    // CRT-Standalone and Film-Standalone, from copies as the download leaves them
+    {
+        auto put = [](const std::wstring &f, const std::string &t) { HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr); DWORD n; WriteFile(h, t.data(), (DWORD)t.size(), &n, nullptr); CloseHandle(h); };
+        auto get = [](const std::wstring &f) { std::string t; FILE *h = _wfopen(f.c_str(), L"rb"); char b[4096]; size_t n; if (h) { while ((n = fread(b, 1, 4096, h)) > 0) t.append(b, n); fclose(h); } return t; };
+        const std::wstring fx = DataDir() + L"\\effects";
+        for (const wchar_t *d : { L"", L"\\CRT-Standalone", L"\\CRT-Standalone\\90.6.1", L"\\Film-Standalone", L"\\Film-Standalone\\90.0.6" }) CreateDirectoryW((fx + d).c_str(), nullptr);
+        const std::string crt = "#include \"ReShade.fxh\"\n/*\n    CRT-Standalone.fx  --  v90.6.1\n*/\ntechnique CRT_Standalone {}\n", film = "// no version here\ntechnique Film_Standalone {}\n";
+        const std::string fxh0 = get(fx + L"\\ReShade.fxh"), l0 = LatestEffect(0), l1 = LatestEffect(1);
+        put(fx + L"\\CRT-Standalone\\90.6.1\\CRT-Standalone.fx", crt);
+        put(fx + L"\\Film-Standalone\\90.0.6\\Film-Standalone.fx", film);
+        put(fx + L"\\ReShade.fxh", "namespace ReShade {}\n");
+        SaveSetting(L"Latest_CRT-Standalone", L"90.6.1"); SaveSetting(L"Latest_Film-Standalone", L"90.0.6");
+        Game *f = Find(all, "FxGame"), *sg = Find(all, "ShaderGame"), *none = Find(all, "HlGame");
+        Detect(*f); Detect(*sg);
+        const std::wstring d = f->root + L"\\reshade-shaders\\Shaders\\";
+        CHECK(EffectsPossible(*f) && f->fx[0].path.empty() && !EffectsPossible(*none), "FxGame: shaders possible, none there; not without ReShade");
+        e = InstallEffects(*f, 3);
+        CHECK(e.empty() && f->fx[0].version == "90.6.1" && f->fx[1].version == "90.0.6" && f->fx[0].path == d + L"CRT-Standalone.fx", "FxGame: both added, versions %s and %s (%s)", f->fx[0].version.c_str(), f->fx[1].version.c_str(), e.c_str());
+        CHECK(!get(d + L"ReShade.fxh").empty() && get(f->root + L"\\ReShade.ini").find("EffectSearchPaths=.\\reshade-shaders\\Shaders\\**") != std::string::npos, "FxGame: ReShade.fxh and the folder in ReShade.ini");
+        e = Revert(*f);
+        CHECK(e.empty() && f->fx[0].path.empty() && f->fx[1].path.empty() && get(d + L"ReShade.fxh").empty() && get(f->root + L"\\ReShade.ini").empty(), "FxGame: undo takes all of it out (%s)", e.c_str());
+        // an older copy in a folder below, and the user's own ReShade.fxh
+        const std::wstring sub = sg->shaderDir + L"\\mine\\";
+        CreateDirectoryW(sg->shaderDir.c_str(), nullptr); CreateDirectoryW(sub.c_str(), nullptr);
+        put(sub + L"CRT-Standalone.fx", "/* CRT-Standalone.fx  --  v1.5.0 */"); put(sub + L"ReShade.fxh", "own");
+        put(sg->presetPath, get(sg->presetPath) + "[CRT-Standalone.fx]\r\nPreprocessorDefinitions=ENABLE_MASK=1,ENABLE_DECAY=1\r\n");
+        const std::string preset = get(sg->presetPath);
+        Detect(*sg);
+        bool warned = false; for (auto &n : sg->notes) if (n.find("ENABLE_DECAY") != std::string::npos) warned = true;
+        CHECK(sg->fx[0].version == "1.5.0" && EffectOutdated(*sg, 0) && warned, "ShaderGame: v1.5.0 found in a folder below, an update; its own BFI noticed");
+        e = InstallEffects(*sg, 1);
+        CHECK(e.empty() && sg->fx[0].path == sub + L"CRT-Standalone.fx" && sg->fx[0].version == "90.6.1" && !EffectOutdated(*sg, 0) && get(sub + L"ReShade.fxh") == "own" &&
+              get(sg->shaderDir + L"\\ReShade.fxh").empty() && get(sg->presetPath) == preset, "ShaderGame: updated where it is, ReShade.fxh and the preset untouched (%s)", e.c_str());
+        put(sub + L"CRT-Standalone.fx", "/* CRT-Standalone.fx  --  v91.0 */"); Detect(*sg);
+        e = InstallEffects(*sg, 1);
+        CHECK(e.empty() && sg->fx[0].version == "91.0", "ShaderGame: a newer copy of one's own is left alone");
+        e = RemoveEffect(*sg, 0);
+        CHECK(e.empty() && sg->fx[0].path.empty() && Revert(*sg).empty() && sg->fx[0].version == "91.0", "ShaderGame: removed, and put back by undo (%s)", e.c_str());
+        // Vulkan: only with ReShade's layer on for the game
+        CHECK(!EffectsPossible(*rd) && !InstallEffects(*rd, 1).empty(), "RDR2: no shaders without ReShade");
+        SetReShadeVulkan(*rd, true, nullptr);
+        e = InstallEffects(*rd, 1);
+        CHECK(e.empty() && rd->fx[0].version == "90.6.1", "RDR2: added with ReShade's Vulkan layer on (%s)", e.c_str());
+        DeleteFileW((fx + L"\\CRT-Standalone\\90.6.1\\CRT-Standalone.fx").c_str()); DeleteFileW((fx + L"\\Film-Standalone\\90.0.6\\Film-Standalone.fx").c_str());
+        if (fxh0.empty()) DeleteFileW((fx + L"\\ReShade.fxh").c_str()); else put(fx + L"\\ReShade.fxh", fxh0);
+        SaveSetting(L"Latest_CRT-Standalone", W(l0)); SaveSetting(L"Latest_Film-Standalone", W(l1));
+    }
     printf(g_fail ? "\n%d FAILED\n" : "\nall passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

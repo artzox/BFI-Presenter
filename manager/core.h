@@ -6,8 +6,8 @@
 #include <vector>
 #include <functional>
 
-#define MANAGER_VERSION "1.3.27"
-#define MANAGER_VERSION_W L"1.3.27"
+#define MANAGER_VERSION "1.3.28-t1"
+#define MANAGER_VERSION_W L"1.3.28-t1"
 
 namespace bfi {
 
@@ -44,6 +44,12 @@ struct Source {
     bool ok() const { return !dxDir.empty() || !vkDir.empty(); }
 };
 
+// The shaders from https://github.com/artzox the Manager can add to a game's ReShade: one .fx file each.
+struct Effect { const char *name; const wchar_t *file; const char *repo; const char *technique; const char *what; };
+constexpr int kEffects = 2;
+extern const Effect kEffect[kEffects];           // 0 CRT-Standalone, 1 Film-Standalone
+struct EffectState { std::wstring path; std::string version; };   // the copy ReShade finds in the game; version "?" = can't be told
+
 struct Game {
     std::string  name, store;    // store: Steam, Epic, GOG, Xbox, Battle.net, Folder
     std::string  appid;          // Steam app id, if any
@@ -79,6 +85,7 @@ struct Game {
     std::wstring shaderPath;     // installed BFIPresenter_Shader.fx, if any
     std::string  shaderVersion;
     bool         shaderOn = false;          // enabled in the active ReShade preset
+    EffectState  fx[kEffects];
     std::wstring shaderDir, presetPath;     // where ReShade looks for effects / its active preset
     bool         shaderRecommended = false; // the tested-games list recommends the shader for this game
     bool         selfResizeRecommended = false;  // the tested-games list: BFI needs PresenterResize to start in this game
@@ -239,6 +246,19 @@ std::string InstallReShade(Game &g, const std::string &version, std::string *not
 // Vulkan games: turns ReShade's own (system-wide) Vulkan layer on or off for the game, the way ReShade's setup
 // does: ReShade.ini next to the exe (what the layer looks for) and the exe in ReShadeApps.ini (the setup's list).
 std::string SetReShadeVulkan(Game &g, bool on, std::string *note = nullptr);
+
+// ----- CRT-Standalone and Film-Standalone. mask: bit i = kEffect[i].
+// Asks GitHub for the newest release of each and downloads what isn't here yet, and ReShade.fxh (crosire's, which both
+// include). Blocking. "" = a copy of everything asked for is here (GitHub out of reach: the copy from before is used).
+std::string EnsureEffects(int mask, const std::function<void(const std::string &)> &progress);
+void CheckEffectVersions();                      // only looks which release is the newest. Blocking
+std::string LatestEffect(int i);                 // the newest version seen ("" = not known)
+bool EffectOutdated(const Game &g, int i);       // installed, and older than that
+bool EffectsPossible(const Game &g);             // ReShade is there to load them
+// Copies them where the game's ReShade looks for effects, with ReShade.fxh where it has none. A copy that is already there is
+// replaced where it is; a newer one is left alone. Not switched on: that is done in ReShade's own list.
+std::string InstallEffects(Game &g, int mask);
+std::string RemoveEffect(Game &g, int i);
 
 // ----- REFramework (RE Engine games), the latest nightly build from praydog/REFramework-nightly (REFramework.zip, which
 // works in every supported RE Engine game; only its dinput8.dll is used, as its notes say for play without VR).

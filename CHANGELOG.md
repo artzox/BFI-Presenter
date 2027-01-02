@@ -7,6 +7,11 @@ BFI Presenter has two parts, released together with one version number:
 
 Entries are tagged **[DX]**, **[Vulkan]**, or **[DX] [Vulkan]** when they apply to both. Before 1.0.0 the two were versioned separately (DX 0.x, Vulkan 0.x.y); their histories follow the 1.0.0 entry.
 
+## [Manager 1.3.28] — 2027-01-02
+
+- **[Manager] CRT-Standalone and Film-Standalone can be added when installing.** Tick them in the install question: they are downloaded from GitHub and copied into ReShade's shader folder, ready to be turned on in ReShade's list (Home key). Each game's **Shaders** line shows the installed versions and has **Add**, **Update** and **Remove**. Presets and settings stay.
+- **[Manager] Games with a launcher.** Where the .exe named like the game only starts another one, ReShade, BFI Presenter and the NVIDIA settings now go to the real game (The Curse of Monkey Island Remastered: `bin\scummvm.exe`). ScummVM is set up as an OpenGL program.
+
 ## [1.1.0] — 2027-01-02 (Manager 1.3.27)
 
 **Happy New Year! One of the biggest updates yet: a completely new settings window, missing frames that fill themselves, and a HUD that stays still without any setting up.**

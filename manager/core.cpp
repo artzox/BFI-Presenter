@@ -666,6 +666,7 @@ static unsigned ApisFromImports(const std::set<std::string> &im)
 }
 
 // Engines load their API at run time; look for the DLL names in the binary (ASCII and UTF-16).
+static const unsigned kStrongApis = ApiD3D8 | ApiD3D9 | ApiD3D11 | ApiD3D12 | ApiGL | ApiVulkan;
 static bool FindNoCase(std::string_view hay, const std::string &needle)
 {
     auto eq = [](char a, char b) { return tolower((unsigned char)a) == tolower((unsigned char)b); };
@@ -726,7 +727,7 @@ static void SaveCache()
 static ExeFacts AnalyzeExe(const std::wstring &exe)
 {
     std::wstring key = Lower(exe);
-    std::wstring stamp = L"10_" + std::to_wstring(FileSize(exe)) + L"_" + std::to_wstring(FileTime(exe));   // "2_": old-Unity rule added
+    std::wstring stamp = L"11_" + std::to_wstring(FileSize(exe)) + L"_" + std::to_wstring(FileTime(exe));   // "2_": old-Unity rule added
     {
         std::lock_guard<std::mutex> l(g_cacheLock);
         LoadCache();
@@ -815,6 +816,8 @@ static ExeFacts AnalyzeExe(const std::wstring &exe)
         if (ld.find(L"dx12") != std::wstring::npos) r.apis |= ApiD3D12;
         else if (ld.find(L"dx11") != std::wstring::npos) r.apis |= ApiD3D11;
     }
+    // ScummVM: its SDL names every renderer; the picture goes through OpenGL (The Curse of Monkey Island Remastered)
+    if (Lower(stem) == L"scummvm") r.apis = ApiGL;
     std::lock_guard<std::mutex> l(g_cacheLock);
     // Engines link renderers the game doesn't ship on Windows (Unreal links opengl32 next to Direct3D): when the
     // executable also uses Direct3D, OpenGL isn't the game's renderer. It stays when it is the only one (Doom 3 BFG).
@@ -975,6 +978,52 @@ static std::vector<std::wstring> RankExes(std::vector<std::wstring> exes, const 
     std::vector<std::wstring> out;
     for (auto &p : scored) out.push_back(p.second);
     return out;
+}
+
+// The chosen .exe may only start the real game: it shows no graphics API of its own and names another .exe of the game's
+// folder ("bin/scummvm.exe"). Then that one goes first. Not where ReShade or the add-on already sits next to the chosen
+// one: that is how somebody set the game up. true: moved.
+static bool SkipLauncher(std::vector<std::wstring> &exes)
+{
+    if (exes.size() < 2) return false;
+    const std::wstring first = exes[0], dir = DirOf(first);
+    if (HasReShadeNextTo(first) || Exists(Join(dir, L"BFIPresenter.addon64")) || Exists(Join(dir, L"BFIPresenter.addon32"))) return false;
+    if (FileSize(first) > (200ll << 20)) return false;
+    const ExeFacts whole = AnalyzeExe(first);
+    if (!whole.bits) return false;
+    Mapped f(first);
+    if ((ApisFromImports(ReadPe(f.view()).imports) | ApisFromStrings(f.view())) & kStrongApis) return false;
+    auto names = [&](const std::string &n) {
+        std::string wn;
+        for (char c : n) { wn += c; wn += '\0'; }
+        return FindNoCase(f.view(), n) || FindNoCase(f.view(), wn);
+    };
+    const std::wstring base = Lower(dir) + L"\\";
+    int looked = 0;
+    for (size_t i = 1; i < exes.size() && looked < 24; i++)
+    {
+        const std::wstring l = Lower(exes[i]), n = NameOf(l);
+        bool tool = false;
+        for (auto w : { L"launch", L"config", L"setting", L"tool", L"bench", L"bootstrap" }) if (n.find(w) != std::wstring::npos) tool = true;
+        if (tool || l.rfind(base, 0) != 0) continue;
+        looked++;
+        std::string rel = U8(l.substr(base.size()));
+        const bool below = rel.find('\\') != std::string::npos;
+        if (!below && (whole.apis & kStrongApis)) continue;   // (its renderer is in a DLL next to it)
+        bool named = names(rel);
+        if (!named && below)
+        {
+            std::string a, b;                                // "bin/x.exe", and "bin\\x.exe" as some files keep it
+            for (char c : rel) { a += c == '\\' ? '/' : c; b += c; if (c == '\\') b += c; }
+            named = names(a) || names(b);
+        }
+        if (!named || !(AnalyzeExe(exes[i]).apis & kStrongApis)) continue;
+        const std::wstring e = exes[i];
+        exes.erase(exes.begin() + i);
+        exes.insert(exes.begin(), e);
+        return true;
+    }
+    return false;
 }
 
 // ------------------------------------------------------------------ tested games list
@@ -1924,6 +1973,7 @@ static void ReShadeEffectPaths(const std::wstring &reshadeDir, std::wstring &sha
     preset = Trim(U8(buf)).empty() ? Join(reshadeDir, L"ReShadePreset.ini") : ReShadeIniPath(reshadeDir, buf);
 }
 
+static std::vector<std::wstring> SubDirs(const std::wstring &d);
 static const char *kShaderTech = "BFIPresenter_Shader@BFIPresenter_Shader.fx";
 
 // The preset's "Techniques=" / "TechniqueSorting=" lines (before the first [section]).
@@ -2002,6 +2052,112 @@ static void DetectShader(Game &g)
     g.shaderOn = PresetHasShader(g.presetPath);
 }
 
+const Effect kEffect[kEffects] = {
+    { "CRT-Standalone", L"CRT-Standalone.fx", "artzox/CRT-Standalone", "CRT_Standalone", "CRT look" },
+    { "Film-Standalone", L"Film-Standalone.fx", "artzox/Film-Standalone", "Film_Standalone", "film look" } };
+static const wchar_t *kFxh = L"ReShade.fxh";
+
+static std::wstring EffectDir(int i)             // downloaded copies: effects\<name>\<version>\<file>
+{
+    std::wstring d = Join(DataDir(), L"effects");
+    CreateDirectoryW(d.c_str(), nullptr);
+    if (i < 0) return d;
+    d = Join(d, W(kEffect[i].name));
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
+}
+static std::wstring EffectCopy(int i, const std::string &ver) { return Join(Join(EffectDir(i), W(ver)), kEffect[i].file); }
+static std::wstring LatestKey(int i) { return L"Latest_" + W(kEffect[i].name); }
+std::string LatestEffect(int i) { return U8(LoadSetting(LatestKey(i).c_str())); }
+
+// "CRT-Standalone.fx  --  v1.6.1" at the top of the file; a file without that line is compared with the downloaded copies.
+static std::string EffectVersionOf(const std::wstring &file, int i)
+{
+    const std::vector<char> v = ReadBytes(file, 4096);
+    const std::string t(v.begin(), v.end());
+    size_t p = t.find(U8(kEffect[i].file));
+    const size_t nl = p == std::string::npos ? p : t.find('\n', p);
+    if (p != std::string::npos && (p = t.find(" v", p)) != std::string::npos && p < nl)
+    {
+        std::string out;
+        for (p += 2; p < t.size() && (isdigit((unsigned char)t[p]) || t[p] == '.'); p++) out += t[p];
+        while (!out.empty() && out.back() == '.') out.pop_back();
+        if (!out.empty()) return out;
+    }
+    std::string best;
+    std::error_code ec;
+    for (auto &e : fs::directory_iterator(fs::path(EffectDir(i)), ec))
+    {
+        const std::string ver = U8(e.path().filename().wstring());
+        if (CompareVersions(ver, best) > 0 && SameContent(file, Join(e.path().wstring(), kEffect[i].file))) best = ver;
+    }
+    return best.empty() ? "?" : best;
+}
+
+// ReShade's folder for the game: next to its DLL, or next to the .exe where its Vulkan layer loads it ("" = no ReShade).
+static std::wstring ReShadeBase(const Game &g)
+{
+    if (g.route == Route::Vulkan) return g.reshadeVkIni && !g.exe.empty() ? DirOf(g.exe) : std::wstring();
+    return g.reshade ? DirOf(g.reshadeDll.path) : std::wstring();
+}
+bool EffectsPossible(const Game &g) { return !ReShadeBase(g).empty(); }
+bool EffectOutdated(const Game &g, int i)
+{
+    const std::string n = LatestEffect(i);
+    return !g.fx[i].path.empty() && !n.empty() && (g.fx[i].version == "?" || CompareVersions(g.fx[i].version, n) < 0);
+}
+
+// Every folder of EffectSearchPaths ("**" = with the folders below), for the two shaders and ReShade.fxh.
+static void FindEffects(const std::wstring &base, std::wstring found[kEffects], std::wstring &fxh)
+{
+    wchar_t buf[8192]{};
+    GetPrivateProfileStringW(L"GENERAL", L"EffectSearchPaths", L"", buf, 8192, Join(base, L"ReShade.ini").c_str());
+    std::wstring v = buf;
+    if (Trim(U8(v)).empty()) v = L".\\reshade-shaders\\Shaders\\**";
+    int budget = 4000;
+    std::function<void(const std::wstring &, int)> look = [&](const std::wstring &d, int depth) {
+        for (int i = 0; i < kEffects; i++) if (found[i].empty() && Exists(Join(d, kEffect[i].file))) found[i] = Join(d, kEffect[i].file);
+        if (fxh.empty() && Exists(Join(d, kFxh))) fxh = Join(d, kFxh);
+        if (depth <= 0 || budget <= 0) return;
+        for (auto &s : SubDirs(d)) if (--budget > 0) look(Join(d, s), depth - 1);
+    };
+    for (size_t p = 0; p <= v.size();)
+    {
+        size_t c = v.find(L',', p);
+        if (c == std::wstring::npos) c = v.size();
+        const std::wstring one = v.substr(p, c - p);
+        p = c + 1;
+        if (Trim(U8(one)).empty()) continue;
+        look(ReShadeIniPath(base, one), one.find(L"**") != std::wstring::npos ? 6 : 0);
+    }
+}
+
+// The CRT shader's own strobe (ENABLE_DECAY=1, in the preset or in ReShade.ini) on top of the presenter's
+static bool DecayOn(const std::wstring &ini)
+{
+    for (const std::string &l : ReadLines(ini))
+        if (l.rfind("PreprocessorDefinitions=", 0) == 0)
+            for (size_t p = 0; (p = l.find("ENABLE_DECAY=", p)) != std::string::npos; p += 13)
+                if (p + 13 < l.size() && l[p + 13] != '0') return true;
+    return false;
+}
+
+static void DetectEffects(Game &g)
+{
+    for (auto &f : g.fx) f = EffectState();
+    const std::wstring base = ReShadeBase(g);
+    if (base.empty()) return;
+    std::wstring found[kEffects], fxh;
+    FindEffects(base, found, fxh);
+    for (int i = 0; i < kEffects; i++)
+        if (!found[i].empty()) { g.fx[i].path = found[i]; g.fx[i].version = EffectVersionOf(found[i], i); }
+    if (g.fx[0].path.empty()) return;
+    std::wstring sd, preset;
+    ReShadeEffectPaths(base, sd, preset);
+    if (DecayOn(preset) || DecayOn(Join(base, L"ReShade.ini")))
+        g.notes.push_back("CRT-Standalone has its own BFI switched on (ENABLE_DECAY=1): set it to 0 in ReShade's list, or both strobe at once.");
+}
+
 static bool SteamOnline(const std::string &appid);
 static std::string FindAntiCheat(const std::wstring &root, const std::wstring &exeDir);
 
@@ -2025,6 +2181,7 @@ void Detect(Game &g)
     PcgwApply(g);
     HdrModApply(g);
     g.apis = (g.pcgwKnown && g.pcgwApis) ? g.pcgwApis : g.exeApis;
+    if (Lower(NameOf(g.exe)) == L"scummvm.exe") g.apis = g.exeApis;    // (a page tells of the game's original, not of ScummVM)
     g.tested = TestedFor(g.name);
     // Emulators and other folder games are often named after their release folder ("rpcs3-v0.0.38-18291_win64"): the
     // executable's name then says what it is ("rpcs3.exe", "pcsx2-qt.exe", "shadPS4.exe").
@@ -2136,6 +2293,7 @@ void Detect(Game &g)
     else if (g.apis & ApiD3D10) g.route = Route::Unsupported;
     else g.route = g.bits == 32 ? Route::Addon32 : g.bits == 64 ? Route::Addon64 : Route::Unknown;
 
+    DetectEffects(g);
     if (g.route == Route::Vulkan && (g.reshade || !g.addonPath.empty()))
     {
         std::string what = g.reshade ? "ReShade as " + U8(NameOf(g.reshadeDll.path)) : "";
@@ -2701,6 +2859,7 @@ std::vector<Game> FindGames(const ScanOptions &opt, const std::function<void(con
         std::vector<std::wstring> exes;
         CollectExes(g.root, 0, exes);
         g.exes = RankExes(exes, g.name, g.root);
+        SkipLauncher(g.exes);
         std::wstring ov = LoadExeOverride(g.root);
         if (!ov.empty() && Exists(ov)) { g.exe = ov; g.exeOverride = true; }
         else if (!g.exes.empty()) g.exe = g.exes[0];
@@ -2749,6 +2908,7 @@ bool LoadGameList(std::vector<Game> &games)
             if (Exists(e)) g.exes.push_back(e);
         }
         if (!DirExists(g.root) || g.exes.empty()) continue;   // uninstalled since
+        SkipLauncher(g.exes);                                 // (lists from before 1.3.28)
         std::wstring ov = LoadExeOverride(g.root);
         if (!ov.empty() && Exists(ov)) { g.exe = ov; g.exeOverride = true; }
         else g.exe = g.exes[0];
@@ -4292,6 +4452,142 @@ std::string SetReShadeVulkan(Game &g, bool on, std::string *note)
     Log(on ? "ReShade Vulkan on" : "ReShade Vulkan off", g.name, ini, "", "");
     Detect(g);
     return {};
+}
+
+// ------------------------------------------------------------------ CRT-Standalone and Film-Standalone
+
+// The newest release, from where github.com/<repo>/releases/latest leads (.../releases/tag/v.1.6.1): no API call, so none of
+// the 60 an hour GitHub allows without an account.
+static std::string NewestTag(int i, std::string &tag)
+{
+    std::string body, err;
+    std::wstring to;
+    if (!HttpGet(W("https://github.com/" + std::string(kEffect[i].repo) + "/releases/latest"), body, err, nullptr, L"", &to)) return err;
+    const std::string u = U8(to);
+    const size_t p = u.rfind("/tag/");
+    if (p == std::string::npos) return "no release found";
+    tag = u.substr(p + 5);
+    for (unsigned char c : tag) if (!isalnum(c) && c != '.' && c != '-' && c != '_') return "no release found";   // (it becomes a folder's name)
+    return tag.find_first_of("0123456789") == std::string::npos ? "no release found" : "";
+}
+static std::string TagVersion(const std::string &tag)
+{
+    size_t p = 0;
+    while (p < tag.size() && !isdigit((unsigned char)tag[p])) p++;
+    return tag.substr(p);
+}
+
+void CheckEffectVersions()
+{
+    for (int i = 0; i < kEffects; i++)
+    {
+        std::string tag;
+        if (NewestTag(i, tag).empty() && !TagVersion(tag).empty()) SaveSetting(LatestKey(i).c_str(), W(TagVersion(tag)));
+    }
+}
+
+static bool SaveWhole(const std::wstring &file, const std::string &body)
+{
+    const std::wstring tmp = file + L".tmp";
+    {
+        std::ofstream o{fs::path(tmp), std::ios::binary | std::ios::trunc};
+        o << body;
+        o.close();
+        if (!o) { DeleteFileW(tmp.c_str()); return false; }
+    }
+    return MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+std::string EnsureEffects(int mask, const std::function<void(const std::string &)> &progress)
+{
+    for (int i = 0; i < kEffects; i++)
+    {
+        if (!(mask & (1 << i))) continue;
+        const std::string name = kEffect[i].name;
+        if (progress) progress("Getting " + name + " from GitHub...");
+        std::string tag, err = NewestTag(i, tag);
+        const std::string ver = TagVersion(tag);
+        if (err.empty() && !Exists(EffectCopy(i, ver)))
+        {
+            std::string body;
+            if (HttpGet(W("https://raw.githubusercontent.com/" + std::string(kEffect[i].repo) + "/" + tag + "/") + kEffect[i].file, body, err))
+            {
+                if (body.find(std::string("technique ") + kEffect[i].technique) == std::string::npos) err = "the downloaded file isn't the shader";
+                else
+                {
+                    CreateDirectoryW(Join(EffectDir(i), W(ver)).c_str(), nullptr);
+                    if (!SaveWhole(EffectCopy(i, ver), body)) err = "couldn't save it";
+                }
+            }
+        }
+        if (err.empty()) { SaveSetting(LatestKey(i).c_str(), W(ver)); continue; }
+        const std::string last = LatestEffect(i);            // GitHub out of reach: the one downloaded before
+        if (last.empty() || !Exists(EffectCopy(i, last))) return "Couldn't get " + name + ": " + err;
+    }
+    const std::wstring fxh = Join(EffectDir(-1), kFxh);
+    if (mask && !Exists(fxh))
+    {
+        std::string body, err;
+        if (!HttpGet(L"https://raw.githubusercontent.com/crosire/reshade-shaders/slim/Shaders/ReShade.fxh", body, err))
+            return "Couldn't get ReShade.fxh, which the shaders need: " + err;
+        if (body.find("namespace ReShade") == std::string::npos || !SaveWhole(fxh, body)) return "Couldn't get ReShade.fxh, which the shaders need.";
+    }
+    return {};
+}
+
+std::string InstallEffects(Game &g, int mask)
+{
+    const std::wstring base = ReShadeBase(g);
+    if (base.empty()) return g.route == Route::Vulkan ? "the shaders need ReShade turned on for this game." : "the shaders need ReShade in this game.";
+    std::wstring found[kEffects], fxh, sd, preset;
+    FindEffects(base, found, fxh);
+    ReShadeEffectPaths(base, sd, preset);
+    Txn t(g);
+    std::string err, what;
+    bool put = false;
+    for (int i = 0; i < kEffects && err.empty(); i++)
+    {
+        if (!(mask & (1 << i))) continue;
+        const std::string ver = LatestEffect(i);
+        if (ver.empty()) { err = std::string(kEffect[i].name) + " isn't downloaded yet."; break; }
+        std::wstring dest = found[i];
+        std::string oldV;
+        if (!dest.empty())
+        {
+            oldV = EffectVersionOf(dest, i);
+            if (oldV != "?" && CompareVersions(oldV, ver) > 0) continue;   // a newer one of the user's own
+        }
+        else { MakeDirs(sd); dest = Join(sd, kEffect[i].file); }
+        err = CopyIn(t, EffectCopy(i, ver), dest);
+        if (err.empty()) { put = true; Log(std::string(oldV.empty() ? "install " : "update ") + kEffect[i].name, g.name, dest, oldV, ver); }
+    }
+    if (err.empty() && put && fxh.empty()) { MakeDirs(sd); err = CopyIn(t, Join(EffectDir(-1), kFxh), Join(sd, kFxh)); }
+    // ReShade only looks in this folder when its ini says so: a game it hasn't run in yet has none
+    const std::wstring ini = Join(base, L"ReShade.ini");
+    wchar_t buf[16]{};
+    GetPrivateProfileStringW(L"GENERAL", L"EffectSearchPaths", L"", buf, 16, ini.c_str());
+    if (err.empty() && put && !buf[0])
+    {
+        if (!t.Keep(ini)) err = LastError("Couldn't back up", ini);
+        else if (!WritePrivateProfileStringW(L"GENERAL", L"EffectSearchPaths", L".\\reshade-shaders\\Shaders\\**", ini.c_str()) ||
+                 !WritePrivateProfileStringW(L"GENERAL", L"TextureSearchPaths", L".\\reshade-shaders\\Textures\\**", ini.c_str()))
+            err = LastError("Couldn't write", ini);
+    }
+    t.Finish(err.empty());
+    Detect(g);
+    return err;
+}
+
+std::string RemoveEffect(Game &g, int i)
+{
+    if (g.fx[i].path.empty()) return {};
+    Txn t(g);
+    const std::wstring f = g.fx[i].path;
+    const std::string v = g.fx[i].version, err = DeleteKept(t, f);
+    t.Finish(err.empty());
+    if (err.empty()) Log(std::string("remove ") + kEffect[i].name, g.name, f, v, "");
+    Detect(g);
+    return err;
 }
 
 // ------------------------------------------------------------------ REFramework
